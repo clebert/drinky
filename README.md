@@ -20,7 +20,7 @@ can read the command, config, and key reference through the `describe_drinky` to
 
 ## Build and run
 
-Drinky requires Zig 0.17.0, a POSIX system, and the `HOME` variable. A terminal with the Kitty
+Drinky requires Zig 0.17.1, a POSIX system, and the `HOME` variable. A terminal with the Kitty
 keyboard protocol and grapheme cluster processing gives the best experience.
 
 ```sh

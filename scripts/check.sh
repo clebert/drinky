@@ -2,6 +2,14 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+pinned=$(sed -n 's/^ *\.minimum_zig_version = "\(.*\)",$/\1/p' build.zig.zon)
+running=$(zig version)
+if [ "$running" != "$pinned" ]; then
+    printf 'check: Zig %s runs, but build.zig.zon pins Zig %s.\n' "$running" "${pinned:-?}" >&2
+    printf 'CI installs the pinned version. Install it, or change minimum_zig_version.\n' >&2
+    exit 1
+fi
+
 zig build
 zig fmt --check build.zig build.zig.zon src lib scripts
 zig run scripts/comment_scan.zig -- build.zig build.zig.zon src lib scripts

@@ -205,8 +205,9 @@ environment variable.
 ## Checks
 
 Run `sh scripts/check.sh` after a change. CI runs the same script and nothing else. The check runs
-the test suite in `debug` and `safe` modes. Its summary prints the runtime of each test binary. The
-script needs `npx`, which fetches Prettier once into its cache.
+only with the Zig version that `minimum_zig_version` in `build.zig.zon` names. CI installs that
+version. The check runs the test suite in `debug` and `safe` modes. Its summary prints the runtime
+of each test binary. The script needs `npx`, which fetches Prettier once into its cache.
 
 `zig run scripts/comment_scan.zig -- --fix build.zig build.zig.zon src lib scripts` removes every
 comment, and `zig fmt build.zig build.zig.zon src lib scripts` formats the Zig code.
