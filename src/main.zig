@@ -11,6 +11,8 @@ const mcp = @import("mcp/root.zig");
 
 const failure_exit_code = 1;
 
+const caught_signals = [_]std.posix.SIG{ .TERM, .HUP };
+
 pub const panic = std.debug.FullPanic(restoreAndPanic);
 
 pub fn main(init: std.process.Init) !void {
@@ -21,11 +23,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn run(init: *const std.process.Init) !void {
-    std.posix.sigaction(.TERM, &.{
-        .handler = .{ .handler = restoreAndTerminate },
-        .mask = std.posix.sigemptyset(),
-        .flags = std.posix.SA.RESETHAND,
-    }, null);
+    catchSignals();
     const gpa = init.gpa;
     const io = init.io;
     const home = init.environ_map.get("HOME") orelse return error.NoHomeDir;
@@ -130,7 +128,21 @@ fn restoreAndPanic(message: []const u8, first_trace_address: ?usize) noreturn {
     std.debug.defaultPanic(message, first_trace_address);
 }
 
+fn catchSignals() void {
+    for (caught_signals) |signal| {
+        var inherited: std.posix.Sigaction = undefined;
+        std.posix.sigaction(signal, null, &inherited);
+        if (inherited.handler.handler == std.posix.SIG.IGN) continue;
+        std.posix.sigaction(signal, &.{
+            .handler = .{ .handler = restoreAndTerminate },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.RESETHAND,
+        }, null);
+    }
+}
+
 fn restoreAndTerminate(signal: std.posix.SIG) callconv(.c) void {
+    application.support.stopCommands();
     terminal.Tty.restore();
     std.posix.raise(signal) catch {};
 }
@@ -179,3 +191,35 @@ const SandboxedIo = struct {
         return error.Unexpected;
     }
 };
+
+test "a signal that the parent ignores stays ignored, and Drinky catches the other signal" {
+    var inherited: [caught_signals.len]std.posix.Sigaction = undefined;
+    for (caught_signals, &inherited) |signal, *action| std.posix.sigaction(signal, null, action);
+    defer for (caught_signals, &inherited) |signal, *action| {
+        std.posix.sigaction(signal, action, null);
+    };
+    setHandler(.HUP, std.posix.SIG.IGN);
+    setHandler(.TERM, std.posix.SIG.DFL);
+
+    catchSignals();
+
+    try std.testing.expectEqual(std.posix.SIG.IGN, handlerOf(.HUP));
+    try std.testing.expectEqual(
+        @as(?std.posix.Sigaction.handler_fn, restoreAndTerminate),
+        handlerOf(.TERM),
+    );
+}
+
+fn setHandler(signal: std.posix.SIG, handler: ?std.posix.Sigaction.handler_fn) void {
+    std.posix.sigaction(signal, &.{
+        .handler = .{ .handler = handler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, null);
+}
+
+fn handlerOf(signal: std.posix.SIG) ?std.posix.Sigaction.handler_fn {
+    var action: std.posix.Sigaction = undefined;
+    std.posix.sigaction(signal, null, &action);
+    return action.handler.handler;
+}

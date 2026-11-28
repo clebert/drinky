@@ -41,7 +41,9 @@ frontend text and copies it during creation. A frontend can release that text wh
 The application composes those texts with the shared instructions and reference facts.
 
 The public `support` namespace exposes helpers without a runtime owner or controller access.
-`support.outOfMemory` exposes `core.fatal.outOfMemory`.
+`support.outOfMemory` exposes `core.fatal.outOfMemory`. `support.stopCommands` is the one exception.
+A signal handler calls it, so it stops the running commands of the process without the controller.
+It must stay async-signal-safe: it allocates no memory and takes no lock.
 
 ## Native clients
 

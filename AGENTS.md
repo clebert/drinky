@@ -21,9 +21,9 @@ infrastructure modules for its existing fakes.
   seam, and one dialect per wire: Responses, Messages, and Gemini. A dialect builds requests,
   classifies failures, and decodes frames into core events. A per-account switch is a dialect
   option.
-- `lib/tools` implements the tool seam. It owns the tool registry, required-skill checks, and the
-  write sandbox of the tools. Tool outputs separate model content from the conditions and measures
-  that a client shows.
+- `lib/tools` implements the tool seam. It owns the tool registry, required-skill checks, the write
+  sandbox of the tools, and the process-wide list of running commands. Tool outputs separate model
+  content from the conditions and measures that a client shows.
 - `lib/accounts` owns the account table, credentials, sign-in flows, model catalog, public metadata,
   usage sources, and saved state.
 - `lib/application` owns the shared controller, workflows, canonical transcript, work state,
@@ -37,7 +37,8 @@ infrastructure modules for its existing fakes.
 - `src` owns the native clients, terminal controls, editor, pages, drafts, confirmation policy, and
   text for the user. The terminal loop hosts the controller. Each native client supplies the words
   of every typed fact. The screen keeps a disposable presentation copy. Native clients use only
-  public application commands, queries, and events for application operations.
+  public application commands, queries, and events for application operations. A signal handler is
+  the one exception. It calls `support.stopCommands`, because it must not call the controller.
 - `src/ui/role.zig` maps a role to terminal colors. A widget names a role and writes no color of its
   own.
 

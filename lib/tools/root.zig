@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const bash = @import("bash.zig");
 pub const Context = @import("Context.zig");
 pub const CostPipe = @import("CostPipe.zig");
 pub const format = @import("format.zig");

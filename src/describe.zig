@@ -392,6 +392,9 @@ fn writeHeadless(writer: *std.Io.Writer) !void {
         \\  the output limit, and a cancel stop every process that Drinky finds in the process tree
         \\  of the command. This also covers a process in another process group. A process that
         \\  leaves the process tree before the stop can escape, for example a daemon.
+        \\- On SIGHUP and SIGTERM, Drinky stops every process that it finds in the process tree of
+        \\  each running command. A signal that the parent process ignores stays ignored, for
+        \\  example SIGHUP under `nohup`.
         \\- A run loses each cost that it reports after its `bash` call ends. A lost cost fails the
         \\  run with exit code 1 after its reply. Keep the call open with `wait` for a background
         \\  run.

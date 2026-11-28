@@ -27,6 +27,10 @@ const replacement = "\u{FFFD}";
 const processes_stopped =
     "Drinky stopped every process that it found in the process tree of the command.";
 
+const groups_tracked_max = 16;
+
+var running_groups: [groups_tracked_max]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
+
 pub const spec: core.Tool = .{
     .name = "bash",
     .description = "Run a bash command in the working directory and return its combined " ++
@@ -165,6 +169,8 @@ fn collect(
         .cost = costs.writer.?,
     });
     const process_group = child.id.?;
+    const slot = trackGroup(process_group);
+    defer untrackGroup(slot);
     output_files[1].close(io);
     defer output_files[0].close(io);
     pipe_owned = false;
@@ -204,6 +210,25 @@ fn collect(
         reader.interface.toss(chunk.len);
     }
     return error.StreamTooLong;
+}
+
+pub fn stopCommands() void {
+    for (&running_groups) |*group| {
+        const process_group = group.load(.acquire);
+        if (process_group > 0) process_tree.kill(process_group);
+    }
+}
+
+fn trackGroup(process_group: std.posix.pid_t) ?usize {
+    for (&running_groups, 0..) |*group, index| {
+        if (group.cmpxchgStrong(0, process_group, .acq_rel, .acquire) == null) return index;
+    }
+    return null;
+}
+
+fn untrackGroup(maybe_slot: ?usize) void {
+    const slot = maybe_slot orelse return;
+    running_groups[slot].store(0, .release);
 }
 
 fn spawnCommand(
@@ -726,7 +751,23 @@ test "bash retains received child charges when cancellation stops the command" {
     try costs.expect(&.{2.5});
 }
 
-test "a cancel also kills a process in another process group" {
+test "a cancel and a stop of the commands also kill a process in another process group" {
+    for ([_]EscapeStop{ .cancel, .stop_commands }) |stop| try checkEscapeStop(stop);
+}
+
+const EscapeStop = enum { cancel, stop_commands };
+
+const escape_script =
+    \\echo $PPID > group
+++ "\n" ++ charge_command ++ "\n" ++
+    \\exec 3> fifo
+    \\kill -STOP $$
+    \\
+;
+
+const escape_wait_ms = 5_000;
+
+fn checkEscapeStop(stop: EscapeStop) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -752,21 +793,22 @@ test "a cancel also kills a process in another process group" {
     try costs.wait();
     var fifo = try tmp.dir.openFile(io, "fifo", .{});
     defer fifo.close(io);
-    const result = future.cancel(io);
-    joined = true;
-    try std.testing.expectError(error.Canceled, result);
+    switch (stop) {
+        .cancel => {
+            const result = future.cancel(io);
+            joined = true;
+            try std.testing.expectError(error.Canceled, result);
+        },
+        .stop_commands => {
+            stopCommands();
+            const result = try future.await(io);
+            joined = true;
+            defer result.deinit(gpa);
+            try testing.expectConditions(&result, &.{.terminated});
+        },
+    }
     try core.timeout.run(io, escape_wait_ms, readToEnd, .{ io, fifo }, null);
 }
-
-const escape_script =
-    \\echo $PPID > group
-++ "\n" ++ charge_command ++ "\n" ++
-    \\exec 3> fifo
-    \\kill -STOP $$
-    \\
-;
-
-const escape_wait_ms = 5_000;
 
 fn readToEnd(io: std.Io, file: std.Io.File) std.Io.Reader.StreamRemainingError!void {
     var buffer: [16]u8 = undefined;

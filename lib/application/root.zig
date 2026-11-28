@@ -66,6 +66,7 @@ pub const support = struct {
         pub const keyPath = @import("Config.zig").keyPath;
     };
     pub const outOfMemory = core.fatal.outOfMemory;
+    pub const stopCommands = tools.bash.stopCommands;
 };
 
 pub const testing = @import("testing.zig");
