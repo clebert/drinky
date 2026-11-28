@@ -8,6 +8,7 @@ const CostPipe = @import("CostPipe.zig");
 const format = @import("format.zig");
 const output = @import("output.zig");
 const parse = @import("parse.zig");
+const process_tree = @import("process_tree.zig");
 const Sandbox = @import("Sandbox.zig");
 const testing = @import("testing.zig");
 
@@ -23,7 +24,8 @@ const ChildErrorInt = @Int(.unsigned, @sizeOf(anyerror) * 8);
 
 const replacement = "\u{FFFD}";
 
-const process_group_stopped = "Drinky stopped every process in the process group of the command.";
+const processes_stopped =
+    "Drinky stopped every process that it found in the process tree of the command.";
 
 pub const spec: core.Tool = .{
     .name = "bash",
@@ -470,7 +472,7 @@ fn stopAndReap(
     io: std.Io,
     process_group: std.posix.pid_t,
 ) void {
-    std.posix.kill(-process_group, .KILL) catch {};
+    process_tree.kill(process_group);
     if (child.id == null) child.id = process_group;
     child.kill(io);
 }
@@ -578,12 +580,12 @@ fn render(
                 var limit_buffer: [24]u8 = undefined;
                 try result_writer.writer.print("[The command timed out after {s}. {s}]", .{
                     format.duration(&limit_buffer, @intCast(timeout_ms)),
-                    process_group_stopped,
+                    processes_stopped,
                 });
             },
             .oversized => try result_writer.writer.print(
                 "[The command produced more than {d} MiB of output. {s}]",
-                .{ capture_bytes_max >> 20, process_group_stopped },
+                .{ capture_bytes_max >> 20, processes_stopped },
             ),
         }
     }
@@ -722,6 +724,62 @@ test "bash retains received child charges when cancellation stops the command" {
     joined = true;
     try std.testing.expectError(error.Canceled, result);
     try costs.expect(&.{2.5});
+}
+
+test "a cancel also kills a process in another process group" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "script.sh", .data = escape_script });
+    defer killEscapedGroup(gpa, io, &tmp);
+    var costs: testing.Costs = .{};
+    defer costs.deinit();
+    const context: Context = .{ .gpa = gpa, .host = .{ .io = io }, .sink = costs.sink() };
+    const command = try gpa.print(
+        "cd .zig-cache/tmp/{s} && mkfifo fifo && timeout 600 sh script.sh; echo done",
+        .{tmp.sub_path},
+    );
+    defer gpa.free(command);
+    const input = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
+    defer gpa.free(input);
+    var future = try io.concurrent(run, .{ &context, input });
+    var joined = false;
+    defer if (!joined) {
+        const result = future.cancel(io) catch null;
+        if (result) |output_value| output_value.deinit(gpa);
+    };
+    try costs.wait();
+    var fifo = try tmp.dir.openFile(io, "fifo", .{});
+    defer fifo.close(io);
+    const result = future.cancel(io);
+    joined = true;
+    try std.testing.expectError(error.Canceled, result);
+    try core.timeout.run(io, escape_wait_ms, readToEnd, .{ io, fifo }, null);
+}
+
+const escape_script =
+    \\echo $PPID > group
+++ "\n" ++ charge_command ++ "\n" ++
+    \\exec 3> fifo
+    \\kill -STOP $$
+    \\
+;
+
+const escape_wait_ms = 5_000;
+
+fn readToEnd(io: std.Io, file: std.Io.File) std.Io.Reader.StreamRemainingError!void {
+    var buffer: [16]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    _ = try reader.interface.discardRemaining();
+}
+
+fn killEscapedGroup(gpa: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) void {
+    const text = tmp.dir.readFileAlloc(io, "group", gpa, .limited(64)) catch return;
+    defer gpa.free(text);
+    const group = std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10) catch
+        return;
+    std.posix.kill(-group, .KILL) catch {};
 }
 
 test "bash drains queued child charges when its time limit stops the command" {
@@ -1245,7 +1303,7 @@ test "a timed-out command keeps its output and states the stop" {
     try std.testing.expect(result.hasFailure());
     try std.testing.expectEqualStrings(
         "started\n\n\n[The command timed out after 200ms. " ++
-            "Drinky stopped every process in the process group of the command.]",
+            "Drinky stopped every process that it found in the process tree of the command.]",
         result.content,
     );
     try testing.expectTimed(&result, &.{.{ .lines, 1 }});
@@ -1365,7 +1423,7 @@ test "an oversized command keeps its output tail and states the stop" {
         u8,
         result.content,
         "[The command produced more than 8 MiB of output. " ++
-            "Drinky stopped every process in the process group of the command.]",
+            "Drinky stopped every process that it found in the process tree of the command.]",
     ) != null);
     try std.testing.expect(std.mem.find(u8, result.content, "Drinky omitted") != null);
     try std.testing.expect(result.measures.get(.duration_ms) != null);

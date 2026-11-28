@@ -388,8 +388,10 @@ fn writeHeadless(writer: *std.Io.Writer) !void {
         \\  A run uses its own model prices unless the provider reports a charge.
         \\  A run adds no summary to the transcript or tool output.
         \\- A `bash` call ends when its command ends and every process closes the output of the
-        \\  call. A background process that keeps that output open holds the call. At the time
-        \\  limit, Drinky stops every process in the process group of the command.
+        \\  call. A background process that keeps that output open holds the call. The time limit,
+        \\  the output limit, and a cancel stop every process that Drinky finds in the process tree
+        \\  of the command. This also covers a process in another process group. A process that
+        \\  leaves the process tree before the stop can escape, for example a daemon.
         \\- A run loses each cost that it reports after its `bash` call ends. A lost cost fails the
         \\  run with exit code 1 after its reply. Keep the call open with `wait` for a background
         \\  run.
