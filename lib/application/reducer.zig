@@ -66,7 +66,7 @@ pub fn apply(
             turn.releaseBlocks(self.gpa, 0);
         },
         .tail_discarded => |count| try discardTail(self, turn, count),
-        .usage, .cost, .quota, .credits, .context => {},
+        .checkpoint, .usage, .cost, .quota, .credits, .context => {},
         .model_served => |served| try recordServed(self, turn, &served, time),
         .attempt_failed => |*attempt| {
             finishThinking(self);

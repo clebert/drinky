@@ -8,10 +8,17 @@ const command_line = @import("command_line.zig");
 const headless = @import("headless.zig");
 const Herdr = @import("Herdr.zig");
 const mcp = @import("mcp/root.zig");
+const program_resume = @import("program_resume.zig");
 
 const failure_exit_code = 1;
 
 const caught_signals = [_]std.posix.SIG{ .TERM, .HUP };
+
+const TerminalStart = struct {
+    directories: application.Directories,
+    environment: *const std.process.Environ.Map,
+    resume_path: ?[]const u8,
+};
 
 pub const panic = std.debug.FullPanic(restoreAndPanic);
 
@@ -36,8 +43,18 @@ fn run(init: *const std.process.Init) !void {
         .working_directory = cwd,
         .home = home,
     };
-    if (parsed == .terminal) return runTerminal(init, &directories);
-    if (parsed == .mcp) return runGateway(init, home);
+    var environment = try init.environ_map.clone(gpa);
+    defer environment.deinit();
+    _ = environment.swapRemove(program_resume.token_variable);
+    switch (parsed) {
+        .terminal => |*options| return runTerminal(init, &.{
+            .directories = directories,
+            .environment = &environment,
+            .resume_path = options.resume_path,
+        }),
+        .mcp => return runGateway(init, home),
+        .models, .run, .refused => {},
+    }
 
     var stdout_buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &stdout_buffer);
@@ -45,7 +62,7 @@ fn run(init: *const std.process.Init) !void {
     var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
     const options: headless.Options = .{
         .directories = directories,
-        .environment = init.environ_map,
+        .environment = &environment,
         .stdout = &stdout.interface,
         .stderr = &stderr.interface,
     };
@@ -87,24 +104,45 @@ fn runGateway(init: *const std.process.Init, home: []const u8) !void {
     try gateway.serve(&stdin.interface);
 }
 
-fn runTerminal(
-    init: *const std.process.Init,
-    directories: *const application.Directories,
-) !void {
+fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const directories = &start.directories;
+    const block = try start.environment.createPosixBlock(gpa, .{});
+    defer block.deinit(gpa);
+    var maybe_executable_error: ?[]const u8 = null;
+    const maybe_token = program_resume.token(init.environ_map);
+    const maybe_owner: ?App.ResumeOwner = if (maybe_token) |token| owner: {
+        const path = std.process.executablePathAlloc(io, gpa) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                maybe_executable_error = @errorName(err);
+                break :owner null;
+            },
+        };
+        break :owner .{ .token = token, .executable = path };
+    } else null;
+    defer if (maybe_owner) |owner| gpa.free(owner.executable);
+    const saving: application.Saving = if (start.resume_path) |path|
+        .{ .@"resume" = path }
+    else if (maybe_owner != null) .new else .off;
     var tty: terminal.Tty = undefined;
-    try tty.init(init.io);
+    try tty.init(io);
     defer tty.deinit();
-    const mcp_directory = try mcp.discovery.directory(init.gpa, directories.home);
-    defer init.gpa.free(mcp_directory);
+    const mcp_directory = try mcp.discovery.directory(gpa, directories.home);
+    defer gpa.free(mcp_directory);
     var app: App = undefined;
-    try app.init(init.gpa, init.io, &.{
+    try app.init(gpa, io, &.{
         .working_directory = directories.working_directory,
         .home = directories.home,
         .mcp_directory = mcp_directory,
         .device = tty.device(),
-        .environment = init.environ_map,
-        .environ = init.minimal.environ,
+        .environment = start.environment,
+        .environ = .{ .block = block },
         .herdr = Herdr.fromEnviron(init.environ_map),
+        .saving = saving,
+        .resume_owner = maybe_owner,
+        .executable_error = maybe_executable_error,
     });
     defer app.deinit();
     try app.run();

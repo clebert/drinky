@@ -8,6 +8,7 @@ const controller = @import("Controller.zig");
 pub const Controller = controller.Handle;
 pub const Options = controller.Options;
 pub const Startup = controller.Startup;
+pub const Saving = @import("SessionFile.zig").Request;
 pub const Frontend = @import("Harness.zig").Frontend;
 pub const Command = controller.Command;
 pub const Event = controller.Event;
@@ -80,4 +81,5 @@ test {
     _ = @import("system_prompt.zig");
     _ = @import("Transcript.zig");
     _ = @import("reducer.zig");
+    _ = @import("SessionFile.zig");
 }

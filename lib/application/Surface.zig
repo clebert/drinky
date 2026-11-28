@@ -88,6 +88,7 @@ pub const Statistics = struct {
             .tool_started,
             .tool_result,
             .committed,
+            .checkpoint,
             .tail_discarded,
             .model_served,
             .attempt_failed,

@@ -140,6 +140,7 @@ pub const Rig = struct {
     taken: usize,
     mail: std.Io.Queue(Controller.Mail),
     mail_buffer: [256]Controller.Mail = undefined,
+    created: Controller.Options = undefined,
 
     const sink_vtable: Controller.Sink.VTable = .{ .emit = emit };
     const mailbox_vtable: Controller.Mailbox.VTable = .{ .post = post };
@@ -163,6 +164,7 @@ pub const Rig = struct {
         remembered: []const struct { account: usize, name: []const u8 } = &.{},
         files: []const [2][]const u8 = &.{},
         working_directory: ?[]const u8 = null,
+        saving: @FieldType(Controller.Options, "saving") = .off,
     };
 
     pub fn init(self: *Rig, options: *const Options) !void {
@@ -223,7 +225,7 @@ pub const Rig = struct {
             try self.tree.path(sub_path)
         else
             self.tree.root;
-        self.controller = try Controller.Handle.create(options.allocator, io, &.{
+        self.created = .{
             .directories = .{ .working_directory = working_directory, .home = self.tree.root },
             .environment = &self.environment,
             .startup = options.startup,
@@ -233,7 +235,19 @@ pub const Rig = struct {
             .loopback = self.loopback.loopback(),
             .sink = .{ .ptr = self, .vtable = &sink_vtable },
             .mailbox = .{ .ptr = self, .vtable = &mailbox_vtable },
-        });
+            .saving = options.saving,
+        };
+        self.controller = try Controller.Handle.create(options.allocator, io, &self.created);
+    }
+    pub fn restart(self: *Rig, saving: @FieldType(Controller.Options, "saving")) !void {
+        self.mail.close(std.testing.io);
+        self.controller.destroy();
+        self.closeMail();
+        self.skip();
+        self.mail = .init(&self.mail_buffer);
+        self.created.saving = saving;
+        const io = std.testing.io;
+        self.controller = try Controller.Handle.create(self.allocator, io, &self.created);
     }
     pub fn deinit(self: *Rig) void {
         self.mail.close(std.testing.io);
@@ -302,7 +316,7 @@ pub const Rig = struct {
         }
         return error.TestExpectedEvent;
     }
-    fn pump(self: *Rig) !void {
+    pub fn pump(self: *Rig) !void {
         const mail = try core.timeout.run(std.testing.io, 5_000, take, .{self}, release);
         self.controller.receive(mail);
     }

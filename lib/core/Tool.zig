@@ -44,6 +44,12 @@ pub const Result = struct {
     call_id: []const u8,
     output: Output,
 
+    pub fn dupe(self: *const Result, gpa: std.mem.Allocator) error{OutOfMemory}!Result {
+        const call_id = try gpa.dupe(u8, self.call_id);
+        errdefer gpa.free(call_id);
+        return .{ .call_id = call_id, .output = try self.output.dupe(gpa) };
+    }
+
     pub fn deinit(self: *const Result, gpa: std.mem.Allocator) void {
         gpa.free(self.call_id);
         self.output.deinit(gpa);
@@ -54,6 +60,43 @@ pub const Output = struct {
     content: []const u8 = "",
     conditions: std.EnumSet(Condition) = .empty,
     measures: std.EnumMap(Measure, u64) = .empty,
+
+    const Json = struct {
+        content: []const u8,
+        conditions: []const Condition,
+        measures: std.enums.EnumFieldStruct(Measure, ?u64, @as(?u64, null)),
+    };
+
+    pub fn jsonStringify(self: *const Output, writer: anytype) !void {
+        var conditions: [std.enums.values(Condition).len]Condition = undefined;
+        var count: usize = 0;
+        var iterator = self.conditions.iterator();
+        while (iterator.next()) |condition| : (count += 1) conditions[count] = condition;
+        var measures: @FieldType(Json, "measures") = .{};
+        inline for (comptime std.enums.values(Measure)) |measure| {
+            @field(measures, @tagName(measure)) = self.measures.get(measure);
+        }
+        try writer.write(Json{
+            .content = self.content,
+            .conditions = conditions[0..count],
+            .measures = measures,
+        });
+    }
+
+    pub fn jsonParse(
+        gpa: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) !Output {
+        const json = try std.json.innerParse(Json, gpa, source, options);
+        var output: Output = .{ .content = json.content };
+        for (json.conditions) |condition| output.conditions.insert(condition);
+        inline for (comptime std.enums.values(Measure)) |measure| {
+            const maybe_value = @field(json.measures, @tagName(measure));
+            if (maybe_value) |value| output.measures.put(measure, value);
+        }
+        return output;
+    }
 
     pub fn dupe(self: *const Output, gpa: std.mem.Allocator) error{OutOfMemory}!Output {
         return .{
@@ -170,4 +213,22 @@ test "a call copies every field and frees them" {
     try std.testing.expectEqualStrings("read", copy.name);
     try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", copy.arguments);
     try std.testing.expect(copy.arguments.ptr != source.arguments.ptr);
+}
+
+test "an output keeps its content, conditions, and measures through JSON" {
+    const gpa = std.testing.allocator;
+    var output: Output = .{ .content = "line\n\x00\xff" };
+    output.conditions.insert(.canceled);
+    output.conditions.insert(.output_truncated);
+    output.measures.put(.exit_code, 2);
+    output.measures.put(.duration_ms, 40);
+    const json = try std.json.Stringify.valueAlloc(gpa, output, .{});
+    defer gpa.free(json);
+    const parsed = try std.json.parseFromSlice(Output, gpa, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(output.content, parsed.value.content);
+    try std.testing.expect(parsed.value.conditions.eql(output.conditions));
+    try std.testing.expectEqual(@as(?u64, 2), parsed.value.measures.get(.exit_code));
+    try std.testing.expectEqual(@as(?u64, 40), parsed.value.measures.get(.duration_ms));
+    try std.testing.expectEqual(@as(?u64, null), parsed.value.measures.get(.lines));
 }

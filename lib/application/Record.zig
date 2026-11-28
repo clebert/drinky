@@ -106,6 +106,11 @@ pub const Event = union(enum) {
     instruction_report: InstructionReport,
     skill_report: SkillReport,
     reports_omitted: Subject,
+    session_resumed,
+    session_unread: PathCause,
+    session_foreign: []const u8,
+    session_locked: []const u8,
+    session_unsaved: PathCause,
 
     pub const ModelChoice = struct { account: usize, model: []const u8 };
     pub const Step = enum { select_model, fetch_models };
@@ -507,7 +512,7 @@ pub fn streamedText(self: *const Record) ?[]const u8 {
     };
 }
 
-fn sourceValue(self: *const Record) Source {
+pub fn sourceValue(self: *const Record) Source {
     return switch (self.content) {
         .event => |*event| .{ .event = event.* },
         .user_note => |*note| .{ .user_note = note.* },

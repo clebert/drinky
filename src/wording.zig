@@ -160,6 +160,8 @@ fn gistFailure(
         .dismiss_notice,
         .refresh_project,
         .snapshot,
+        .keep_interface,
+        .end_session,
         => unreachable,
     };
 }
@@ -193,6 +195,8 @@ fn prerequisite(
         .dismiss_notice,
         .refresh_project,
         .snapshot,
+        .keep_interface,
+        .end_session,
         => return null,
     };
     return try ui.Message.print(gpa, .failure, lead ++ " before you {s}.", .{action});
@@ -212,7 +216,12 @@ fn startupReport(value: *const application.Record.Event) bool {
         .instruction_report,
         .skill_report,
         .reports_omitted,
+        .session_unread,
+        .session_foreign,
+        .session_locked,
+        .session_unsaved,
         => true,
+        .session_resumed,
         .no_account,
         .account_active,
         .model_active,
@@ -266,11 +275,16 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .conversation_resent,
         .attempt_failed,
         .turn_canceled,
+        .session_resumed,
         => .information,
         .browser_unopened,
         .callback_unexpected,
         .callback_invalid,
         .model_substituted,
+        .session_unread,
+        .session_foreign,
+        .session_locked,
+        .session_unsaved,
         => .warning,
         .choices_busy,
         .choices_corrupt,
@@ -499,6 +513,25 @@ fn writeEvent(
             "The turn reached the limit for tool rounds.",
         ),
         .request_failed => |*failure| try writeFailure(writer, failure),
+        .session_resumed => try writer.writeAll("Drinky resumed the session."),
+        .session_unread => |unread| try writer.print(
+            "Drinky could not resume the session from {s} because of error {s}.",
+            .{ unread.path, unread.cause },
+        ),
+        .session_foreign => |path| try writer.print(
+            "Drinky could not resume the session from {s} because another version of Drinky " ++
+                "wrote it.",
+            .{path},
+        ),
+        .session_locked => |path| try writer.print(
+            "Drinky could not resume the session from {s} because another instance of Drinky " ++
+                "uses it.",
+            .{path},
+        ),
+        .session_unsaved => |unsaved| try writer.print(
+            "Drinky could not save the session to {s} because of error {s}.",
+            .{ unsaved.path, unsaved.cause },
+        ),
         .effort_unknown => |unknown| try writer.print(
             "Drinky ignored the configured default effort level \"{s}\" because Drinky does " ++
                 "not know that level. Drinky uses the effort level \"{t}\".",
@@ -926,6 +959,7 @@ fn failureSentence(reason: application.Failure.Reason) []const u8 {
         .too_many_tool_calls => "Drinky stopped the reply because it asked for too many tool " ++
             "calls.",
         .concurrency_unavailable => "Drinky could not start a task.",
+        .interrupted => "Drinky stopped before the turn ended.",
     };
 }
 

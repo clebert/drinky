@@ -8,9 +8,11 @@ const providers = @import("providers");
 const tools = @import("tools");
 const command = @import("command.zig");
 const describe = @import("describe.zig");
+const command_line = @import("command_line.zig");
 const Flow = @import("Flow.zig");
 const Herdr = @import("Herdr.zig");
 const mcp = @import("mcp/root.zig");
+const program_resume = @import("program_resume.zig");
 const Screen = @import("Screen.zig");
 const sources = @import("sources.zig");
 const testing = @import("testing.zig");
@@ -52,6 +54,9 @@ const escape_wait_ms = 50;
 const work_title_bytes_max = 64;
 const queue_capacity = 256;
 const pending_max = 4;
+const draft_delay_ms = 1000;
+const executable_failure = "Drinky could not find the path of its executable because of error " ++
+    "{s}. A restart of the terminal cannot resume this session.";
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -94,6 +99,10 @@ work_title: [work_title_bytes_max]u8 = undefined,
 work_title_length: usize = 0,
 endpoint: mcp.Endpoint,
 serving_remote: bool = false,
+resume_owner: ?ResumeOwner = null,
+quitting: bool = false,
+kept: ?Kept = null,
+draft_due: ?DraftDue = null,
 
 const Options = struct {
     working_directory: []const u8,
@@ -106,6 +115,13 @@ const Options = struct {
     transport: ?application.Transport = null,
     browser: ?application.Browser = null,
     loopback: ?application.Loopback = null,
+    saving: application.Saving = .off,
+    resume_owner: ?ResumeOwner = null,
+    executable_error: ?[]const u8 = null,
+};
+pub const ResumeOwner = struct {
+    token: []const u8,
+    executable: [:0]const u8,
 };
 const UiEvent = union(enum) {
     keys: []u8,
@@ -184,6 +200,17 @@ const ProgramStatus = enum {
 };
 
 const Unseen = enum { done, failed };
+
+const KeepTiming = union(enum) { at_once, after_typing: i64 };
+
+const Kept = struct { hash: u64, edits: u64 };
+
+const DraftDue = struct { edits: u64, deadline_ms: i64 };
+
+fn nextDraftDue(maybe_due: ?DraftDue, edits: u64, now_ms: i64) DraftDue {
+    if (maybe_due) |due| if (due.edits == edits) return due;
+    return .{ .edits = edits, .deadline_ms = now_ms + draft_delay_ms };
+}
 
 const CheckedStep = enum { model, logout, rewind };
 
@@ -270,6 +297,7 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
         .herdr = .init(io),
         .working_directory = options.working_directory,
         .project_row = !paneShowsProject(options),
+        .resume_owner = options.resume_owner,
         .endpoint = .init(gpa, io, options.mcp_directory, .{ .ptr = self, .vtable = &host_vtable }),
     };
     self.screen.verbose = (application.Settings{}).verbose;
@@ -294,6 +322,7 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
         .loopback = options.loopback,
         .sink = .{ .ptr = self, .vtable = &sink_vtable },
         .mailbox = .{ .ptr = self, .vtable = &mailbox_vtable },
+        .saving = options.saving,
     });
     errdefer {
         self.stopQueue();
@@ -305,6 +334,11 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
         self.gpa.free(self.directory_label);
     }
     errdefer self.herdr.deinit();
+    if (options.executable_error) |cause| {
+        const text = try gpa.print(executable_failure, .{cause});
+        defer gpa.free(text);
+        try self.screen.addStartupFailure(text);
+    }
     self.herdr.start(options.herdr) catch |err| {
         const text = try gpa.print(
             "Drinky could not start the state reports to Herdr because of error {s}.",
@@ -338,6 +372,8 @@ pub fn run(self: *App) !void {
     defer self.prepareTerminalExit();
     try self.refresh();
     try self.reportProgramStatus();
+    try self.reportResume();
+    try self.keepInterface(.at_once);
     self.frame_grid = .reset(self.nowNs());
 
     self.running = true;
@@ -349,12 +385,85 @@ pub fn run(self: *App) !void {
 }
 
 fn prepareTerminalExit(self: *App) void {
+    self.endSession();
     self.device.setAlternateScreen(false) catch return;
     self.screen.parkCursor() catch {};
     if (self.program_status == null) return;
     const writer = self.device.writer();
     writer.writeAll(terminal.escape.program_status_reset) catch return;
     writer.flush() catch {};
+}
+
+fn reportResume(self: *App) !void {
+    const owner = self.resume_owner orelse return;
+    const path = self.controller.sessionFile() orelse return self.clearResume();
+    const writer = self.device.writer();
+    try program_resume.writeReport(writer, &self.resumeOwner(&owner), &.{
+        .argv = &.{ owner.executable, command_line.resume_flag, path },
+        .cwd = self.working_directory,
+    });
+    try writer.flush();
+}
+
+fn resumeOwner(self: *App, owner: *const ResumeOwner) program_resume.Owner {
+    return .{
+        .token = owner.token,
+        .pid = std.posix.system.getpid(),
+        .time_s = std.Io.Timestamp.now(self.io, .real).toSeconds(),
+    };
+}
+
+fn endSession(self: *App) void {
+    if (!self.quitting) {
+        self.keepInterface(.at_once) catch application.support.outOfMemory();
+        return;
+    }
+    _ = self.controller.submit(&.end_session);
+    self.clearResume() catch {};
+}
+
+fn clearResume(self: *App) std.Io.Writer.Error!void {
+    const owner = self.resume_owner orelse return;
+    const writer = self.device.writer();
+    try program_resume.writeClear(writer, &self.resumeOwner(&owner));
+    try writer.flush();
+}
+
+fn keepInterface(self: *App, timing: KeepTiming) !void {
+    if (self.controller.sessionFile() == null) return;
+    if (self.work == .sign_in) {
+        self.draft_due = null;
+        return;
+    }
+    const editor = if (self.key_step) |*step| &step.draft else &self.screen.editor;
+    var hasher: std.hash.Wyhash = .init(0);
+    hasher.update(editor.visible());
+    std.hash.autoHash(&hasher, .{ self.screen.verbose, self.endpoint.published() != null });
+    const hash = hasher.final();
+    const typed = if (self.kept) |kept| typed: {
+        if (kept.hash == hash) {
+            self.draft_due = null;
+            return;
+        }
+        break :typed kept.edits != self.edits;
+    } else false;
+    switch (timing) {
+        .at_once => {},
+        .after_typing => |now_ms| if (typed) {
+            const due = nextDraftDue(self.draft_due, self.edits, now_ms);
+            self.draft_due = due;
+            if (now_ms < due.deadline_ms) return;
+        },
+    }
+    const draft = try editor.expanded();
+    defer self.gpa.free(draft);
+    _ = self.controller.submit(&.{ .keep_interface = .{
+        .draft = draft,
+        .verbose = self.screen.verbose,
+        .mcp_access = self.endpoint.published() != null,
+    } });
+    self.kept = .{ .hash = hash, .edits = self.edits };
+    self.draft_due = null;
 }
 
 fn reportProgramStatus(self: *App) !void {
@@ -448,6 +557,7 @@ fn runLoop(self: *App) !void {
             .working
         else if (self.offer == .retry) .blocked else .idle);
         try self.reportProgramStatus();
+        try self.keepInterface(.{ .after_typing = self.nowMs() });
         if (ticked) {
             self.awaitFuture(&self.tick_future);
             const activity_changed = self.screen.advanceFrame(self.nowMs());
@@ -458,7 +568,8 @@ fn runLoop(self: *App) !void {
         }
         const waiting = self.dirty or
             self.screen.animating() or
-            self.escape != null;
+            self.escape != null or
+            self.draft_due != null;
         if (waiting and self.tick_future == null) try self.armTick();
     }
 }
@@ -669,18 +780,23 @@ fn editKey(self: *App, event: *const terminal.Input.Key) !bool {
 fn clearOrQuit(self: *App) void {
     const now = self.nowMs();
     if (now - self.ctrl_c_ms_last < reference.repeat_window_ms) {
-        self.running = false;
+        self.quit();
     } else {
         self.clearDraft();
         self.ctrl_c_ms_last = now;
     }
 }
 
+fn quit(self: *App) void {
+    self.running = false;
+    self.quitting = true;
+}
+
 fn quitOrWarn(self: *App) !void {
     const draft = !self.draftEmpty();
     const recent_exit = self.nowMs() - self.ctrl_d_ms_last < reference.repeat_window_ms;
     if (self.armed(.quit) or (!draft and !recent_exit)) {
-        self.running = false;
+        self.quit();
         return;
     }
     if (draft) {
@@ -903,6 +1019,7 @@ fn applySnapshot(self: *App, snapshot: *const application.Snapshot) !void {
         if (snapshot.settings.mcp_access) try self.startAccess();
     }
     try self.screen.restore(snapshot);
+    if (initialize_roots) try self.restoreDraft(snapshot);
     self.home_directory = home;
     self.directory_label = label;
     self.screen.display_roots = .{
@@ -912,6 +1029,15 @@ fn applySnapshot(self: *App, snapshot: *const application.Snapshot) !void {
     self.screen.directory_shown = if (self.project_row) self.directory_label else "";
     self.adopt(&snapshot.state);
 }
+fn restoreDraft(self: *App, snapshot: *const application.Snapshot) error{OutOfMemory}!void {
+    if (snapshot.resumed) self.screen.repaint_transcript = true;
+    if (snapshot.draft.len > 0) self.screen.setDraft(snapshot.draft) catch |err| switch (err) {
+        error.OutOfMemory, error.Overflow => return error.OutOfMemory,
+        error.PasteAtomSplit => unreachable,
+    };
+    try self.returnDraft(snapshot.returned);
+}
+
 fn adopt(self: *App, value: *const application.State) void {
     if (value.notice_id != self.screen.notice_id) self.confirmation = null;
     if (value.work.operation() != self.work.operation() and self.confirmation != null) {
@@ -1823,6 +1949,8 @@ const Rig = struct {
         model_accounts: []const usize = &.{accounts.testing.openai_api_key},
         window: terminal.View.Size = .{ .columns = 160, .rows = 40 },
         herdr: ?Herdr.Endpoint = null,
+        saving: application.Saving = .off,
+        resume_owner: ?ResumeOwner = null,
     };
 
     const frame_interval_ms = @divExact(FrameGrid.interval_ns, std.time.ns_per_ms);
@@ -1874,6 +2002,8 @@ const Rig = struct {
             .transport = options.transport orelse self.transport.transport(),
             .browser = self.browser.browser(),
             .loopback = self.loopback.loopback(),
+            .saving = options.saving,
+            .resume_owner = options.resume_owner,
         });
         errdefer self.app.deinit();
         self.app_live = true;
@@ -3364,7 +3494,7 @@ test "Ctrl+C warns before it clears messages that a cancel or the turn end just 
     try rig.keys("more\r");
     try rig.waitFor(&.{.{ .text = "Waiting message · " }});
     try rig.keys("\x03");
-    try rig.waitFor(&.{.{ .editor = "more" }});
+    try rig.waitFor(&.{ .{ .editor = "more" }, .{ .activity = false } });
     try rig.keys("\x03");
     try rig.waitFor(&.{ .{ .status = clear_warning }, .{ .editor = "more" } });
     try rig.keys("\x03");
@@ -4621,6 +4751,145 @@ fn expectProgramStatuses(rig: *Rig, expected: []const []const u8) !void {
         rest = body[end..];
     }
     try std.testing.expectEqualDeep(expected, reports.items);
+}
+
+const test_owner: ResumeOwner = .{
+    .token = "dummy-token-replace-me",
+    .executable = "/usr/local/bin/drinky",
+};
+
+fn resumeReports(gpa: std.mem.Allocator, rig: *Rig) !std.ArrayList([]u8) {
+    const output = try rig.device.outputBytes(gpa);
+    defer gpa.free(output);
+    var reports: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (reports.items) |report| gpa.free(report);
+        reports.deinit(gpa);
+    }
+    var rest = output;
+    while (std.mem.find(u8, rest, terminal.escape.program_resume_set)) |start| {
+        const body = rest[start + terminal.escape.program_resume_set.len ..];
+        const end = std.mem.find(u8, body, terminal.escape.string_end) orelse
+            return error.TestUnterminatedResumeReport;
+        try reports.append(gpa, try gpa.dupe(u8, body[0..end]));
+        rest = body[end..];
+    }
+    return reports;
+}
+
+fn reportedArgument(gpa: std.mem.Allocator, report: []const u8, index: usize) ![]u8 {
+    const start = (std.mem.find(u8, report, ":argv=") orelse return error.TestExpectedArgv) +
+        ":argv=".len;
+    const end = std.mem.findScalarPos(u8, report, start, ':') orelse report.len;
+    var arguments = std.mem.splitScalar(u8, report[start..end], ',');
+    for (0..index) |_| _ = arguments.next();
+    const encoded = arguments.next() orelse return error.TestExpectedArgument;
+    const decoder = std.base64.standard.Decoder;
+    const decoded = try gpa.alloc(u8, try decoder.calcSizeForSlice(encoded));
+    errdefer gpa.free(decoded);
+    try decoder.decode(decoded, encoded);
+    return decoded;
+}
+
+fn releaseReports(gpa: std.mem.Allocator, reports: *std.ArrayList([]u8)) void {
+    for (reports.items) |report| gpa.free(report);
+    reports.deinit(gpa);
+}
+
+test "a resume token reports the resume command, and an explicit quit clears it and the file" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .saving = .new,
+        .resume_owner = test_owner,
+    });
+    defer rig.deinit();
+    try rig.keys("Task.\r");
+    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
+    var started = try resumeReports(gpa, &rig);
+    defer releaseReports(gpa, &started);
+    try std.testing.expectEqual(@as(usize, 1), started.items.len);
+    const executable = try reportedArgument(gpa, started.items[0], 0);
+    defer gpa.free(executable);
+    try std.testing.expectEqualStrings(test_owner.executable, executable);
+    const flag = try reportedArgument(gpa, started.items[0], 1);
+    defer gpa.free(flag);
+    try std.testing.expectEqualStrings(command_line.resume_flag, flag);
+    const path = try reportedArgument(gpa, started.items[0], 2);
+    defer gpa.free(path);
+    try std.Io.Dir.cwd().access(std.testing.io, path, .{});
+
+    try rig.keys("\x04");
+    try rig.finish();
+    var ended = try resumeReports(gpa, &rig);
+    defer releaseReports(gpa, &ended);
+    try std.testing.expectEqual(@as(usize, 2), ended.items.len);
+    try testing.expectContains(ended.items[1], ":clear=1:");
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(std.testing.io, path, .{}),
+    );
+}
+
+test "a closed input keeps the session and its draft, and a resume repaints and returns it" {
+    const gpa = std.testing.allocator;
+    const sub_path = ".drinky/sessions/0123456789abcdef.json";
+    const saved = saved: {
+        var rig: Rig = undefined;
+        try rig.init(&.{
+            .keys = &.{.{ "openai-api-key", "sk-openai" }},
+            .model = "gpt-5.6-sol",
+            .replies = &.{.{ .body = providers.testing.reply_stream }},
+            .saving = .new,
+            .resume_owner = test_owner,
+        });
+        defer rig.deinit();
+        try rig.keys("Task.\r");
+        try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
+        try rig.keys("Draft.");
+        try rig.waitFor(&.{.{ .editor = "Draft." }});
+        rig.device.close();
+        try rig.finish();
+        var reports = try resumeReports(gpa, &rig);
+        defer releaseReports(gpa, &reports);
+        try std.testing.expectEqual(@as(usize, 1), reports.items.len);
+        const path = try reportedArgument(gpa, reports.items[0], 2);
+        defer gpa.free(path);
+        break :saved try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, gpa, .unlimited);
+    };
+    defer gpa.free(saved);
+
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .history = "Shell history line.\r\n",
+        .files = &.{.{ sub_path, saved }},
+        .saving = .{ .@"resume" = sub_path },
+        .resume_owner = test_owner,
+    });
+    defer rig.deinit();
+    try rig.waitFor(&.{
+        .{ .rows = &.{ "Task.", "done", "Drinky resumed the session." } },
+        .{ .editor = "Draft." },
+        .{ .absent = "Shell history line." },
+    });
+    var reports = try resumeReports(gpa, &rig);
+    defer releaseReports(gpa, &reports);
+    const path = try reportedArgument(gpa, reports.items[0], 2);
+    defer gpa.free(path);
+    try std.testing.expect(std.mem.endsWith(u8, path, sub_path));
+}
+
+test "a typed draft is due one second after the last key press" {
+    const first = nextDraftDue(null, 1, 100);
+    try std.testing.expectEqual(@as(i64, 100 + draft_delay_ms), first.deadline_ms);
+    try std.testing.expectEqualDeep(first, nextDraftDue(first, 1, 600));
+    const later = nextDraftDue(first, 2, 700);
+    try std.testing.expectEqual(@as(i64, 700 + draft_delay_ms), later.deadline_ms);
 }
 
 test "Ctrl+D at an empty prompt ends the run" {

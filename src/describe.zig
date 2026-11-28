@@ -56,6 +56,7 @@ fn write(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writePreferences(writer);
     try writeHeadless(writer);
     try writeAccess(writer);
+    try writeResume(writer);
 }
 
 fn writeCommands(writer: *std.Io.Writer) !void {
@@ -174,9 +175,10 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\drops ran `write`, `edit`, or `bash`, Enter warns first and rewinds on the second press.
         \\
         \\`/gist` writes a gist of the current task with the current model. A gist is a
-        \\compressed summary that lets a new conversation continue the work. Drinky saves no
-        \\transcript. The request holds each user prompt, the agent texts between tool calls, and
-        \\the final answer of each turn. A skill that the user invoked counts as a user prompt.
+        \\compressed summary that lets a new conversation continue the work. Drinky keeps no
+        \\history of old conversations. The request holds each user prompt, the agent texts
+        \\between tool calls, and the final answer of each turn. A skill that the user invoked
+        \\counts as a user prompt.
         \\A message that joined a running turn counts as a user prompt too.
         \\The request omits tool calls, tool results, reasoning, and the skills that the model
         \\loaded, so it stays small. A request that exceeds the context window fails. The request
@@ -470,6 +472,61 @@ fn writeAccess(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     , .{ .mcp_access = config_keys.mcp_access });
 }
 
+fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writer.writeAll(
+        \\
+        \\## Program resume
+        \\
+        \\A terminal that sets `OSC7577_TOKEN` can start Drinky again after a restart, for example
+        \\after a reboot. The Program Resume Protocol (OSC 7577) defines the token and the report.
+        \\
+        \\- With the token, Drinky saves the session in a file in `~/.drinky/sessions/`. Only the
+        \\  owner can read the files. Drinky creates a missing directory with access for the owner
+        \\  only.
+        \\- At startup, Drinky reports the command `<executable> --resume <file>` and the working
+        \\  directory to the terminal. The executable is the absolute path of the running program.
+        \\  When Drinky has no session file, it tells the terminal to forget the command. When it
+        \\  cannot find its executable, it shows a warning and reports no command. Without
+        \\  `--resume`, it then saves no session.
+        \\- The file holds the model conversation, the transcript, the `/rewind` prompts, the
+        \\  waiting messages, and the draft. It also holds the account, the model, the effort, the
+        \\  cost, the context tokens, the `/verbose` value, and the MCP access.
+        \\- Drinky saves the file after each reply, each tool call, and each change through a
+        \\  command. It saves the draft one second after the last key press. The file holds no
+        \\  reply that streams.
+        \\- The file exists only while the session holds work: a conversation, a draft, or a waiting
+        \\  message. `/new` and a clear through MCP delete it when no draft stays. A gist apply
+        \\  replaces the old conversation in the file.
+        \\- A quit with Ctrl+D or Ctrl+C deletes the file and tells the terminal to forget the
+        \\  command. A signal or the loss of the terminal keeps both.
+        \\- A resume clears the scrollback and paints the complete transcript again. The transcript
+        \\  then shows `Drinky resumed the session.` The waiting messages and the draft return to
+        \\  the editor.
+        \\- A turn that the restart stopped ends as `Failed turn`. Each unfinished tool call gets
+        \\  the status `canceled`. Ctrl+N continues the work.
+        \\- A resume uses the effort of the session. It also uses the account of the session while
+        \\  the account is signed in. It uses the model of the session while the model list of the
+        \\  account holds it. Otherwise it uses the saved model of that account. Without the
+        \\  account, it uses the saved choices of the project. It does not change the saved choices.
+        \\- Drinky reads only an unchanged file of its own format version. A checksum detects a
+        \\  damaged or edited file. Drinky keeps a file that it cannot read, a file of another
+        \\  version, and a file that another instance uses. It then starts a new session in a new
+        \\  file and shows a warning.
+        \\- A missing file starts an empty conversation and keeps the path. When its directory is
+        \\  missing, Drinky starts a new session in a new file and shows a warning.
+        \\- A failed save shows one warning. Drinky warns again only after a successful save.
+        \\- Each start without `--resume` deletes the session files that are older than 30 days,
+        \\  unless an instance uses them. A resume deletes no old session file, because the
+        \\  terminal can resume other sessions at the same time.
+        \\- Each `bash` command and the browser of a sign-in start without `OSC7577_TOKEN`.
+        \\- Drinky saves no draft while a sign-in runs, because the editor then holds the callback
+        \\  URL.
+        \\- The command `drinky --resume <file>` also resumes a session file without the token.
+        \\  Drinky then sends no report to the terminal.
+        \\
+    );
+}
+
 test "the native reference avoids shared text and preserves facts across allocation failures" {
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
@@ -491,8 +548,11 @@ fn checkReference(gpa: std.mem.Allocator) !void {
     const preferences = std.mem.find(u8, text, "## Terminal preferences").?;
     const headless = std.mem.find(u8, text, "## Headless mode").?;
     const access = std.mem.find(u8, text, "## MCP access").?;
+    const resume_index = std.mem.find(u8, text, "## Program resume").?;
     try std.testing.expect(commands < keys and keys < preferences and preferences < headless);
-    try std.testing.expect(headless < access);
+    try std.testing.expect(headless < access and access < resume_index);
+    const resume_text = text[resume_index..];
+    try std.testing.expect(std.mem.find(u8, resume_text, "OSC7577_TOKEN") != null);
     try std.testing.expect(std.mem.find(u8, text[access..], "`drinky mcp`") != null);
     try std.testing.expect(std.mem.find(u8, text[access..], config_keys.mcp_access) != null);
     for (reference.summaries) |summary| {

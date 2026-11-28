@@ -24,6 +24,7 @@ options: Session.Options,
 conversation: *Conversation,
 prompts: *std.ArrayList(Session.Prompt),
 waiting: *Session.Waiting,
+shared: *Session.Shared,
 setup: *const Session.Setup,
 measured: ?Measured,
 
@@ -42,6 +43,17 @@ pub const Measured = struct {
     account: []const u8,
     model: []const u8,
     effort: ?Provider.Effort,
+
+    pub fn dupe(self: *const Measured, gpa: std.mem.Allocator) error{OutOfMemory}!Measured {
+        const account = try gpa.dupe(u8, self.account);
+        errdefer gpa.free(account);
+        return .{
+            .tokens = self.tokens,
+            .account = account,
+            .model = try gpa.dupe(u8, self.model),
+            .effort = self.effort,
+        };
+    }
 
     pub fn deinit(self: *const Measured, gpa: std.mem.Allocator) void {
         gpa.free(self.account);
@@ -306,7 +318,47 @@ const Staging = struct {
             entries[count - 1].kind.item == .reasoning) count -= 1;
         return .{ .count = count, .blocks = if (count > 0) entries[count - 1].block_end else 0 };
     }
+
+    fn preview(
+        self: *const Staging,
+        items: *std.ArrayList(Conversation.Item),
+        unfinished: *std.ArrayList([]const u8),
+    ) error{OutOfMemory}!void {
+        const gpa = self.gpa;
+        const entries = self.entries.items;
+        var count = entries.len;
+        while (count > 0 and entries[count - 1].kind == .item and
+            entries[count - 1].kind.item == .reasoning) count -= 1;
+        for (entries[0..count]) |*entry| {
+            try items.ensureUnusedCapacity(gpa, 1);
+            items.appendAssumeCapacity(switch (entry.kind) {
+                .item => |*item| try item.dupe(gpa),
+                .call => |*pending| .{ .tool_call = try pending.call.dupe(gpa) },
+                .text => unreachable,
+            });
+        }
+        for (entries[0..count]) |*entry| {
+            const pending = switch (entry.kind) {
+                .call => |*pending| pending,
+                .item, .text => continue,
+            };
+            try items.ensureUnusedCapacity(gpa, 1);
+            try unfinished.ensureUnusedCapacity(gpa, 1);
+            const output = pending.output orelse Tool.Output{
+                .content = closedCallText(pending),
+                .conditions = .initOne(.canceled),
+            };
+            const result: Tool.Result = .{ .call_id = pending.call.id, .output = output };
+            items.appendAssumeCapacity(.{ .tool_result = try result.dupe(gpa) });
+            if (pending.output == null)
+                unfinished.appendAssumeCapacity(try gpa.dupe(u8, pending.call.id));
+        }
+    }
 };
+
+fn closedCallText(pending: *const Staging.Pending) []const u8 {
+    return if (pending.started) canceled_call_text else unstarted_call_text;
+}
 
 pub fn run(self: *Turn) End {
     const outcome = self.rounds();
@@ -331,6 +383,7 @@ fn rounds(self: *Turn) Session.Outcome {
             self.commit(&staging) catch fatal.outOfMemory();
             return .exhausted;
         }
+        if (calls) self.publishPending(&staging);
         if (calls) self.answer(&staging) catch |err| {
             if (err == error.Canceled) self.answerCanceled(&staging);
             self.commit(&staging) catch fatal.outOfMemory();
@@ -517,6 +570,7 @@ fn answer(self: *Turn, staging: *Staging) AnswerError!void {
         if (Tool.mutating(self.options.tools, pending.call.name)) {
             pending.started = true;
             self.emit(&.{ .tool_started = pending.call });
+            self.publishPending(staging);
             const output = try self.options.runner.run(
                 self.gpa,
                 &pending.call,
@@ -557,6 +611,7 @@ fn answerBatch(
         self.emit(&.{ .tool_started = call.* });
     }
     if (spawned == 0) return error.ConcurrencyUnavailable;
+    self.publishPending(staging);
     var joined: usize = 0;
     defer for (futures[joined..spawned], joined..) |*future, position| {
         const output = future.cancel(self.io) catch |err| switch (err) {
@@ -604,6 +659,20 @@ fn settle(self: *Turn, staging: *Staging, index: usize, output: Tool.Output) voi
     const pending = staging.pendingAt(index);
     pending.output = output;
     self.emit(&.{ .tool_result = .{ .call = pending.call, .output = output } });
+    self.publishPending(staging);
+}
+
+fn publishPending(self: *Turn, staging: *const Staging) void {
+    var items: std.ArrayList(Conversation.Item) = .empty;
+    var unfinished: std.ArrayList([]const u8) = .empty;
+    staging.preview(&items, &unfinished) catch fatal.outOfMemory();
+    const revision = revision: {
+        self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        self.shared.replacePending(self.gpa, items, unfinished);
+        break :revision self.shared.advance();
+    };
+    self.emit(&.{ .checkpoint = revision });
 }
 
 fn answerCanceled(self: *Turn, staging: *Staging) void {
@@ -611,8 +680,7 @@ fn answerCanceled(self: *Turn, staging: *Staging) void {
     for (staging.callIndexes(&buffer)) |index| {
         const pending = staging.pendingAt(index);
         if (pending.output != null) continue;
-        const text = if (pending.started) canceled_call_text else unstarted_call_text;
-        const content = self.gpa.dupe(u8, text) catch fatal.outOfMemory();
+        const content = self.gpa.dupe(u8, closedCallText(pending)) catch fatal.outOfMemory();
         self.settle(staging, index, .{ .content = content, .conditions = .initOne(.canceled) });
     }
 }
@@ -626,29 +694,43 @@ fn loadSkills(self: *Turn) Runner.Error!bool {
             self.gpa.free(skill.name);
             self.gpa.free(skill.source);
         }
-        self.conversation.append(self.gpa, .{
-            .message = .{ .role = .user, .text = skill.text },
-        }) catch |err| {
-            self.gpa.free(skill.text);
-            return err;
+        const revision = revision: {
+            self.shared.lock(self.io);
+            defer self.shared.unlock(self.io);
+            self.conversation.append(self.gpa, .{
+                .message = .{ .role = .user, .text = skill.text },
+            }) catch |err| {
+                self.gpa.free(skill.text);
+                return err;
+            };
+            break :revision self.shared.advance();
         };
         self.emit(&.{ .skill_loaded = .{ .name = skill.name, .source = skill.source } });
+        self.emit(&.{ .checkpoint = revision });
         loaded = true;
     }
     return loaded;
 }
 
 fn joinWaiting(self: *Turn) void {
-    var texts = self.waiting.take(self.io);
+    var texts: std.ArrayList([]const u8) = .empty;
     defer texts.deinit(self.gpa);
-    const items = &self.conversation.items;
-    items.ensureUnusedCapacity(self.gpa, texts.items.len) catch fatal.outOfMemory();
-    self.prompts.ensureUnusedCapacity(self.gpa, texts.items.len) catch fatal.outOfMemory();
-    for (texts.items) |text| {
-        self.prompts.appendAssumeCapacity(.{ .item = items.items.len, .turn = null });
-        items.appendAssumeCapacity(.{ .message = .{ .role = .user, .text = text } });
-        self.emit(&.{ .message_joined = text });
-    }
+    const revision = revision: {
+        self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        texts = self.waiting.take(self.io);
+        if (texts.items.len == 0) return;
+        const items = &self.conversation.items;
+        items.ensureUnusedCapacity(self.gpa, texts.items.len) catch fatal.outOfMemory();
+        self.prompts.ensureUnusedCapacity(self.gpa, texts.items.len) catch fatal.outOfMemory();
+        for (texts.items) |text| {
+            self.prompts.appendAssumeCapacity(.{ .item = items.items.len, .turn = null });
+            items.appendAssumeCapacity(.{ .message = .{ .role = .user, .text = text } });
+        }
+        break :revision self.shared.advance();
+    };
+    for (texts.items) |text| self.emit(&.{ .message_joined = text });
+    self.emit(&.{ .checkpoint = revision });
 }
 
 fn commit(self: *Turn, staging: *Staging) error{OutOfMemory}!void {
@@ -656,11 +738,20 @@ fn commit(self: *Turn, staging: *Staging) error{OutOfMemory}!void {
     const kept = try staging.resolve();
     const dropped = staging.blocks - kept.blocks;
     if (dropped > 0) self.emit(&.{ .tail_discarded = dropped });
-    const entries = staging.entries.items[0..kept.count];
+    const revision = try self.appendKept(staging, kept.count) orelse return;
+    if (kept.count > 0) self.emit(&.committed);
+    self.emit(&.{ .checkpoint = revision });
+}
+
+fn appendKept(self: *Turn, staging: *Staging, kept_count: usize) error{OutOfMemory}!?u64 {
+    const entries = staging.entries.items[0..kept_count];
     var call_count: usize = 0;
     for (entries) |entry| call_count += @intFromBool(entry.kind == .call);
-    const count = kept.count + call_count;
-    if (count == 0) return;
+    const count = kept_count + call_count;
+    self.shared.lock(self.io);
+    defer self.shared.unlock(self.io);
+    const pending_dropped = self.shared.clearPending(self.gpa);
+    if (count == 0) return if (pending_dropped) self.shared.advance() else null;
 
     var ids: std.ArrayList([]u8) = .empty;
     defer ids.deinit(self.gpa);
@@ -688,12 +779,58 @@ fn commit(self: *Turn, staging: *Staging) error{OutOfMemory}!void {
         },
         .item, .text => {},
     };
-    staging.release(kept.count);
-    self.emit(&.committed);
+    staging.release(kept_count);
+    return self.shared.advance();
 }
 
 fn objectJson(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') return false;
     return std.json.validate(gpa, trimmed);
+}
+
+test "a pending tail answers each unfinished call as the cancel of the turn would" {
+    const gpa = std.testing.allocator;
+    var staging: Staging = .init(gpa);
+    defer staging.deinit();
+    const outputs = [_]Provider.Output{
+        .{ .reasoning = .{ .account = "account-a", .payload = "p1" } },
+        .{ .message = "I read the files." },
+        .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = "{}" } },
+        .{ .tool_call = .{ .id = "c2", .name = "write", .arguments = "{}" } },
+        .{ .tool_call = .{ .id = "c3", .name = "write", .arguments = "{}" } },
+        .{ .reasoning = .{ .account = "account-a", .payload = "p2" } },
+    };
+    for (&outputs) |*output| try staging.keep(output);
+    var buffer: [tool_calls_max]usize = undefined;
+    const calls = staging.callIndexes(&buffer);
+    staging.pendingAt(calls[0]).output = .{ .content = try gpa.dupe(u8, "done") };
+    staging.pendingAt(calls[1]).started = true;
+
+    var items: std.ArrayList(Conversation.Item) = .empty;
+    defer {
+        for (items.items) |item| item.deinit(gpa);
+        items.deinit(gpa);
+    }
+    var unfinished: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (unfinished.items) |id| gpa.free(id);
+        unfinished.deinit(gpa);
+    }
+    try staging.preview(&items, &unfinished);
+
+    const tags = [_]std.meta.Tag(Conversation.Item){
+        .reasoning,   .message,     .tool_call,   .tool_call, .tool_call,
+        .tool_result, .tool_result, .tool_result,
+    };
+    try std.testing.expectEqual(tags.len, items.items.len);
+    for (tags, items.items) |tag, item| try std.testing.expectEqual(tag, std.meta.activeTag(item));
+    const results = items.items[5..];
+    try std.testing.expectEqualStrings("done", results[0].tool_result.output.content);
+    try std.testing.expectEqualStrings(canceled_call_text, results[1].tool_result.output.content);
+    try std.testing.expectEqualStrings(unstarted_call_text, results[2].tool_result.output.content);
+    try std.testing.expect(results[2].tool_result.output.conditions.contains(.canceled));
+    try std.testing.expectEqual(@as(usize, 2), unfinished.items.len);
+    try std.testing.expectEqualStrings("c2", unfinished.items[0]);
+    try std.testing.expectEqualStrings("c3", unfinished.items[1]);
 }

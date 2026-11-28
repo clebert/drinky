@@ -14,12 +14,14 @@ const query = @import("query.zig");
 const Record = @import("Record.zig");
 const reference = @import("reference.zig");
 const Reports = @import("Reports.zig");
+const SessionFile = @import("SessionFile.zig");
 const Settings = @import("Settings.zig");
 const Snapshot = @import("Snapshot.zig");
 const State = @import("State.zig");
 const Surface = @import("Surface.zig");
 const testing = @import("testing.zig");
 const tool_environment = @import("tool_environment.zig");
+const Transcript = @import("Transcript.zig");
 const Turns = @import("Turns.zig");
 const Controller = @This();
 
@@ -102,6 +104,20 @@ settings: Settings,
 ready: bool = false,
 run_block: ?std.process.Environ.PosixBlock = null,
 startup_refusal: ?StartupRefusal = null,
+session_file: ?SessionFile = null,
+commands_sent: u64 = 0,
+revision_seen: u64 = 0,
+persist_pending: bool = false,
+resumed: bool = false,
+resumed_choice: bool = false,
+kept: Kept = .{},
+returned: std.ArrayList([]const u8) = .empty,
+
+const Kept = struct {
+    draft: std.ArrayList(u8) = .empty,
+    verbose: bool = false,
+    mcp_access: bool = false,
+};
 
 pub const Handle = opaque {
     pub fn create(gpa: std.mem.Allocator, io: std.Io, options: *const Options) !*Handle {
@@ -116,6 +132,34 @@ pub const Handle = opaque {
             error.OutOfMemory => core.fatal.outOfMemory(),
             error.Canceled => {},
         };
+        switch (command_value.*) {
+            .snapshot, .refresh_project, .dismiss_notice, .keep_interface, .end_session => {},
+            .send_message,
+            .wait_message,
+            .return_messages,
+            .invoke_skill,
+            .new_conversation,
+            .select_account,
+            .sign_out,
+            .submit_callback,
+            .submit_key,
+            .fetch_models,
+            .select_model,
+            .set_effort,
+            .retry,
+            .remove_canceled_turn,
+            .rewind,
+            .prepare_gist,
+            .save_result,
+            .apply_result,
+            .discard_result,
+            .apply_gist,
+            .delete_gist,
+            .cancel,
+            .dismiss_offer,
+            => self.persist_pending = true,
+        }
+        self.persist() catch core.fatal.outOfMemory();
         self.publish();
         return self.response;
     }
@@ -124,11 +168,15 @@ pub const Handle = opaque {
         defer mail.deinit(self.gpa);
         const applied = switch (mail) {
             .session => |*event| self.applySessionEvent(event),
-            .accounts => |*event| self.applyAccountsEvent(event),
+            .accounts => |*event| accounts: {
+                self.persist_pending = true;
+                break :accounts self.applyAccountsEvent(event);
+            },
         };
         applied catch |err| switch (err) {
             error.OutOfMemory => core.fatal.outOfMemory(),
         };
+        self.persist() catch core.fatal.outOfMemory();
         self.publish();
     }
     pub fn listAccounts(handle: *Handle) [query.account_count]query.Account {
@@ -178,6 +226,10 @@ pub const Handle = opaque {
         const index = self.turns.find(id) orelse return .unknown;
         return .{ .turn_ended = self.turns.all()[index].end orelse return .unknown };
     }
+    pub fn sessionFile(handle: *Handle) ?[]const u8 {
+        const file = if (controllerOf(handle).session_file) |*file| file else return null;
+        return file.path;
+    }
     pub fn documents(handle: *Handle) query.Documents {
         const harness = &controllerOf(handle).harness;
         return .{
@@ -213,6 +265,7 @@ pub const Options = struct {
     loopback: ?accounts.oauth.callback.Loopback = null,
     sink: Sink,
     mailbox: Mailbox,
+    saving: SessionFile.Request = .off,
 };
 pub const Command = union(enum) {
     send_message: []const u8,
@@ -241,8 +294,11 @@ pub const Command = union(enum) {
     dismiss_notice: u64,
     refresh_project,
     snapshot,
+    keep_interface: Interface,
+    end_session,
 
     pub const Waiting = struct { operation: u64, text: []const u8 };
+    pub const Interface = struct { draft: []const u8, verbose: bool, mcp_access: bool };
     pub const Skill = struct { name: []const u8, arguments: []const u8, line: []const u8 };
     pub const Callback = struct { operation: u64, line: []const u8 };
     pub const Key = struct { account: usize, value: []const u8 };
@@ -346,7 +402,12 @@ const Work = union(enum) {
     sign_in: SignIn,
     fetch: Fetch,
 
-    const Turn = struct { id: u64, waiting: usize = 0 };
+    const Turn = struct {
+        id: u64,
+        waiting: usize = 0,
+        records_saved: usize,
+        unsaved: ?[]const u8 = null,
+    };
     const Aside = struct { id: u64, canceled: bool = false };
     const SignIn = struct {
         id: u64,
@@ -658,6 +719,11 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     self.surface.muted = true;
     errdefer self.surface.deinit();
     errdefer self.closing.store(true, .release);
+    self.kept.verbose = self.settings.verbose;
+    self.kept.mcp_access = self.settings.mcp_access;
+    errdefer self.releaseSession();
+    errdefer self.dropOffer();
+    if (options.startup == .session) try self.openSessionFile(options.saving);
     try self.session.start();
     if (options.startup == .session) try self.account_registry.start();
     self.ready = true;
@@ -666,6 +732,8 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
         self.branch_root = self.harness.project_instructions.projectRoot();
         try self.refreshBranch();
         try self.reportStart();
+        self.persist_pending = true;
+        try self.persist();
     }
     self.publish();
     self.surface.muted = false;
@@ -708,6 +776,7 @@ fn deinit(self: *Controller) void {
     if (self.gist_read) |owned| self.gpa.free(owned);
     if (self.key_read) |owned| self.gpa.free(owned);
     if (self.ready) {
+        self.releaseSession();
         if (self.notice) |*notice| notice.deinit(self.gpa);
         self.dropResult();
         self.dropOffer();
@@ -941,7 +1010,7 @@ fn configure(self: *Controller) !void {
 }
 
 fn recordState(self: *Controller) !void {
-    if (self.startup != .session) return;
+    if (self.startup != .session or self.resumed_choice) return;
     const account = self.choice.account orelse return;
     self.saved.record(account, self.choice.modelName(), self.choice.effort) catch |err|
         try self.reportStateSaveFailure(err);
@@ -1059,7 +1128,7 @@ fn invokeSkill(self: *Controller, skill: *const Command.Skill) !void {
 
 fn newConversation(self: *Controller) !void {
     if (self.refuseBusy()) return;
-    try self.session.send(&.clear);
+    try self.sendDurable(&.clear);
     self.clearConversation();
     try self.sync();
 }
@@ -1077,6 +1146,7 @@ fn selectAccount(self: *Controller, account: usize) !void {
     if (self.choice.isActive(account)) return self.setNotice(&.{ .account_active = account });
     if (self.account_registry.isAuthenticated(account)) {
         self.adopt(account);
+        self.resumed_choice = false;
         try self.recordEvent(&.{ .use_changed = self.currentUse() });
         return self.sync();
     }
@@ -1166,6 +1236,7 @@ fn selectModel(self: *Controller, choice: *const Command.ModelChoice) !void {
     }
     self.choice.account = choice.account;
     self.choice.model = model;
+    self.resumed_choice = false;
     try self.recordEvent(&.{ .use_changed = self.currentUse() });
     try self.sync();
 }
@@ -1174,6 +1245,7 @@ fn setEffort(self: *Controller, level: core.Provider.Effort) !void {
     if (self.refuseBusy()) return;
     if (self.choice.effort == level) return self.setNotice(&.{ .effort_active = level });
     self.choice.effort = level;
+    self.resumed_choice = false;
     try self.recordEvent(&.{ .effort_changed = level });
     try self.sync();
 }
@@ -1209,7 +1281,7 @@ fn rewindTo(self: *Controller, id: u64) !void {
 }
 
 fn rewind(self: *Controller, turn: usize) !void {
-    try self.session.send(&.{ .rewind = turn });
+    try self.sendDurable(&.{ .rewind = turn });
     self.surface.rewind(self.turns.all()[turn..]);
     const maybe_prompt = self.turns.takePrompt(turn);
     self.turns.truncate(turn);
@@ -1241,6 +1313,11 @@ fn restoreResult(self: *Controller, text: []const u8) !void {
     self.changed();
 }
 
+fn sendDurable(self: *Controller, command: *const core.Session.Command) !void {
+    try self.session.send(command);
+    self.commands_sent += 1;
+}
+
 fn startUserTurn(self: *Controller, text: []const u8) !void {
     const start = self.surface.transcript.entries().len;
     try self.surface.appendUser(text);
@@ -1257,11 +1334,14 @@ fn runTurn(self: *Controller, turn: *const TurnStart) !void {
         .{ .retry = turn.text }
     else
         .{ .prompt = turn.text };
-    try self.session.send(&command);
+    try self.sendDurable(&command);
     self.dropOffer();
     self.surface.beginTurn();
     self.conversation +%= 1;
-    self.work = .{ .turn = .{ .id = id } };
+    self.work = .{ .turn = .{
+        .id = id,
+        .records_saved = self.surface.transcript.entries().len,
+    } };
     self.response.operation = id;
 }
 
@@ -1322,7 +1402,18 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
             generating.retry = failed;
             return self.changed();
         },
-        .aside_ended => |*outcome| return self.endAside(outcome),
+        .aside_ended => |*outcome| {
+            self.persist_pending = true;
+            return self.endAside(outcome);
+        },
+        .checkpoint => |revision| {
+            self.revision_seen = revision;
+            self.persist_pending = true;
+            switch (self.work) {
+                .turn => |*turn| turn.records_saved = self.surface.transcript.entries().len,
+                .idle, .aside, .sign_in, .fetch => {},
+            }
+        },
         .message_joined => |text| {
             self.activeTurn().waiting -= 1;
             try self.turns.join(text);
@@ -1355,10 +1446,15 @@ fn applyTurnEnd(self: *Controller, event: *const core.Session.Event) !void {
     var returned = self.session.takeWaiting();
     defer core.Session.Waiting.release(self.gpa, &returned);
     std.debug.assert(returned.items.len == self.activeTurn().waiting);
+    const unsaved = self.activeTurn().unsaved;
     self.work = .idle;
     if (self.notice != null) self.clearNotice();
     const outcome = try self.surface.apply(event, self.surfaceTime()) orelse unreachable;
     try self.endTurn(&outcome);
+    self.persist_pending = true;
+    if (unsaved) |cause| if (self.session_file) |*file| try self.recordEvent(&.{
+        .session_unsaved = .{ .path = file.path, .cause = cause },
+    });
     if (returned.items.len > 0) self.emit(&.{ .messages_returned = returned.items });
 }
 
@@ -1617,6 +1713,7 @@ fn completeSignIn(
 ) !void {
     const account = sign_in.account;
     self.adopt(account);
+    self.resumed_choice = false;
     try self.sync();
     const signed_in: Record.Event = .{ .signed_in = .{
         .account = account,
@@ -1793,7 +1890,7 @@ fn applyGist(self: *Controller, id: *const Gists.Id) !void {
 fn applyText(self: *Controller, text: []const u8, parsed: *const Gists.Parsed) !void {
     const message = try self.gpa.print(gist_message, .{text});
     defer self.gpa.free(message);
-    try self.session.send(&.clear);
+    try self.sendDurable(&.clear);
     self.dropResult();
     self.clearConversation();
     try self.surface.appendGistNote(parsed.title);
@@ -1947,6 +2044,8 @@ fn execute(self: *Controller, value: *const Command) !void {
             .dismiss_offer,
             .dismiss_notice,
             .refresh_project,
+            .keep_interface,
+            .end_session,
             => self.refuse(.unavailable),
         }
         return;
@@ -1954,6 +2053,8 @@ fn execute(self: *Controller, value: *const Command) !void {
     switch (value.*) {
         .refresh_project => return self.refreshBranch(),
         .snapshot => return self.sendSnapshot(),
+        .keep_interface => |*interface| return self.keepInterface(interface),
+        .end_session => return self.endSession(),
         .dismiss_notice => |id| if (id != self.notice_id) return self.refuse(.stale),
         .send_message,
         .wait_message,
@@ -1982,7 +2083,7 @@ fn execute(self: *Controller, value: *const Command) !void {
     }
     if (self.notice != null) self.clearNotice();
     switch (value.*) {
-        .snapshot, .refresh_project => unreachable,
+        .snapshot, .refresh_project, .keep_interface, .end_session => unreachable,
         .dismiss_offer => self.dropOffer(),
         .dismiss_notice => {},
         .send_message => |text| try self.sendMessage(text),
@@ -2024,8 +2125,326 @@ fn sendSnapshot(self: *Controller) !void {
         .settings = self.settings,
         .working_directory = self.working_directory,
         .home_directory = self.home_directory,
+        .draft = self.kept.draft.items,
+        .returned = self.returned.items,
+        .resumed = self.resumed,
     };
     self.sink.emit(self.io, &.{ .snapshot = value });
+}
+
+fn keepInterface(self: *Controller, interface: *const Command.Interface) !void {
+    if (self.returned.items.len > 0) self.persist_pending = true;
+    self.releaseReturned();
+    if (std.mem.eql(u8, self.kept.draft.items, interface.draft) and
+        self.kept.verbose == interface.verbose and
+        self.kept.mcp_access == interface.mcp_access) return;
+    self.kept.draft.clearRetainingCapacity();
+    try self.kept.draft.appendSlice(self.gpa, interface.draft);
+    self.kept.verbose = interface.verbose;
+    self.kept.mcp_access = interface.mcp_access;
+    self.persist_pending = true;
+}
+
+fn endSession(self: *Controller) void {
+    const file = if (self.session_file) |*file| file else return;
+    file.close(self.io, .delete);
+    self.session_file = null;
+}
+
+fn releaseReturned(self: *Controller) void {
+    for (self.returned.items) |text| self.gpa.free(text);
+    self.returned.clearRetainingCapacity();
+}
+
+fn releaseSession(self: *Controller) void {
+    if (self.session_file) |*file| file.close(self.io, .release);
+    self.session_file = null;
+    self.releaseReturned();
+    self.returned.deinit(self.gpa);
+    self.kept.draft.deinit(self.gpa);
+}
+
+fn openSessionFile(self: *Controller, request: SessionFile.Request) !void {
+    switch (request) {
+        .off => {},
+        .new => try self.createSessionFile(),
+        .@"resume" => |path| return self.resumeSessionFile(path),
+    }
+    const now_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+    try SessionFile.sweep(self.gpa, self.io, self.home_directory, now_ms);
+}
+
+fn createSessionFile(self: *Controller) !void {
+    self.session_file = SessionFile.create(self.gpa, self.io, self.home_directory) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => |cause| {
+                const root = try SessionFile.directory(self.gpa, self.home_directory);
+                defer self.gpa.free(root);
+                return self.recordEvent(&.{ .session_unsaved = .{
+                    .path = root,
+                    .cause = @errorName(cause),
+                } });
+            },
+        };
+}
+
+fn resumeSessionFile(self: *Controller, path: []const u8) !void {
+    const absolute = try std.Io.Dir.path.resolve(self.gpa, &.{ self.working_directory, path });
+    defer self.gpa.free(absolute);
+    const claimed = SessionFile.claim(self.gpa, self.io, absolute) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => |cause| {
+            try self.recordEvent(&.{ .session_unread = .{
+                .path = absolute,
+                .cause = @errorName(cause),
+            } });
+            return self.createSessionFile();
+        },
+    };
+    var file = claimed orelse {
+        try self.recordEvent(&.{ .session_locked = absolute });
+        return self.createSessionFile();
+    };
+    const rejection = self.restoreFrom(&file, absolute) catch |err| {
+        file.close(self.io, .release);
+        return err;
+    } orelse {
+        self.session_file = file;
+        if (self.resumed) try self.recordEvent(&.session_resumed);
+        return;
+    };
+    file.close(self.io, .release);
+    try self.recordEvent(&rejection);
+    try self.createSessionFile();
+}
+
+fn restoreFrom(
+    self: *Controller,
+    file: *const SessionFile,
+    path: []const u8,
+) error{ OutOfMemory, Canceled }!?Record.Event {
+    var loaded = try file.load(self.gpa, self.io);
+    switch (loaded) {
+        .missing => return null,
+        .foreign => return .{ .session_foreign = path },
+        .unreadable => |cause| return .{ .session_unread = .{ .path = path, .cause = cause } },
+        .content => |*parsed| {
+            defer parsed.deinit();
+            self.restoreSession(&parsed.value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidSession => return .{ .session_unread = .{
+                    .path = path,
+                    .cause = @errorName(err),
+                } },
+            };
+            self.resumed = true;
+            return null;
+        },
+    }
+}
+
+fn restoreSession(
+    self: *Controller,
+    content: *const SessionFile.Content,
+) core.Session.RestoreError!void {
+    try validateSession(content);
+    try self.session.restore(&content.durable);
+    for (content.records) |*saved| try self.surface.transcript.restore(saved);
+    var id_max: u64 = 0;
+    for (content.turns) |*turn| {
+        try self.turns.restore(turn);
+        id_max = @max(id_max, turn.id);
+    }
+    self.operation_next = id_max +| 1;
+    self.restoreChoice(content);
+    const statistics = &self.surface.statistics;
+    if (std.math.isFinite(content.cost) and content.cost >= 0)
+        statistics.cost = @min(content.cost, core.Provider.amount_usd_max);
+    statistics.context_tokens = content.context_tokens;
+    if (content.offer) |offer| {
+        const restored: Offer = switch (offer) {
+            .retry => |text| .{ .retry = try self.gpa.dupe(u8, text) },
+            .removal => .removal,
+        };
+        self.offer = restored;
+    }
+    try self.kept.draft.appendSlice(self.gpa, content.draft);
+    try self.returned.ensureTotalCapacity(self.gpa, content.waiting.len);
+    for (content.waiting) |text| self.returned.appendAssumeCapacity(try self.gpa.dupe(u8, text));
+    self.kept.verbose = content.verbose;
+    self.kept.mcp_access = content.mcp_access;
+    self.settings.verbose = content.verbose;
+    self.settings.mcp_access = content.mcp_access;
+    const last = if (content.turns.len > 0) &content.turns[content.turns.len - 1] else return;
+    if (last.end == null) try self.closeInterruptedTurn(content);
+}
+
+fn validateSession(content: *const SessionFile.Content) error{InvalidSession}!void {
+    const turns = content.turns;
+    if (turns.len != content.durable.turn_count) return error.InvalidSession;
+    var position: usize = 0;
+    for (turns, 0..) |*turn, index| {
+        const range = turn.range;
+        if (range.start < position or range.end < range.start) return error.InvalidSession;
+        if (range.end > content.records.len) return error.InvalidSession;
+        if (turn.end == null and (index + 1 < turns.len or range.end != range.start or
+            content.durable.items.len + content.durable.pending.len == 0))
+            return error.InvalidSession;
+        if (turn.prompt != null and !promptsTurn(content.durable.prompts, index))
+            return error.InvalidSession;
+        position = range.end;
+    }
+    const offer = content.offer orelse return;
+    switch (offer) {
+        .retry => if (content.durable.items.len + content.durable.pending.len == 0)
+            return error.InvalidSession,
+        .removal => if (turns.len == 0 or turns[turns.len - 1].prompt == null)
+            return error.InvalidSession,
+    }
+}
+
+fn promptsTurn(prompts: []const core.Session.Prompt, turn: usize) bool {
+    for (prompts) |prompt| {
+        if (prompt.turn == turn) return true;
+    }
+    return false;
+}
+
+fn restoreChoice(self: *Controller, content: *const SessionFile.Content) void {
+    self.choice.effort = content.effort;
+    self.resumed_choice = true;
+    const id = content.account orelse return;
+    const account = accounts.Account.index(id) orelse return;
+    if (!self.account_registry.isAuthenticated(account)) return;
+    self.adopt(account);
+    const name = content.model orelse return;
+    if (self.account_registry.findModel(account, name)) |model| self.choice.model = model;
+}
+
+fn closeInterruptedTurn(self: *Controller, content: *const SessionFile.Content) !void {
+    const durable = &content.durable;
+    for (durable.unfinished) |id| {
+        const call = callOf(durable.pending, id) orelse continue;
+        const output = outputOf(durable.pending, id) orelse continue;
+        const result: core.Session.Event.ToolResult = .{ .call = call.*, .output = output.* };
+        try self.surface.appendUnknownResult(&result, content.awake_ms);
+    }
+    const failure: core.Provider.Failure = .{ .reason = .interrupted };
+    const transcript = &self.surface.transcript;
+    try transcript.append(&.{ .event = .{ .request_failed = .from(&failure) } }, .{});
+    transcript.closeWork(&.{ .time_ms = content.awake_ms, .status = .failed });
+    try self.turns.end(transcript.entries().len, &.{
+        .outcome = .{ .failed = failure },
+        .answer = "",
+    });
+    self.dropOffer();
+    try self.offerRetry(&failure);
+}
+
+fn callOf(items: []const core.Conversation.Item, id: []const u8) ?*const core.Tool.Call {
+    for (items) |*item| switch (item.*) {
+        .tool_call => |*call| if (std.mem.eql(u8, call.id, id)) return call,
+        .message, .reasoning, .tool_result => {},
+    };
+    return null;
+}
+
+fn outputOf(items: []const core.Conversation.Item, id: []const u8) ?*const core.Tool.Output {
+    for (items) |*item| switch (item.*) {
+        .tool_result => |*result| if (std.mem.eql(u8, result.call_id, id)) return &result.output,
+        .message, .reasoning, .tool_call => {},
+    };
+    return null;
+}
+
+fn holdsWork(self: *const Controller) bool {
+    const waiting = switch (self.work) {
+        .turn => |turn| turn.waiting,
+        .idle, .aside, .sign_in, .fetch => 0,
+    };
+    return self.turns.all().len > 0 or self.kept.draft.items.len > 0 or
+        self.returned.items.len > 0 or waiting > 0;
+}
+
+fn persist(self: *Controller) error{OutOfMemory}!void {
+    if (!self.persist_pending) return;
+    const file = if (self.session_file) |*file| file else {
+        self.persist_pending = false;
+        return;
+    };
+    if (!self.holdsWork()) {
+        self.persist_pending = false;
+        file.remove(self.io) catch |err| return self.reportUnsaved(file, @errorName(err));
+        file.failed = false;
+        return;
+    }
+    const locked = self.session.lockDurable();
+    const bytes = encoded: {
+        defer self.session.unlockDurable();
+        if (locked.handled != self.commands_sent or locked.revision != self.revision_seen) return;
+        break :encoded try self.encodeSession(&locked.durable);
+    };
+    defer self.gpa.free(bytes);
+    self.persist_pending = false;
+    file.write(self.io, bytes) catch |err| return self.reportUnsaved(file, @errorName(err));
+    file.failed = false;
+}
+
+fn reportUnsaved(self: *Controller, file: *SessionFile, cause: []const u8) error{OutOfMemory}!void {
+    if (file.failed) return;
+    file.failed = true;
+    switch (self.work) {
+        .turn => |*turn| turn.unsaved = cause,
+        .idle, .aside, .sign_in, .fetch => try self.recordEvent(&.{
+            .session_unsaved = .{ .path = file.path, .cause = cause },
+        }),
+    }
+}
+
+fn encodeSession(
+    self: *Controller,
+    durable: *const core.Session.Durable,
+) error{OutOfMemory}![]u8 {
+    const gpa = self.gpa;
+    const entries = self.surface.transcript.entries();
+    const count = switch (self.work) {
+        .turn => |turn| @min(turn.records_saved, entries.len),
+        .idle, .aside, .sign_in, .fetch => entries.len,
+    };
+    const records = try gpa.alloc(Transcript.Saved, count);
+    defer gpa.free(records);
+    for (entries[0..count], records) |*entry, *record| record.* = entry.saved();
+    const all_turns = self.turns.all();
+    const turns = try gpa.alloc(Turns.Saved, all_turns.len);
+    defer gpa.free(turns);
+    for (all_turns, turns) |*turn, *saved| saved.* = turn.saved();
+    var waiting = try self.session.copyWaiting();
+    defer core.Session.Waiting.release(gpa, &waiting);
+    try waiting.ensureUnusedCapacity(gpa, self.returned.items.len);
+    for (self.returned.items) |text| waiting.appendAssumeCapacity(try gpa.dupe(u8, text));
+    const content: SessionFile.Content = .{
+        .awake_ms = self.nowMs(),
+        .durable = durable.*,
+        .records = records,
+        .turns = turns,
+        .account = self.choice.accountId(),
+        .model = self.choice.modelName(),
+        .effort = self.choice.effort,
+        .cost = self.surface.statistics.cost,
+        .context_tokens = self.surface.statistics.context_tokens,
+        .offer = if (self.offer) |offer| switch (offer) {
+            .retry => |text| .{ .retry = text },
+            .removal => .removal,
+        } else null,
+        .waiting = waiting.items,
+        .draft = self.kept.draft.items,
+        .verbose = self.kept.verbose,
+        .mcp_access = self.kept.mcp_access,
+    };
+    return SessionFile.encode(gpa, &content);
 }
 
 test "controllers own frontend text and compose it with shared instructions and reference facts" {
@@ -3091,10 +3510,14 @@ test "snapshot event copies release every partial allocation" {
     const result = try rig.result();
     result.deinit(std.testing.allocator);
     _ = rig.send(&.{ .set_effort = .high });
-    const snapshot: Event = .{ .snapshot = try rig.snapshot() };
+    var snapshot: Event = .{ .snapshot = try rig.snapshot() };
     defer snapshot.deinit(std.testing.allocator);
     try std.testing.expect(snapshot.snapshot.state.result.?.phase == .incomplete);
     try std.testing.expect(snapshot.snapshot.state.notice != null);
+    const kept = snapshot.snapshot;
+    snapshot.snapshot.draft = "Draft.";
+    snapshot.snapshot.returned = &.{ "First.", "Second." };
+    defer snapshot.snapshot = kept;
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
         checkSnapshotCopy,
@@ -3110,6 +3533,8 @@ fn checkSnapshotCopy(gpa: std.mem.Allocator, event: *const Event) !void {
         event.snapshot.state.branch.?,
         copy.snapshot.state.branch.?,
     );
+    try std.testing.expectEqualStrings(event.snapshot.draft, copy.snapshot.draft);
+    try std.testing.expectEqualDeep(event.snapshot.returned, copy.snapshot.returned);
 }
 
 test "a copy of the returned messages releases every partial allocation" {
@@ -4036,4 +4461,392 @@ test "a rejected plan credential yields to the credential that another instance 
         .account = accounts.testing.openai_plan,
         .next = .retry_turn,
     }, testing.eventOf(snapshot.records, .credential_reloaded).?);
+}
+
+test "a resume restores the conversation, the transcript, the choice, and the interface state" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .replies = &.{
+            .{ .body = providers.testing.replyStream("Fixed.") },
+            .{ .body = providers.testing.reply_stream },
+        },
+        .saving = .new,
+    });
+    defer rig.deinit();
+    _ = rig.send(&.{ .send_message = "Fix the test." });
+    try rig.expectTurn(.stopped);
+    _ = rig.send(&.{ .keep_interface = .{
+        .draft = "Next step.",
+        .verbose = true,
+        .mcp_access = true,
+    } });
+    const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(path);
+    const state_path = try rig.tree.path(".drinky/state.json");
+    const state_before = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        state_path,
+        gpa,
+        .unlimited,
+    );
+    defer gpa.free(state_before);
+
+    try rig.restart(.{ .@"resume" = path });
+    try std.testing.expectEqualStrings(path, rig.controller.sessionFile().?);
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.resumed);
+    try testing.expectUsers(resumed.records, &.{"Fix the test."});
+    try std.testing.expect(testing.eventOf(resumed.records, .session_resumed) != null);
+    try std.testing.expectEqualStrings("Next step.", resumed.draft);
+    try std.testing.expect(resumed.settings.verbose and resumed.settings.mcp_access);
+    try std.testing.expectEqual(@as(?u64, 12), resumed.statistics.context_tokens);
+    try std.testing.expectEqual(.high, resumed.state.choice.effort);
+
+    _ = rig.send(&.{ .send_message = "Check it." });
+    try rig.expectTurn(.stopped);
+    try testing.expectContains(rig.transport.requests.items[1], "Fix the test.");
+    try testing.expectContains(rig.transport.requests.items[1], "Fixed.");
+    const state_after = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        state_path,
+        gpa,
+        .unlimited,
+    );
+    defer gpa.free(state_after);
+    try std.testing.expectEqualStrings(state_before, state_after);
+}
+
+test "a new conversation deletes the session file, a draft keeps it, and an end removes it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }}, .saving = .new });
+    defer rig.deinit();
+    const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    _ = rig.send(&.{ .send_message = "Fix the test." });
+    try rig.expectTurn(.stopped);
+    try std.Io.Dir.cwd().access(io, path, .{});
+
+    _ = rig.send(&.new_conversation);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    _ = rig.send(&.{ .keep_interface = .{
+        .draft = "Idea.",
+        .verbose = false,
+        .mcp_access = false,
+    } });
+    const bytes = for (0..16) |_| {
+        const read = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+        if (read) |bytes| break bytes else |_| try rig.pump();
+    } else return error.TestExpectedSave;
+    defer gpa.free(bytes);
+    var loaded = try SessionFile.decode(gpa, bytes);
+    defer loaded.content.deinit();
+    try std.testing.expectEqualStrings("Idea.", loaded.content.value.draft);
+    try std.testing.expectEqual(@as(usize, 0), loaded.content.value.durable.items.len);
+
+    _ = rig.send(&.end_session);
+    try std.testing.expect(rig.controller.sessionFile() == null);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+}
+
+test "a resume of a turn that the restart stopped offers a retry that sends the canceled call" {
+    const gpa = std.testing.allocator;
+    const call: core.Tool.Call = .{ .id = "call_1", .name = "write", .arguments = "{}" };
+    const canceled: core.Tool.Output = .{
+        .content = "The call ended with the turn.",
+        .conditions = .initOne(.canceled),
+    };
+    const pending = [_]core.Conversation.Item{
+        .{ .tool_call = call },
+        .{ .tool_result = .{ .call_id = "call_1", .output = canceled } },
+    };
+    const content: SessionFile.Content = .{
+        .awake_ms = 10,
+        .durable = .{
+            .items = &.{.{ .message = .{ .role = .user, .text = "Write it." } }},
+            .pending = &pending,
+            .unfinished = &.{"call_1"},
+            .cache_key = "",
+            .prompts = &.{.{ .item = 0, .turn = 0 }},
+            .turn_count = 1,
+            .measured = null,
+        },
+        .records = &.{.{
+            .id = 1,
+            .survives_discard = false,
+            .work = null,
+            .source = .{ .user = "Write it." },
+        }},
+        .turns = &.{.{
+            .id = 4,
+            .range = .{ .start = 0, .end = 0 },
+            .prompt = .{ .line = "Write it." },
+            .mutated = true,
+            .joined = &.{},
+            .end = null,
+        }},
+        .account = "openai-api-key",
+        .model = "gpt-5.6-sol",
+        .effort = .low,
+        .cost = 0,
+        .context_tokens = null,
+        .offer = null,
+        .waiting = &.{"Also this."},
+        .draft = "",
+        .verbose = false,
+        .mcp_access = false,
+    };
+    const bytes = try SessionFile.encode(gpa, &content);
+    defer gpa.free(bytes);
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .files = &.{.{ ".drinky/sessions/0123456789abcdef.json", bytes }},
+        .saving = .{ .@"resume" = ".drinky/sessions/0123456789abcdef.json" },
+    });
+    defer rig.deinit();
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.state.offer == .retry);
+    try std.testing.expectEqual(.low, resumed.state.choice.effort);
+    try std.testing.expectEqualStrings("Also this.", resumed.returned[0]);
+    const result = for (resumed.records) |*record| {
+        if (record.content == .tool_result) break record.content.tool_result;
+    } else return error.TestExpectedResult;
+    try std.testing.expect(result.output.conditions.contains(.canceled));
+    try std.testing.expectEqual(
+        core.Provider.Failure.Reason.interrupted,
+        testing.eventOf(resumed.records, .request_failed).?.reason,
+    );
+    const turns = rig.controller.listTurns();
+    try std.testing.expectEqual(@as(usize, 1), turns.len);
+    try std.testing.expect(turns[0].id >= 4);
+
+    try std.testing.expect(rig.send(&.retry).accepted());
+    try rig.expectTurn(.stopped);
+    try testing.expectContains(rig.transport.requests.items[0], "The call ended with the turn.");
+}
+
+test "a resume refuses a locked, foreign, or broken file, keeps it, and starts a new file" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sub_path = ".drinky/sessions/0123456789abcdef.json";
+    const cases = [_]struct { bytes: []const u8, lock: bool, tag: std.meta.Tag(Record.Event) }{
+        .{ .bytes = "{}", .lock = true, .tag = .session_locked },
+        .{ .bytes = "{\"format\":1}", .lock = false, .tag = .session_foreign },
+        .{ .bytes = "{", .lock = false, .tag = .session_unread },
+    };
+    for (cases) |case| {
+        var tree: testing.Tree = try .init();
+        defer tree.deinit();
+        try tree.write(sub_path, case.bytes);
+        const path = try tree.path(sub_path);
+        var held: ?SessionFile = if (case.lock) try SessionFile.claim(gpa, io, path) else null;
+        defer if (held) |*file| file.close(io, .release);
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{ .saving = .{ .@"resume" = path } });
+        defer rig.deinit();
+        const started = try rig.snapshot();
+        defer started.deinit(gpa);
+        try std.testing.expect(!started.resumed);
+        const reported = for (started.records) |*record| {
+            if (record.content == .event and record.content.event == case.tag) break true;
+        } else false;
+        try std.testing.expect(reported);
+        const kept = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings(case.bytes, kept);
+        try std.testing.expect(!std.mem.eql(u8, path, rig.controller.sessionFile().?));
+    }
+}
+
+test "a failed save warns once until a save succeeds again" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .saving = .new });
+    defer rig.deinit();
+    const drafts = [_]struct { text: []const u8, directory: bool }{
+        .{ .text = "A", .directory = false },
+        .{ .text = "B", .directory = false },
+        .{ .text = "C", .directory = true },
+        .{ .text = "D", .directory = false },
+    };
+    for (drafts) |draft| {
+        if (draft.directory)
+            try rig.tree.directory(".drinky/sessions")
+        else
+            try rig.tree.tmp.dir.deleteTree(std.testing.io, ".drinky/sessions");
+        _ = rig.send(&.{ .keep_interface = .{
+            .draft = draft.text,
+            .verbose = false,
+            .mcp_access = false,
+        } });
+    }
+    const snapshot = try rig.snapshot();
+    defer snapshot.deinit(gpa);
+    var warnings: usize = 0;
+    for (snapshot.records) |*record| {
+        if (record.content == .event and record.content.event == .session_unsaved) warnings += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), warnings);
+}
+
+test "a resume restores a session file older than the age limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const content: SessionFile.Content = .{
+        .awake_ms = 0,
+        .durable = .{
+            .items = &.{},
+            .cache_key = "",
+            .prompts = &.{},
+            .turn_count = 0,
+            .measured = null,
+        },
+        .records = &.{},
+        .turns = &.{},
+        .account = null,
+        .model = null,
+        .effort = .high,
+        .cost = 0,
+        .context_tokens = null,
+        .offer = null,
+        .waiting = &.{},
+        .draft = "Old draft.",
+        .verbose = false,
+        .mcp_access = false,
+    };
+    const bytes = try SessionFile.encode(gpa, &content);
+    defer gpa.free(bytes);
+    const sub_path = ".drinky/sessions/0123456789abcdef.json";
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .files = &.{.{ sub_path, bytes }} });
+    defer rig.deinit();
+    const path = try rig.tree.path(sub_path);
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(0) } });
+    file.close(io);
+
+    try rig.restart(.{ .@"resume" = path });
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.resumed);
+    try std.testing.expectEqualStrings("Old draft.", resumed.draft);
+}
+
+test "only a start without a resume deletes an old session file of another session" {
+    const io = std.testing.io;
+    const other_sub_path = ".drinky/sessions/fedcba9876543210.json";
+    const cases = [_]struct { saving: SessionFile.Request, kept: bool }{
+        .{ .saving = .off, .kept = false },
+        .{ .saving = .new, .kept = false },
+        .{ .saving = .{ .@"resume" = ".drinky/sessions/0123456789abcdef.json" }, .kept = true },
+    };
+    for (cases) |case| {
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{ .files = &.{.{ other_sub_path, "{}" }} });
+        defer rig.deinit();
+        var file = try rig.tree.tmp.dir.openFile(io, other_sub_path, .{ .mode = .read_write });
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(0) } });
+        file.close(io);
+
+        try rig.restart(case.saving);
+        const lookup = rig.tree.tmp.dir.access(io, other_sub_path, .{});
+        if (case.kept) try lookup else try std.testing.expectError(error.FileNotFound, lookup);
+    }
+}
+
+test "a resume refuses a prompted turn without a prompt in the model conversation" {
+    const gpa = std.testing.allocator;
+    const content: SessionFile.Content = .{
+        .awake_ms = 0,
+        .durable = .{
+            .items = &.{.{ .message = .{ .role = .user, .text = "Fix it." } }},
+            .cache_key = "",
+            .prompts = &.{},
+            .turn_count = 1,
+            .measured = null,
+        },
+        .records = &.{},
+        .turns = &.{.{
+            .id = 1,
+            .range = .{ .start = 0, .end = 0 },
+            .prompt = .{ .line = "Fix it." },
+            .mutated = false,
+            .joined = &.{},
+            .end = .{ .outcome = .{ .stopped = .complete }, .answer = "" },
+        }},
+        .account = null,
+        .model = null,
+        .effort = .high,
+        .cost = 0,
+        .context_tokens = null,
+        .offer = null,
+        .waiting = &.{},
+        .draft = "",
+        .verbose = false,
+        .mcp_access = false,
+    };
+    const bytes = try SessionFile.encode(gpa, &content);
+    defer gpa.free(bytes);
+    const sub_path = ".drinky/sessions/0123456789abcdef.json";
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .files = &.{.{ sub_path, bytes }}, .saving = .{ .@"resume" = sub_path } });
+    defer rig.deinit();
+    const started = try rig.snapshot();
+    defer started.deinit(gpa);
+    try std.testing.expect(!started.resumed);
+    const unread = testing.eventOf(started.records, .session_unread).?;
+    try std.testing.expectEqualStrings("InvalidSession", unread.cause);
+}
+
+test "a resume refuses a session file whose bytes changed after the save" {
+    const gpa = std.testing.allocator;
+    const records = [_]Transcript.Saved{.{
+        .id = 1,
+        .survives_discard = true,
+        .work = null,
+        .source = .{ .user = "Fix it." },
+    }};
+    const content: SessionFile.Content = .{
+        .awake_ms = 0,
+        .durable = .{
+            .items = &.{},
+            .cache_key = "",
+            .prompts = &.{},
+            .turn_count = 0,
+            .measured = null,
+        },
+        .records = &records,
+        .turns = &.{},
+        .account = null,
+        .model = null,
+        .effort = .high,
+        .cost = 0,
+        .context_tokens = null,
+        .offer = null,
+        .waiting = &.{},
+        .draft = "Draft.",
+        .verbose = false,
+        .mcp_access = false,
+    };
+    const saved = try SessionFile.encode(gpa, &content);
+    defer gpa.free(saved);
+    const id_max = std.fmt.comptimePrint("\"id\":{d},", .{std.math.maxInt(u64)});
+    const damaged = try std.mem.replaceOwned(u8, gpa, saved, "\"id\":1,", id_max);
+    defer gpa.free(damaged);
+    try std.testing.expect(!std.mem.eql(u8, saved, damaged));
+    const sub_path = ".drinky/sessions/0123456789abcdef.json";
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .files = &.{.{ sub_path, damaged }}, .saving = .{ .@"resume" = sub_path } });
+    defer rig.deinit();
+    const started = try rig.snapshot();
+    defer started.deinit(gpa);
+    try std.testing.expect(!started.resumed);
+    const unread = testing.eventOf(started.records, .session_unread).?;
+    try std.testing.expectEqualStrings("ChecksumMismatch", unread.cause);
 }

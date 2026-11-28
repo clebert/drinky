@@ -1,0 +1,440 @@
+const builtin = @import("builtin");
+const std = @import("std");
+
+const accounts = @import("accounts");
+const core = @import("core");
+
+const testing = @import("testing.zig");
+const Transcript = @import("Transcript.zig");
+const Turns = @import("Turns.zig");
+
+const SessionFile = @This();
+
+const id_bytes = 8;
+const name_suffix = ".json";
+const lock_suffix = ".lock";
+const temporary_suffix = ".tmp";
+const directory_mode = 0o700;
+const file_mode = 0o600;
+const age_ms_max = 30 * std.time.ms_per_day;
+const names_scanned_max = 1 << 16;
+
+gpa: std.mem.Allocator,
+path: []u8,
+temporary: []u8,
+lock: std.Io.File,
+failed: bool = false,
+
+pub const Request = union(enum) { off, new, @"resume": []const u8 };
+
+pub const Content = struct {
+    awake_ms: i64,
+    durable: core.Session.Durable,
+    records: []const Transcript.Saved,
+    turns: []const Turns.Saved,
+    account: ?[]const u8,
+    model: ?[]const u8,
+    effort: core.Provider.Effort,
+    cost: f64,
+    context_tokens: ?u64,
+    offer: ?Offer,
+    waiting: []const []const u8,
+    draft: []const u8,
+    verbose: bool,
+    mcp_access: bool,
+
+    pub const Offer = union(enum) { retry: []const u8, removal };
+};
+
+const format: u64 = fingerprint: {
+    @setEvalBranchQuota(200_000);
+    var text: []const u8 = shape(Header) ++ shape(Content) ++ shape(core.Tool.Condition) ++
+        shape(core.Tool.Measure);
+    for (accounts.Account.table) |row| text = text ++ "|" ++ row.id;
+    break :fingerprint std.hash.Wyhash.hash(0, text);
+};
+
+pub const Loaded = union(enum) {
+    missing,
+    foreign,
+    unreadable: []const u8,
+    content: std.json.Parsed(Content),
+};
+
+pub const OpenError = std.Io.Dir.CreateDirPathError || std.Io.File.OpenError ||
+    error{OutOfMemory};
+pub const WriteError = std.Io.File.OpenError || std.Io.File.Writer.Error ||
+    std.Io.File.SyncError || std.Io.Dir.RenameError;
+pub const RemoveError = std.Io.Dir.DeleteFileError;
+
+pub const Disposal = enum { release, delete };
+
+const Header = struct { format: u64, checksum: ?u64 = null };
+
+pub fn directory(gpa: std.mem.Allocator, home: []const u8) error{OutOfMemory}![]u8 {
+    return std.Io.Dir.path.join(gpa, &.{ home, ".drinky", "sessions" });
+}
+
+pub fn create(gpa: std.mem.Allocator, io: std.Io, home: []const u8) OpenError!SessionFile {
+    const root = try directory(gpa, home);
+    defer gpa.free(root);
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io, root, .fromMode(directory_mode));
+    var id: [id_bytes]u8 = undefined;
+    io.random(&id);
+    const name = std.fmt.bytesToHex(id, .lower) ++ name_suffix.*;
+    const path = try std.Io.Dir.path.join(gpa, &.{ root, &name });
+    defer gpa.free(path);
+    return try claim(gpa, io, path) orelse error.WouldBlock;
+}
+
+pub fn claim(gpa: std.mem.Allocator, io: std.Io, path: []const u8) OpenError!?SessionFile {
+    const owned = try gpa.dupe(u8, path);
+    errdefer gpa.free(owned);
+    const temporary = try std.mem.concat(gpa, u8, &.{ path, temporary_suffix });
+    errdefer gpa.free(temporary);
+    const lock_path = try lockPath(gpa, path);
+    defer gpa.free(lock_path);
+    const lock = std.Io.Dir.cwd().createFile(io, lock_path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+        .permissions = .fromMode(file_mode),
+    }) catch |err| switch (err) {
+        error.WouldBlock => {
+            gpa.free(temporary);
+            gpa.free(owned);
+            return null;
+        },
+        else => |other| return other,
+    };
+    return .{ .gpa = gpa, .path = owned, .temporary = temporary, .lock = lock };
+}
+
+pub fn close(self: *SessionFile, io: std.Io, disposal: Disposal) void {
+    const cwd = std.Io.Dir.cwd();
+    switch (disposal) {
+        .release => {},
+        .delete => {
+            self.remove(io) catch {};
+            cwd.deleteFile(io, self.temporary) catch {};
+        },
+    }
+    const lock_path = lockPath(self.gpa, self.path) catch core.fatal.outOfMemory();
+    defer self.gpa.free(lock_path);
+    cwd.deleteFile(io, lock_path) catch {};
+    self.lock.close(io);
+    self.gpa.free(self.temporary);
+    self.gpa.free(self.path);
+}
+
+pub fn load(self: *const SessionFile, gpa: std.mem.Allocator, io: std.Io) error{
+    OutOfMemory,
+    Canceled,
+}!Loaded {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, self.path, gpa, .unlimited) catch |err|
+        switch (err) {
+            error.FileNotFound => return .missing,
+            error.OutOfMemory, error.Canceled => |known| return known,
+            else => |cause| return .{ .unreadable = @errorName(cause) },
+        };
+    defer gpa.free(bytes);
+    return decode(gpa, bytes);
+}
+
+pub fn write(self: *const SessionFile, io: std.Io, bytes: []const u8) WriteError!void {
+    const cwd = std.Io.Dir.cwd();
+    const file = try cwd.createFile(io, self.temporary, .{ .permissions = .fromMode(file_mode) });
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+        try syncBeforeRename(io, file);
+    }
+    try std.Io.Dir.rename(cwd, self.temporary, cwd, self.path, io);
+}
+
+fn syncBeforeRename(io: std.Io, file: std.Io.File) std.Io.File.SyncError!void {
+    if (comptime builtin.os.tag.isDarwin()) {
+        if (std.c.fcntl(file.handle, std.c.F.BARRIERFSYNC) == 0) return;
+    }
+    try file.sync(io);
+}
+
+pub fn remove(self: *const SessionFile, io: std.Io) RemoveError!void {
+    std.Io.Dir.cwd().deleteFile(io, self.path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => |other| return other,
+    };
+}
+
+pub fn encode(gpa: std.mem.Allocator, content: *const Content) error{OutOfMemory}![]u8 {
+    const body = try std.json.Stringify.valueAlloc(gpa, content.*, .{});
+    defer gpa.free(body);
+    const header = try std.json.Stringify.valueAlloc(gpa, Header{
+        .format = format,
+        .checksum = checksumOf(body),
+    }, .{});
+    defer gpa.free(header);
+    return std.mem.concat(gpa, u8, &.{ header, "\n", body });
+}
+
+pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Loaded {
+    const header_end = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
+    const header = std.json.parseFromSlice(Header, gpa, bytes[0..header_end], .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |cause| return .{ .unreadable = @errorName(cause) },
+    };
+    defer header.deinit();
+    if (header.value.format != format) return .foreign;
+    const body = bytes[@min(header_end + 1, bytes.len)..];
+    if (header.value.checksum != checksumOf(body))
+        return .{ .unreadable = @errorName(error.ChecksumMismatch) };
+    const parsed = std.json.parseFromSlice(Content, gpa, body, .{
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |cause| return .{ .unreadable = @errorName(cause) },
+    };
+    return .{ .content = parsed };
+}
+
+pub fn sweep(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    now_ms: i64,
+) error{ OutOfMemory, Canceled }!void {
+    const root = try directory(gpa, home);
+    defer gpa.free(root);
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+    defer dir.close(io);
+    var stale: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stale.items) |name| gpa.free(name);
+        stale.deinit(gpa);
+    }
+    var iterator = dir.iterate();
+    for (0..names_scanned_max) |_| {
+        const entry = iterator.next(io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => break,
+        } orelse break;
+        const name = sessionName(entry.name) orelse continue;
+        const stat = dir.statFile(io, entry.name, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        if (now_ms - stat.mtime.toMilliseconds() <= age_ms_max) continue;
+        for (stale.items) |known| {
+            if (std.mem.eql(u8, known, name)) break;
+        } else {
+            try stale.ensureUnusedCapacity(gpa, 1);
+            stale.appendAssumeCapacity(try gpa.dupe(u8, name));
+        }
+    }
+    for (stale.items) |name| try removeStale(gpa, io, dir, name);
+}
+
+fn removeStale(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    name: []const u8,
+) error{ OutOfMemory, Canceled }!void {
+    const lock_name = try lockPath(gpa, name);
+    defer gpa.free(lock_name);
+    const lock = dir.createFile(io, lock_name, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+        .permissions = .fromMode(file_mode),
+    }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+    defer lock.close(io);
+    if (try isFresh(io, dir, name)) return;
+    const temporary_name = try std.mem.concat(gpa, u8, &.{ name, temporary_suffix });
+    defer gpa.free(temporary_name);
+    for ([_][]const u8{ name, temporary_name, lock_name }) |stale| {
+        dir.deleteFile(io, stale) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {},
+        };
+    }
+}
+
+fn isFresh(io: std.Io, dir: std.Io.Dir, name: []const u8) error{Canceled}!bool {
+    const stat = dir.statFile(io, name, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    return now_ms - stat.mtime.toMilliseconds() <= age_ms_max;
+}
+
+fn sessionName(name: []const u8) ?[]const u8 {
+    const session = for ([_][]const u8{ lock_suffix, temporary_suffix }) |suffix| {
+        if (std.mem.endsWith(u8, name, suffix)) break name[0 .. name.len - suffix.len];
+    } else name;
+    if (session.len != id_bytes * 2 + name_suffix.len) return null;
+    if (!std.mem.endsWith(u8, session, name_suffix)) return null;
+    for (session[0 .. id_bytes * 2]) |byte| switch (byte) {
+        '0'...'9', 'a'...'f' => {},
+        else => return null,
+    };
+    return session;
+}
+
+fn checksumOf(body: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, body);
+}
+
+fn lockPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]u8 {
+    return std.mem.concat(gpa, u8, &.{ path, lock_suffix });
+}
+
+fn shape(comptime T: type) []const u8 {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| fields: {
+            var text: []const u8 = "{";
+            for (info.field_names, info.field_types) |name, field_type| {
+                text = text ++ name ++ ":" ++ shape(field_type) ++ ",";
+            }
+            break :fields text ++ "}";
+        },
+        .@"union" => |info| fields: {
+            var text: []const u8 = "<";
+            for (info.field_names, info.field_types) |name, field_type| {
+                text = text ++ name ++ ":" ++ shape(field_type) ++ ",";
+            }
+            break :fields text ++ ">";
+        },
+        .@"enum" => |info| names: {
+            var text: []const u8 = "(";
+            for (info.field_names) |name| text = text ++ name ++ ",";
+            break :names text ++ ")";
+        },
+        .optional => |info| "?" ++ shape(info.child),
+        .pointer => |info| "[]" ++ shape(info.child),
+        .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++ shape(info.child),
+        else => @typeName(T),
+    };
+}
+
+test "a session file keeps its content through a write and a load" {
+    var tree: testing.Tree = try .init();
+    defer tree.deinit();
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var file = try create(gpa, io, tree.root);
+    defer file.close(io, .delete);
+    try std.testing.expect(std.mem.startsWith(u8, file.path, tree.root));
+
+    var loaded = try file.load(gpa, io);
+    try std.testing.expect(loaded == .missing);
+
+    const records = [_]Transcript.Saved{.{
+        .id = 3,
+        .survives_discard = false,
+        .work = null,
+        .source = .{ .user = "Fix the test." },
+    }};
+    const content: Content = .{
+        .awake_ms = 5,
+        .durable = .{
+            .items = &.{.{ .message = .{ .role = .user, .text = "Fix the test." } }},
+            .cache_key = "key",
+            .prompts = &.{.{ .item = 0, .turn = 0 }},
+            .turn_count = 1,
+            .measured = null,
+        },
+        .records = &records,
+        .turns = &.{},
+        .account = "openai-api-key",
+        .model = null,
+        .effort = .high,
+        .cost = 0.25,
+        .context_tokens = null,
+        .offer = .removal,
+        .waiting = &.{"Also."},
+        .draft = "Next",
+        .verbose = true,
+        .mcp_access = false,
+    };
+    const bytes = try encode(gpa, &content);
+    defer gpa.free(bytes);
+    try file.write(io, bytes);
+    loaded = try file.load(gpa, io);
+    defer loaded.content.deinit();
+    const value = &loaded.content.value;
+    try std.testing.expectEqualStrings("Fix the test.", value.records[0].source.user);
+    try std.testing.expectEqual(@as(f64, 0.25), value.cost);
+    try std.testing.expectEqualStrings("Also.", value.waiting[0]);
+    try std.testing.expect(value.offer.? == .removal);
+
+    const stat = try std.Io.Dir.cwd().statFile(io, file.path, .{});
+    const mode = stat.permissions.toMode() & 0o777;
+    try std.testing.expectEqual(@as(std.posix.mode_t, file_mode), mode);
+}
+
+test "a second claim of a session file finds the lock of the first" {
+    var tree: testing.Tree = try .init();
+    defer tree.deinit();
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var first = try create(gpa, io, tree.root);
+    defer first.close(io, .delete);
+    try std.testing.expect(try claim(gpa, io, first.path) == null);
+}
+
+test "a file of another format or with broken JSON loads as foreign or unreadable" {
+    const gpa = std.testing.allocator;
+    const foreign = try decode(gpa, "{\"format\":1,\"durable\":{}}");
+    try std.testing.expect(foreign == .foreign);
+    const broken = try decode(gpa, "{\"format\":");
+    try std.testing.expect(broken == .unreadable);
+    var bytes: [128]u8 = undefined;
+    const partial = try decode(gpa, try std.fmt.bufPrint(
+        &bytes,
+        "{{\"format\":{d},\"checksum\":{d}}}\n{{}}",
+        .{ format, checksumOf("{}") },
+    ));
+    try std.testing.expectEqualStrings("MissingField", partial.unreadable);
+}
+
+test "a sweep deletes the unlocked session files older than the age limit" {
+    var tree: testing.Tree = try .init();
+    defer tree.deinit();
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var held = try create(gpa, io, tree.root);
+    defer held.close(io, .delete);
+    try held.write(io, "{}");
+    const old = ".drinky/sessions/00000000000000aa.json";
+    try tree.write(old, "{}");
+    try tree.write(old ++ temporary_suffix, "{");
+    try tree.write(".drinky/sessions/notes.txt", "keep");
+    const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    for ([_][]const u8{ try tree.path(old), held.path }) |path| {
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setTimestamps(io, .{ .modify_timestamp = .{
+            .new = .fromNanoseconds(@as(i96, now_ms - age_ms_max - 1) * std.time.ns_per_ms),
+        } });
+    }
+    try sweep(gpa, io, tree.root, now_ms);
+    try std.testing.expectError(
+        error.FileNotFound,
+        tree.tmp.dir.access(io, old, .{}),
+    );
+    for ([_][]const u8{ old ++ lock_suffix, old ++ temporary_suffix }) |stale| {
+        try std.testing.expectError(error.FileNotFound, tree.tmp.dir.access(io, stale, .{}));
+    }
+    try std.Io.Dir.cwd().access(io, held.path, .{});
+    try tree.tmp.dir.access(io, ".drinky/sessions/notes.txt", .{});
+}

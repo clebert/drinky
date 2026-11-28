@@ -1,15 +1,20 @@
 const std = @import("std");
 const application = @import("application");
 
-const usage = "Use drinky, drinky mcp, drinky models, or drinky run --model account/model " ++
-    "--effort level.";
+const usage = "Use drinky, drinky --resume path, drinky mcp, drinky models, or drinky run " ++
+    "--model account/model --effort level.";
+pub const resume_flag = "--resume";
 
 pub const Parsed = union(enum) {
-    terminal,
+    terminal: Terminal,
     mcp,
     models,
     run: Run,
     refused: Refusal,
+};
+
+pub const Terminal = struct {
+    resume_path: ?[]const u8 = null,
 };
 
 pub const Run = struct {
@@ -60,9 +65,15 @@ pub const Refusal = union(enum) {
 };
 
 pub fn parse(arguments: []const [:0]const u8) Parsed {
-    if (arguments.len == 0) return .terminal;
+    if (arguments.len == 0) return .{ .terminal = .{} };
     const name = arguments[0];
     const rest = arguments[1..];
+    if (std.mem.eql(u8, name, resume_flag)) {
+        if (rest.len == 0 or rest[0].len == 0)
+            return .{ .refused = .{ .value_missing = resume_flag } };
+        if (rest.len > 1) return .{ .refused = .{ .unknown_argument = rest[1] } };
+        return .{ .terminal = .{ .resume_path = rest[0] } };
+    }
     if (std.mem.eql(u8, name, "models")) {
         if (rest.len > 0) return .{ .refused = .{ .unknown_argument = rest[0] } };
         return .models;
@@ -97,10 +108,26 @@ fn parseRun(arguments: []const [:0]const u8) Parsed {
     return .{ .run = .{ .model = model, .effort = effort } };
 }
 
-test "the arguments select the terminal, the MCP server, the models, or a run and refuse the rest" {
+test "the arguments select the terminal, a resume, the MCP server, the models, or a run" {
     const Case = struct { arguments: []const [:0]const u8, expected: Parsed };
     const cases = [_]Case{
-        .{ .arguments = &.{}, .expected = .terminal },
+        .{ .arguments = &.{}, .expected = .{ .terminal = .{} } },
+        .{
+            .arguments = &.{ "--resume", "/home/user/.drinky/sessions/a.json" },
+            .expected = .{ .terminal = .{ .resume_path = "/home/user/.drinky/sessions/a.json" } },
+        },
+        .{
+            .arguments = &.{"--resume"},
+            .expected = .{ .refused = .{ .value_missing = "--resume" } },
+        },
+        .{
+            .arguments = &.{ "--resume", "" },
+            .expected = .{ .refused = .{ .value_missing = "--resume" } },
+        },
+        .{
+            .arguments = &.{ "--resume", "a.json", "b.json" },
+            .expected = .{ .refused = .{ .unknown_argument = "b.json" } },
+        },
         .{ .arguments = &.{"models"}, .expected = .models },
         .{ .arguments = &.{"mcp"}, .expected = .mcp },
         .{

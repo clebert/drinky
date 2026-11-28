@@ -30,6 +30,15 @@ pub const Entry = struct {
         self.record.deinit(gpa);
     }
 
+    pub fn saved(self: *const Entry) Saved {
+        return .{
+            .id = self.record.id,
+            .survives_discard = self.survives_discard,
+            .work = self.record.work,
+            .source = self.record.sourceValue(),
+        };
+    }
+
     fn mark(self: *const Entry) Mark {
         const text = self.record.streamedText() orelse "";
         return .{ .text_length = text.len, .work = self.record.work, .revision = self.revision };
@@ -50,6 +59,13 @@ const Stream = struct {
 pub const Options = struct {
     id: ?u64 = null,
     survives_discard: bool = false,
+};
+
+pub const Saved = struct {
+    id: u64,
+    survives_discard: bool,
+    work: ?Record.Work,
+    source: Record.Source,
 };
 
 pub fn init(gpa: std.mem.Allocator) Transcript {
@@ -81,6 +97,12 @@ pub fn append(self: *Transcript, source: *const Record.Source, options: Options)
     };
     errdefer entry.deinit(self.gpa);
     self.list.appendAssumeCapacity(entry);
+}
+
+pub fn restore(self: *Transcript, saved: *const Saved) error{OutOfMemory}!void {
+    try self.append(&saved.source, .{ .id = saved.id, .survives_discard = saved.survives_discard });
+    self.list.items[self.list.items.len - 1].record.work = saved.work;
+    self.id_next = @max(self.id_next, saved.id +| 1);
 }
 
 pub fn replaceEvent(self: *Transcript, index: usize, event: *const Record.Event) !void {

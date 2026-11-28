@@ -6,8 +6,8 @@ A dependency-free terminal coding agent.
 
 Drinky can read, search, and change files or run commands in the working directory. On macOS, a
 sandbox limits these changes to the project and a few temporary and cache directories. The
-conversation stays in the terminal scrollback. Drinky saves no transcript. `/gist` writes a
-compressed summary of the current task. After a review, the user can carry it into a new
+conversation stays in the terminal scrollback. Drinky keeps no history of old conversations. `/gist`
+writes a compressed summary of the current task. After a review, the user can carry it into a new
 conversation at once or save it. `/gists` carries a saved gist into a new conversation. A gist
 leaves out tool calls and reasoning, so it usually works even after a context overflow.
 
@@ -101,6 +101,13 @@ Drinky reports its state through the
 [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501) and
 to [Herdr](https://herdr.dev). A terminal such as [Rex](https://www.superlogical.com/) can then show
 when Drinky works, waits for the user, or has a result.
+
+Drinky also supports the
+[Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577). A
+terminal that supports it can start Drinky again after a restart. Drinky then continues the session.
+Drinky keeps the session file in `~/.drinky/sessions/` while the session holds work. A quit deletes
+the file. Each start without `--resume` deletes the session files that are older than 30 days. Rex
+resumes only the programs that its config allows.
 
 ## Sandbox and security
 

@@ -121,6 +121,8 @@ const FakeRunner = struct {
     canceled: u32 = 0,
     resets: u32 = 0,
     charges: []const f64 = &.{},
+    probe: ?*Session = null,
+    probed: std.ArrayList([]u8) = .empty,
 
     const Hook = struct {
         session: *Session,
@@ -146,6 +148,20 @@ const FakeRunner = struct {
     fn deinit(self: *FakeRunner) void {
         for (self.calls.items) |call| self.gpa.free(call);
         self.calls.deinit(self.gpa);
+        for (self.probed.items) |content| self.gpa.free(content);
+        self.probed.deinit(self.gpa);
+    }
+
+    fn probeDurable(self: *FakeRunner, session: *Session) !void {
+        const locked = session.lockDurable();
+        defer session.unlockDurable();
+        for (locked.durable.pending) |item| switch (item) {
+            .tool_result => |result| {
+                try self.probed.ensureUnusedCapacity(self.gpa, 1);
+                self.probed.appendAssumeCapacity(try self.gpa.dupe(u8, result.output.content));
+            },
+            .message, .reasoning, .tool_call => {},
+        };
     }
 
     fn runner(self: *FakeRunner) Runner {
@@ -162,6 +178,7 @@ const FakeRunner = struct {
     ) Runner.Error!Tool.Output {
         const self: *FakeRunner = @ptrCast(@alignCast(ptr));
         for (self.charges) |amount| sink.emit(self.io, &.{ .cost = amount });
+        if (self.probe) |session| try self.probeDurable(session);
         const recorded = try self.record(call, items.len, variables);
         if (recorded.fired) |hook| {
             if (hook.command == .cancel) try self.awaitCancel(hook.after_cancel);
@@ -358,6 +375,7 @@ pub const Harness = struct {
             .attempts_max = 1,
             .backoff = .{ .delay_ms_initial = 0, .delay_ms_max = 0 },
         },
+        restored: ?*const Session.Durable = null,
     };
 
     pub fn init(self: *Harness, gpa: std.mem.Allocator, io: std.Io, options: *const Options) !void {
@@ -373,10 +391,11 @@ pub const Harness = struct {
             .tools = &tools,
             .retry = options.retry,
         });
+        if (options.restored) |durable| try self.session.restore(durable);
         try self.session.start();
         errdefer self.deinit();
         try self.configure(&self.provider, "model-a");
-        try self.expect("context:0");
+        if (options.restored == null) try self.expect("context:0");
     }
 
     pub fn deinit(self: *Harness) void {
@@ -535,6 +554,7 @@ pub fn Recorder(
             const self: *Self = @ptrCast(@alignCast(ptr));
             var out: std.Io.Writer.Allocating = .init(self.gpa);
             render(&out.writer, event) catch return out.deinit();
+            if (out.written().len == 0) return out.deinit();
             const line = out.toOwnedSlice() catch return out.deinit();
             self.queue.putOneUncancelable(self.io, line) catch self.gpa.free(line);
         }
@@ -584,6 +604,7 @@ fn writeEvent(writer: *std.Io.Writer, event: *const Session.Event) std.Io.Writer
             while (conditions.next()) |condition| try writer.print(":{t}", .{condition});
         },
         .committed => try writer.writeAll("committed"),
+        .checkpoint => {},
         .tail_discarded => |blocks| try writer.print("tail_discarded:{d}", .{blocks}),
         .usage => |usage| try writer.print("usage:{d}/{d}/{d}/{d}", .{
             usage.input,

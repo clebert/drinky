@@ -74,6 +74,7 @@ pub const Browser = struct {
 
 pub const Opener = struct {
     io: std.Io,
+    environment: *const std.process.Environ.Map,
     child: ?std.process.Child = null,
 
     const vtable: Browser.VTable = .{ .launch = launch, .reap = reap };
@@ -87,7 +88,7 @@ pub const Opener = struct {
         for ([_][]const u8{ "xdg-open", "open" }) |launcher| {
             self.child = std.process.spawn(
                 self.io,
-                .{ .argv = &.{ launcher, url } },
+                .{ .argv = &.{ launcher, url }, .environ_map = self.environment },
             ) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.OutOfMemory => core.fatal.outOfMemory(),

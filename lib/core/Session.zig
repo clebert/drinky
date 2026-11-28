@@ -22,6 +22,8 @@ conversation: Conversation,
 turn_count: usize,
 prompts: std.ArrayList(Prompt),
 waiting: Waiting,
+shared: Shared,
+handled: u64,
 setup: ?Setup,
 clear_pending: bool,
 measured: ?Turn.Measured,
@@ -54,6 +56,20 @@ pub const Waiting = struct {
         texts.deinit(gpa);
     }
 
+    pub fn copy(
+        self: *Waiting,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+    ) error{OutOfMemory}!std.ArrayList([]const u8) {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var texts: std.ArrayList([]const u8) = .empty;
+        errdefer release(gpa, &texts);
+        try texts.ensureTotalCapacity(gpa, self.texts.items.len);
+        for (self.texts.items) |text| texts.appendAssumeCapacity(try gpa.dupe(u8, text));
+        return texts;
+    }
+
     pub fn take(self: *Waiting, io: std.Io) std.ArrayList([]const u8) {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -77,6 +93,75 @@ pub const Waiting = struct {
         release(gpa, &self.texts);
     }
 };
+
+pub const Shared = struct {
+    mutex: std.Io.Mutex,
+    pending: std.ArrayList(Conversation.Item),
+    unfinished: std.ArrayList([]const u8),
+    revision: u64,
+
+    const init: Shared = .{
+        .mutex = .init,
+        .pending = .empty,
+        .unfinished = .empty,
+        .revision = 0,
+    };
+
+    pub fn advance(self: *Shared) u64 {
+        self.revision += 1;
+        return self.revision;
+    }
+
+    pub fn lock(self: *Shared, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+    }
+
+    pub fn unlock(self: *Shared, io: std.Io) void {
+        self.mutex.unlock(io);
+    }
+
+    pub fn replacePending(
+        self: *Shared,
+        gpa: std.mem.Allocator,
+        pending: std.ArrayList(Conversation.Item),
+        unfinished: std.ArrayList([]const u8),
+    ) void {
+        self.deinit(gpa);
+        self.pending = pending;
+        self.unfinished = unfinished;
+    }
+
+    pub fn clearPending(self: *Shared, gpa: std.mem.Allocator) bool {
+        const dropped = self.pending.items.len > 0;
+        self.replacePending(gpa, .empty, .empty);
+        return dropped;
+    }
+
+    fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
+        for (self.pending.items) |item| item.deinit(gpa);
+        self.pending.deinit(gpa);
+        for (self.unfinished.items) |id| gpa.free(id);
+        self.unfinished.deinit(gpa);
+    }
+};
+
+pub const Durable = struct {
+    items: []const Conversation.Item,
+    pending: []const Conversation.Item = &.{},
+    unfinished: []const []const u8 = &.{},
+    cache_key: []const u8,
+    prompts: []const Prompt,
+    turn_count: usize,
+    measured: ?Turn.Measured,
+};
+
+pub const Locked = struct {
+    durable: Durable,
+    handled: u64,
+    revision: u64,
+};
+
+pub const RestoreError = error{ OutOfMemory, InvalidSession };
 
 pub const Setup = struct {
     provider: Provider,
@@ -157,6 +242,7 @@ pub const Event = union(enum) {
     tool_started: Tool.Call,
     tool_result: ToolResult,
     committed,
+    checkpoint: u64,
     tail_discarded: usize,
     usage: Provider.Usage,
     cost: f64,
@@ -240,6 +326,7 @@ pub const Event = union(enum) {
             .text_started,
             .reasoning_started,
             .committed,
+            .checkpoint,
             .tail_discarded,
             .usage,
             .cost,
@@ -281,6 +368,7 @@ pub const Event = union(enum) {
             .text_started,
             .reasoning_started,
             .committed,
+            .checkpoint,
             .tail_discarded,
             .usage,
             .cost,
@@ -337,6 +425,8 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, options: *const Options) Session
         .turn_count = 0,
         .prompts = .empty,
         .waiting = .init,
+        .shared = .init,
+        .handled = 0,
         .setup = null,
         .clear_pending = false,
         .measured = null,
@@ -359,6 +449,7 @@ pub fn deinit(self: *Session) void {
     if (self.measured) |*measured| measured.deinit(self.gpa);
     self.dropAside();
     self.waiting.deinit(self.gpa);
+    self.shared.deinit(self.gpa);
     self.prompts.deinit(self.gpa);
     self.conversation.deinit(self.gpa);
 }
@@ -376,6 +467,62 @@ pub fn putWaiting(self: *Session, text: []const u8) error{OutOfMemory}!void {
 
 pub fn takeWaiting(self: *Session) std.ArrayList([]const u8) {
     return self.waiting.take(self.io);
+}
+
+pub fn copyWaiting(self: *Session) error{OutOfMemory}!std.ArrayList([]const u8) {
+    return self.waiting.copy(self.gpa, self.io);
+}
+
+pub fn lockDurable(self: *Session) Locked {
+    self.shared.lock(self.io);
+    return .{
+        .durable = .{
+            .items = self.conversation.items.items,
+            .pending = self.shared.pending.items,
+            .unfinished = self.shared.unfinished.items,
+            .cache_key = &self.conversation.cache_key,
+            .prompts = self.prompts.items,
+            .turn_count = self.turn_count,
+            .measured = self.measured,
+        },
+        .handled = self.handled,
+        .revision = self.shared.revision,
+    };
+}
+
+pub fn unlockDurable(self: *Session) void {
+    self.shared.unlock(self.io);
+}
+
+pub fn restore(self: *Session, durable: *const Durable) RestoreError!void {
+    std.debug.assert(self.loop == null and self.conversation.items.items.len == 0);
+    const item_count = durable.items.len + durable.pending.len;
+    const last = if (durable.pending.len > 0) durable.pending else durable.items;
+    if (last.len > 0) switch (last[last.len - 1]) {
+        .message, .tool_result => {},
+        .reasoning, .tool_call => return error.InvalidSession,
+    };
+    var previous: ?usize = null;
+    for (durable.prompts) |entry| {
+        if (entry.item >= item_count) return error.InvalidSession;
+        if (previous) |item| if (entry.item <= item) return error.InvalidSession;
+        if (entry.turn) |turn| if (turn >= durable.turn_count) return error.InvalidSession;
+        previous = entry.item;
+    }
+    errdefer {
+        self.conversation.truncate(self.gpa, 0);
+        self.prompts.clearRetainingCapacity();
+    }
+    const items = &self.conversation.items;
+    try items.ensureTotalCapacity(self.gpa, item_count);
+    for ([_][]const Conversation.Item{ durable.items, durable.pending }) |list| {
+        for (list) |*item| items.appendAssumeCapacity(try item.dupe(self.gpa));
+    }
+    try self.prompts.appendSlice(self.gpa, durable.prompts);
+    if (durable.measured) |*measured| self.measured = try measured.dupe(self.gpa);
+    self.turn_count = durable.turn_count;
+    if (durable.cache_key.len == self.conversation.cache_key.len)
+        @memcpy(&self.conversation.cache_key, durable.cache_key);
 }
 
 fn run(self: *Session) void {
@@ -419,9 +566,13 @@ fn retry(self: *Session, text: []const u8) void {
         .resent;
     switch (retry_start) {
         .resent => self.gpa.free(text),
-        .continue_requested => self.conversation.append(self.gpa, .{
-            .message = .{ .role = .user, .text = text },
-        }) catch fatal.outOfMemory(),
+        .continue_requested => {
+            self.shared.lock(self.io);
+            defer self.shared.unlock(self.io);
+            self.conversation.append(self.gpa, .{
+                .message = .{ .role = .user, .text = text },
+            }) catch fatal.outOfMemory();
+        },
     }
     self.emit(&.{ .retry_started = retry_start });
     self.startTurn();
@@ -438,7 +589,14 @@ fn endsWithAssistant(self: *const Session) bool {
 fn startTurn(self: *Session) void {
     std.debug.assert(!self.mailbox.busy());
     std.debug.assert(self.setup != null);
-    self.turn_count += 1;
+    const revision = revision: {
+        self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        self.turn_count += 1;
+        self.handled += 1;
+        break :revision self.shared.advance();
+    };
+    self.emit(&.{ .checkpoint = revision });
     const turn: Turn = .{
         .gpa = self.gpa,
         .io = self.io,
@@ -446,6 +604,7 @@ fn startTurn(self: *Session) void {
         .conversation = &self.conversation,
         .prompts = &self.prompts,
         .waiting = &self.waiting,
+        .shared = &self.shared,
         .setup = &self.setup.?,
         .measured = null,
     };
@@ -454,6 +613,8 @@ fn startTurn(self: *Session) void {
 }
 
 fn appendPrompt(self: *Session, turn: usize, text: []const u8) error{OutOfMemory}!void {
+    self.shared.lock(self.io);
+    defer self.shared.unlock(self.io);
     try self.prompts.ensureUnusedCapacity(self.gpa, 1);
     const item = self.conversation.items.items.len;
     try self.conversation.append(self.gpa, .{ .message = .{ .role = .user, .text = text } });
@@ -511,12 +672,19 @@ fn requestClear(self: *Session) void {
 }
 
 fn clear(self: *Session) void {
-    self.conversation.clear(self.gpa, self.io);
-    self.turn_count = 0;
-    self.prompts.clearRetainingCapacity();
-    self.forgetMeasured();
+    const revision = revision: {
+        self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        self.handled += 1;
+        self.conversation.clear(self.gpa, self.io);
+        self.turn_count = 0;
+        self.prompts.clearRetainingCapacity();
+        self.forgetMeasured();
+        break :revision self.shared.advance();
+    };
     self.options.runner.reset();
     self.emit(&.{ .context = 0 });
+    self.emit(&.{ .checkpoint = revision });
 }
 
 fn rewind(self: *Session, turn: usize) void {
@@ -524,12 +692,19 @@ fn rewind(self: *Session, turn: usize) void {
     const kept = for (self.prompts.items, 0..) |entry, index| {
         if (entry.turn == turn) break index;
     } else unreachable;
-    self.conversation.truncate(self.gpa, self.prompts.items[kept].item);
-    self.prompts.shrinkRetainingCapacity(kept);
-    self.turn_count = turn;
-    self.forgetMeasured();
+    const revision = revision: {
+        self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        self.conversation.truncate(self.gpa, self.prompts.items[kept].item);
+        self.prompts.shrinkRetainingCapacity(kept);
+        self.turn_count = turn;
+        self.handled += 1;
+        self.forgetMeasured();
+        break :revision self.shared.advance();
+    };
     self.options.runner.reset();
     self.emit(&.{ .context = self.contextShown() });
+    self.emit(&.{ .checkpoint = revision });
 }
 
 fn forgetMeasured(self: *Session) void {
@@ -540,6 +715,8 @@ fn forgetMeasured(self: *Session) void {
 fn end(self: *Session, ended: Turn.End) void {
     self.mailbox.reap(self.io);
     if (ended.measured) |measured| {
+        self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
         if (self.measured) |*previous| previous.deinit(self.gpa);
         self.measured = measured;
     }
@@ -2249,6 +2426,208 @@ test "a deinit during a turn cancels its stream and frees every item" {
     harness.deinit();
     try std.testing.expectEqual(@as(u32, 1), harness.provider.canceled);
 }
+
+test "a restored session shows its measure, sends its items and tail, and rewinds a prompt" {
+    const saved = [_]Conversation.Item{
+        .{ .message = .{ .role = .user, .text = "hi" } },
+        .{ .reasoning = fixture.proof },
+        .{ .message = .{ .role = .assistant, .text = "I read the file." } },
+    };
+    const pending = [_]Conversation.Item{
+        .{ .tool_call = fixture.call },
+        .{ .tool_result = .{
+            .call_id = "c1",
+            .output = .{ .content = fixture.canceled_text, .conditions = .initOne(.canceled) },
+        } },
+    };
+    const restored: Durable = .{
+        .items = &saved,
+        .pending = &pending,
+        .cache_key = "0123456789abcdef0123456789abcdef",
+        .prompts = &.{.{ .item = 0, .turn = 0 }},
+        .turn_count = 1,
+        .measured = .{ .tokens = 40, .account = "account-a", .model = "model-a", .effort = .high },
+    };
+    var harness: testing.Harness = undefined;
+    try harness.init(std.testing.allocator, std.testing.io, &.{ .restored = &restored });
+    defer harness.deinit();
+    try harness.expect("context:40");
+    harness.provider.load(&.{.{ .done = &.{ fixture.message("ok"), fixture.stop_complete } }});
+    _ = try harness.turn("next");
+    try std.testing.expectEqualStrings(
+        "model-a|user:hi|reasoning:account-a:p1|assistant:I read the file.|" ++
+            "call:c1:read:{\"path\":\"a.txt\"}|result:c1:" ++ fixture.canceled_text ++ "|user:next",
+        harness.provider.requests.items[0],
+    );
+    try std.testing.expectEqualStrings(restored.cache_key, harness.provider.keys.items[0]);
+
+    try harness.session.send(&.{ .rewind = 0 });
+    try harness.expect("context:0");
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    const durable = &locked.durable;
+    try std.testing.expectEqual(@as(u64, 2), locked.handled);
+    try std.testing.expectEqual(@as(usize, 0), durable.items.len);
+    try std.testing.expectEqual(@as(usize, 0), durable.prompts.len);
+    try std.testing.expectEqual(@as(usize, 0), durable.turn_count);
+}
+
+test "a restore and a copy of the waiting messages release every partial allocation" {
+    try std.testing.checkAllAllocationFailures(testing.no_resize_allocator, checkRestore, .{});
+}
+
+fn checkRestore(gpa: std.mem.Allocator) RestoreError!void {
+    var session: Session = .init(gpa, std.testing.io, &.{
+        .sink = undefined,
+        .runner = undefined,
+        .tools = &.{},
+    });
+    defer session.deinit();
+    try session.restore(&.{
+        .items = &.{
+            .{ .message = .{ .role = .user, .text = "hi" } },
+            .{ .reasoning = fixture.proof },
+        },
+        .pending = &.{
+            .{ .tool_call = fixture.call },
+            .{ .tool_result = .{ .call_id = "c1", .output = .{ .content = "done" } } },
+        },
+        .cache_key = "",
+        .prompts = &.{.{ .item = 0, .turn = 0 }},
+        .turn_count = 1,
+        .measured = .{ .tokens = 1, .account = "account-a", .model = "model-a", .effort = null },
+    });
+    try session.putWaiting("Also.");
+    var copy = try session.copyWaiting();
+    Waiting.release(gpa, &copy);
+}
+
+test "the durable tail of a running call answers it as started and a later call as not run" {
+    var harness: testing.Harness = undefined;
+    try harness.init(std.testing.allocator, std.testing.io, &.{});
+    defer harness.deinit();
+    harness.runner.probe = &harness.session;
+    const later: Tool.Call = .{ .id = "w2", .name = "write", .arguments = "{}" };
+    harness.provider.load(&.{
+        .{ .done = &.{
+            fixture.toolCall(fixture.write_call),
+            fixture.toolCall(later),
+            fixture.stop_complete,
+        } },
+        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+    });
+    _ = try harness.turn("hi");
+    const expected = [_][]const u8{
+        fixture.canceled_text,
+        fixture.unstarted_text,
+        "done",
+        fixture.canceled_text,
+    };
+    const probed = harness.runner.probed.items;
+    try std.testing.expectEqual(expected.len, probed.len);
+    for (expected, probed) |text, content| try std.testing.expectEqualStrings(text, content);
+}
+
+test "a saved prompt outside the saved items or an unanswered last item refuses the restore" {
+    var session: Session = .init(std.testing.allocator, std.testing.io, &.{
+        .sink = undefined,
+        .runner = undefined,
+        .tools = &.{},
+    });
+    defer session.deinit();
+    try std.testing.expectError(error.InvalidSession, session.restore(&.{
+        .items = &.{.{ .message = .{ .role = .user, .text = "hi" } }},
+        .cache_key = "",
+        .prompts = &.{.{ .item = 1, .turn = 0 }},
+        .turn_count = 1,
+        .measured = null,
+    }));
+    try std.testing.expectError(error.InvalidSession, session.restore(&.{
+        .items = &.{.{ .message = .{ .role = .user, .text = "hi" } }},
+        .pending = &.{.{ .tool_call = fixture.call }},
+        .cache_key = "",
+        .prompts = &.{.{ .item = 0, .turn = 0 }},
+        .turn_count = 1,
+        .measured = null,
+    }));
+}
+
+test "the durable state of a finished turn holds its items, its prompt, and its measurement" {
+    var harness: testing.Harness = undefined;
+    try harness.init(std.testing.allocator, std.testing.io, &.{});
+    defer harness.deinit();
+    harness.provider.load(&.{.{ .done = &.{
+        fixture.message("ok"),
+        .{ .usage = .{ .input = 10, .output = 2 } },
+        fixture.stop_complete,
+    } }});
+    _ = try harness.turn("hi");
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    const durable = &locked.durable;
+    try std.testing.expectEqual(@as(usize, 2), durable.items.len);
+    try std.testing.expectEqual(@as(usize, 0), durable.pending.len);
+    try std.testing.expectEqualDeep(&[_]Prompt{.{ .item = 0, .turn = 0 }}, durable.prompts);
+    try std.testing.expectEqual(@as(usize, 1), durable.turn_count);
+    try std.testing.expectEqual(@as(u64, 12), durable.measured.?.tokens);
+}
+
+test "a dropped tail of unstarted calls gets a new checkpoint revision" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
+        .concurrent_limit = .limited(2),
+    });
+    defer threaded.deinit();
+    var harness: testing.Harness = undefined;
+    try harness.init(std.testing.allocator, threaded.io(), &.{});
+    defer harness.deinit();
+    var probe: CheckpointProbe = .{
+        .session = &harness.session,
+        .forward = harness.session.options.sink,
+    };
+    harness.session.options.sink = probe.sink();
+    harness.provider.load(&.{.{ .done = &.{
+        fixture.toolCall(fixture.call),
+        fixture.stop_complete,
+    } }});
+    _ = try harness.turn("hi");
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    const pending = locked.durable.pending.len;
+    try std.testing.expectEqual(@as(usize, 0), pending);
+    try std.testing.expect(probe.count > 0);
+    for (probe.seen[0..probe.count]) |seen| {
+        if (seen.revision == locked.revision) try std.testing.expectEqual(pending, seen.pending);
+    }
+}
+
+const CheckpointProbe = struct {
+    session: *Session,
+    forward: actor.Sink(Event),
+    seen: [checkpoints_max]Seen = undefined,
+    count: usize = 0,
+
+    const checkpoints_max = 16;
+    const Seen = struct { revision: u64, pending: usize };
+    const vtable: actor.Sink(Event).VTable = .{ .emit = observe };
+
+    fn sink(self: *CheckpointProbe) actor.Sink(Event) {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn observe(ptr: *anyopaque, event: *const Event) void {
+        const self: *CheckpointProbe = @ptrCast(@alignCast(ptr));
+        if (event.* == .checkpoint and self.count < checkpoints_max) {
+            const locked = self.session.lockDurable();
+            defer self.session.unlockDurable();
+            self.seen[self.count] = .{
+                .revision = event.checkpoint,
+                .pending = locked.durable.pending.len,
+            };
+            self.count += 1;
+        }
+        self.forward.vtable.emit(self.forward.ptr, event);
+    }
+};
 
 test "a copy of each event owns its bytes, and a failed copy leaks nothing" {
     const call: Tool.Call = .{ .id = "c1", .name = "read", .arguments = "{}" };

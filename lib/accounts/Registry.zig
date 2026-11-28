@@ -393,7 +393,7 @@ pub fn init(self: *Registry, gpa: std.mem.Allocator, io: std.Io, options: *const
     self.transport = options.transport;
     self.browser = options.browser;
     self.loopback = options.loopback;
-    self.opener = .{ .io = io };
+    self.opener = .{ .io = io, .environment = options.environment };
     self.socket = .{ .io = io };
     self.sink = options.sink;
     self.loop = null;

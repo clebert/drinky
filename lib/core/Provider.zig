@@ -117,6 +117,7 @@ pub const Failure = struct {
         unsupported_reply,
         too_many_tool_calls,
         concurrency_unavailable,
+        interrupted,
     };
 
     pub fn dupe(self: *const Failure, gpa: std.mem.Allocator) error{OutOfMemory}!Failure {

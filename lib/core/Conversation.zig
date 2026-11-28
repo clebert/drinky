@@ -38,6 +38,17 @@ pub const Item = union(enum) {
     tool_call: Tool.Call,
     tool_result: Tool.Result,
 
+    pub fn dupe(self: *const Item, gpa: std.mem.Allocator) error{OutOfMemory}!Item {
+        return switch (self.*) {
+            .message => |message| .{
+                .message = .{ .role = message.role, .text = try gpa.dupe(u8, message.text) },
+            },
+            .reasoning => |*proof| .{ .reasoning = try proof.dupe(gpa) },
+            .tool_call => |*call| .{ .tool_call = try call.dupe(gpa) },
+            .tool_result => |*result| .{ .tool_result = try result.dupe(gpa) },
+        };
+    }
+
     pub fn deinit(self: *const Item, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .message => |message| gpa.free(message.text),

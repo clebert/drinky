@@ -28,6 +28,7 @@ pub fn delay(self: *const Retry, attempt: u32, failure: *const Provider.Failure)
         .unsupported_reply,
         .too_many_tool_calls,
         .concurrency_unavailable,
+        .interrupted,
         => return null,
     }
     const backoff = &self.backoff;
