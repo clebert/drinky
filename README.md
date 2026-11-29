@@ -59,6 +59,10 @@ Drinky reads each `AGENTS.md` file from the Git root down to the working directo
 in `~/.agents/skills/` and in each `.agents/skills/` directory on that path, and loads a skill on
 demand.
 
+The `user_instructions` config key loads instruction files into every system prompt.
+[`.agents/SYSTEM.md`](.agents/SYSTEM.md) holds the working style of the author. Use it as an
+orientation for your own file, and adopt only the rules that fit your work.
+
 The `required_skills` config key pairs a path pattern with a skill. Drinky sends the skill to the
 model when a tool first touches a matching file. It refuses a write or an edit of that file until
 the conversation holds the skill.

@@ -7,7 +7,10 @@ pub const terminal_instructions =
     "Drinky renders your answer as Markdown in a terminal, so keep it short.";
 pub const run_instructions =
     "Drinky writes your final answer to stdout without a terminal. " ++
-    "Write your answer as Markdown, and keep it short.";
+    "Write your answer as Markdown, and keep it short. " ++
+    "No user can answer during the run. " ++
+    "State each assumption, each open decision, and each command that needs more access " ++
+    "in the answer.";
 
 const config_keys = struct {
     const verbose = application.support.config.keyPath("interface.verbose");

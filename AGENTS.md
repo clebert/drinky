@@ -7,8 +7,9 @@ Drinky is a Zig coding agent that keeps the conversation in the terminal scrollb
 `build.zig` declares the module graph, and a module imports only what the build names. `src` imports
 `application`, `terminal`, and `markdown`. `lib/providers` and `lib/tools` import `lib/core`.
 `lib/accounts` imports `lib/core` and `lib/providers`. `lib/application` imports `core`,
-`providers`, `tools`, and `accounts`. No library imports `src`. The frontend test build adds the
-infrastructure modules for its existing fakes.
+`providers`, `tools`, and `accounts`. No library imports `src`. The test build of `src` also imports
+`core`, `providers`, `tools`, and `accounts` for its existing fakes. Production code in `src`
+reaches them only through `application`.
 
 - `lib/terminal` owns keyboard and mouse input, screen output, and the device seam. It knows no
   model and no provider.
@@ -57,14 +58,6 @@ again.
 A loop task lends state to its child task and touches none of it until the child ends. The child
 returns its result with its end. A lock guards state that the tasks of two actors share.
 
-## Skills
-
-Read `.agents/skills/architecture/SKILL.md` to plan, change, or review module ownership, public
-contracts, actors, concurrency, timeouts, frontend behavior or text, or billing.
-
-Read `.agents/skills/accounts-vocabulary/SKILL.md` before you change or review accounts, models,
-credentials, public metadata, provider terminology, vendor terminology, or platform terminology.
-
 ## Interface
 
 These rules outrank existing behavior and repository precedent.
@@ -106,7 +99,6 @@ These rules outrank existing behavior and repository precedent.
 - A fact that crosses a module boundary carries the data needed to interpret its meaning. A client
   must not infer a missing cause or target. A client can use the originating request to choose its
   words. Do not add redundant fields solely to select those words.
-- An event sink takes `*const Event`, returns nothing, and copies what it keeps.
 - Allocation failure is fatal to the process. Application boundaries must call
   `core.fatal.outOfMemory`. The panic ends every controller in the process. A callback or task must
   call the same function when it cannot propagate the error.
@@ -114,9 +106,7 @@ These rules outrank existing behavior and repository precedent.
   missing data. Every other reader keeps its error contract.
 - The module graph is the architecture. A new module gets its row in `build.zig` and its line in the
   Layers section of this file.
-- The development tools of the Zig code are the Zig toolchain alone. `zig fmt` formats every Zig
-  file, and the check accepts no unformatted file.
-- Follow `.agents/skills/zig-style/SKILL.md` for every Zig file.
+- The development tools of the Zig code are the Zig toolchain alone.
 - Write each vendor, wire, or sign-in rule as an exhaustive switch over its enum.
 
 ## Tests
@@ -125,10 +115,9 @@ These rules outrank existing behavior and repository precedent.
 - Test equivalent UI elements across surfaces, severities, and narrow widths. Compare the roles,
   symbols, metadata order, and width reductions.
 - Write no test for what the compiler proves or for a framework.
-- For a bug, write a regression test first and confirm that the bug causes its failure. Then fix the
-  bug. Keep one small regression test at the narrowest public boundary that proves the behavior.
-  Consolidate duplicate regression tests. Remove a temporary probe after a permanent test covers its
-  behavior.
+- Keep one small regression test for a bug at the narrowest public boundary that proves the
+  behavior. Consolidate duplicate regression tests. Remove a temporary probe after a permanent test
+  covers its behavior.
 - Do not require recovery tests for fatal allocation failures. A fix of out-of-memory handling needs
   a test only where `std.testing.checkAllAllocationFailures` covers it. Use exhaustive allocation
   checks for cleanup where functions return `error.OutOfMemory`.
@@ -164,40 +153,28 @@ These rules outrank existing behavior and repository precedent.
 
 ## Review
 
-A finding names a behavior defect, a rule in this file or a skill, or an error of a development
-tool. Everything else is not a finding.
+A finding names a behavior defect, a rule of the user instructions, this file, or a skill, or an
+error of a development tool. Everything else is not a finding.
 
 ## Documents
 
-`README.md`, `BACKLOG.md`, this file, and the skills under `.agents/skills/` are the documents.
-Prettier formats every document, and `.prettierrc.json` configures it. `README.md` states the stable
-product and stays concise. It gives the onboarding facts first and presents the main features and
-integrations. It is no manual. The `describe_drinky` reference documents the commands, the config
-keys, and the key bindings. Ask the user before you document a new feature in `README.md`.
-`BACKLOG.md` holds the open direction, and a line leaves it when its work lands. `TODO.md` is its
-inbox, and Git ignores it. When a change alters a fact, update every document and every text in the
-code that states the fact.
+`README.md`, `BACKLOG.md`, this file, `.agents/SYSTEM.md`, and the skills under `.agents/skills/`
+are the documents. Prettier formats every document, and `.prettierrc.json` configures it.
+`README.md` states the stable product and stays concise. It gives the onboarding facts first and
+presents the main features and integrations. It is no manual. The `describe_drinky` reference
+documents the commands, the config keys, and the key bindings. In this repository, the running
+binary can be older than the working tree. Check each `describe_drinky` fact against the code. Ask
+the user before you document a new feature in `README.md`. `BACKLOG.md` holds the open direction,
+and a line leaves it when its work lands. `TODO.md` is its inbox, and Git ignores it.
 
-Write the documents and every text that Drinky shows to the user in ASD-STE100 Simplified Technical
-English.
+The Writing rules of the user instructions also apply to each user-facing text in the code. The
+rules below add to the Writing rules:
 
-- Use active voice or a direct imperative. Put one topic in each sentence.
-- Limit an instruction to 20 words and a description to 25 words.
-- Use one noun for one concept. The type names are the vocabulary. Use at most three nouns in a
-  chain.
-- Keep the articles. Use `must` for a requirement and `can` for a capability.
-- Do not use `should`, `may`, `might`, `would`, semicolons, or contractions.
-- Prefer a finite verb to an `-ing` form.
-- Use a complete sentence, sentence case, and end punctuation for an event, a result, or a required
-  action. A label, a metric, or a control hint can be a fragment. Use a colon between a key and its
-  value.
+- Use the type names as the nouns for their concepts.
+- Use a colon between a key and its value.
 - Put a dynamic error name in a complete sentence:
   `Drinky could not open {path} because of error {name}.`
-- Keep text timeless and impersonal. Use no personal attribution or reference to a development chat.
-  Technical names and dates can state required facts.
-
-These rules do not apply to a literal technical identifier or a schema. Preserve the meaning and the
-terminal-width limits when you reword a text.
+- Preserve the meaning and the terminal-width limits when you reword a text.
 
 ## Name
 
@@ -207,18 +184,20 @@ environment variable.
 
 ## Checks
 
-Run `sh scripts/check.sh` after a change. CI runs the same script and nothing else. The check runs
-only with the Zig version that `minimum_zig_version` in `build.zig.zon` names. CI installs that
-version. The check runs the test suite in `debug` and `safe` modes. Its summary prints the runtime
-of each test binary. The script needs `npx`, which fetches Prettier once into its cache.
+Run `sh scripts/check.sh` before you report a change as done. CI runs the same script and nothing
+else. The check runs only with the Zig version that `minimum_zig_version` in `build.zig.zon` names.
+CI installs that version. The check runs the test suite in `debug` and `safe` modes. Its summary
+prints the runtime of each test binary. The script needs `npx`, which fetches Prettier once into its
+cache.
 
 `zig run scripts/comment_scan.zig -- --fix build.zig build.zig.zon src lib scripts` removes every
 comment, and `zig fmt build.zig build.zig.zon src lib scripts` formats the Zig code.
 `zig run scripts/width_scan.zig -- build.zig build.zig.zon src lib scripts` lists every Zig line
-over 100 columns and wraps none, because `zig fmt` never wraps a line. `zig build unicode`
-regenerates the Unicode data, its test corpus, and its license notice. `zig build commonmark`
-regenerates the CommonMark test corpus and its license notice. Both steps use the network, so they
-never join the default build.
+over 100 columns and wraps none, because `zig fmt` never wraps a line.
+`npx --yes prettier@3 --write <file>` formats a document. `zig build unicode` regenerates the
+Unicode data, its test corpus, and its license notice. `zig build commonmark` regenerates the
+CommonMark test corpus and its license notice. Both steps use the network, so they never join the
+default build.
 
 Add checks for mechanical errors when detection is reliable and the maintenance cost is
 proportionate. Run them through `scripts/check.sh`.

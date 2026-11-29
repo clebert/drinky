@@ -9,6 +9,8 @@ description:
 # Zig code style
 
 - **Formatting**: `tab_size: 4`, `print_width: 100`.
+- **Toolchain**: `std` changes between Zig releases. Read the source of a `std` name that the code
+  does not use yet. `zig env` prints the `std_dir`.
 - **Types**: `PascalCase`, acronyms as single words (`Json`, not `JSON`).
 - **File names**: `PascalCase.zig` for a struct module, where the file is a struct through
   `@This()`. `snake_case.zig` for a namespace module. It holds functions and constants, and no
@@ -45,10 +47,10 @@ description:
   lives in `root.zig` (exports only), and never in a file of its own. A file is always a struct, so
   a union-as-file is impossible. The rules above ban both workarounds: a stuttering `token.Token`
   path and a single-declaration alias.
-- **Unused code**: delete code without a caller. Do not mark unused code `pub` to silence warnings.
-  Remove tests that exist only to exercise it. A symbol that another module consumes is real API, so
-  keep it and its symmetric constants. A test in _another_ module counts as a consumer. `Limit.min`
-  is such a symbol, and `Limit.max` stays with it.
+- **Unused code**: delete code without a caller. A test is no caller of production code, so remove a
+  test that exists only to exercise unused code. A symbol that the production code of another module
+  uses is real API, so keep it and its symmetric constants. `Limit.min` is such a symbol, and
+  `Limit.max` stays with it.
 - **Const slices**: `[]const T` for a read-only slice parameter, `[]T` only for an output buffer.
 - **Optional captures**: never accept a shadow-forced capture name (`if (buffer) |b|`). If the value
   is cheap, build it unconditionally and guard its _use_ with a boolean
@@ -60,19 +62,16 @@ description:
 - **No sentinels**: use an optional for an absent value. Do not use an empty string, a zero, or a
   flag to mean "absent".
 - **Exhaustive switches**: use an exhaustive switch for behavior that varies by enum tag. Handle
-  each tag when you switch on an enum or a union that the project defines. Do not write `else`
-  there. A new tag must stop the build until each switch handles it.
+  each tag when you switch on an enum or a union that the project defines. Do not write a plain
+  `else` there. A new tag must stop the build until each switch handles it. You can use an
+  `inline else` when its body applies one generic operation to every tag.
 - **Impossible states**: do not read a union field because another value implies its tag. Carry the
   data in the value itself. Give a function a narrow enum, not a wide one with an `unreachable`
   branch. For a branch that no production path reaches and the types cannot exclude, use an
   assertion or `unreachable`. Put no text for the user in that branch.
 - **No recursion**: no function calls itself at runtime, directly or through a cycle. Runtime
-  recursion has no static depth bound and can overrun the stack. Iterate with a bounded loop, or
-  unroll a fixed number of steps instead of a recursive solver. This rule targets a runtime call. A
-  generic type that names itself in its own method signatures is a comptime type reference.
-  `List(T)` whose methods take or return `List(T)` is such a type. The evaluation-branch quota
-  bounds comptime recursion, so a runaway fails at compile time and never overruns the stack. This
-  rule forbids neither the type reference nor the comptime recursion.
+  recursion has no static depth bound and can overrun the stack. Iterate with a bounded loop. You
+  can use comptime recursion and a generic type that names itself.
 - **Bounded loops**: every loop must provably terminate. A `for` over a fixed range or a fixed-size
   array is fine. A loop whose count comes from runtime input must bound that input. Use a validated
   length, or an explicit iteration cap on a poll, a retry, or a spin. An idle or event spin
@@ -87,8 +86,8 @@ description:
   `bool`, `bool` over `u64`, `u64` over `?u64`, `?u64` over `!u64`.
 - **`*const` for large parameters**: pass a parameter as `*const T` when `T` exceeds 16 bytes and
   you do not intend a copy. An accidental stack copy then cannot hide.
-- **Show rounding intent**: divide with `@divExact`, `@divFloor`, or `@divCeil`, and never with a
-  bare `/`. The choice proves that you considered the rounding.
+- **Show rounding intent**: divide an integer with `@divExact`, `@divFloor`, or `@divCeil`, and
+  never with a bare `/`. The choice proves that you considered the rounding.
 - **Explicit contracts**: a seam is a pointer with a vtable in the shape of `std.mem.Allocator`. Do
   not pass the implementation of a contract as `anytype`. Use a seam or a generic type to state the
   contract.
@@ -96,8 +95,8 @@ description:
   their error set. Do not widen an error set to `anyerror`.
 - **Event ownership**: an event payload type owns its `dupe` and its `deinit`.
 - **Allocation failures**: propagate `error.OutOfMemory` and release partial allocations. Never
-  suppress an allocation failure, including during cancellation or cache operations. Convert
-  failures from known allocating writers into `error.OutOfMemory`. Keep external write failures
-  distinct from allocation failures.
+  suppress an allocation failure, including during cancellation or cache operations. Map
+  `error.WriteFailed` of a known allocating writer to `error.OutOfMemory`. Keep external write
+  failures distinct from allocation failures.
 - **Concurrency**: a cancel must end every wait. Run task work in a concurrent task, never inline in
   the caller. Report task creation failures.

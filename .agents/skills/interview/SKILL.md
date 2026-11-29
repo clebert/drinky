@@ -12,8 +12,8 @@ description:
 The user knows what the product must do. You know what the code does. The interview joins the two.
 You never invent the user experience, a default, or a user-facing name for the user.
 
-The user gives a short goal. You ask questions until you have a complete picture. Then you write the
-result down.
+The user gives a short goal. You ask questions until you have a complete picture. Then you summarize
+the decisions.
 
 The rules give the structure. The conversation stays natural. Adapt when the user agrees, raises a
 new idea, or asks for other examples.
@@ -33,9 +33,7 @@ sentences of context.
 
 - Read the relevant code, the tests, and the documents first. Every question must rest on a fact
   from the repository. Never ask something the code already answers.
-- Ask one question per message. Nothing else goes into that message.
 - Ask as many questions as you need. There is no target count.
-- Never mix two decisions into one question.
 - Number the questions with a counter that runs through the whole interview.
 - Give an option list of two to four options. The options must exclude each other. Order them from
   the smallest change to the largest change.
@@ -44,8 +42,7 @@ sentences of context.
 - A question about a user-facing name or string also carries options. Each option must obey the
   style rules and the width limits. The free text of the user outranks the list.
 - Code identifiers belong to you. The style rules decide them, so do not ask about them.
-- Write no code and change no file during the interview. A direct request from the user outranks
-  this rule.
+- Write no code and change no file during the interview.
 
 ## Answers
 
@@ -61,7 +58,7 @@ The user answers with a number, with free text, or with both.
 
 ## Form
 
-Use this exact form. Keep the context to three short sentences at most.
+Use this exact form.
 
 ```
 ### Question 7
@@ -82,7 +79,5 @@ row.
 ## End
 
 Stop when no open decision remains. Then give a short summary of the decisions in order, in the
-chat. Mark every decision that you took for the user.
-
-The next step comes out of the conversation. Often the target is already clear. There is no
-confirmation gate, because git can undo a wrong change.
+chat. Mark every decision that you took for the user. Then do the next step that the user named.
+When the user named none, ask for it.
