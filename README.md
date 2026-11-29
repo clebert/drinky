@@ -2,7 +2,7 @@
 
 A dependency-free terminal coding agent.
 
-<img src="www/drinky.png" alt="Drinky" width="400">
+<img src="www/drinky.svg" alt="Drinky" width="400">
 
 Drinky can read, search, and change files or run commands in the working directory. On macOS, a
 sandbox limits these changes to the project and a few temporary and cache directories. The
