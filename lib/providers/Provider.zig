@@ -871,7 +871,11 @@ test "no dialect reports a reason that only the session produces" {
     defer arena.deinit();
     var responses: Responses = .init(gpa, .{ .account = "openai-api-key", .endpoint = "e" });
     defer responses.deinit();
-    var messages: Messages = .init(gpa, .{ .account = "anthropic-api-key", .identity = .api_key });
+    var messages: Messages = .init(gpa, .{
+        .account = "anthropic-api-key",
+        .endpoint = "e",
+        .identity = .api_key,
+    });
     defer messages.deinit();
     var gemini: Gemini = .init(gpa, .{
         .account = "google-cloud-key",

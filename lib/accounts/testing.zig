@@ -24,6 +24,7 @@ pub const openrouter_api = Account.index("openrouter-api").?;
 pub const openrouter_api_key = Account.index("openrouter-api-key").?;
 pub const deepseek_api_key = Account.index("deepseek-api-key").?;
 pub const google_cloud_key = Account.index("google-cloud-key").?;
+pub const thinkingmachines_api_key = Account.index("thinkingmachines-api-key").?;
 
 const Recorder = core.testing.Recorder(Registry.Event, render);
 

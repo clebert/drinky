@@ -94,7 +94,7 @@ pub fn lookup(self: *const Metadata, vendor: Account.Vendor, name: []const u8) ?
     }
     return switch (vendor) {
         .deepseek => self.newestDeepseekSpelling(wanted),
-        .anthropic, .openai, .xai, .openrouter, .google => null,
+        .anthropic, .openai, .xai, .openrouter, .google, .thinkingmachines => null,
     };
 }
 
@@ -150,7 +150,7 @@ fn vendorAuthor(vendor: Account.Vendor) ?[]const u8 {
         .xai => "x-ai",
         .google => "google",
         .deepseek => "deepseek",
-        .openrouter => null,
+        .openrouter, .thinkingmachines => null,
     };
 }
 

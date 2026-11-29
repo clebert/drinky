@@ -24,8 +24,8 @@ as in `google-cloud-key`. An identifier without it signs in through an OAuth log
 of a table row is the only spelling of an identifier. A model under an account reads
 `account/model`.
 
-- **vendor**: The `Account.Vendor` tag: `anthropic`, `openai`, `xai`, `openrouter`, `deepseek`, or
-  `google`.
+- **vendor**: The `Account.Vendor` tag: `anthropic`, `openai`, `xai`, `openrouter`, `deepseek`,
+  `google`, or `thinkingmachines`.
 - **plan**: A consumer subscription, as in Claude Pro or Max, ChatGPT, and SuperGrok.
 - **api**: The developer API of the vendor, billed per token.
 - **cloud**: The cloud platform of the vendor, as in a Google Cloud project on Gemini Enterprise

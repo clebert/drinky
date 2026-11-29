@@ -18,6 +18,7 @@ const openrouter = @import("openrouter/root.zig");
 const paging = @import("paging.zig");
 const responses = @import("responses/root.zig");
 const testing = @import("testing.zig");
+const thinkingmachines = @import("thinkingmachines/root.zig");
 const xai = @import("xai/root.zig");
 
 const Registry = @This();
@@ -86,6 +87,10 @@ pub const waits: std.EnumArray(Account.Vendor, Wait) = .init(.{
         .idle_ms = 300_000,
         .idle_note = "The stream can stay silent while the model thinks, so the default " ++
             "matches the OpenAI wait.",
+    },
+    .thinkingmachines = .{
+        .idle_note = "The stream sends the reasoning in small events, so the default " ++
+            "is the shared wait.",
     },
 });
 
@@ -835,10 +840,17 @@ fn checkKey(
                 try openrouter.key.verify(self.gpa, self.io, self.transport, &deadline, candidate);
                 break :public null;
             },
-            .anthropic, .openai, .xai, .deepseek, .google => unreachable,
+            .anthropic, .openai, .xai, .deepseek, .google, .thinkingmachines => unreachable,
         },
-        .messages => try self.requestMessages(row.dialect.messages, &deadline, candidate),
+        .messages => try self.requestMessages(row.dialect.messages.identity, &deadline, candidate),
         .responses => try self.requestResponses(row, &deadline, candidate),
+        .tinker => try thinkingmachines.models.fetch(
+            self.gpa,
+            self.io,
+            self.transport,
+            &deadline,
+            candidate,
+        ),
         .codex, .gemini => unreachable,
     };
     defer if (listed) |models| self.gpa.free(models);
@@ -1021,7 +1033,14 @@ fn requestModels(
     const copies = secrets.allocator();
     switch (row.model_source) {
         .messages => return self.requestMessages(
-            row.dialect.messages,
+            row.dialect.messages.identity,
+            deadline,
+            try self.fetchToken(index, deadline, copies),
+        ),
+        .tinker => return thinkingmachines.models.fetch(
+            self.gpa,
+            self.io,
+            self.transport,
             deadline,
             try self.fetchToken(index, deadline, copies),
         ),
@@ -1400,9 +1419,10 @@ test "invalidation forgets a rejected credential when store removal fails" {
     try std.testing.expect(!rig.registry.offersModel(testing.anthropic_plan));
 }
 
-test "an Anthropic stream keeps the shared window, and every other stream waits five minutes" {
+test "Anthropic and Thinking Machines keep the shared window, and every other stream waits longer" {
     const shared: providers.Transport.Timeouts = .{};
     try std.testing.expectEqual(shared, timeouts_default.get(.anthropic));
+    try std.testing.expectEqual(shared, timeouts_default.get(.thinkingmachines));
     for ([_]Account.Vendor{ .openai, .xai, .openrouter, .deepseek, .google }) |vendor| {
         try std.testing.expectEqual(shared.connect_ms, timeouts_default.get(vendor).connect_ms);
         try std.testing.expectEqual(@as(u64, 300_000), timeouts_default.get(vendor).idle_ms);
@@ -1582,6 +1602,33 @@ test "an OpenRouter key check asks for the key and then takes the public list" {
         requests[1],
         "GET https://openrouter.ai/api/v1/models\n",
     ));
+}
+
+test "a Thinking Machines key check lists the capabilities with the price of each model" {
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{ .replies = &.{
+        .{ .body = "{\"supported_models\":[{\"model_name\":\"thinkingmachines/Inkling\"," ++
+            "\"max_context_length\":65536,\"sampleable\":true}]}" },
+        .{ .body = "[{\"tinker_id\":\"thinkingmachines/Inkling\",\"prefill\":\"$1.87\"," ++
+            "\"cached_prefill\":\"$0.374\",\"sample\":\"$4.68\"}]" },
+        .{ .body = "[]" },
+        .{ .body = "{\"data\":[]}" },
+    } });
+    defer rig.deinit();
+    try rig.registry.start();
+    const account = testing.thinkingmachines_api_key;
+
+    try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "tml-right" } });
+    try rig.recorder.expect("key_checked:thinkingmachines-api-key:saved:1");
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        rig.transport.requests.items[0],
+        "GET https://tinker.thinkingmachines.dev/services/tinker-prod/api/v1/" ++
+            "get_server_capabilities\naccept: application/json\nx-api-key: tml-right\n",
+    ));
+    const model = rig.registry.findModel(account, "thinkingmachines/Inkling").?;
+    try std.testing.expectEqual(@as(f64, 1.87), model.price.?.input);
+    try std.testing.expectEqual(@as(?u64, 65536), model.context_window);
 }
 
 test "a key reload adopts the key of another instance, and a stored key prefers the file" {

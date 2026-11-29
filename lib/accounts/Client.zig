@@ -84,10 +84,13 @@ pub fn init(
                 .switches = responses.switches,
             }) };
         },
-        .messages => |identity| {
+        .messages => |messages| {
+            self.endpoint = try gpa.print("{s}/messages", .{messages.base_url});
             self.dialect = .{ .messages = .init(gpa, .{
                 .account = account.id,
-                .identity = identity,
+                .endpoint = self.endpoint,
+                .identity = messages.identity,
+                .switches = messages.switches,
             }) };
         },
         .gemini => {
@@ -343,6 +346,70 @@ test "a client without a usage source passes the stream through" {
         transport.requests.items[0],
         "authorization: Bearer sk-openai\n",
     ) != null);
+}
+
+test "a Thinking Machines client posts its key to Tinker and keeps unsigned thinking" {
+    const gpa = std.testing.allocator;
+    var transport: providers.testing.FakeTransport = .{
+        .gpa = gpa,
+        .replies = &.{.{ .body = tinker_stream }},
+    };
+    defer transport.deinit();
+    var credential: providers.testing.FakeCredential = .{ .tokens = &.{"tml-key"} };
+    var client: Client = undefined;
+    try client.init(gpa, std.testing.io, &.{
+        .account = &Account.table[testing.thinkingmachines_api_key],
+        .credential = credential.credential(),
+        .transport = transport.transport(),
+    });
+    defer client.deinit();
+
+    const actual = try traceReply(gpa, &client);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(
+        \\usage:0/0/0/0
+        \\reasoning_started
+        \\reasoning:hmm
+        \\proof:thinkingmachines-api-key:{"thinking":"hmm","signature":"","redacted":""}
+        \\text:done
+        \\message:done
+        \\usage:0/3/2/5
+        \\stopped:complete|
+        \\
+    , actual);
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        transport.requests.items[0],
+        "POST https://tinker.thinkingmachines.dev/services/tinker-prod/anthropic/api/v1/" ++
+            "messages\ncontent-type: application/json\nx-api-key: tml-key\n",
+    ));
+}
+
+const tinker_stream = frame(
+    \\{"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":0}}}
+) ++ frame(
+    \\{"type":"content_block_start","index":0,"content_block":{"type":"thinking",
+    \\"thinking":"","signature":""}}
+) ++ frame(
+    \\{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta",
+    \\"thinking":"hmm"}}
+) ++ frame(
+    \\{"type":"content_block_stop","index":0}
+) ++ frame(
+    \\{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+) ++ frame(
+    \\{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"done"}}
+) ++ frame(
+    \\{"type":"content_block_stop","index":1}
+) ++ frame(
+    \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,
+    \\"output_tokens":3,"cache_creation_input_tokens":5,"cache_read_input_tokens":2}}
+) ++ frame(
+    \\{"type":"message_stop"}
+);
+
+fn frame(comptime payload: []const u8) []const u8 {
+    return "data: " ++ providers.testing.oneLine(payload) ++ "\n\n";
 }
 
 test "a Codex client names the account in its header and a Gemini client its project" {

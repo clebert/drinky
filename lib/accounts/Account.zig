@@ -18,6 +18,7 @@ pub const Vendor = enum {
     openrouter,
     deepseek,
     google,
+    thinkingmachines,
 
     pub fn label(self: Vendor) []const u8 {
         return switch (self) {
@@ -27,19 +28,26 @@ pub const Vendor = enum {
             .openrouter => "OpenRouter",
             .deepseek => "DeepSeek",
             .google => "Google",
+            .thinkingmachines => "Thinking Machines",
         };
     }
 };
 
 const Dialect = union(enum) {
     responses: Responses,
-    messages: providers.Messages.Identity,
+    messages: Messages,
     gemini,
 
     const Responses = struct {
         base_url: []const u8,
         codex: bool = false,
         switches: providers.Responses.Switches = .{},
+    };
+
+    const Messages = struct {
+        base_url: []const u8,
+        identity: providers.Messages.Identity,
+        switches: providers.Messages.Switches = .{},
     };
 };
 
@@ -51,7 +59,7 @@ pub const Credential = union(enum) {
 
 pub const Login = enum { claude, console, chatgpt, grok, openrouter };
 
-const ModelSource = enum { messages, codex, responses, gemini, public };
+const ModelSource = enum { messages, codex, responses, gemini, tinker, public };
 
 const Usage = union(enum) {
     none,
@@ -65,13 +73,16 @@ const xai_billing_url = "https://cli-chat-proxy.grok.com/v1/billing?format=credi
 const openrouter_credits_url = "https://openrouter.ai/api/v1/credits";
 const deepseek_balance_url = "https://api.deepseek.com/user/balance";
 
+const anthropic_base_url = "https://api.anthropic.com/v1";
+const tinker_base_url = "https://tinker.thinkingmachines.dev/services/tinker-prod/anthropic/api/v1";
+
 const key_file_setting = "GOOGLE_APPLICATION_CREDENTIALS and GOOGLE_CLOUD_LOCATION";
 
 pub const table = [_]Account{
     .{
         .id = "anthropic-plan",
         .vendor = .anthropic,
-        .dialect = .{ .messages = .subscription },
+        .dialect = .{ .messages = .{ .base_url = anthropic_base_url, .identity = .subscription } },
         .credential = .{ .login = .claude },
         .model_source = .messages,
         .usage = .head,
@@ -79,7 +90,7 @@ pub const table = [_]Account{
     .{
         .id = "anthropic-api",
         .vendor = .anthropic,
-        .dialect = .{ .messages = .console },
+        .dialect = .{ .messages = .{ .base_url = anthropic_base_url, .identity = .console } },
         .credential = .{ .login = .console },
         .model_source = .messages,
         .usage = .none,
@@ -87,7 +98,7 @@ pub const table = [_]Account{
     .{
         .id = "anthropic-api-key",
         .vendor = .anthropic,
-        .dialect = .{ .messages = .api_key },
+        .dialect = .{ .messages = .{ .base_url = anthropic_base_url, .identity = .api_key } },
         .credential = .key,
         .model_source = .messages,
         .usage = .none,
@@ -168,6 +179,18 @@ pub const table = [_]Account{
         .model_source = .gemini,
         .usage = .none,
     },
+    .{
+        .id = "thinkingmachines-api-key",
+        .vendor = .thinkingmachines,
+        .dialect = .{ .messages = .{
+            .base_url = tinker_base_url,
+            .identity = .api_key,
+            .switches = .{ .unsigned_thinking = true },
+        } },
+        .credential = .key,
+        .model_source = .tinker,
+        .usage = .none,
+    },
 };
 
 comptime {
@@ -182,13 +205,14 @@ comptime {
             .codex => login == .chatgpt,
             .responses => row.credential == .key or login == .grok,
             .gemini => row.credential == .key_file,
+            .tinker => row.dialect == .messages and row.credential == .key,
             .public => true,
         };
         if (!fetchable) {
             @compileError("The model source of a row must match its dialect and its credential.");
         }
         const checkable = switch (row.model_source) {
-            .messages, .responses, .public => true,
+            .messages, .responses, .tinker, .public => true,
             .codex, .gemini => false,
         };
         if (row.credential == .key and !checkable) {
@@ -235,7 +259,7 @@ test "an account identifier starts with its vendor and ends in -key without a lo
         try std.testing.expectEqual(account.id[prefix.len], '-');
         try std.testing.expectEqual(!account.hasLogin(), std.mem.endsWith(u8, account.id, "-key"));
     }
-    try std.testing.expectEqual(@as(usize, 11), table.len);
+    try std.testing.expectEqual(@as(usize, 12), table.len);
     try std.testing.expect(index("anthropic_plan") == null);
     try std.testing.expect(index("anthropic-plan/claude-fable-5-1") == null);
     try std.testing.expect(index("") == null);
@@ -258,12 +282,23 @@ test "only OpenRouter and DeepSeek replay plain reasoning" {
         };
         const plain = switch (account.vendor) {
             .openrouter, .deepseek => true,
-            .anthropic, .openai, .xai, .google => false,
+            .anthropic, .openai, .xai, .google, .thinkingmachines => false,
         };
         const switches = options.switches;
         try std.testing.expectEqual(plain, switches.plain_reasoning);
         try std.testing.expectEqual(account.vendor == .openrouter, switches.require_parameters);
         try std.testing.expectEqual(std.mem.eql(u8, account.id, "openai-plan"), options.codex);
+    }
+}
+
+test "only Thinking Machines replays unsigned thinking" {
+    for (&table) |*account| {
+        const options = switch (account.dialect) {
+            .messages => |messages| messages,
+            .responses, .gemini => continue,
+        };
+        const unsigned = account.vendor == .thinkingmachines;
+        try std.testing.expectEqual(unsigned, options.switches.unsigned_thinking);
     }
 }
 

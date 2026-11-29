@@ -9,7 +9,6 @@ const Transport = @import("Transport.zig");
 
 const Messages = @This();
 
-const endpoint = "https://api.anthropic.com/v1/messages";
 const anthropic_version = "2023-06-01";
 const streaming_beta = "fine-grained-tool-streaming-2025-05-14";
 const subscription_beta = "claude-code-20250219,oauth-2025-04-20";
@@ -17,6 +16,7 @@ const user_agent = "claude-cli/2.1.280";
 const tokens_max_fallback = 4096;
 const system_header = "You are Claude Code, Anthropic's official CLI for Claude.";
 const redacted_notice = "[redacted thinking]";
+const overflow_notice = "Prompt length plus max_tokens exceeds the model's context window";
 
 gpa: std.mem.Allocator,
 options: Options,
@@ -30,7 +30,13 @@ tool_name: std.ArrayList(u8),
 
 pub const Options = struct {
     account: []const u8,
+    endpoint: []const u8,
     identity: Identity,
+    switches: Switches = .{},
+};
+
+pub const Switches = struct {
+    unsigned_thinking: bool = false,
 };
 
 pub const IdentifyOptions = struct {
@@ -167,7 +173,10 @@ fn prepare(
     token: []const u8,
 ) Dialect.Error!Transport.Request {
     const self: *Messages = @ptrCast(@alignCast(ptr));
-    var prepared: Transport.Request = .{ .url = endpoint, .body = try self.body(arena, request) };
+    var prepared: Transport.Request = .{
+        .url = self.options.endpoint,
+        .body = try self.body(arena, request),
+    };
     try identify(arena, &prepared, &.{
         .identity = self.options.identity,
         .token = token,
@@ -302,7 +311,8 @@ fn storedBlock(
     if (!emit_thinking) return null;
     const account = self.options.account;
     const stored = (try Dialect.decodeProof(Stored, arena, account, proof)) orelse return null;
-    if (stored.signature.len == 0 and stored.redacted.len == 0) return null;
+    const unsigned = stored.signature.len == 0 and stored.redacted.len == 0;
+    if (unsigned and !self.options.switches.unsigned_thinking) return null;
     return stored;
 }
 
@@ -617,7 +627,10 @@ fn stopBlock(
             try events.append(arena, .{ .output = .{ .message = self.block_text.items } });
         },
         .thinking => {
-            if (self.block_proof.items.len == 0) return reply.reject(.invalid);
+            if (self.block_proof.items.len == 0) {
+                if (!self.options.switches.unsigned_thinking) return reply.reject(.invalid);
+                if (self.block_text.items.len == 0) return;
+            }
             try self.appendProof(arena, events, &.{
                 .thinking = self.block_text.items,
                 .signature = self.block_proof.items,
@@ -666,7 +679,11 @@ fn errorReason(object: *const std.json.ObjectMap) ?core.Provider.Failure.Reason 
     const detail = json.object(object.getPtr("error")) orelse return null;
     const kind = json.string(detail.getPtr("type")) orelse return null;
     if (std.mem.eql(u8, kind, "overloaded_error")) return .overloaded;
-    if (std.mem.eql(u8, kind, "api_error")) return .overloaded;
+    if (std.mem.eql(u8, kind, "api_error")) {
+        const message = json.string(detail.getPtr("message")) orelse "";
+        if (std.mem.startsWith(u8, message, overflow_notice)) return .context_overflow;
+        return .overloaded;
+    }
     if (std.mem.eql(u8, kind, "rate_limit_error")) return .rate_limited;
     if (std.mem.eql(u8, kind, "authentication_error")) return .unauthorized;
     return null;
@@ -736,7 +753,13 @@ test "a request without a stated output limit sends the fallback cap" {
     );
 }
 
-const test_options: Options = .{ .account = "anthropic-plan", .identity = .subscription };
+const test_endpoint = "https://api.anthropic.com/v1/messages";
+
+const test_options: Options = .{
+    .account = "anthropic-plan",
+    .endpoint = test_endpoint,
+    .identity = .subscription,
+};
 
 fn testRequest(
     items: []const core.Conversation.Item,
@@ -1013,6 +1036,7 @@ test "the api-key identity omits the system header and keeps every other block" 
     defer arena.deinit();
     const messages: Messages = .init(std.testing.allocator, .{
         .account = "anthropic-api-key",
+        .endpoint = test_endpoint,
         .identity = .api_key,
     });
     const bytes = try messages.body(arena.allocator(), &testRequest(&items, .xhigh));
@@ -1029,7 +1053,7 @@ test "the console identity sends the system header and replays its own reasoning
         .{ .message = .{ .role = .assistant, .text = "all set" } },
     };
     const parsed = try Rig.body(
-        .{ .account = "anthropic-api", .identity = .console },
+        .{ .account = "anthropic-api", .endpoint = test_endpoint, .identity = .console },
         &testRequest(&items, .xhigh),
     );
     defer parsed.deinit();
@@ -1054,7 +1078,7 @@ test "a reasoning run of another account writes no block and opens no empty enve
         .{ .message = .{ .role = .user, .text = "again" } },
     };
     const parsed = try Rig.body(
-        .{ .account = "anthropic-api-key", .identity = .api_key },
+        .{ .account = "anthropic-api-key", .endpoint = test_endpoint, .identity = .api_key },
         &testRequest(&items, .xhigh),
     );
     defer parsed.deinit();
@@ -1068,14 +1092,14 @@ test "a reasoning run of another account writes no block and opens no empty enve
     try std.testing.expect(content[1].object.get("cache_control") != null);
 }
 
-test "prepare forks the headers by identity and every identity streams tool input" {
+test "prepare posts to its endpoint, forks the headers by identity, and streams tool input" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const empty = testRequest(&.{}, null);
 
     var subscription: Messages = .init(std.testing.allocator, test_options);
     const plan = try subscription.dialect().prepare(arena.allocator(), &empty, "tok");
-    try std.testing.expectEqualStrings(endpoint, plan.url);
+    try std.testing.expectEqualStrings(test_endpoint, plan.url);
     try std.testing.expectEqualStrings("Bearer tok", plan.authorization.?);
     try std.testing.expectEqualStrings("claude-cli/2.1.280", plan.user_agent.?);
     try std.testing.expectEqual(@as(usize, 3), plan.headers.len);
@@ -1091,10 +1115,11 @@ test "prepare forks the headers by identity and every identity streams tool inpu
 
     var keyed: Messages = .init(std.testing.allocator, .{
         .account = "anthropic-api-key",
+        .endpoint = "https://messages.example/v1/messages",
         .identity = .api_key,
     });
     const key = try keyed.dialect().prepare(arena.allocator(), &empty, "sk-key");
-    try std.testing.expectEqualStrings(endpoint, key.url);
+    try std.testing.expectEqualStrings("https://messages.example/v1/messages", key.url);
     try std.testing.expectEqual(@as(?[]const u8, null), key.authorization);
     try std.testing.expectEqual(@as(?[]const u8, null), key.user_agent);
     try std.testing.expectEqual(@as(usize, 3), key.headers.len);
@@ -1149,6 +1174,64 @@ test "a thinking block streams its deltas and closes as one signed proof" {
         \\proof:anthropic-plan:{"thinking":"","signature":"only","redacted":""}
         \\
     );
+}
+
+test "an unsigned thinking block closes as a proof and replays only under its switch" {
+    const unsigned: Options = .{
+        .account = "thinkingmachines-api-key",
+        .endpoint = test_endpoint,
+        .identity = .api_key,
+        .switches = .{ .unsigned_thinking = true },
+    };
+    var rig: Rig = undefined;
+    rig.init(unsigned);
+    defer rig.deinit();
+    try rig.frames.feed(&.{
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"thinking",
+        \\"thinking":"","signature":""}}
+        ,
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta",
+        \\"thinking":"hmm"}}
+        ,
+        \\{"type":"content_block_stop","index":0}
+        ,
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"thinking"}}
+        ,
+        \\{"type":"content_block_stop","index":1}
+        ,
+    });
+    try rig.frames.expect(
+        \\reasoning_started
+        \\reasoning:hmm
+        \\proof:thinkingmachines-api-key:{"thinking":"hmm","signature":"","redacted":""}
+        \\reasoning_started
+        \\
+    );
+
+    const items = [_]core.Conversation.Item{
+        .{ .message = .{ .role = .user, .text = "first" } },
+        .{ .reasoning = .{
+            .account = "thinkingmachines-api-key",
+            .payload = "{\"thinking\":\"hmm\",\"signature\":\"\"}",
+        } },
+        .{ .message = .{ .role = .assistant, .text = "done" } },
+    };
+    const replayed = try Rig.body(unsigned, &testRequest(&items, .high));
+    defer replayed.deinit();
+    const messages = replayed.value.object.get("messages").?.array.items;
+    const blocks = messages[1].object.get("content").?.array.items;
+    try std.testing.expectEqualStrings("thinking", blocks[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("hmm", blocks[0].object.get("thinking").?.string);
+    try std.testing.expectEqualStrings("", blocks[0].object.get("signature").?.string);
+
+    var signed = unsigned;
+    signed.switches = .{};
+    const dropped = try Rig.body(signed, &testRequest(&items, .high));
+    defer dropped.deinit();
+    const kept = dropped.value.object.get("messages").?.array.items[1];
+    const kept_blocks = kept.object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), kept_blocks.len);
+    try std.testing.expectEqualStrings("done", kept_blocks[0].object.get("text").?.string);
 }
 
 test "a rejected block latches through the terminal usage" {
@@ -1542,6 +1625,13 @@ test "a streamed error frame fails with its reason and message" {
             \\{"type":"error","error":{"type":"api_error","message":"Server error"}}
             ,
             .expected = "failed:overloaded|-|Server error\n",
+        },
+        .{
+            .payload = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":" ++
+                "\"Prompt length plus max_tokens exceeds the model's context window: " ++
+                "75821 prompt tokens + 30000 max_tokens > 65536.\"}}",
+            .expected = "failed:context_overflow|-|Prompt length plus max_tokens exceeds the " ++
+                "model's context window: 75821 prompt tokens + 30000 max_tokens > 65536.\n",
         },
         .{
             .payload =

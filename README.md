@@ -11,9 +11,10 @@ writes a compressed summary of the current task. After a review, the user can ca
 conversation at once or save it. `/gists` carries a saved gist into a new conversation. A gist
 leaves out tool calls and reasoning, so it usually works even after a context overflow.
 
-Drinky supports Anthropic, OpenAI, xAI, OpenRouter, DeepSeek, and Gemini Enterprise Agent Platform
-(Vertex AI). It learns models from the providers and uses public metadata for prices and model
-capabilities.
+Drinky supports Anthropic, OpenAI, xAI, OpenRouter, DeepSeek, Thinking Machines (Tinker), and Gemini
+Enterprise Agent Platform (Vertex AI). It learns models from the providers and uses public metadata
+for prices and model capabilities. Tinker prices come from the price lists that Thinking Machines
+publishes.
 
 Drinky is a single Zig program. Instruction files and skills define how the agent works. The model
 can read the command, config, and key reference through the `describe_drinky` tool.
@@ -32,19 +33,20 @@ Type `/` to list the commands. Ask Drinky about its commands, key bindings, or c
 
 ## Accounts
 
-| Account              | Credential                                                   |
-| -------------------- | ------------------------------------------------------------ |
-| `anthropic-plan`     | Claude Pro or Max login                                      |
-| `anthropic-api`      | Anthropic Console login, which mints and stores an API key   |
-| `anthropic-api-key`  | Anthropic API key                                            |
-| `openai-plan`        | ChatGPT login                                                |
-| `openai-api-key`     | OpenAI API key                                               |
-| `xai-plan`           | SuperGrok or X Premium login with a device code              |
-| `xai-api-key`        | xAI API key                                                  |
-| `openrouter-api`     | OpenRouter login, which mints and stores an API key          |
-| `openrouter-api-key` | OpenRouter API key                                           |
-| `deepseek-api-key`   | DeepSeek API key                                             |
-| `google-cloud-key`   | `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_LOCATION` |
+| Account                    | Credential                                                   |
+| -------------------------- | ------------------------------------------------------------ |
+| `anthropic-plan`           | Claude Pro or Max login                                      |
+| `anthropic-api`            | Anthropic Console login, which mints and stores an API key   |
+| `anthropic-api-key`        | Anthropic API key                                            |
+| `openai-plan`              | ChatGPT login                                                |
+| `openai-api-key`           | OpenAI API key                                               |
+| `xai-plan`                 | SuperGrok or X Premium login with a device code              |
+| `xai-api-key`              | xAI API key                                                  |
+| `openrouter-api`           | OpenRouter login, which mints and stores an API key          |
+| `openrouter-api-key`       | OpenRouter API key                                           |
+| `deepseek-api-key`         | DeepSeek API key                                             |
+| `google-cloud-key`         | `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_LOCATION` |
+| `thinkingmachines-api-key` | Thinking Machines Tinker API key                             |
 
 Use `/login` to sign in or switch accounts. An API key account takes its key in the editor. Drinky
 saves the key after a check with the provider. Use `/model` to select a model.
