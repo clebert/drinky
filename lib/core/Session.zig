@@ -830,7 +830,7 @@ test "a canceled subagent call names its last phase for the model" {
     defer harness.deinit();
     harness.runner.progress = .{ .subagent = .{
         .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
-        .phase = .{ .tools = .{ .names = &.{"bash"}, .command = "zig build test" } },
+        .phase = .{ .running = .{ .names = &.{"bash"}, .command = "zig build test" } },
         .phase_started_ms = std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds(),
         .reports = 1,
     } };
@@ -2689,7 +2689,7 @@ test "a copy of each event owns its bytes, and a failed copy leaks nothing" {
         .{ .tool_started = call },
         .{ .tool_progress = .{ .call_id = "c1", .progress = .{ .subagent = .{
             .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
-            .phase = .{ .tools = .{ .names = &.{"bash"}, .command = "zig build" } },
+            .phase = .{ .running = .{ .names = &.{"bash"}, .command = "zig build" } },
             .phase_started_ms = 1,
             .reports = 1,
         } } } },

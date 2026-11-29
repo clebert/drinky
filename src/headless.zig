@@ -227,27 +227,7 @@ const Activity = struct {
         names: *[application.report_names_max][]const u8,
     ) application.ToolProgress.Phase {
         const live = if (self.live) |*live| live else return self.idlePhase();
-        if (live.calls.len == 0) return if (live.thinking) .thinking else self.idlePhase();
-        var count: usize = 0;
-        var command: ?[]const u8 = null;
-        for (live.calls) |*call| {
-            const known = for (names[0..count]) |name| {
-                if (std.mem.eql(u8, name, call.name)) break true;
-            } else false;
-            if (!known and count < names.len) {
-                names[count] = call.name;
-                count += 1;
-            }
-            if (command != null) continue;
-            switch (call.phase) {
-                .pending => {},
-                .running => |running| if (running.subject) |subject| switch (subject.kind) {
-                    .command => command = subject.text,
-                    .path, .pattern, .prompt => {},
-                },
-            }
-        }
-        return .{ .tools = .{ .names = names[0..count], .command = command } };
+        return live.activity(names) orelse self.idlePhase();
     }
 
     fn idlePhase(self: *const Activity) application.ToolProgress.Phase {
@@ -261,17 +241,7 @@ const Activity = struct {
 
 fn phaseHash(phase: *const application.ToolProgress.Phase) u64 {
     var hasher: std.hash.Wyhash = .init(0);
-    std.hash.autoHash(&hasher, std.meta.activeTag(phase.*));
-    switch (phase.*) {
-        .tools => |*running| {
-            for (running.names) |name| {
-                std.hash.autoHash(&hasher, name.len);
-                hasher.update(name);
-            }
-            if (running.command) |command| hasher.update(command);
-        },
-        .starting, .waiting, .thinking, .writing, .retrying => {},
-    }
+    phase.hash(&hasher);
     return hasher.final();
 }
 
@@ -527,7 +497,11 @@ test "a run reports each change of its phase for the subagent tool" {
     const phases = reports.phases.items;
     try std.testing.expect(phases.len >= 3);
     try std.testing.expectEqual(.waiting, phases[0]);
-    try std.testing.expect(std.mem.findScalar(Reports.Tag, phases, .tools) != null);
+    const calling = std.mem.findScalar(Reports.Tag, phases, .calling) orelse
+        return error.TestExpectedCalling;
+    const running = std.mem.findScalar(Reports.Tag, phases, .running) orelse
+        return error.TestExpectedRunning;
+    try std.testing.expect(calling < running);
     try std.testing.expectEqual(.writing, phases[phases.len - 1]);
     try std.testing.expectEqualStrings("bash", reports.tool_name.items);
     try std.testing.expect(std.mem.startsWith(u8, reports.command.items, "echo marker:"));
@@ -613,7 +587,7 @@ const Reports = struct {
                 .phase => |phase| {
                     try self.phases.append(gpa, std.meta.activeTag(phase));
                     switch (phase) {
-                        .tools => |running| {
+                        .running => |running| {
                             self.tool_name.clearRetainingCapacity();
                             try self.tool_name.appendSlice(gpa, running.names[0]);
                             if (running.command) |command| {
@@ -621,7 +595,7 @@ const Reports = struct {
                                 try self.command.appendSlice(gpa, command);
                             }
                         },
-                        .starting, .waiting, .thinking, .writing, .retrying => {},
+                        .starting, .waiting, .thinking, .writing, .retrying, .calling => {},
                     }
                 },
             }

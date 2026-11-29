@@ -2,6 +2,7 @@ const std = @import("std");
 
 const core = @import("core");
 
+const Context = @import("Context.zig");
 const ReportPipe = @import("ReportPipe.zig");
 const SkillGuard = @import("SkillGuard.zig");
 
@@ -21,8 +22,9 @@ pub const Events = struct {
     events: [64]core.Runner.Event = undefined,
     count: usize = 0,
     overflowed: bool = false,
-    arrived: std.Io.Event = .unset,
-    arrivals: std.atomic.Value(u32) = .init(0),
+    arrivals: usize = 0,
+    ended: bool = false,
+    changed: std.Io.Condition = .init,
 
     const vtable: core.Runner.Sink.VTable = .{ .emit = emit };
 
@@ -34,15 +36,22 @@ pub const Events = struct {
         for (self.events[0..self.count]) |*event| event.deinit(self.gpa);
     }
 
-    pub fn wait(self: *Events) !void {
-        try self.arrived.wait(self.io);
+    pub fn runTool(
+        self: *Events,
+        tool: *const fn (*const Context, []const u8) Context.Error!core.Tool.Output,
+        context: *const Context,
+        input_json: []const u8,
+    ) Context.Error!core.Tool.Output {
+        defer self.end();
+        return tool(context, input_json);
     }
 
-    pub fn waitFor(self: *Events, count: u32) !void {
-        while (true) {
-            const seen = self.arrivals.load(.acquire);
-            if (seen >= count) return;
-            try self.io.futexWait(u32, &self.arrivals.raw, seen);
+    pub fn waitFor(self: *Events, count: usize) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.arrivals < count) {
+            if (self.ended) return error.TestExpectedEvents;
+            try self.changed.wait(self.io, &self.mutex);
         }
     }
 
@@ -92,9 +101,15 @@ pub const Events = struct {
             self.events[self.count] = event.dupe(self.gpa) catch core.fatal.outOfMemory();
             self.count += 1;
         } else self.overflowed = true;
-        self.arrived.set(self.io);
-        _ = self.arrivals.fetchAdd(1, .acq_rel);
-        self.io.futexWake(u32, &self.arrivals.raw, std.math.maxInt(u32));
+        self.arrivals += 1;
+        self.changed.broadcast(self.io);
+    }
+
+    fn end(self: *Events) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.ended = true;
+        self.changed.broadcast(self.io);
     }
 };
 

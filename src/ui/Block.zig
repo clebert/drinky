@@ -27,6 +27,7 @@ pub const Work = struct {
 
     const identity_prefix = "Work: ";
     const silence_ms_min = 5 * std.time.ms_per_s;
+    const command_bytes_max = 128;
 
     pub const End = struct {
         time_ms: i64,
@@ -44,8 +45,7 @@ pub const Work = struct {
 
         pub const Open = struct {
             actor: Actor,
-            activity: []const u8,
-            command: ?[]const u8,
+            phase: application.ToolProgress.Phase,
             silent_ms: ?i64,
 
             pub const Actor = enum { agent, subagent };
@@ -60,12 +60,8 @@ pub const Work = struct {
             var silent_ms: ?i64 = null;
             switch (self.state) {
                 .open => |*open| {
-                    try writer.print("{s}{t} {s}", .{ identity_prefix, open.actor, open.activity });
-                    if (open.command) |command| {
-                        const start = writer.buffered().len;
-                        try writer.print(" {s}{s}", .{ paint.command_marker, command });
-                        detail = .{ .start = start, .end = writer.buffered().len };
-                    }
+                    try writer.print("{s}{t} ", .{ identity_prefix, open.actor });
+                    detail = try writeActivity(writer, &open.phase);
                     silent_ms = self.shownSilence(open);
                 },
                 .closed => |closed| try writer.print("{s}{t}", .{ identity_prefix, closed }),
@@ -80,6 +76,43 @@ pub const Work = struct {
             const shown = format.durationSeconds(&silent_buffer, silent);
             try writer.print("{s}Silent: {s}", .{ paint.separator, shown });
             layout.add(.{ .end = writer.buffered().len, .priority = .low });
+        }
+
+        fn writeActivity(
+            writer: *std.Io.Writer,
+            phase: *const application.ToolProgress.Phase,
+        ) std.Io.Writer.Error!?paint.Box.Range {
+            try writer.writeAll(switch (phase.*) {
+                .starting => "starts",
+                .waiting => "waits for the model",
+                .thinking => "thinks",
+                .writing => "writes text",
+                .retrying => "retries the request",
+                .calling => "calls",
+                .running => "runs",
+            });
+            const tools = switch (phase.*) {
+                .starting, .waiting, .thinking, .writing, .retrying => return null,
+                .calling => |names| {
+                    try writeNames(writer, names);
+                    return null;
+                },
+                .running => |*tools| tools,
+            };
+            try writeNames(writer, tools.names);
+            const command = tools.command orelse return null;
+            var buffer: [command_bytes_max]u8 = undefined;
+            const shown = format.mainCommand(&buffer, command) orelse return null;
+            const start = writer.buffered().len;
+            try writer.print(" {s}{s}", .{ paint.command_marker, shown });
+            return .{ .start = start, .end = writer.buffered().len };
+        }
+
+        fn writeNames(writer: *std.Io.Writer, names: []const []const u8) std.Io.Writer.Error!void {
+            for (names, 0..) |name, index| {
+                try writer.writeAll(if (index == 0) " " else ", ");
+                try format.writeSingleLine(writer, name);
+            }
         }
 
         fn shownSilence(self: *const Summary, open: *const Open) ?i64 {
@@ -1060,8 +1093,7 @@ test "a work summary reduces to one row and takes the color of its state" {
 
     block.presentWork(&.{ .elapsed_ms = 0, .state = .{ .open = .{
         .actor = .agent,
-        .activity = "waiting",
-        .command = null,
+        .phase = .waiting,
         .silent_ms = null,
     } } });
     const running = try rendered(gpa, &block, 80, 0);
@@ -1069,14 +1101,14 @@ test "a work summary reduces to one row and takes the color of its state" {
     const plain = try terminal.testing.plainText(gpa, running);
     defer gpa.free(plain);
     try std.testing.expectEqualStrings(
-        "Work: agent waiting · Time: 0s",
+        "Work: agent waits for the model · Time: 0s",
         std.mem.trimEnd(u8, plain, " "),
     );
-    try testing.expectShows(running, &.{"\x1b[36m\x1b[2mWork: agent waiting"});
+    try testing.expectShows(running, &.{"\x1b[36m\x1b[2mWork: agent waits for the model"});
 }
 
 test "an open work summary shows the silence from 5 seconds when it differs from the time" {
-    const head = "Work: agent waiting · Time: ";
+    const head = "Work: agent waits for the model · Time: ";
     const cases = [_]struct { silent_ms: ?i64, elapsed_ms: i64, expected: []const u8 }{
         .{ .silent_ms = null, .elapsed_ms = 60_000, .expected = head ++ "1m 0s" },
         .{ .silent_ms = 4_999, .elapsed_ms = 60_000, .expected = head ++ "1m 0s" },
@@ -1087,9 +1119,39 @@ test "an open work summary shows the silence from 5 seconds when it differs from
     for (cases) |case| {
         const summary: Work.Summary = .{ .elapsed_ms = case.elapsed_ms, .state = .{ .open = .{
             .actor = .agent,
-            .activity = "waiting",
-            .command = null,
+            .phase = .waiting,
             .silent_ms = case.silent_ms,
+        } } };
+        const row = summary.row();
+        try std.testing.expectEqualStrings(case.expected, row.text());
+    }
+}
+
+test "an open work summary words each phase with a verb and keeps the main command" {
+    const time = " · Time: 0s";
+    const cases = [_]struct { phase: application.ToolProgress.Phase, expected: []const u8 }{
+        .{ .phase = .starting, .expected = "Work: subagent starts" ++ time },
+        .{ .phase = .waiting, .expected = "Work: subagent waits for the model" ++ time },
+        .{ .phase = .thinking, .expected = "Work: subagent thinks" ++ time },
+        .{ .phase = .writing, .expected = "Work: subagent writes text" ++ time },
+        .{ .phase = .retrying, .expected = "Work: subagent retries the request" ++ time },
+        .{
+            .phase = .{ .calling = &.{ "read", "grep" } },
+            .expected = "Work: subagent calls read, grep" ++ time,
+        },
+        .{
+            .phase = .{ .running = .{
+                .names = &.{"bash"},
+                .command = "cd lib && zig build test",
+            } },
+            .expected = "Work: subagent runs bash $ zig build test" ++ time,
+        },
+    };
+    for (cases) |case| {
+        const summary: Work.Summary = .{ .elapsed_ms = 0, .state = .{ .open = .{
+            .actor = .subagent,
+            .phase = case.phase,
+            .silent_ms = null,
         } } };
         const row = summary.row();
         try std.testing.expectEqualStrings(case.expected, row.text());

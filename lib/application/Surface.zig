@@ -307,19 +307,9 @@ fn hashProgress(hasher: *std.hash.Wyhash, progress: *const core.Tool.Progress) v
                 subagent.agent.effort,
                 subagent.phase_started_ms,
                 subagent.reports,
-                std.meta.activeTag(subagent.phase),
             });
             hasher.update(subagent.agent.model);
-            switch (subagent.phase) {
-                .tools => |*running| {
-                    for (running.names) |name| {
-                        std.hash.autoHash(hasher, name.len);
-                        hasher.update(name);
-                    }
-                    if (running.command) |command| hasher.update(command);
-                },
-                .starting, .waiting, .thinking, .writing, .retrying => {},
-            }
+            subagent.phase.hash(hasher);
         },
     }
 }

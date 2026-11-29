@@ -45,8 +45,7 @@ pub const Wait = struct {
     fn render(self: *const Wait, placement: *const paint.Placement) !void {
         const summary: Block.Work.Summary = .{ .elapsed_ms = self.elapsed_ms, .state = .{ .open = .{
             .actor = .agent,
-            .activity = if (self.thinking) "thinking" else "waiting",
-            .command = null,
+            .phase = if (self.thinking) .thinking else .waiting,
             .silent_ms = self.silent_ms,
         } } };
         const row = summary.row();
@@ -568,14 +567,14 @@ test "a wait line shows until the first model text replaces it" {
     page.refreshWait(&.{ .elapsed_ms = 0, .silent_ms = null, .thinking = false });
     const size: terminal.View.Size = .{ .columns = 80, .rows = 4 };
     page.reflow(size);
-    try expectTopRow(&page, size, "Work: agent waiting · Time: 0s");
+    try expectTopRow(&page, size, "Work: agent waits for the model · Time: 0s");
 
     page.refreshWait(&.{ .elapsed_ms = 1_000, .silent_ms = 0, .thinking = true });
     page.reflow(size);
-    try expectTopRow(&page, size, "Work: agent thinking · Time: 1s");
+    try expectTopRow(&page, size, "Work: agent thinks · Time: 1s");
     page.refreshWait(&.{ .elapsed_ms = 21_000, .silent_ms = 7_000, .thinking = true });
     page.reflow(size);
-    try expectTopRow(&page, size, "Work: agent thinking · Time: 21s · Silent: 7s");
+    try expectTopRow(&page, size, "Work: agent thinks · Time: 21s · Silent: 7s");
     try page.append("Answer");
     page.reflow(size);
     try expectTopRow(&page, size, "Answer");
@@ -606,8 +605,7 @@ test "page wait lines and transcript work rows use the same style and layout acr
             block.present(false);
             block.presentWork(&.{ .elapsed_ms = 63_000, .state = .{ .open = .{
                 .actor = .agent,
-                .activity = "waiting",
-                .command = null,
+                .phase = .waiting,
                 .silent_ms = 7_000,
             } } });
             var rig: testing.Rig = undefined;
@@ -850,7 +848,7 @@ test "a new retry note and the first model text each return the page to the top"
 
     try page.setRetry(&.{ .content = "T0\nT1\nT2", .severity = .information });
     page.reflow(size);
-    try expectTopRow(&page, size, "Work: agent waiting · Time: 0s");
+    try expectTopRow(&page, size, "Work: agent waits for the model · Time: 0s");
     page.moveDown(size);
     try expectTopRow(&page, size, "ℹ T0");
     try page.append("Answer");

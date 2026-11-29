@@ -233,12 +233,14 @@ pub const Progress = union(enum) {
                     "The subagent retried a failed model request for {s}.",
                     .{time},
                 ),
-                .tools => |*tools| {
+                .calling => |names| {
+                    try writer.writeAll("The subagent prepared calls to ");
+                    try writeNames(writer, names);
+                    try writer.print(" for {s}.", .{time});
+                },
+                .running => |*tools| {
                     try writer.writeAll("The subagent ran ");
-                    for (tools.names, 0..) |name, index| {
-                        if (index > 0) try writer.writeAll(", ");
-                        try writer.writeAll(name);
-                    }
+                    try writeNames(writer, tools.names);
                     try writer.print(" for {s}.", .{time});
                     if (tools.command) |command| try writer.print(
                         " The command was `{s}`.",
@@ -255,33 +257,48 @@ pub const Progress = union(enum) {
         thinking,
         writing,
         retrying,
-        tools: Tools,
+        calling: []const []const u8,
+        running: Tools,
 
         pub fn eql(self: *const Phase, other: *const Phase) bool {
-            const tools = switch (self.*) {
-                .tools => |*tools| tools,
-                .starting, .waiting, .thinking, .writing, .retrying => {
-                    return std.meta.activeTag(self.*) == std.meta.activeTag(other.*);
+            const same_tag = std.meta.activeTag(self.*) == std.meta.activeTag(other.*);
+            return switch (self.*) {
+                .starting, .waiting, .thinking, .writing, .retrying => same_tag,
+                .calling => |names| switch (other.*) {
+                    .calling => |other_names| eqlNames(names, other_names),
+                    .starting, .waiting, .thinking, .writing, .retrying, .running => false,
+                },
+                .running => |*tools| switch (other.*) {
+                    .running => |*other_tools| tools.eql(other_tools),
+                    .starting, .waiting, .thinking, .writing, .retrying, .calling => false,
                 },
             };
-            const other_tools = switch (other.*) {
-                .tools => |*other_tools| other_tools,
-                .starting, .waiting, .thinking, .writing, .retrying => return false,
+        }
+
+        pub fn hash(self: *const Phase, hasher: *std.hash.Wyhash) void {
+            std.hash.autoHash(hasher, std.meta.activeTag(self.*));
+            const tools = switch (self.*) {
+                .starting, .waiting, .thinking, .writing, .retrying => return,
+                .calling => |names| return hashNames(hasher, names),
+                .running => |*tools| tools,
             };
-            return tools.eql(other_tools);
+            hashNames(hasher, tools.names);
+            if (tools.command) |command| hasher.update(command);
         }
 
         fn dupe(self: *const Phase, gpa: std.mem.Allocator) error{OutOfMemory}!Phase {
             return switch (self.*) {
-                .tools => |*tools| .{ .tools = try tools.dupe(gpa) },
                 .starting, .waiting, .thinking, .writing, .retrying => self.*,
+                .calling => |names| .{ .calling = try dupeNames(gpa, names) },
+                .running => |*tools| .{ .running = try tools.dupe(gpa) },
             };
         }
 
         fn deinit(self: *const Phase, gpa: std.mem.Allocator) void {
             switch (self.*) {
-                .tools => |*tools| tools.deinit(gpa),
                 .starting, .waiting, .thinking, .writing, .retrying => {},
+                .calling => |names| freeNames(gpa, names),
+                .running => |*tools| tools.deinit(gpa),
             }
         }
     };
@@ -291,26 +308,15 @@ pub const Progress = union(enum) {
         command: ?[]const u8,
 
         fn eql(self: *const Tools, other: *const Tools) bool {
-            if (self.names.len != other.names.len) return false;
-            for (self.names, other.names) |name, other_name| {
-                if (!std.mem.eql(u8, name, other_name)) return false;
-            }
+            if (!eqlNames(self.names, other.names)) return false;
             const command = self.command orelse return other.command == null;
             const other_command = other.command orelse return false;
             return std.mem.eql(u8, command, other_command);
         }
 
         fn dupe(self: *const Tools, gpa: std.mem.Allocator) error{OutOfMemory}!Tools {
-            const names = try gpa.alloc([]const u8, self.names.len);
-            var count: usize = 0;
-            errdefer {
-                for (names[0..count]) |name| gpa.free(name);
-                gpa.free(names);
-            }
-            for (self.names, names) |name, *copy| {
-                copy.* = try gpa.dupe(u8, name);
-                count += 1;
-            }
+            const names = try dupeNames(gpa, self.names);
+            errdefer freeNames(gpa, names);
             return .{
                 .names = names,
                 .command = if (self.command) |command| try gpa.dupe(u8, command) else null,
@@ -318,8 +324,7 @@ pub const Progress = union(enum) {
         }
 
         fn deinit(self: *const Tools, gpa: std.mem.Allocator) void {
-            for (self.names) |name| gpa.free(name);
-            gpa.free(self.names);
+            freeNames(gpa, self.names);
             if (self.command) |command| gpa.free(command);
         }
     };
@@ -347,6 +352,50 @@ pub const Progress = union(enum) {
                 subagent.agent.deinit(gpa);
                 subagent.phase.deinit(gpa);
             },
+        }
+    }
+
+    fn eqlNames(names: []const []const u8, other_names: []const []const u8) bool {
+        if (names.len != other_names.len) return false;
+        for (names, other_names) |name, other_name| {
+            if (!std.mem.eql(u8, name, other_name)) return false;
+        }
+        return true;
+    }
+
+    fn dupeNames(
+        gpa: std.mem.Allocator,
+        names: []const []const u8,
+    ) error{OutOfMemory}![]const []const u8 {
+        const copies = try gpa.alloc([]const u8, names.len);
+        var count: usize = 0;
+        errdefer {
+            for (copies[0..count]) |copy| gpa.free(copy);
+            gpa.free(copies);
+        }
+        for (names, copies) |name, *copy| {
+            copy.* = try gpa.dupe(u8, name);
+            count += 1;
+        }
+        return copies;
+    }
+
+    fn freeNames(gpa: std.mem.Allocator, names: []const []const u8) void {
+        for (names) |name| gpa.free(name);
+        gpa.free(names);
+    }
+
+    fn hashNames(hasher: *std.hash.Wyhash, names: []const []const u8) void {
+        for (names) |name| {
+            std.hash.autoHash(hasher, name.len);
+            hasher.update(name);
+        }
+    }
+
+    fn writeNames(writer: *std.Io.Writer, names: []const []const u8) std.Io.Writer.Error!void {
+        for (names, 0..) |name, index| {
+            if (index > 0) try writer.writeAll(", ");
+            try writer.writeAll(name);
         }
     }
 };
@@ -408,11 +457,15 @@ test "a subagent note names the last phase and its time" {
             .expected = "The subagent retried a failed model request for 2m 5s.",
         },
         .{
-            .phase = .{ .tools = .{ .names = &.{ "read", "grep" }, .command = null } },
+            .phase = .{ .calling = &.{ "read", "grep" } },
+            .expected = "The subagent prepared calls to read, grep for 2m 5s.",
+        },
+        .{
+            .phase = .{ .running = .{ .names = &.{ "read", "grep" }, .command = null } },
             .expected = "The subagent ran read, grep for 2m 5s.",
         },
         .{
-            .phase = .{ .tools = .{ .names = &.{"bash"}, .command = "zig build test" } },
+            .phase = .{ .running = .{ .names = &.{"bash"}, .command = "zig build test" } },
             .expected = "The subagent ran bash for 2m 5s. The command was `zig build test`.",
         },
     };
@@ -439,13 +492,19 @@ test "a progress copy releases every partial allocation" {
 }
 
 fn checkProgressCopy(gpa: std.mem.Allocator) !void {
-    const progress: Progress = .{ .subagent = .{
-        .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
-        .phase = .{ .tools = .{ .names = &.{ "bash", "read" }, .command = "zig build" } },
-        .phase_started_ms = 1,
-        .reports = 3,
-    } };
-    const copy = try progress.dupe(gpa);
-    defer copy.deinit(gpa);
-    try std.testing.expect(copy.subagent.phase.eql(&progress.subagent.phase));
+    const phases = [_]Progress.Phase{
+        .{ .calling = &.{ "bash", "read" } },
+        .{ .running = .{ .names = &.{ "bash", "read" }, .command = "zig build" } },
+    };
+    for (&phases) |*phase| {
+        const progress: Progress = .{ .subagent = .{
+            .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+            .phase = phase.*,
+            .phase_started_ms = 1,
+            .reports = 3,
+        } };
+        const copy = try progress.dupe(gpa);
+        defer copy.deinit(gpa);
+        try std.testing.expect(copy.subagent.phase.eql(&progress.subagent.phase));
+    }
 }

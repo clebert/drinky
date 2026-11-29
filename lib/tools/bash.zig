@@ -388,13 +388,13 @@ fn checkEscapeStop(stop: EscapeStop) !void {
     defer gpa.free(command);
     const input = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
     defer gpa.free(input);
-    var future = try io.concurrent(run, .{ &context, input });
+    var future = try io.concurrent(testing.Events.runTool, .{ &events, run, &context, input });
     var joined = false;
     defer if (!joined) {
         const result = future.cancel(io) catch null;
         if (result) |output_value| output_value.deinit(gpa);
     };
-    try events.wait();
+    try events.waitFor(1);
     var fifo = try tmp.dir.openFile(io, "fifo", .{});
     defer fifo.close(io);
     switch (stop) {

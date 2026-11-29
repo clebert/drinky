@@ -79,6 +79,33 @@ pub fn deinit(self: *const Live, gpa: std.mem.Allocator) void {
     gpa.free(self.calls);
 }
 
+pub fn activity(self: *const Live, names: [][]const u8) ?core.Tool.Progress.Phase {
+    if (self.thinking) return .thinking;
+    if (self.calls.len == 0) return null;
+    const running = for (self.calls) |*call| {
+        if (call.phase == .running) break true;
+    } else false;
+    var count: usize = 0;
+    var command: ?[]const u8 = null;
+    for (self.calls) |*call| {
+        switch (call.phase) {
+            .pending => if (running) continue,
+            .running => |*started| if (started.subject) |subject| switch (subject.kind) {
+                .command => command = command orelse subject.text,
+                .path, .pattern, .prompt => {},
+            },
+        }
+        const listed = for (names[0..count]) |name| {
+            if (std.mem.eql(u8, name, call.name)) break true;
+        } else false;
+        if (listed or count == names.len) continue;
+        names[count] = call.name;
+        count += 1;
+    }
+    if (!running) return .{ .calling = names[0..count] };
+    return .{ .running = .{ .names = names[0..count], .command = command } };
+}
+
 test "a live copy releases every partial allocation" {
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
@@ -97,7 +124,7 @@ fn checkCopyAllocations(gpa: std.mem.Allocator) !void {
             .subject = .{ .kind = .prompt, .text = "Review." },
             .progress = .{ .subagent = .{
                 .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
-                .phase = .{ .tools = .{ .names = &.{"bash"}, .command = "zig build" } },
+                .phase = .{ .running = .{ .names = &.{"bash"}, .command = "zig build" } },
                 .phase_started_ms = 3,
                 .reports = 1,
             } },
@@ -106,4 +133,53 @@ fn checkCopyAllocations(gpa: std.mem.Allocator) !void {
     const copy = try live.dupe(gpa);
     defer copy.deinit(gpa);
     try std.testing.expectEqualStrings("git push", copy.calls[1].phase.running.subject.?.text);
+}
+
+test "a live activity puts thinking first and names only the running calls while a call runs" {
+    const pending_read = liveCall("read", .pending);
+    const pending_grep = liveCall("grep", .pending);
+    const running_read = liveCall("read", .{ .running = .{
+        .subject = .{ .kind = .path, .text = "a.zig" },
+    } });
+    const running_bash = liveCall("bash", .{ .running = .{
+        .subject = .{ .kind = .command, .text = "zig build" },
+    } });
+    const cases = [_]struct {
+        live: Live,
+        names_max: usize = 4,
+        expected: ?core.Tool.Progress.Phase,
+    }{
+        .{ .live = .{}, .expected = null },
+        .{ .live = .{ .calls = &.{pending_read}, .thinking = true }, .expected = .thinking },
+        .{
+            .live = .{ .calls = &.{ pending_read, pending_grep, pending_read } },
+            .expected = .{ .calling = &.{ "read", "grep" } },
+        },
+        .{
+            .live = .{ .calls = &.{ pending_read, pending_grep } },
+            .names_max = 1,
+            .expected = .{ .calling = &.{"read"} },
+        },
+        .{
+            .live = .{ .calls = &.{ pending_grep, running_read, running_read } },
+            .expected = .{ .running = .{ .names = &.{"read"}, .command = null } },
+        },
+        .{
+            .live = .{ .calls = &.{ running_bash, pending_read } },
+            .expected = .{ .running = .{ .names = &.{"bash"}, .command = "zig build" } },
+        },
+    };
+    for (&cases) |*case| {
+        var buffer: [4][]const u8 = undefined;
+        const shown = case.live.activity(buffer[0..case.names_max]);
+        const expected = if (case.expected) |*expected| expected else {
+            try std.testing.expect(shown == null);
+            continue;
+        };
+        try std.testing.expect((shown orelse return error.TestUnexpectedResult).eql(expected));
+    }
+}
+
+fn liveCall(name: []const u8, call_phase: Call.Phase) Call {
+    return .{ .name = name, .argument_bytes = 0, .opened_ms = 0, .phase = call_phase };
 }

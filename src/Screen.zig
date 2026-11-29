@@ -159,29 +159,25 @@ pub const Turn = struct {
 
     fn workBox(self: *Turn, gpa: std.mem.Allocator, options: *const WorkOptions) !?ui.paint.Box {
         if (options.verbose and self.calls.items.len == 0) return null;
-        const thinking = self.thinking and !options.verbose;
         var started_ms: ?i64 = if (options.open) |run| run.started_ms else null;
-        var activity_text: std.ArrayList(u8) = .empty;
-        defer activity_text.deinit(gpa);
-        if (thinking) try activity_text.appendSlice(gpa, "thinking");
-        for (self.calls.items, 0..) |*call, index| {
+        for (self.calls.items) |*call| {
             started_ms = @min(started_ms orelse call.opened_ms, call.opened_ms);
-            if (thinking or self.liveCallBefore(index, call.name)) continue;
-            try format.appendToolName(gpa, &activity_text, call.name);
         }
         const elapsed_ms = options.now_ms - (started_ms orelse return null);
         const silent_ms = if (self.data_ms) |data_ms| options.now_ms - data_ms else null;
-        var command_buffer: [command_bytes_max]u8 = undefined;
-        var phase_text: std.ArrayList(u8) = .empty;
-        defer phase_text.deinit(gpa);
-        const open: ui.Block.Work.Summary.Open = try self.runningSubagent(gpa, &.{
-            .phase = &phase_text,
-            .command = &command_buffer,
+        const names = try gpa.alloc([]const u8, self.calls.items.len);
+        defer gpa.free(names);
+        const live: application.Live = .{
+            .calls = self.calls.items,
+            .thinking = self.thinking and !options.verbose,
+        };
+        const open: ui.Block.Work.Summary.Open = if (self.runningSubagent()) |subagent| .{
+            .actor = .subagent,
+            .phase = subagent.phase,
             .silent_ms = silent_ms,
-        }) orelse .{
+        } else .{
             .actor = .agent,
-            .activity = if (activity_text.items.len > 0) activity_text.items else "waiting",
-            .command = self.runningCommand(&command_buffer),
+            .phase = live.activity(names) orelse .waiting,
             .silent_ms = silent_ms,
         };
         const summary: ui.Block.Work.Summary = .{
@@ -195,65 +191,20 @@ pub const Turn = struct {
         return ui.Block.Work.box(out.written(), &self.work_layout, null);
     }
 
-    fn runningCommand(self: *const Turn, buffer: []u8) ?[]const u8 {
+    fn runningSubagent(self: *const Turn) ?*const application.ToolProgress.Subagent {
         for (self.calls.items) |*call| switch (call.phase) {
             .pending => {},
-            .running => |running| {
-                const subject = running.subject orelse continue;
-                switch (subject.kind) {
-                    .command => return format.mainCommand(buffer, subject.text),
-                    .path, .pattern, .prompt => {},
+            .running => |*running| {
+                const progress = if (running.progress) |*progress| progress else continue;
+                switch (progress.*) {
+                    .subagent => |*subagent| return subagent,
+                    .output_bytes => {},
                 }
             },
         };
         return null;
-    }
-
-    fn runningSubagent(self: *const Turn, gpa: std.mem.Allocator, options: *const struct {
-        phase: *std.ArrayList(u8),
-        command: *[command_bytes_max]u8,
-        silent_ms: ?i64,
-    }) error{OutOfMemory}!?ui.Block.Work.Summary.Open {
-        for (self.calls.items) |*call| switch (call.phase) {
-            .pending => {},
-            .running => |running| {
-                const progress = running.progress orelse continue;
-                const subagent = switch (progress) {
-                    .subagent => |subagent| subagent,
-                    .output_bytes => continue,
-                };
-                const phase = options.phase;
-                var command: ?[]const u8 = null;
-                switch (subagent.phase) {
-                    .tools => |tools| {
-                        for (tools.names) |name| try format.appendToolName(gpa, phase, name);
-                        if (tools.command) |text|
-                            command = format.mainCommand(options.command, text);
-                    },
-                    .starting, .waiting, .thinking, .writing, .retrying => {
-                        try phase.appendSlice(gpa, @tagName(subagent.phase));
-                    },
-                }
-                return .{
-                    .actor = .subagent,
-                    .activity = phase.items,
-                    .command = command,
-                    .silent_ms = options.silent_ms,
-                };
-            },
-        };
-        return null;
-    }
-
-    fn liveCallBefore(self: *const Turn, index: usize, name: []const u8) bool {
-        for (self.calls.items[0..index]) |*call| {
-            if (std.mem.eql(u8, call.name, name)) return true;
-        }
-        return false;
     }
 };
-
-const command_bytes_max = 128;
 
 pub fn init(
     gpa: std.mem.Allocator,
@@ -1231,7 +1182,7 @@ test "a running tool uses the final call name instead of the streamed name" {
     defer gpa.free(painted);
     try expectSummary(
         painted,
-        "Work: agent write · Time: 0s",
+        "Work: agent runs write · Time: 0s",
     );
     try std.testing.expect(std.mem.find(u8, painted, "partial") == null);
 }
@@ -1499,7 +1450,7 @@ test "a work row in a small window keeps its current measurements and final stat
     const first = try device.snapshot(arena.allocator());
     try expectSummary(
         try std.mem.join(arena.allocator(), "\n", first.rows),
-        "Work: agent thinking · Time: 0s",
+        "Work: agent thinks · Time: 0s",
     );
     rig.time.awake_ms = 3_000;
     try rig.apply(&.{ .reasoning = "def" });
@@ -1508,7 +1459,7 @@ test "a work row in a small window keeps its current measurements and final stat
     const active_rows = try std.mem.join(arena.allocator(), "\n", active.rows);
     try expectSummary(
         active_rows,
-        "Work: agent thinking · Time: 3s",
+        "Work: agent thinks · Time: 3s",
     );
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active_rows, "Work: "));
     rig.time.awake_ms = 4_000;
@@ -1562,7 +1513,7 @@ test "a work update inside the frame keeps all history above the visible screen"
     try std.testing.expectEqual(@as(usize, 100), active_count);
     try expectSummary(
         try std.mem.join(arena.allocator(), "\n", active.rows),
-        "Work: agent thinking · Time: 3s",
+        "Work: agent thinks · Time: 3s",
     );
 }
 
@@ -1738,9 +1689,9 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
     defer gpa.free(empty);
     try expectSummary(
         empty,
-        "Work: agent thinking · Time: 2s",
+        "Work: agent thinks · Time: 2s",
     );
-    try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: agent thinking\x1b[0m");
+    try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: agent thinks\x1b[0m");
     try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[36;7m") == null);
 
     try rig.apply(&.{ .reasoning = "alpha" });
@@ -1754,7 +1705,7 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
     defer gpa.free(active);
     try expectSummary(
         active,
-        "Work: agent thinking · Time: 6s",
+        "Work: agent thinks · Time: 6s",
     );
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active, "Work: "));
     try std.testing.expect(std.mem.find(u8, active, "alpha") == null);
@@ -1929,7 +1880,7 @@ test "a work row folds thinking and finished calls across steps until agent text
     defer gpa.free(running);
     try expectSummary(
         running,
-        "Work: agent bash $ zig build · Time: 4s",
+        "Work: agent runs bash $ zig build · Time: 4s",
     );
     try std.testing.expect(std.mem.find(u8, running, "Tool:") == null);
 
@@ -1980,7 +1931,7 @@ test "verbose off names the work that runs now and hides the rows of running cal
     defer gpa.free(streamed);
     try expectSummary(
         streamed,
-        "Work: agent read, grep · Time: 2s",
+        "Work: agent calls read, grep · Time: 2s",
     );
     try std.testing.expect(std.mem.find(u8, streamed, "Tool:") == null);
 
@@ -1997,7 +1948,7 @@ test "verbose off names the work that runs now and hides the rows of running cal
     rig.time.awake_ms = 4_000;
     const waiting = try rig.paintPlain(80);
     defer gpa.free(waiting);
-    try expectSummary(waiting, "Work: agent waiting · Time: 3s");
+    try expectSummary(waiting, "Work: agent waits for the model · Time: 3s");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, waiting, "Work: "));
 
     try rig.apply(&.reasoning_started);
@@ -2006,19 +1957,19 @@ test "verbose off names the work that runs now and hides the rows of running cal
     defer gpa.free(thinking);
     try expectSummary(
         thinking,
-        "Work: agent thinking · Time: 3s",
+        "Work: agent thinks · Time: 3s",
     );
     try rig.apply(&.committed);
     const prepared = try rig.paintPlain(80);
     defer gpa.free(prepared);
-    try expectSummary(prepared, "Work: agent waiting · Time: 3s");
+    try expectSummary(prepared, "Work: agent waits for the model · Time: 3s");
     try rig.end(&.canceled);
     const canceled = try rig.paintPlain(80);
     defer gpa.free(canceled);
     try expectSummary(canceled, "Work: canceled · Time: 3s");
 }
 
-test "work activities keep unfinished tools, isolate thinking, and wait between steps" {
+test "work activities name requested calls until a call runs, isolate thinking, and wait" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -2038,7 +1989,7 @@ test "work activities keep unfinished tools, isolate thinking, and wait between 
     defer gpa.free(streamed);
     try expectSummary(
         streamed,
-        "Work: agent read, grep · Time: 0s",
+        "Work: agent calls read, grep · Time: 0s",
     );
     try std.testing.expect(std.mem.find(u8, streamed, "Now:") == null);
 
@@ -2048,14 +1999,18 @@ test "work activities keep unfinished tools, isolate thinking, and wait between 
     defer gpa.free(thinking);
     try expectSummary(
         thinking,
-        "Work: agent thinking · Time: 0s",
+        "Work: agent thinks · Time: 0s",
     );
-    for (&calls) |*call| try rig.apply(&.{ .tool_started = call.* });
+    try rig.apply(&.{ .tool_started = calls[0] });
+    const first = try rig.paintPlain(80);
+    defer gpa.free(first);
+    try expectSummary(first, "Work: agent runs read · Time: 0s");
+    for (calls[1..]) |*call| try rig.apply(&.{ .tool_started = call.* });
     const running = try rig.paintPlain(80);
     defer gpa.free(running);
     try expectSummary(
         running,
-        "Work: agent read, grep · Time: 0s",
+        "Work: agent runs read, grep · Time: 0s",
     );
 
     for ([_]usize{ 0, 2 }) |index| {
@@ -2063,16 +2018,16 @@ test "work activities keep unfinished tools, isolate thinking, and wait between 
         const active = try rig.paintPlain(80);
         defer gpa.free(active);
         try expectSummary(active, if (index == 0)
-            "Work: agent grep, read · Time: 0s"
+            "Work: agent runs grep, read · Time: 0s"
         else
-            "Work: agent grep · Time: 0s");
+            "Work: agent runs grep · Time: 0s");
     }
     try rig.apply(&.{ .tool_result = .{ .call = calls[1], .output = .{} } });
     try rig.apply(&.committed);
     rig.time.awake_ms = 1_000;
     const waiting = try rig.paintPlain(80);
     defer gpa.free(waiting);
-    try expectSummary(waiting, "Work: agent waiting · Time: 1s");
+    try expectSummary(waiting, "Work: agent waits for the model · Time: 1s");
     try rig.end(&.{ .stopped = .complete });
     const complete = try rig.paintPlain(80);
     defer gpa.free(complete);
@@ -2093,14 +2048,16 @@ test "work activities remove optional metrics before truncating the activity" {
     try rig.start("prompt");
     for ([_][]const u8{ "read", "write", "edit", "find", "grep", "bash", "describe_drinky" }) |name|
         try rig.apply(&.{ .tool_call_started = name });
-    const identity = "Work: agent read, write, edit, find, grep, bash, describe_drinky";
+    const identity = "Work: agent calls read, write, edit, find, grep, bash, describe_drinky";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{ .columns = 80, .expected = identity ++ " · Time: 0s" },
-        .{ .columns = 75, .expected = identity ++ " · Time: 0s" },
-        .{ .columns = 74, .expected = identity },
-        .{ .columns = 30, .expected = "Work: agent read, write, edit…" },
-        .{ .columns = 20, .expected = "Work: agent read, w…" },
-        .{ .columns = 15, .expected = "Work: agent re…" },
+        .{ .columns = 90, .expected = identity ++ " · Time: 0s" },
+        .{ .columns = 81, .expected = identity ++ " · Time: 0s" },
+        .{ .columns = 80, .expected = identity },
+        .{ .columns = 70, .expected = identity },
+        .{ .columns = 69, .expected = identity[0 .. identity.len - 2] ++ "…" },
+        .{ .columns = 30, .expected = "Work: agent calls read, write…" },
+        .{ .columns = 20, .expected = "Work: agent calls r…" },
+        .{ .columns = 15, .expected = "Work: agent ca…" },
         .{ .columns = 7, .expected = "Work: …" },
         .{ .columns = 1, .expected = "…" },
     };
@@ -2126,12 +2083,12 @@ test "work activities keep complete Unicode graphemes after the prefix" {
     try rig.start("prompt");
     try rig.apply(&.{ .tool_call_started = "読む👩‍💻" });
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{ .columns = 80, .expected = "Work: agent 読む👩‍💻 · Time: 0s" },
-        .{ .columns = 29, .expected = "Work: agent 読む👩‍💻 · Time: 0s" },
-        .{ .columns = 28, .expected = "Work: agent 読む👩‍💻" },
-        .{ .columns = 18, .expected = "Work: agent 読む👩‍💻" },
-        .{ .columns = 17, .expected = "Work: agent 読む…" },
-        .{ .columns = 15, .expected = "Work: agent 読…" },
+        .{ .columns = 80, .expected = "Work: agent calls 読む👩‍💻 · Time: 0s" },
+        .{ .columns = 35, .expected = "Work: agent calls 読む👩‍💻 · Time: 0s" },
+        .{ .columns = 34, .expected = "Work: agent calls 読む👩‍💻" },
+        .{ .columns = 24, .expected = "Work: agent calls 読む👩‍💻" },
+        .{ .columns = 23, .expected = "Work: agent calls 読む…" },
+        .{ .columns = 21, .expected = "Work: agent calls 読…" },
         .{ .columns = 7, .expected = "Work: …" },
     };
     for (cases) |case| {
@@ -2151,10 +2108,10 @@ test "work activities keep the prefix for a single overwide grapheme" {
         rig.screen.setVerbose(!rig.screen.verbose);
         try rig.start("prompt");
         try rig.apply(&.{ .tool_call_started = name });
-        const painted = try rig.paintPlain(13);
+        const painted = try rig.paintPlain(19);
         defer gpa.free(painted);
-        try expectSummary(painted, "Work: agent …");
-        try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: agent …");
+        try expectSummary(painted, "Work: agent calls …");
+        try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: agent calls …");
     }
 }
 
@@ -2277,7 +2234,7 @@ test "the open work row names a streaming call, and a cancel closes the row" {
     defer gpa.free(open);
     try expectSummary(
         open,
-        "Work: agent read · Time: 0s",
+        "Work: agent calls read · Time: 0s",
     );
     try rig.apply(&.{ .tail_discarded = 2 });
     try rig.end(&.canceled);
@@ -2305,7 +2262,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     defer gpa.free(streamed);
     try expectSummary(
         streamed,
-        "Work: agent bash · Time: 0s",
+        "Work: agent calls bash · Time: 0s",
     );
 
     rig.time.awake_ms = 1_000;
@@ -2317,7 +2274,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     rig.time.awake_ms = 13_400;
     const running = try rig.paintPlain(80);
     defer gpa.free(running);
-    try expectSummary(running, "Work: agent bash $ zig build · Time: 13s · Silent: 12s");
+    try expectSummary(running, "Work: agent runs bash $ zig build · Time: 13s · Silent: 12s");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, running, "$ zig build"));
 
     var output: core.Tool.Output = .{ .content = "ok\n" };
@@ -2443,7 +2400,7 @@ test "verbose off shows the main command in the work row, and verbose on shows t
         defer gpa.free(running);
         try expectSummary(
             running,
-            "Work: agent bash $ echo · Time: 0s",
+            "Work: agent runs bash $ echo · Time: 0s",
         );
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, running, "$ echo"));
         try std.testing.expect(std.mem.find(u8, running, case.hidden) == null);
@@ -3095,7 +3052,7 @@ test "the work row names the main command of the running bash call alone" {
     try rig.apply(&.{ .tool_call_arguments = call.arguments });
     try expectWorkCommand(&rig, null);
     try rig.apply(&.{ .tool_started = call });
-    try expectWorkCommand(&rig, "Work: agent bash $ git push · Time: 0s");
+    try expectWorkCommand(&rig, "Work: agent runs bash $ git push · Time: 0s");
     try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{ .content = "ok" } } });
     const read: core.Tool.Call = .{
         .id = "c2",
@@ -3123,17 +3080,17 @@ test "the work row drops the silence, then the command, then the time as it narr
     try rig.apply(&.{ .tool_call_arguments = call.arguments });
     try rig.apply(&.{ .tool_started = call });
     rig.time.awake_ms = 30_000;
-    const head = "Work: agent bash $ zig build test · Time: 30s";
+    const head = "Work: agent runs bash $ zig build test · Time: 30s";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
         .{ .columns = 80, .expected = head ++ " · Silent: 28s" },
-        .{ .columns = 59, .expected = head ++ " · Silent: 28s" },
-        .{ .columns = 58, .expected = head },
-        .{ .columns = 45, .expected = head },
-        .{ .columns = 44, .expected = "Work: agent bash · Time: 30s" },
-        .{ .columns = 28, .expected = "Work: agent bash · Time: 30s" },
-        .{ .columns = 27, .expected = "Work: agent bash" },
-        .{ .columns = 16, .expected = "Work: agent bash" },
-        .{ .columns = 15, .expected = "Work: agent ba…" },
+        .{ .columns = 64, .expected = head ++ " · Silent: 28s" },
+        .{ .columns = 63, .expected = head },
+        .{ .columns = 50, .expected = head },
+        .{ .columns = 49, .expected = "Work: agent runs bash · Time: 30s" },
+        .{ .columns = 33, .expected = "Work: agent runs bash · Time: 30s" },
+        .{ .columns = 32, .expected = "Work: agent runs bash" },
+        .{ .columns = 21, .expected = "Work: agent runs bash" },
+        .{ .columns = 20, .expected = "Work: agent runs ba…" },
     };
     for (cases) |case| {
         const painted = try rig.paintPlain(case.columns);
@@ -3325,12 +3282,12 @@ test "a running subagent shows its phase in the work identity and its silence as
     rig.time.awake_ms = 180_000;
     const thinking = try rig.paintPlain(120);
     defer gpa.free(thinking);
-    try expectSummary(thinking, "Work: subagent thinking · Time: 3m 0s");
+    try expectSummary(thinking, "Work: subagent thinks · Time: 3m 0s");
 
     rig.time.awake_ms = 184_000;
     try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
         .agent = agent,
-        .phase = .{ .tools = .{
+        .phase = .{ .running = .{
             .names = &.{"bash"},
             .command = "cd lib && zig build test --summary all",
         } },
@@ -3338,18 +3295,18 @@ test "a running subagent shows its phase in the work identity and its silence as
         .reports = 2,
     } } } });
     rig.time.awake_ms = 904_000;
-    const identity = "Work: subagent bash $ zig build test · Time: 15m 4s";
-    const reduced = "Work: subagent bash";
+    const identity = "Work: subagent runs bash $ zig build test · Time: 15m 4s";
+    const reduced = "Work: subagent runs bash";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
         .{ .columns = 80, .expected = identity ++ " · Silent: 12m 0s" },
-        .{ .columns = 68, .expected = identity ++ " · Silent: 12m 0s" },
-        .{ .columns = 67, .expected = identity },
-        .{ .columns = 51, .expected = identity },
-        .{ .columns = 50, .expected = reduced ++ " · Time: 15m 4s" },
-        .{ .columns = 34, .expected = reduced ++ " · Time: 15m 4s" },
-        .{ .columns = 33, .expected = reduced },
-        .{ .columns = 19, .expected = reduced },
-        .{ .columns = 18, .expected = "Work: subagent ba…" },
+        .{ .columns = 73, .expected = identity ++ " · Silent: 12m 0s" },
+        .{ .columns = 72, .expected = identity },
+        .{ .columns = 56, .expected = identity },
+        .{ .columns = 55, .expected = reduced ++ " · Time: 15m 4s" },
+        .{ .columns = 39, .expected = reduced ++ " · Time: 15m 4s" },
+        .{ .columns = 38, .expected = reduced },
+        .{ .columns = 24, .expected = reduced },
+        .{ .columns = 23, .expected = "Work: subagent runs ba…" },
     };
     for (cases) |case| {
         const painted = try rig.paintPlain(case.columns);
@@ -3375,13 +3332,13 @@ test "a subagent phase shows each tool name on one row" {
     try rig.apply(&.{ .tool_started = call });
     try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
         .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
-        .phase = .{ .tools = .{ .names = &.{ "read\n\x1b[31mfile", "grep" }, .command = null } },
+        .phase = .{ .running = .{ .names = &.{ "read\n\x1b[31mfile", "grep" }, .command = null } },
         .phase_started_ms = 0,
         .reports = 1,
     } } } });
     const painted = try rig.paintPlain(120);
     defer gpa.free(painted);
-    try expectSummary(painted, "Work: subagent read [31mfile, grep · Time: 0s");
+    try expectSummary(painted, "Work: subagent runs read [31mfile, grep · Time: 0s");
 }
 
 test "a turn keeps the caret of the editor visible on every frame" {
@@ -3605,7 +3562,7 @@ test "a waiting page ticks its time, adds a note, shows silence after reasoning,
     try std.testing.expect(rig.screen.animating());
     const waiting = try rig.paintPlain(80);
     defer gpa.free(waiting);
-    try testing.expectContains(waiting, "Work: agent waiting · Time: 0s");
+    try testing.expectContains(waiting, "Work: agent waits for the model · Time: 0s");
     try std.testing.expect(!rig.screen.advanceFrame(1_999));
     try std.testing.expect(rig.screen.advanceFrame(3_000));
 
@@ -3622,7 +3579,7 @@ test "a waiting page ticks its time, adds a note, shows silence after reasoning,
     });
     const thinking = try rig.paintPlain(80);
     defer gpa.free(thinking);
-    try testing.expectContains(thinking, "Work: agent thinking · Time: 2s");
+    try testing.expectContains(thinking, "Work: agent thinks · Time: 2s");
     try std.testing.expect(std.mem.find(u8, thinking, "Silent:") == null);
     try testing.expectContains(thinking, "Attempt 1 failed.");
 
@@ -3631,7 +3588,7 @@ test "a waiting page ticks its time, adds a note, shows silence after reasoning,
     rig.time.awake_ms = 9_000;
     const silent = try rig.paintPlain(80);
     defer gpa.free(silent);
-    try testing.expectContains(silent, "Work: agent thinking · Time: 8s · Silent: 7s");
+    try testing.expectContains(silent, "Work: agent thinks · Time: 8s · Silent: 7s");
 
     try rig.screen.activePage().?.append("Gist.");
     try std.testing.expect(!rig.screen.animating());
@@ -3648,21 +3605,31 @@ test "page wait lines keep one adaptive row with the transcript work style" {
     const cases = [_]struct { columns: usize, waiting: []const u8, thinking: []const u8 }{
         .{
             .columns = 80,
-            .waiting = "Work: agent waiting · Time: 0s",
-            .thinking = "Work: agent thinking · Time: 0s",
+            .waiting = "Work: agent waits for the model · Time: 0s",
+            .thinking = "Work: agent thinks · Time: 0s",
         },
         .{
-            .columns = 31,
-            .waiting = "Work: agent waiting · Time: 0s",
-            .thinking = "Work: agent thinking · Time: 0s",
+            .columns = 42,
+            .waiting = "Work: agent waits for the model · Time: 0s",
+            .thinking = "Work: agent thinks · Time: 0s",
         },
         .{
-            .columns = 30,
-            .waiting = "Work: agent waiting · Time: 0s",
-            .thinking = "Work: agent thinking",
+            .columns = 41,
+            .waiting = "Work: agent waits for the model",
+            .thinking = "Work: agent thinks · Time: 0s",
         },
-        .{ .columns = 20, .waiting = "Work: agent waiting", .thinking = "Work: agent thinking" },
-        .{ .columns = 19, .waiting = "Work: agent waiting", .thinking = "Work: agent thinki…" },
+        .{
+            .columns = 29,
+            .waiting = "Work: agent waits for the mo…",
+            .thinking = "Work: agent thinks · Time: 0s",
+        },
+        .{
+            .columns = 28,
+            .waiting = "Work: agent waits for the m…",
+            .thinking = "Work: agent thinks",
+        },
+        .{ .columns = 18, .waiting = "Work: agent waits…", .thinking = "Work: agent thinks" },
+        .{ .columns = 17, .waiting = "Work: agent wait…", .thinking = "Work: agent thin…" },
         .{ .columns = 12, .waiting = "Work: agent…", .thinking = "Work: agent…" },
         .{ .columns = 7, .waiting = "Work: …", .thinking = "Work: …" },
         .{ .columns = 1, .waiting = "…", .thinking = "…" },
@@ -3697,7 +3664,7 @@ test "page wait lines keep one adaptive row with the transcript work style" {
                 );
                 defer gpa.free(colored);
                 try testing.expectContains(rig.out.written(), colored);
-                if (case.columns >= 31)
+                if (case.columns >= 42)
                     try testing.expectContains(rig.out.written(), "\x1b[2;39m · Time: 0s");
             }
         }
@@ -3752,7 +3719,7 @@ test "a result that completes without text ends its wait line" {
         .phase = .{ .generating = .{ .started_ms = 0 } },
     });
     try rig.paintInto(&emulator, size);
-    try expectBodyRows(&emulator, &.{"Work: agent waiting · Time: 0s"});
+    try expectBodyRows(&emulator, &.{"Work: agent waits for the model · Time: 0s"});
     try rig.showResult(&.{ .id = 1, .phase = .complete, .text = "" });
     try std.testing.expect(!rig.screen.animating());
     try rig.paintInto(&emulator, size);
@@ -3790,7 +3757,7 @@ test "a tick of the wait line keeps the scroll position, and a new note returns 
 
     try rig.setRetry("M1");
     try rig.paintInto(&emulator, size);
-    try expectBodyRows(&emulator, &.{ "Work: agent waiting · Time: 1s", "ℹ M1" });
+    try expectBodyRows(&emulator, &.{ "Work: agent waits for the model · Time: 1s", "ℹ M1" });
     rig.screen.closePage();
 }
 

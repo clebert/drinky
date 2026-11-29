@@ -605,7 +605,8 @@ fn writeEvent(writer: *std.Io.Writer, event: *const Session.Event) std.Io.Writer
             switch (progress.progress) {
                 .output_bytes => |bytes| try writer.print(":{d}", .{bytes}),
                 .subagent => |*subagent| switch (subagent.phase) {
-                    .tools => |*running| for (running.names) |name| {
+                    .calling => |names| for (names) |name| try writer.print(":{s}", .{name}),
+                    .running => |*running| for (running.names) |name| {
                         try writer.print(":{s}", .{name});
                     },
                     .starting, .waiting, .thinking, .writing, .retrying => try writer.print(

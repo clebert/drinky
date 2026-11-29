@@ -4049,7 +4049,7 @@ const gist_wait_caption = "Gist · Esc: Discard";
 const gist_page_caption = "Gist · Enter: Save · A: Apply · Esc: Discard";
 const gist_preview_caption = "Gist · A: Apply · Esc: Back";
 const gist_picker = "Gist · ↑/↓: Move · Enter: Select · Backspace: Delete · Esc: Cancel";
-const wait_line = "Work: agent waiting · Time: 0s";
+const wait_line = "Work: agent waits for the model · Time: 0s";
 
 const partial_failure_stream = "data: {\"type\":\"response.output_text.delta\"," ++
     "\"item_id\":\"msg_1\",\"delta\":\"partial\"}\n" ++

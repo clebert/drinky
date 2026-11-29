@@ -13,7 +13,7 @@ writer: ?std.Io.File,
 pub const environment = "DRINKY_REPORT_FD";
 pub const names_max = 4;
 
-const header = "drinky\x00\x02";
+const header = "drinky\x00\x03";
 const prefix_bytes = header.len + 1 + 2;
 const atomic_bytes_max = 512;
 const payload_bytes_max = atomic_bytes_max - prefix_bytes;
@@ -171,13 +171,14 @@ pub const Decoder = struct {
                     .thinking => .thinking,
                     .writing => .writing,
                     .retrying => .retrying,
-                    .tools => try self.readTools(payload),
+                    .calling => .{ .calling = try self.readNames(payload) },
+                    .running => try self.readTools(payload),
                 } };
             },
         }
     }
 
-    fn readTools(self: *Decoder, payload: *std.Io.Reader) !core.Tool.Progress.Phase {
+    fn readNames(self: *Decoder, payload: *std.Io.Reader) ![]const []const u8 {
         const count = try payload.takeByte();
         if (count > names_max) return error.InvalidReport;
         for (self.names[0..count]) |*name| {
@@ -186,6 +187,11 @@ pub const Decoder = struct {
             name.* = try payload.take(length);
             if (!std.unicode.utf8ValidateSlice(name.*)) return error.InvalidReport;
         }
+        return self.names[0..count];
+    }
+
+    fn readTools(self: *Decoder, payload: *std.Io.Reader) !core.Tool.Progress.Phase {
+        const names = try self.readNames(payload);
         const command: ?[]const u8 = switch (try payload.takeByte()) {
             0 => null,
             1 => command: {
@@ -197,7 +203,7 @@ pub const Decoder = struct {
             },
             else => return error.InvalidReport,
         };
-        return .{ .tools = .{ .names = self.names[0..count], .command = command } };
+        return .{ .running = .{ .names = names, .command = command } };
     }
 };
 
@@ -207,21 +213,26 @@ fn writePhase(
 ) std.Io.Writer.Error!void {
     try payload.writeByte(@backingInt(std.meta.activeTag(phase.*)));
     const tools = switch (phase.*) {
-        .tools => |*tools| tools,
         .starting, .waiting, .thinking, .writing, .retrying => return,
+        .calling => |names| return writeNames(payload, names),
+        .running => |*tools| tools,
     };
-    const names = tools.names[0..@min(tools.names.len, names_max)];
-    try payload.writeByte(@intCast(names.len));
-    for (names) |name| {
-        const shown = core.text.validPrefix(name[0..@min(name.len, name_bytes_max)]);
-        try payload.writeByte(@intCast(shown.len));
-        try payload.writeAll(shown);
-    }
+    try writeNames(payload, tools.names);
     const command = tools.command orelse return payload.writeByte(0);
     const shown = core.text.validPrefix(command[0..@min(command.len, command_bytes_max)]);
     try payload.writeByte(1);
     try payload.writeInt(u16, @intCast(shown.len), .little);
     try payload.writeAll(shown);
+}
+
+fn writeNames(payload: *std.Io.Writer, names: []const []const u8) std.Io.Writer.Error!void {
+    const sent = names[0..@min(names.len, names_max)];
+    try payload.writeByte(@intCast(sent.len));
+    for (sent) |name| {
+        const shown = core.text.validPrefix(name[0..@min(name.len, name_bytes_max)]);
+        try payload.writeByte(@intCast(shown.len));
+        try payload.writeAll(shown);
+    }
 }
 
 pub fn init() std.Io.Threaded.PipeError!ReportPipe {
@@ -290,11 +301,12 @@ test "the report pipe carries costs and phases and decodes split records" {
     const long_command = core.text.repeat("c", command_bytes_max + 8);
     try writer.send(&.{ .cost = 0.42 });
     try writer.send(&.{ .phase = .thinking });
-    try writer.send(&.{ .phase = .{ .tools = .{
+    try writer.send(&.{ .phase = .{ .running = .{
         .names = &.{ "bash", long_name, "c", "d", "e" },
         .command = long_command,
     } } });
-    try writer.send(&.{ .phase = .{ .tools = .{ .names = &.{"read"}, .command = null } } });
+    try writer.send(&.{ .phase = .{ .running = .{ .names = &.{"read"}, .command = null } } });
+    try writer.send(&.{ .phase = .{ .calling = &.{ "grep", long_name, "c", "d", "e" } } });
     pipe.closeWriter(io);
 
     var decoder: Decoder = .{};
@@ -314,7 +326,7 @@ test "the report pipe carries costs and phases and decodes split records" {
                 0 => try std.testing.expectEqual(@as(f64, 0.42), report.cost),
                 1 => try std.testing.expect(report.phase == .thinking),
                 2 => {
-                    const tools = report.phase.tools;
+                    const tools = report.phase.running;
                     try std.testing.expectEqual(@as(usize, names_max), tools.names.len);
                     try std.testing.expectEqualStrings("bash", tools.names[0]);
                     const cut_name = long_name[0..name_bytes_max];
@@ -325,9 +337,15 @@ test "the report pipe carries costs and phases and decodes split records" {
                     );
                 },
                 3 => {
-                    const tools = report.phase.tools;
+                    const tools = report.phase.running;
                     try std.testing.expectEqualStrings("read", tools.names[0]);
                     try std.testing.expect(tools.command == null);
+                },
+                4 => {
+                    const names = report.phase.calling;
+                    try std.testing.expectEqual(@as(usize, names_max), names.len);
+                    try std.testing.expectEqualStrings("grep", names[0]);
+                    try std.testing.expectEqualStrings(long_name[0..name_bytes_max], names[1]);
                 },
                 else => return error.TestUnexpectedResult,
             }
@@ -335,7 +353,7 @@ test "the report pipe carries costs and phases and decodes split records" {
         }
     }
     try decoder.finish();
-    try std.testing.expectEqual(@as(usize, 4), seen);
+    try std.testing.expectEqual(@as(usize, 5), seen);
 }
 
 test "a full pipe drops a phase report and keeps a cost until the reader makes room" {

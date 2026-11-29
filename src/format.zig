@@ -49,18 +49,6 @@ pub fn coarseDuration(buffer: []u8, seconds: u64) []const u8 {
         unreachable;
 }
 
-pub fn appendToolName(
-    gpa: std.mem.Allocator,
-    names: *std.ArrayList(u8),
-    name: []const u8,
-) error{OutOfMemory}!void {
-    if (names.items.len > 0) try names.appendSlice(gpa, ", ");
-    const start = names.items.len;
-    try names.appendSlice(gpa, name);
-    const shown = singleLine(names.items[start..]);
-    names.shrinkRetainingCapacity(start + shown.len);
-}
-
 pub fn gistLabel(gpa: std.mem.Allocator, title: []const u8) error{OutOfMemory}![]u8 {
     const copy = try gpa.dupe(u8, title);
     defer gpa.free(copy);
@@ -68,22 +56,24 @@ pub fn gistLabel(gpa: std.mem.Allocator, title: []const u8) error{OutOfMemory}![
 }
 
 pub fn singleLine(text: []u8) []u8 {
-    var length: usize = 0;
+    var writer: std.Io.Writer = .fixed(text);
+    writeSingleLine(&writer, text) catch unreachable;
+    return writer.buffered();
+}
+
+pub fn writeSingleLine(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var shown = false;
     var blank = false;
     for (text) |byte| {
         if (byte == ' ' or byte <= 0x1f or byte == 0x7f) {
-            blank = length > 0;
+            blank = shown;
             continue;
         }
-        if (blank) {
-            text[length] = ' ';
-            length += 1;
-            blank = false;
-        }
-        text[length] = byte;
-        length += 1;
+        if (blank) try writer.writeByte(' ');
+        try writer.writeByte(byte);
+        shown = true;
+        blank = false;
     }
-    return text[0..length];
 }
 
 const Subcommands = struct { program: []const u8, words: u8 };
