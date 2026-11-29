@@ -3755,7 +3755,7 @@ test "the start reports each dropped config value and each notice" {
         .{ .text = "Drinky ignored the configured default effort level \"turbo\" because Drinky " ++
             "does not know that level. Drinky uses the effort level \"xhigh\"." },
         .{ .text = "Drinky ignored the configured animation \"bounce\" because Drinky does not " ++
-            "know that animation. Drinky uses the animation \"chomp\"." },
+            "know that animation. Drinky uses the animation \"orbit\"." },
         .{ .text = "Drinky ignored the configured command timeout 1 because" },
         .{ .text = "Drinky ignored the configured window page count 0 because the count must " ++
             "be from 1 to 64. Drinky uses the default count of 8 pages." },

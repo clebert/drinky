@@ -1018,6 +1018,17 @@ const Rig = struct {
         self.out.deinit();
     }
 
+    fn selectAnimation(self: *Rig, animation: application.Settings.Animation) !void {
+        try self.screen.restore(&.{
+            .records = &.{},
+            .statistics = .{},
+            .state = .{ .choice = self.screen.choice },
+            .settings = .{ .animation = animation },
+            .working_directory = "/work",
+            .home_directory = "/home",
+        });
+    }
+
     fn forward(self: *Rig) error{OutOfMemory}!void {
         defer self.reduction.clear();
         for (self.reduction.events.items) |*event| try self.mirror(event);
@@ -3155,6 +3166,7 @@ test "new data during a turn neither delays nor resets the chomper" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
+    try rig.selectAnimation(.chomp);
     var emulator = try terminal.testing.Emulator.init(gpa, 80);
     defer emulator.deinit();
     const size: terminal.View.Size = .{ .columns = 80, .rows = 24 };
@@ -3181,6 +3193,7 @@ test "a waiting picker frame shows the chomper like the editor frame of a turn" 
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
+    try rig.selectAnimation(.chomp);
     const options = [_]ui.Picker.Option{.{ .name = "row" }};
     try rig.screen.openPicker(&.{ .title = "Step", .options = &options, .depth = 1 });
     try rig.screen.beginPickerWait(Flow.fetch_wait_text);
@@ -3203,6 +3216,7 @@ test "the game keeps its level from one turn to the next" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
+    try rig.selectAnimation(.chomp);
     try rig.start("first");
     std.testing.allocator.free(try rig.paintPlain(80));
     for (0..6000) |_| _ = rig.screen.advanceFrame(0);
@@ -3227,6 +3241,7 @@ test "a conversation clear starts a new game at level 1" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
+    try rig.selectAnimation(.chomp);
     try rig.start("first");
     std.testing.allocator.free(try rig.paintPlain(80));
     for (0..6000) |_| _ = rig.screen.advanceFrame(0);
@@ -3248,14 +3263,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
-    try rig.screen.restore(&.{
-        .records = &.{},
-        .statistics = .{},
-        .state = .{ .choice = rig.screen.choice },
-        .settings = .{ .animation = .orbit },
-        .working_directory = "/work",
-        .home_directory = "/home",
-    });
+    try rig.selectAnimation(.orbit);
     var emulator = try terminal.testing.Emulator.init(gpa, 40);
     defer emulator.deinit();
     const size: terminal.View.Size = .{ .columns = 40, .rows = 24 };

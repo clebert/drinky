@@ -162,10 +162,13 @@ error of a development tool. Everything else is not a finding.
 are the documents. Prettier formats every document, and `.prettierrc.json` configures it.
 `README.md` states the stable product and stays concise. It gives the onboarding facts first and
 presents the main features and integrations. It is no manual. The `describe_drinky` reference
-documents the commands, the config keys, and the key bindings. In this repository, the running
-binary can be older than the working tree. Check each `describe_drinky` fact against the code. Ask
-the user before you document a new feature in `README.md`. `BACKLOG.md` holds the open direction,
-and a line leaves it when its work lands. `TODO.md` is its inbox, and Git ignores it.
+documents the commands, the config keys, the key bindings, and the behavior that an agent explains
+to the user. It states the facts that an agent needs to answer a user question or to change a config
+key. It states no colors, layout, width reductions, or render timings, because tests own those
+facts. In this repository, the running binary can be older than the working tree. Check each
+`describe_drinky` fact against the code. Ask the user before you document a new feature in
+`README.md`. `BACKLOG.md` holds the open direction, and a line leaves it when its work lands.
+`TODO.md` is its inbox, and Git ignores it.
 
 The Writing rules of the user instructions also apply to each user-facing text in the code. The
 rules below add to the Writing rules:

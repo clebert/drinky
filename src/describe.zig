@@ -38,8 +38,7 @@ const key_head =
     \\
     \\## Key bindings
     \\
-    \\The intro keeps one row and removes controls from right to left as the viewport narrows.
-    \\The complete list of intro keys follows:
+    \\The intro shows these keys:
     \\
     \\
 ;
@@ -84,98 +83,36 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\
         \\`/verbose` toggles the displayed detail for the current session, even during a turn.
         \\Verbose starts off by default. The config key `{[verbose]s}` can change that default.
-        \\The command changes no config file and sends no model message.
+        \\The command changes no config file, sends no model message, and does not change the model
+        \\conversation.
         \\Each toggle clears terminal scrollback and repaints the complete transcript without a
         \\warning.
-        \\A terminal reset also repaints the complete transcript.
-        \\Both verbosity states use one transcript style.
-        \\The gaps between transcript blocks stay the same.
-        \\User messages use a purple background with one padding row above and below.
-        \\They preserve blank lines and source indentation.
-        \\Picker selection highlights stay outside the transcript.
-        \\The complete `Tool: name (state)` identity uses dim text and takes the status color.
-        \\The `Stopped`, `Unreadable`, and `Skipped` details of a search use dim yellow text.
-        \\File windows, omitted matches, and truncated output use neutral metadata.
-        \\The complete work identity, such as `Work: agent thinking` or `Work: complete`, uses dim
-        \\text.
-        \\An open work identity uses cyan, and a finished work identity takes the status color.
-        \\Other metadata and command text use dim text with the default foreground color.
-        \\Tool error sentences use dim text with the default foreground color.
-        \\The `complete` status uses green, and `failed` uses red.
-        \\The tool statuses `partial` and `canceled` use yellow.
-        \\The work statuses `truncated` and `canceled` use yellow too.
         \\
         \\Verbose on shows complete thinking text, a row for each finished tool call, complete bash
         \\commands, and complete subagent prompts.
-        \\A tool call row joins the transcript when its call finishes.
-        \\Complete commands and prompts keep their source line breaks.
         \\Verbose off folds each run of thinking and tool calls into one work row.
         \\Agent text, a session event, or a user note ends a run. A new model step does not end it.
-        \\The open work row shows the actor and its activity after `Work: `, for example
-        \\`Work: agent thinking`.
-        \\Each work row shows the time of the run, and the open work row updates it.
-        \\While a `bash` call runs, the open work row shows the main command of the call after the
-        \\activity.
-        \\An example is `Work: agent bash $ zig build test` for
-        \\`cd lib && zig build test --summary all`.
-        \\The main command has the program and at most two words after it.
-        \\Other tools and commands without a main command show no command.
-        \\While a `subagent` call runs, the actor is `subagent`, and the activity is the phase of
-        \\the subagent, for example `Work: subagent bash $ zig build test`.
-        \\The phase shows the main command of a running `bash` call of the subagent in the same way.
-        \\Verbose on and verbose off show the command and the phase in the same way.
-        \\The open work row adds the silence, such as `Silent: 12s`, after the turn reported no new
-        \\data for 5 seconds.
-        \\New data is the same data that gives the animation segment its normal length.
-        \\The row hides the silence when it shows the same seconds as the time.
-        \\The activity is `thinking` while thinking is active.
-        \\Otherwise, it lists each unfinished tool name once, without a call count.
-        \\The list includes calls that stream, wait in the queue, or run.
-        \\The activity is `waiting` when no thinking or unfinished tool call exists.
+        \\The open work row shows the actor and the activity, for example `Work: agent thinking`.
+        \\The activity is `thinking`, the names of the unfinished tools, or `waiting`.
+        \\A running `bash` call adds its main command, for example
+        \\`Work: agent bash $ zig build test`.
+        \\During a `subagent` call, the actor is `subagent`, and the activity is the phase of the
+        \\subagent.
+        \\Each work row shows the time of the run.
+        \\The open work row adds the silence, such as `Silent: 12s`, after a pause in new data.
+        \\A running timer is not new data. The output of a running `bash` command and each
+        \\report of a subagent are new data.
         \\Verbose on shows the open work row only while a tool call is unfinished.
-        \\Its activity then lists only the tool names.
-        \\The row reserves no activity width and adds no activity padding.
-        \\The open run stays below the transcript.
-        \\The final status is `complete`, `canceled`, `failed`, or `truncated`.
+        \\A finished work row shows the status `complete`, `canceled`, `failed`, or `truncated`.
+        \\
+        \\A tool row shows the tool name, the state, and further metadata.
+        \\A `bash`, `find`, `grep`, or `subagent` row also shows the time.
+        \\A search that stops at a limit or skips entries shows `partial`.
+        \\A file window or truncated output still shows `complete`.
         \\The transcript keeps thinking after a cancellation or failure.
         \\A cancel while tools run keeps the tool calls of the reply in the transcript and in the
         \\model conversation. Each call that did not complete gets the status `canceled`.
         \\A cancel while the model streams removes each tool call of the unfinished reply.
-        \\A toggle changes no stored text and does not change the model conversation.
-        \\
-        \\Tool metadata stays on one row, with the tool name and state first.
-        \\The row removes lower-priority segments as the viewport narrows.
-        \\It never removes the first segment, and it truncates that segment only when necessary.
-        \\Time has the next priority, followed by the bash exit code, the model and the effort of a
-        \\subagent, file or pattern, limit details, counts, and secondary measures.
-        \\The time comes from the tool.
-        \\`bash`, `find`, `grep`, and `subagent` measure it, except after an early failure.
-        \\A canceled call that started shows the time until the cancel.
-        \\A search that stops at a limit or skips entries shows `partial`.
-        \\A file window or truncated output still shows `complete`.
-        \\Bash commands, subagent prompts, and complete tool error sentences appear below the
-        \\metadata.
-        \\A command starts with `$ ` in a two-column gutter.
-        \\A prompt starts with two spaces in the same gutter.
-        \\Each further command or prompt line starts with two spaces.
-        \\A wrapped command or prompt row starts with `↪ `.
-        \\Source indentation stays after the gutter.
-        \\At a width of two columns, the gutter has one column.
-        \\At a width of one column, the row has no gutter.
-        \\Tool error sentences start at the left edge.
-        \\Complete tool error sentences wrap, even at very small widths.
-        \\Work rows start with `Work: actor activity` while open and `Work: status` after
-        \\completion.
-        \\The identity holds the command.
-        \\The time has the next priority, followed by the silence.
-        \\The row removes the silence, the command, and then the time.
-        \\A work row truncates its identity only when the identity without the command does not
-        \\fit.
-        \\It keeps the complete `Work: ` prefix when at least 7 columns remain.
-        \\Below 7 columns, it truncates the complete identity.
-        \\The intro and user notes use one row.
-        \\Session events can use multiple rows.
-        \\User and model messages keep their complete text.
         \\
         \\`/rewind` lists the prompts of the conversation, with the oldest prompt first. A row
         \\holds a user message, the typed line of a skill command, or an applied gist. A retry
@@ -196,18 +133,9 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\offers no tools and uses the effort of normal turns. A last user message asks for the
         \\gist, and an optional instruction after the command joins it. The command leaves the
         \\conversation unchanged and streams the gist into a read-only page. Until the first text
-        \\arrives, the page shows a wait line as `Work: agent waiting · Time: 0s`.
-        \\The time ticks every second. The state changes to thinking when reasoning text arrives.
-        \\Reasoning text and a failed attempt are new data. Five seconds after the last new data,
-        \\the line adds the silence, such as `Silent: 7s`.
-        \\A failed attempt adds its note below the line.
-        \\The wait line uses the transcript work-row layout.
-        \\It stays on one row and removes the silence before the time as the terminal narrows.
-        \\It shortens the identity only when the identity cannot fit.
-        \\The complete identity uses dim cyan text. Metadata uses dim default foreground text.
-        \\The notes use the transcript symbols and severity colors. A retry note uses cyan with ℹ.
-        \\A failure note or an incomplete reply note uses red with ⚠.
-        \\The notes stay separate from the model text in both page presentations.
+        \\arrives, the page shows a wait line like the open work row, for example
+        \\`Work: agent waiting · Time: 0s`. Reasoning text and a failed attempt are new data for
+        \\the silence of that line. A failed attempt adds its note below the line.
         \\The cost of the request joins the session cost.
         \\The first line of the gist that holds text is its title, without heading marks.
         \\Enter saves a complete gist, closes the page, and shows a notice.
@@ -223,20 +151,17 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\decisions. It describes the current state of the work, not its history.
         \\
         \\`/gists` lists the newest gists in `~/.drinky/gists/`, with the newest gist first. All
-        \\repositories and working directories share these gists. When the list leaves out older
-        \\gist files, the title shows the count of the listed gists and of the gist files that the
-        \\scan finds. A row shows the title and the age of the gist. The list hides each invalid
-        \\gist file. An invalid file holds only spaces, tabs, and line breaks, or it holds invalid
-        \\UTF-8 or a NUL byte. The list also hides the gist files that Drinky cannot read. A notice
-        \\gives the count of each kind and the directory. The list checks the text only of the gist
-        \\files that it reads. A warning tells when the directory holds too many entries for a
-        \\complete scan. This warning replaces the notice with the counts.
+        \\repositories and working directories share these gists. A row shows the title and the
+        \\age of the gist. The list hides each gist file that Drinky cannot read. It also hides
+        \\each file that holds only spaces, tabs, and line breaks, or holds invalid UTF-8 or a NUL
+        \\byte. A notice reports the hidden files. When the scan stops at its entry limit, a warning
+        \\replaces that notice and says that the list can miss newer gists.
         \\Enter opens the selected gist in a read-only page. A applies the gist. Esc, Ctrl+C, and
         \\Ctrl+D close only the page and return to the list.
         \\An apply clears the conversation as /new does and sends the gist inside `<gist>` tags
-        \\as a normal user message. The transcript shows the note `Gist:` with the title, in the
-        \\style of a skill note. The rest of the gist follows as a user message. The model resumes
-        \\the task and asks for any user decision that still blocks it.
+        \\as a normal user message. The transcript shows the note `Gist:` with the title. The rest
+        \\of the gist follows as a user message. The model resumes the task and asks for any user
+        \\decision that still blocks it.
         \\In `/rewind`, the row of an applied gist shows `Gist:` with the title.
         \\A rewind to that row returns no text to the editor. The removal of that canceled turn
         \\returns only each message that joined the turn. Both open the page of `/gist` with the
@@ -332,10 +257,9 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\  caption `Waiting message` closes, Ctrl+C with a draft warns first, as at the prompt.
         \\- A cancel returns each waiting message to the editor at once, before the draft.
         \\
-        \\A picker takes the mouse wheel. Each wheel step turns the option list by one row. The
-        \\selection row stays in place, so the option under it becomes the selection. The list is
-        \\circular. While a picker shows its options, the wheel does not scroll the terminal
-        \\scrollback.
+        \\A picker takes the mouse wheel. Each wheel step moves the selection by one option. The
+        \\list is circular. While a picker shows its options, the wheel does not scroll the
+        \\terminal scrollback.
         \\
         \\In a picker, Esc, Ctrl+C, and Ctrl+D go back one step. At the first step, they close
         \\the picker. During a model fetch in a picker, each of these keys cancels only the fetch
@@ -351,17 +275,13 @@ fn writeKeys(writer: *std.Io.Writer) !void {
 fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll(
         "\n## Terminal preferences\n\n" ++
-            "The config key `" ++ config_keys.verbose ++ "` sets the initial detail level. " ++
-            "The value true shows complete thinking text, tool rows, bash commands, and " ++
-            "subagent prompts. " ++
-            "The value false folds each run of thinking and tool calls into one work row. " ++
-            "The /verbose command changes only the current session.\n\n" ++
+            "The config key `" ++ config_keys.verbose ++ "` sets the initial state of " ++
+            "`/verbose`. The /verbose command changes only the current session.\n\n" ++
             "The config key `" ++ config_keys.mcp_access ++ "` sets the initial MCP access. " ++
             "The value true turns on access at startup. The value false keeps it off. " ++
             "The /mcp command changes only the current session.\n\n" ++
             "The config key `" ++ config_keys.window_pages ++ "` sets the pages of the newest " ++
             "conversation that Drinky keeps on the screen. One page is one window height. " ++
-            "Each frame measures and paints each kept row again. " ++
             "A higher count keeps more of the conversation and costs more work per frame. " ++
             "A verbosity toggle or terminal reset repaints the complete transcript.\n\n" ++
             "The config keys `" ++ config_keys.gauge_percent_warning ++ "` and " ++
@@ -369,25 +289,12 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "The context gauge and quota windows use those thresholds.\n\n" ++
             "The frame of the editor or a picker animates while Drinky works. " ++
             "The config key `" ++ config_keys.animation ++ "` selects the animation. " ++
-            "The default animation `chomp` is a small arcade game on the frame. " ++
-            "A chomper eats the bottom edge. " ++
-            "Each lap can hold a random event. " ++
-            "A ghost that catches the chomper removes a level. " ++
-            "The level does not go below 1. " ++
-            "A slot jackpot adds a level. " ++
-            "The game continues across turns. " ++
-            "A start of Drinky and a clear of the conversation start a new game. " ++
-            "Unlike the other animations, it does not show stalled turns. " ++
-            "The animations `orbit` and `sweep` move a heavy segment. " ++
-            "An orbit segment circles the frame. " ++
-            "A sweep segment crosses the top edge, then the bottom edge. " ++
-            "In a turn, the segment grows when the turn reports no new data for " ++
-            "0.5 seconds. A running timer does not count as new data. " ++
-            "The output of a running bash command and each report of a subagent " ++
-            "count as new data. The silence of the work row uses the same new data. " ++
-            "The segment stops at the width of one frame edge. " ++
-            "New data gives it its normal length again. " ++
-            "The segment uses the cyan color of the terminal palette.\n",
+            "`orbit` moves a segment around the frame. " ++
+            "`sweep` moves a segment across the top edge, then the bottom edge. " ++
+            "A segment grows while a turn reports no new data, " ++
+            "so a long segment shows a stalled turn. " ++
+            "`chomp` is a small arcade game on the frame. " ++
+            "It does not show a stalled turn.\n",
     );
 }
 
@@ -432,7 +339,7 @@ fn writeSubagents(writer: *std.Io.Writer) !void {
         \\  model prices unless the provider reports a charge. A subagent adds no summary to the
         \\  transcript.
         \\- Under `/verbose`, the result row shows the time, the model, and the effort of the
-        \\  subagent. The complete prompt follows below the metadata.
+        \\  subagent. The row also shows the complete prompt.
         \\
     , .{
         .levels = application.support.effort_levels,
@@ -492,9 +399,9 @@ fn writeAccess(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\## MCP access
         \\
         \\`/mcp` turns MCP access to this instance on or off. The command works while a turn runs
-        \\and changes no conversation. While access is on, the status line shows `MCP: on` before
-        \\the model. Each start of access gives the instance a new id, so the end of access revokes
-        \\every id that a client knows. Accepted work continues after the end.
+        \\and changes no conversation. While access is on, the status line shows `MCP: on`. Each
+        \\start of access gives the instance a new id, so the end of access revokes every id that a
+        \\client knows. Accepted work continues after the end.
         \\
         \\Access starts off by default. The config key `{[mcp_access]s}` can turn it on at
         \\startup. A successful start shows no notice. When access cannot start, the transcript
