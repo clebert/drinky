@@ -39,14 +39,12 @@ pub const Options = struct {
 
 pub const Wait = struct {
     elapsed_ms: i64,
-    silent_ms: ?i64,
     thinking: bool,
 
     fn render(self: *const Wait, placement: *const paint.Placement) !void {
         const summary: Block.Work.Summary = .{ .elapsed_ms = self.elapsed_ms, .state = .{ .open = .{
             .actor = .agent,
             .phase = if (self.thinking) .thinking else .waiting,
-            .silent_ms = self.silent_ms,
         } } };
         const row = summary.row();
         const box = row.box();
@@ -564,22 +562,19 @@ test "a wait line shows until the first model text replaces it" {
     const gpa = std.testing.allocator;
     var page = try Page.init(gpa, &.{ .title = "Test page", .content = "" });
     defer page.deinit();
-    page.refreshWait(&.{ .elapsed_ms = 0, .silent_ms = null, .thinking = false });
+    page.refreshWait(&.{ .elapsed_ms = 0, .thinking = false });
     const size: terminal.View.Size = .{ .columns = 80, .rows = 4 };
     page.reflow(size);
     try expectTopRow(&page, size, "Work: agent waits for the model · Time: 0s");
 
-    page.refreshWait(&.{ .elapsed_ms = 1_000, .silent_ms = 0, .thinking = true });
+    page.refreshWait(&.{ .elapsed_ms = 1_000, .thinking = true });
     page.reflow(size);
     try expectTopRow(&page, size, "Work: agent thinks · Time: 1s");
-    page.refreshWait(&.{ .elapsed_ms = 21_000, .silent_ms = 7_000, .thinking = true });
-    page.reflow(size);
-    try expectTopRow(&page, size, "Work: agent thinks · Time: 21s · Silent: 7s");
     try page.append("Answer");
     page.reflow(size);
     try expectTopRow(&page, size, "Answer");
     try std.testing.expectEqualStrings("Answer", page.text());
-    page.refreshWait(&.{ .elapsed_ms = 22_000, .silent_ms = 0, .thinking = false });
+    page.refreshWait(&.{ .elapsed_ms = 22_000, .thinking = false });
     page.reflow(size);
     try expectTopRow(&page, size, "Answer");
 }
@@ -591,7 +586,7 @@ test "page wait lines and transcript work rows use the same style and layout acr
             const size: terminal.View.Size = .{ .columns = columns, .rows = 100 };
             var page = try Page.init(gpa, &.{ .title = "Test page", .content = "" });
             defer page.deinit();
-            page.refreshWait(&.{ .elapsed_ms = 63_000, .silent_ms = 7_000, .thinking = false });
+            page.refreshWait(&.{ .elapsed_ms = 63_000, .thinking = false });
             if (presentation == .source) page.toggleSource(size);
             page.reflow(size);
             const painted = try renderForTest(&page, size);
@@ -606,7 +601,6 @@ test "page wait lines and transcript work rows use the same style and layout acr
             block.presentWork(&.{ .elapsed_ms = 63_000, .state = .{ .open = .{
                 .actor = .agent,
                 .phase = .waiting,
-                .silent_ms = 7_000,
             } } });
             var rig: testing.Rig = undefined;
             rig.init(gpa);
@@ -735,7 +729,7 @@ test "page notes use the transcript symbols and severity colors in both presenta
         for ([_]Presentation{ .markdown, .source }) |presentation| {
             var page = try Page.init(gpa, &.{ .title = "Test page", .content = "**Answer**" });
             defer page.deinit();
-            page.refreshWait(&.{ .elapsed_ms = 0, .silent_ms = null, .thinking = false });
+            page.refreshWait(&.{ .elapsed_ms = 0, .thinking = false });
             if (presentation == .source) page.toggleSource(size);
             page.reflow(size);
             try page.setNotice(&.{
@@ -757,7 +751,7 @@ test "a terminal note replaces a scrolled wait note when no model text arrived" 
     const gpa = std.testing.allocator;
     var page = try Page.init(gpa, &.{ .title = "Test page", .content = "" });
     defer page.deinit();
-    page.refreshWait(&.{ .elapsed_ms = 0, .silent_ms = null, .thinking = false });
+    page.refreshWait(&.{ .elapsed_ms = 0, .thinking = false });
     try page.setRetry(&.{ .content = "W0\nW1\nW2\nW3", .severity = .information });
     const size: terminal.View.Size = .{ .columns = 80, .rows = 4 };
     page.moveEnd(size);
@@ -816,7 +810,7 @@ test "a page owns its retry and terminal notes without leaks on allocation failu
 fn copyNotes(gpa: std.mem.Allocator) !void {
     var page = try Page.init(gpa, &.{ .title = "Test page", .content = "Answer" });
     defer page.deinit();
-    page.refreshWait(&.{ .elapsed_ms = 0, .silent_ms = null, .thinking = false });
+    page.refreshWait(&.{ .elapsed_ms = 0, .thinking = false });
     try page.setRetry(&.{ .content = "Retry.", .severity = .information });
     const size: terminal.View.Size = .{ .columns = 80, .rows = 6 };
     page.reflow(size);
@@ -839,7 +833,7 @@ test "a new retry note and the first model text each return the page to the top"
     const gpa = std.testing.allocator;
     var page = try Page.init(gpa, &.{ .title = "Test page", .content = "" });
     defer page.deinit();
-    page.refreshWait(&.{ .elapsed_ms = 0, .silent_ms = null, .thinking = false });
+    page.refreshWait(&.{ .elapsed_ms = 0, .thinking = false });
     try page.setRetry(&.{ .content = "S0\nS1\nS2\nS3", .severity = .information });
     const size: terminal.View.Size = .{ .columns = 80, .rows = 4 };
     page.toggleSource(size);

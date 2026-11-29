@@ -58,14 +58,12 @@ pub const Time = struct {
 
 const PageWait = struct {
     started_ms: i64,
-    data_ms: ?i64 = null,
     thinking: bool = false,
     shown: ?ui.Page.Wait = null,
 
     fn at(self: *const PageWait, now_ms: i64) ui.Page.Wait {
         return .{
             .elapsed_ms = wholeSeconds(now_ms - self.started_ms),
-            .silent_ms = if (self.data_ms) |data_ms| wholeSeconds(now_ms - data_ms) else null,
             .thinking = self.thinking,
         };
     }
@@ -115,7 +113,6 @@ pub const Widget = union(enum) {
 pub const Turn = struct {
     calls: std.ArrayList(application.Live.Call),
     thinking: bool,
-    data_ms: ?i64,
     work_line: std.ArrayList(u8),
     work_layout: ui.Block.Work.Layout,
     work_hash: ?u64,
@@ -126,7 +123,6 @@ pub const Turn = struct {
     const empty: Turn = .{
         .calls = .empty,
         .thinking = false,
-        .data_ms = null,
         .work_line = .empty,
         .work_layout = .{},
         .work_hash = null,
@@ -164,7 +160,6 @@ pub const Turn = struct {
             started_ms = @min(started_ms orelse call.opened_ms, call.opened_ms);
         }
         const elapsed_ms = options.now_ms - (started_ms orelse return null);
-        const silent_ms = if (self.data_ms) |data_ms| options.now_ms - data_ms else null;
         const names = try gpa.alloc([]const u8, self.calls.items.len);
         defer gpa.free(names);
         const live: application.Live = .{
@@ -174,11 +169,9 @@ pub const Turn = struct {
         const open: ui.Block.Work.Summary.Open = if (self.runningSubagent()) |subagent| .{
             .actor = .subagent,
             .phase = subagent.phase,
-            .silent_ms = silent_ms,
         } else .{
             .actor = .agent,
             .phase = live.activity(names) orelse .waiting,
-            .silent_ms = silent_ms,
         };
         const summary: ui.Block.Work.Summary = .{
             .elapsed_ms = elapsed_ms,
@@ -307,7 +300,7 @@ pub fn changeOf(event: *const application.Event) ?Change {
     };
 }
 
-pub fn applyChange(self: *Screen, change: *const Change, now_ms: i64) !void {
+pub fn applyChange(self: *Screen, change: *const Change) !void {
     switch (change.*) {
         .append_record => |record| {
             var block = try self.blockFrom(record);
@@ -330,9 +323,7 @@ pub fn applyChange(self: *Screen, change: *const Change, now_ms: i64) !void {
         .statistics => |statistics| self.statistics = statistics,
         .clear_conversation => try self.clearConversation(),
     }
-    const turn = self.activeTurn() orelse return;
-    self.animation.markProgress();
-    turn.data_ms = now_ms;
+    if (self.activeTurn() != null) self.animation.markProgress();
 }
 
 fn blockFrom(self: *Screen, record: *const application.Record) !ui.Block {
@@ -563,7 +554,6 @@ fn showGenerating(
     }
     if (self.page_wait == null) self.page_wait = .{ .started_ms = generating.started_ms };
     const wait = &self.page_wait.?;
-    wait.data_ms = generating.data_ms;
     wait.thinking = generating.thinking;
 }
 
@@ -1018,7 +1008,7 @@ const Rig = struct {
     }
 
     fn mirror(self: *Rig, event: *const application.Event) !void {
-        if (changeOf(event)) |*change| try self.screen.applyChange(change, self.time.awake_ms);
+        if (changeOf(event)) |*change| try self.screen.applyChange(change);
         if (event.* == .state) try self.screen.applyState(&self.shown(&event.state));
     }
 
@@ -2274,7 +2264,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     rig.time.awake_ms = 13_400;
     const running = try rig.paintPlain(80);
     defer gpa.free(running);
-    try expectSummary(running, "Work: agent runs bash $ zig build · Time: 13s · Silent: 12s");
+    try expectSummary(running, "Work: agent runs bash $ zig build · Time: 13s");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, running, "$ zig build"));
 
     var output: core.Tool.Output = .{ .content = "ok\n" };
@@ -2989,7 +2979,7 @@ test "the authorization record renders its URL with a device code or a callback 
                 .url = "https://auth.example/device",
                 .code = case.code,
             } },
-        } }, rig.time.awake_ms);
+        } });
         const block = rig.blocks()[0];
         try std.testing.expectEqual(@as(?u64, 7), block.record_id);
         try std.testing.expectEqual(.information, block.content.event.severity);
@@ -3064,7 +3054,7 @@ test "the work row names the main command of the running bash call alone" {
     try expectWorkCommand(&rig, null);
 }
 
-test "the work row drops the silence, then the command, then the time as it narrows" {
+test "the work row drops the command, then the time as it narrows" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3076,15 +3066,12 @@ test "the work row drops the silence, then the command, then the time as it narr
         .arguments = "{\"command\":\"zig build test\"}",
     };
     try rig.apply(&.{ .tool_call_started = call.name });
-    rig.time.awake_ms = 2_000;
     try rig.apply(&.{ .tool_call_arguments = call.arguments });
     try rig.apply(&.{ .tool_started = call });
     rig.time.awake_ms = 30_000;
     const head = "Work: agent runs bash $ zig build test · Time: 30s";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{ .columns = 80, .expected = head ++ " · Silent: 28s" },
-        .{ .columns = 64, .expected = head ++ " · Silent: 28s" },
-        .{ .columns = 63, .expected = head },
+        .{ .columns = 80, .expected = head },
         .{ .columns = 50, .expected = head },
         .{ .columns = 49, .expected = "Work: agent runs bash · Time: 30s" },
         .{ .columns = 33, .expected = "Work: agent runs bash · Time: 30s" },
@@ -3257,7 +3244,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 }
 
-test "a running subagent shows its phase in the work identity and its silence as a field" {
+test "a subagent work row shows its phase and drops the command, then the time as it narrows" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3298,9 +3285,7 @@ test "a running subagent shows its phase in the work identity and its silence as
     const identity = "Work: subagent runs bash $ zig build test · Time: 15m 4s";
     const reduced = "Work: subagent runs bash";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{ .columns = 80, .expected = identity ++ " · Silent: 12m 0s" },
-        .{ .columns = 73, .expected = identity ++ " · Silent: 12m 0s" },
-        .{ .columns = 72, .expected = identity },
+        .{ .columns = 80, .expected = identity },
         .{ .columns = 56, .expected = identity },
         .{ .columns = 55, .expected = reduced ++ " · Time: 15m 4s" },
         .{ .columns = 39, .expected = reduced ++ " · Time: 15m 4s" },
@@ -3548,7 +3533,7 @@ test "a picker wait keeps its text after the event text is gone and the next pai
     try testing.expectContains(painted, Flow.fetch_wait_text);
 }
 
-test "a waiting page ticks its time, adds a note, shows silence after reasoning, and ends at text" {
+test "a waiting page ticks its time, adds a note, and ends at text" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3572,7 +3557,6 @@ test "a waiting page ticks its time, adds a note, shows silence after reasoning,
         .text = "",
         .phase = .{ .generating = .{
             .started_ms = 1_000,
-            .data_ms = 2_000,
             .thinking = true,
             .retry = overloaded_attempt,
         } },
@@ -3580,15 +3564,14 @@ test "a waiting page ticks its time, adds a note, shows silence after reasoning,
     const thinking = try rig.paintPlain(80);
     defer gpa.free(thinking);
     try testing.expectContains(thinking, "Work: agent thinks · Time: 2s");
-    try std.testing.expect(std.mem.find(u8, thinking, "Silent:") == null);
     try testing.expectContains(thinking, "Attempt 1 failed.");
 
     try std.testing.expect(!rig.screen.advanceFrame(3_999));
     try std.testing.expect(rig.screen.advanceFrame(9_000));
     rig.time.awake_ms = 9_000;
-    const silent = try rig.paintPlain(80);
-    defer gpa.free(silent);
-    try testing.expectContains(silent, "Work: agent thinks · Time: 8s · Silent: 7s");
+    const ticked = try rig.paintPlain(80);
+    defer gpa.free(ticked);
+    try testing.expectContains(ticked, "Work: agent thinks · Time: 8s");
 
     try rig.screen.activePage().?.append("Gist.");
     try std.testing.expect(!rig.screen.animating());
@@ -3645,7 +3628,6 @@ test "page wait lines keep one adaptive row with the transcript work style" {
                     .text = "",
                     .phase = .{ .generating = .{
                         .started_ms = 0,
-                        .data_ms = if (thinking) 0 else null,
                         .thinking = thinking,
                     } },
                 });

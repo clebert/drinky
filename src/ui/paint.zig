@@ -177,13 +177,8 @@ pub const Metadata = struct {
 
     pub const Field = struct {
         end: usize,
-        priority: Priority = .normal,
         warning: bool = false,
     };
-
-    pub const Priority = enum { normal, low };
-
-    const Kept = std.EnumArray(Priority, usize);
 
     fn fieldStart(self: *const Metadata, index: usize) usize {
         return if (index == 0) self.identity.end else self.fields[index - 1].end;
@@ -527,7 +522,7 @@ pub fn boxRows(body: *const Box, columns: usize) usize {
 
 const identity_bytes_max = 1024;
 
-const Fitted = struct { whole: bool, kept: ?Metadata.Kept };
+const Fitted = struct { whole: bool, kept: ?usize };
 
 fn fitMetadata(text: []const u8, metadata: *const Metadata, columns: usize) Fitted {
     if (metadata.identity.detail == null) return .{
@@ -535,40 +530,29 @@ fn fitMetadata(text: []const u8, metadata: *const Metadata, columns: usize) Fitt
         .kept = keptFields(text, metadata, .{ .columns = columns, .whole = true }),
     };
     if (keptFields(text, metadata, .{ .columns = columns, .whole = true })) |kept| {
-        const first_kept = metadata.fields.len == 0 or kept.get(metadata.fields[0].priority) > 0;
-        if (first_kept) return .{ .whole = true, .kept = kept };
+        if (metadata.fields.len == 0 or kept > 0) return .{ .whole = true, .kept = kept };
     }
     const reduced = keptFields(text, metadata, .{ .columns = columns, .whole = false }) orelse
         return .{ .whole = false, .kept = null };
-    var first: Metadata.Kept = .initFill(0);
-    if (metadata.fields.len > 0) {
-        const priority = metadata.fields[0].priority;
-        first.set(priority, @min(reduced.get(priority), 1));
-    }
-    return .{ .whole = false, .kept = first };
+    return .{ .whole = false, .kept = @min(reduced, 1) };
 }
 
 fn keptFields(text: []const u8, metadata: *const Metadata, options: struct {
     columns: usize,
     whole: bool,
-}) ?Metadata.Kept {
+}) ?usize {
     var buffer: [identity_bytes_max]u8 = undefined;
     const shown = shownIdentity(&buffer, text, &metadata.identity, options.whole);
     const identity_columns = terminal.width.ofText(shown.text);
     if (identity_columns > options.columns) return null;
     var room = options.columns - identity_columns;
-    var kept: Metadata.Kept = .initFill(0);
-    for (std.enums.values(Metadata.Priority)) |priority| {
-        for (metadata.fields, 0..) |field, index| {
-            if (field.priority != priority) continue;
-            const field_text = text[metadata.fieldStart(index)..field.end];
-            const field_columns = terminal.width.ofText(field_text);
-            if (field_columns > room) return kept;
-            room -= field_columns;
-            kept.getPtr(priority).* += 1;
-        }
+    for (metadata.fields, 0..) |field, index| {
+        const field_text = text[metadata.fieldStart(index)..field.end];
+        const field_columns = terminal.width.ofText(field_text);
+        if (field_columns > room) return index;
+        room -= field_columns;
     }
-    return kept;
+    return metadata.fields.len;
 }
 
 const ShownIdentity = struct { text: []const u8, identity: Metadata.Identity };
@@ -628,11 +612,7 @@ fn metadataCells(sink: *terminal.View.Sink, metadata: *const Metadata, options: 
     };
     const whole: Cut = .{ .kept = identity.text, .shortened = false };
     try dimCut(sink, &whole, &.{ .role = identity.identity.role, .base = options.role });
-    var seen: Metadata.Kept = .initFill(0);
-    for (metadata.fields, 0..) |field, index| {
-        const position = seen.get(field.priority);
-        seen.getPtr(field.priority).* += 1;
-        if (position >= kept.get(field.priority)) continue;
+    for (metadata.fields[0..kept], 0..) |field, index| {
         const field_text = text[metadata.fieldStart(index)..field.end];
         if (!field.warning) {
             try sink.text(field_text);

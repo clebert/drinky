@@ -100,9 +100,6 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\During a `subagent` call, the actor is `subagent`, and the activity is the phase of the
         \\subagent.
         \\Each work row shows the time of the run.
-        \\The open work row adds the silence, such as `Silent: 12s`, after a pause in new data.
-        \\A running timer is not new data. The output of a running `bash` command and each
-        \\report of a subagent are new data.
         \\Verbose on shows the open work row only while a tool call is unfinished.
         \\A finished work row shows the status `complete`, `canceled`, `failed`, or `truncated`.
         \\
@@ -135,8 +132,8 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\gist, and an optional instruction after the command joins it. The command leaves the
         \\conversation unchanged and streams the gist into a read-only page. Until the first text
         \\arrives, the page shows a wait line like the open work row, for example
-        \\`Work: agent waits for the model · Time: 0s`. Reasoning text and a failed attempt are
-        \\new data for the silence of that line. A failed attempt adds its note below the line.
+        \\`Work: agent waits for the model · Time: 0s`.
+        \\A failed attempt adds its note below the line.
         \\The cost of the request joins the session cost.
         \\The first line of the gist that holds text is its title, without heading marks.
         \\Enter saves a complete gist, closes the page, and shows a notice.
@@ -294,6 +291,8 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "`sweep` moves a segment across the top edge, then the bottom edge. " ++
             "A segment grows while a turn reports no new data, " ++
             "so a long segment shows a stalled turn. " ++
+            "The time of a work row or a tool row is not new data. " ++
+            "The output of a running `bash` command and each report of a subagent are new data. " ++
             "`chomp` is a small arcade game on the frame. " ++
             "It does not show a stalled turn.\n",
     );
@@ -327,9 +326,9 @@ fn writeSubagents(writer: *std.Io.Writer) !void {
         \\  model requests. Esc cancels the whole turn, as during a `bash` call.
         \\- Subagent calls run one at a time, because a subagent can change files.
         \\- While the call runs, the work row shows the phase of the subagent, for example
-        \\  `Work: subagent runs bash $ zig build test`. The phase is `starts`,
-        \\  `waits for the model`, `thinks`, `writes text`, `retries the request`, `calls`, or
-        \\  `runs`. Each report of the subagent is new data for the silence of the work row.
+        \\  `Work: subagent runs bash $ zig build test`.
+        \\  The phase is `starts`, `waits for the model`, `thinks`, `writes text`,
+        \\  `retries the request`, `calls`, or `runs`.
         \\- The result holds the head of the final reply, within 2000 lines and 50 KiB. A cut reply
         \\  states the cut. When the subagent fails or stops at a limit, the result adds the
         \\  failure after the reply text.

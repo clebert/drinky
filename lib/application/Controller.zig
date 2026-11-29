@@ -1396,8 +1396,8 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
         },
         .aside_reasoning => {
             const generating = self.generatingResult();
+            if (generating.thinking) return;
             generating.thinking = true;
-            generating.data_ms = self.nowMs();
             return self.changed();
         },
         .aside_attempt_failed => |*attempt| {
@@ -1405,7 +1405,6 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
             const generating = self.generatingResult();
             Record.freeData(self.gpa, &generating.retry);
             generating.retry = failed;
-            generating.data_ms = self.nowMs();
             return self.changed();
         },
         .aside_ended => |*outcome| {
@@ -3003,7 +3002,7 @@ test "a result state carries the text that grows until the result completes" {
     try std.testing.expect(discarded.state.result == null);
 }
 
-test "a generating result marks new data at reasoning text and at a failed attempt" {
+test "a generating result marks thinking at reasoning text and keeps a failed attempt" {
     const gpa = std.testing.allocator;
     const reply = providers.testing.reply_stream;
     const reasoning = "data: {\"type\":\"response.reasoning_summary_text.delta\"," ++
@@ -3034,28 +3033,27 @@ test "a generating result marks new data at reasoning text and at a failed attem
         const started = try rig.state(.aside);
         defer started.deinit(gpa);
         switch (started.result.?.phase) {
-            .generating => |generating| try std.testing.expect(generating.data_ms == null),
+            .generating => |generating| {
+                try std.testing.expect(!generating.thinking and generating.retry == null);
+            },
             .complete, .incomplete => return error.TestExpectedGenerating,
         }
-        var marked = false;
+        var reached = false;
         for (0..4096) |_| {
             const event = try rig.next();
             defer event.deinit(gpa);
             if (event != .state) continue;
             const result = event.state.result orelse continue;
             switch (result.phase) {
-                .generating => |generating| {
-                    const reached = switch (case.source) {
-                        .reasoning => generating.thinking,
-                        .attempt => generating.retry != null,
-                    };
-                    if (reached) marked = generating.data_ms != null;
+                .generating => |generating| reached = reached or switch (case.source) {
+                    .reasoning => generating.thinking,
+                    .attempt => generating.retry != null,
                 },
                 .complete, .incomplete => {},
             }
             if (event.state.work == .idle) break;
         } else return error.TestExpectedEnd;
-        try std.testing.expect(marked);
+        try std.testing.expect(reached);
     }
 }
 

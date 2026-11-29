@@ -26,7 +26,6 @@ pub const Work = struct {
     summary: Row = .{},
 
     const identity_prefix = "Work: ";
-    const silence_ms_min = 5 * std.time.ms_per_s;
     const command_bytes_max = 128;
 
     pub const End = struct {
@@ -46,7 +45,6 @@ pub const Work = struct {
         pub const Open = struct {
             actor: Actor,
             phase: application.ToolProgress.Phase,
-            silent_ms: ?i64,
 
             pub const Actor = enum { agent, subagent };
         };
@@ -57,12 +55,10 @@ pub const Work = struct {
             layout: *Layout,
         ) std.Io.Writer.Error!void {
             var detail: ?paint.Box.Range = null;
-            var silent_ms: ?i64 = null;
             switch (self.state) {
                 .open => |*open| {
                     try writer.print("{s}{t} ", .{ identity_prefix, open.actor });
                     detail = try writeActivity(writer, &open.phase);
-                    silent_ms = self.shownSilence(open);
                 },
                 .closed => |closed| try writer.print("{s}{t}", .{ identity_prefix, closed }),
             }
@@ -70,12 +66,7 @@ pub const Work = struct {
             var time_buffer: [24]u8 = undefined;
             const time = format.durationSeconds(&time_buffer, self.elapsed_ms);
             try writer.print("{s}Time: {s}", .{ paint.separator, time });
-            layout.add(.{ .end = writer.buffered().len });
-            const silent = silent_ms orelse return;
-            var silent_buffer: [24]u8 = undefined;
-            const shown = format.durationSeconds(&silent_buffer, silent);
-            try writer.print("{s}Silent: {s}", .{ paint.separator, shown });
-            layout.add(.{ .end = writer.buffered().len, .priority = .low });
+            layout.time = .{ .end = writer.buffered().len };
         }
 
         fn writeActivity(
@@ -115,14 +106,6 @@ pub const Work = struct {
             }
         }
 
-        fn shownSilence(self: *const Summary, open: *const Open) ?i64 {
-            const silent_ms = open.silent_ms orelse return null;
-            if (silent_ms < silence_ms_min) return null;
-            const silent_seconds = @divFloor(silent_ms, std.time.ms_per_s);
-            const elapsed_seconds = @divFloor(self.elapsed_ms, std.time.ms_per_s);
-            return if (silent_seconds < elapsed_seconds) silent_ms else null;
-        }
-
         fn status(self: *const Summary) ?application.Record.Work.Status {
             return switch (self.state) {
                 .open => null,
@@ -142,15 +125,7 @@ pub const Work = struct {
     pub const Layout = struct {
         identity_end: usize = 0,
         detail: ?paint.Box.Range = null,
-        fields: [field_capacity]paint.Metadata.Field = undefined,
-        field_count: usize = 0,
-
-        const field_capacity = 2;
-
-        fn add(self: *Layout, field: paint.Metadata.Field) void {
-            self.fields[self.field_count] = field;
-            self.field_count += 1;
-        }
+        time: paint.Metadata.Field = .{ .end = 0 },
     };
 
     pub const Row = struct {
@@ -186,7 +161,7 @@ pub const Work = struct {
                         .failed => .@"error",
                     } else .activity,
                 },
-                .fields = layout.fields[0..layout.field_count],
+                .fields = (&layout.time)[0..1],
             },
         };
     }
@@ -1094,7 +1069,6 @@ test "a work summary reduces to one row and takes the color of its state" {
     block.presentWork(&.{ .elapsed_ms = 0, .state = .{ .open = .{
         .actor = .agent,
         .phase = .waiting,
-        .silent_ms = null,
     } } });
     const running = try rendered(gpa, &block, 80, 0);
     defer gpa.free(running);
@@ -1105,26 +1079,6 @@ test "a work summary reduces to one row and takes the color of its state" {
         std.mem.trimEnd(u8, plain, " "),
     );
     try testing.expectShows(running, &.{"\x1b[36m\x1b[2mWork: agent waits for the model"});
-}
-
-test "an open work summary shows the silence from 5 seconds when it differs from the time" {
-    const head = "Work: agent waits for the model · Time: ";
-    const cases = [_]struct { silent_ms: ?i64, elapsed_ms: i64, expected: []const u8 }{
-        .{ .silent_ms = null, .elapsed_ms = 60_000, .expected = head ++ "1m 0s" },
-        .{ .silent_ms = 4_999, .elapsed_ms = 60_000, .expected = head ++ "1m 0s" },
-        .{ .silent_ms = 5_000, .elapsed_ms = 60_000, .expected = head ++ "1m 0s · Silent: 5s" },
-        .{ .silent_ms = 11_999, .elapsed_ms = 12_000, .expected = head ++ "12s · Silent: 11s" },
-        .{ .silent_ms = 12_000, .elapsed_ms = 12_999, .expected = head ++ "12s" },
-    };
-    for (cases) |case| {
-        const summary: Work.Summary = .{ .elapsed_ms = case.elapsed_ms, .state = .{ .open = .{
-            .actor = .agent,
-            .phase = .waiting,
-            .silent_ms = case.silent_ms,
-        } } };
-        const row = summary.row();
-        try std.testing.expectEqualStrings(case.expected, row.text());
-    }
 }
 
 test "an open work summary words each phase with a verb and keeps the main command" {
@@ -1151,7 +1105,6 @@ test "an open work summary words each phase with a verb and keeps the main comma
         const summary: Work.Summary = .{ .elapsed_ms = 0, .state = .{ .open = .{
             .actor = .subagent,
             .phase = case.phase,
-            .silent_ms = null,
         } } };
         const row = summary.row();
         try std.testing.expectEqualStrings(case.expected, row.text());

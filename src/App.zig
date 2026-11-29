@@ -931,7 +931,7 @@ fn serveRemote(self: *App, request: *mcp.Endpoint.Request) !void {
     try self.settle();
 }
 fn applyEvent(self: *App, event: *const application.Event) !void {
-    if (Screen.changeOf(event)) |*change| try self.screen.applyChange(change, self.nowMs());
+    if (Screen.changeOf(event)) |*change| try self.screen.applyChange(change);
     switch (event.*) {
         .snapshot => |*snapshot| try self.applySnapshot(snapshot),
         .state => |*value| {
