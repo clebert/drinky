@@ -1,6 +1,5 @@
 const std = @import("std");
 
-const paint = @import("paint.zig");
 const role = @import("role.zig");
 
 const Chomp = @This();
@@ -8,8 +7,6 @@ const Chomp = @This();
 prng: std.Random.DefaultPrng,
 frame: u64 = 0,
 level: u32 = 1,
-game_frames: u64 = 0,
-chase_frames: u64 = 0,
 bag: [kinds.len]Kind = kinds,
 bag_length: usize = 0,
 kind_last: ?Kind = null,
@@ -67,8 +64,14 @@ const Board = struct {
 
 const Phase = union(enum) {
     lap: Lap,
-    flash: u32,
-    game_over: u32,
+    flash: Flash,
+};
+
+const Flash = struct {
+    cause: Cause,
+    frames: u32 = 0,
+
+    const Cause = enum { clear, loss };
 };
 
 const Lap = struct {
@@ -95,7 +98,7 @@ const Lap = struct {
                 .hit, .dead => true,
                 .wait, .rise, .alert, .run, .stop => false,
             },
-            .hunt, .love, .nap, .hole, .music, .slot, .mirror => false,
+            .hunt, .love, .hole, .music, .slot, .mirror => false,
         };
     }
 
@@ -108,20 +111,20 @@ const Lap = struct {
                 else if (reels.frames < win_frames) .score else null,
                 .wait, .spin, .lose => null,
             },
-            .hunt, .chase, .love, .nap, .hole, .music, .mirror => null,
+            .hunt, .chase, .love, .hole, .music, .mirror => null,
         };
     }
 };
 
 const Cells = std.StaticBitSet(columns_max);
 
-const Kind = enum { hunt, chase, love, nap, hole, music, slot, mirror };
+const Kind = enum { hunt, chase, love, hole, music, slot, mirror };
 
-const kinds = [_]Kind{ .hunt, .chase, .love, .nap, .hole, .music, .slot, .mirror };
+const kinds = [_]Kind{ .hunt, .chase, .love, .hole, .music, .slot, .mirror };
 
-const ItemKind = enum { pellet, heart, hole, note, moon, coin, mirror };
+const ItemKind = enum { pellet, heart, hole, note, coin, mirror };
 
-const box_kinds = [_]ItemKind{ .pellet, .heart, .note, .hole, .moon, .coin };
+const box_kinds = [_]ItemKind{ .pellet, .heart, .note, .hole, .coin };
 
 const Item = struct { column: isize, kind: ItemKind, box: bool };
 
@@ -143,7 +146,7 @@ const Ghost = struct { column: isize, frames: u32 = 0 };
 
 const Look = union(enum) { default, hidden, cell: Cell };
 
-const Step = enum { walks, waits, ends, clears_level, loses_game };
+const Step = enum { walks, waits, ends, clears_level, loses_level };
 
 const LapStep = enum { walks, ends };
 
@@ -159,7 +162,6 @@ const Event = union(Kind) {
     hunt: Hunt,
     chase: Chase,
     love: Love,
-    nap: Nap,
     hole: Hole,
     music: Music,
     slot: Slot,
@@ -208,16 +210,6 @@ const Love = union(enum) {
     meet: Meet,
 
     const Meet = struct { position: isize, other: isize, frames: u32 = 0 };
-};
-
-const Nap = union(enum) {
-    wait,
-    yawn: u32,
-    sleep: Sleep,
-    wake: u32,
-    hurry: u32,
-
-    const Sleep = struct { length: u32, frames: u32 = 0 };
 };
 
 const Hole = union(enum) {
@@ -286,17 +278,13 @@ const Mirror = union(enum) {
     const Glass = struct { column: isize, frames: u32 = 0 };
 };
 
-const catch_ms_median = @divExact(9 * std.time.ms_per_min, 2);
-const danger_exponent = 2;
-
 const credit_per_frame = 2;
 const cost_walk = 4;
 const cost_power = 3;
-const cost_fast = 2;
 const cost_ghost_roam = 14;
 const cost_ghost_flee = 7;
-const cost_nap_slowdown = 3;
 
+const catch_chance = 0.5;
 const flee_away_chance = 0.7;
 const box_odds = 6;
 
@@ -308,7 +296,6 @@ const tunnel_cells = 3;
 const mouth_frames = 4;
 const flash_frames = 56;
 const flash_blink_start = 24;
-const game_over_frames = 150;
 const spin_frames = 34;
 const pickup_frames = 30;
 const catch_hold_frames = 28;
@@ -323,10 +310,6 @@ const dead_frames = 130;
 const grave_frames = 48;
 const rip_frames = 60;
 const meet_frames = 120;
-const yawn_frames = 40;
-const wake_frames = 44;
-const sleep_cycle_frames = 96;
-const drowsy_cells = 4;
 const sink_frames = 14;
 const crumble_cells_per_frame = 2;
 const crumble_dot_frames = 8;
@@ -355,7 +338,6 @@ const score_bright_frames = 44;
 const score_fade_frames = 60;
 
 const anchor_top = [_]isize{0};
-const nap_top = [_]isize{ 0, 2, 3 };
 const mirror_top = [_]isize{ -1, 1 };
 const word_top = offsets: {
     var offsets: [word_columns]isize = undefined;
@@ -370,7 +352,6 @@ const jackpot_text: *const [word_columns]u8 = "1UP";
 const curse_texts = [_]*const [word_columns]u8{ "#@!", "@#$" };
 
 const level_prefix = " Level ";
-const game_over_text = " Game over ";
 const digits = "0123456789";
 
 const glyph_right = "ᗧ";
@@ -385,7 +366,6 @@ const glyph_notes = "♫";
 const glyph_spark = "˙";
 const glyph_dot = "·";
 const glyph_ghost = "ᗣ";
-const glyph_sleep = "ᶻ";
 const glyph_moon = "☾";
 const glyph_grave = "✝";
 const glyph_coin = "$";
@@ -399,7 +379,6 @@ const hole_cell: Cell = .{ .glyph = glyph_hole, .role = .text };
 const ghost_cell: Cell = .{ .glyph = glyph_ghost, .role = .ghost };
 const pellet_cell: Cell = .{ .glyph = glyph_shut, .role = .text };
 const pellet_small_cell: Cell = .{ .glyph = glyph_small, .role = .text };
-const moon_cell: Cell = .{ .glyph = glyph_moon, .role = .text };
 const grave_cell: Cell = .{ .glyph = glyph_grave, .role = .text };
 const mirror_cell: Cell = .{ .glyph = glyph_mirror, .role = .text };
 
@@ -421,9 +400,8 @@ pub fn fit(self: *Chomp, layout: *const Layout) void {
         const lost = switch (board.phase) {
             .lap => |*lap| lap.caught(),
             .flash => false,
-            .game_over => true,
         };
-        if (lost) self.resetGame();
+        if (lost) self.loseLevel();
         board.phase = .{ .lap = self.startLap(&board.layout) };
         return;
     }
@@ -435,12 +413,12 @@ pub fn fit(self: *Chomp, layout: *const Layout) void {
                 if (item.column < lane_start) lap.item = null;
             }
         },
-        .flash, .game_over => {},
+        .flash => {},
     }
 }
 
 pub fn reset(self: *Chomp) void {
-    self.resetGame();
+    self.level = 1;
     const board = if (self.maybe_board) |*board| board else return;
     board.phase = .{ .lap = self.startLap(&board.layout) };
 }
@@ -449,19 +427,11 @@ pub fn advance(self: *Chomp) void {
     const board = if (self.maybe_board) |*board| board else return;
     self.frame +%= 1;
     switch (board.phase) {
-        .lap => |*lap| {
-            self.game_frames += 1;
-            self.advanceLap(board, lap);
-        },
-        .flash => |*frames| {
-            self.game_frames += 1;
-            frames.* += 1;
-            if (frames.* >= flash_frames) board.phase = .{ .lap = self.startLap(&board.layout) };
-        },
-        .game_over => |*frames| {
-            frames.* += 1;
-            if (frames.* < game_over_frames) return;
-            self.reset();
+        .lap => |*lap| self.advanceLap(board, lap),
+        .flash => |*flash| {
+            flash.frames += 1;
+            if (flash.frames >= flash_frames)
+                board.phase = .{ .lap = self.startLap(&board.layout) };
         },
     }
 }
@@ -473,15 +443,6 @@ pub fn cell(self: *const Chomp, edge: Edge, column: usize) Cell {
         .top => self.topCell(board, column),
         .bottom => self.bottomCell(board, column),
     };
-}
-
-fn catchChance(frames: *const struct { previous: u64, now: u64 }) f64 {
-    const median: f64 = @divExact(catch_ms_median, paint.frame_ms);
-    const previous = @as(f64, @floatFromInt(frames.previous)) / median;
-    const now = @as(f64, @floatFromInt(frames.now)) / median;
-    const exponent = std.math.pow(f64, now, danger_exponent) -
-        std.math.pow(f64, previous, danger_exponent);
-    return 1 - std.math.pow(f64, 0.5, exponent);
 }
 
 fn advanceLap(self: *Chomp, board: *Board, lap: *Lap) void {
@@ -518,19 +479,17 @@ fn startLap(self: *Chomp, layout: *const Layout) Lap {
 
 fn nextLevel(self: *Chomp, board: *Board) void {
     self.level +|= 1;
-    board.phase = .{ .flash = 0 };
+    board.phase = .{ .flash = .{ .cause = .clear } };
 }
 
-fn resetGame(self: *Chomp) void {
-    self.level = 1;
-    self.game_frames = 0;
-    self.chase_frames = 0;
+fn loseLevel(self: *Chomp) void {
+    self.level = @max(self.level - 1, 1);
 }
 
 fn chooseEvent(self: *Chomp, layout: *const Layout, lap: *Lap) ?Event {
     const kind = self.nextKind();
     const boxable = switch (kind) {
-        .hunt, .love, .nap, .hole, .music, .slot => true,
+        .hunt, .love, .hole, .music, .slot => true,
         .chase, .mirror => false,
     };
     const box = boxable and !self.box_last and self.random().uintLessThan(u8, box_odds) == 0;
@@ -542,7 +501,6 @@ fn chooseEvent(self: *Chomp, layout: *const Layout, lap: *Lap) ?Event {
             .high = layout.laneAt(0.35),
         }, &anchor_top) orelse return null } },
         .love => if (self.placeItem(layout, lap, .heart, box)) |_| .{ .love = .wait } else null,
-        .nap => if (self.placeItem(layout, lap, .moon, box)) |_| .{ .nap = .wait } else null,
         .hole => if (self.placeItem(layout, lap, .hole, box)) |_| .{ .hole = .wait } else null,
         .music => if (self.placeItem(layout, lap, .note, box)) |_| .{ .music = .wait } else null,
         .slot => if (self.placeItem(layout, lap, .coin, box)) |_| .{ .slot = .wait } else null,
@@ -581,14 +539,12 @@ fn startHunt(self: *Chomp, layout: *const Layout, lap: *Lap, box: bool) ?Hunt {
 fn placeItem(self: *Chomp, layout: *const Layout, lap: *Lap, kind: ItemKind, box: bool) ?isize {
     const low = layout.laneStartSigned() + item_offset_min;
     const offsets: []const isize = switch (kind) {
-        .moon => &nap_top,
         .mirror => &mirror_top,
         .pellet, .heart, .hole, .note, .coin => &anchor_top,
     };
     const fraction: f64 = switch (kind) {
         .pellet => 0.3,
         .heart => 0.35,
-        .moon => 0.6,
         .hole, .note, .coin => 0.4,
         .mirror => 0.45,
     };
@@ -671,7 +627,7 @@ fn enter(self: *Chomp, layout: *const Layout, lap: *Lap) void {
         if (item.column == position) {
             lap.item = null;
             const collected = switch (item.kind) {
-                .pellet, .heart, .note, .moon, .coin => true,
+                .pellet, .heart, .note, .coin => true,
                 .hole => item.box,
                 .mirror => false,
             };
@@ -684,7 +640,6 @@ fn enter(self: *Chomp, layout: *const Layout, lap: *Lap) void {
     const step: LapStep = switch (event.*) {
         .hunt, .love, .hole, .slot => .walks,
         .chase => |*chase| enterChase(layout, lap, chase),
-        .nap => |*nap| enterNap(nap),
         .music => |*music| self.enterMusic(music, position),
         .mirror => |*mirror| enterMirror(lap, mirror),
     };
@@ -717,7 +672,6 @@ fn trigger(self: *Chomp, layout: *const Layout, lap: *Lap) LapStep {
             hole.* = .{ .sink = .{ .entry = entry, .exit = exit } };
         },
         .music => |*music| music.* = .{ .trail = .{ .column = lap.chomper.position } },
-        .nap => |*nap| nap.* = .{ .yawn = 0 },
         .slot => |*slot| slot.* = .{ .spin = self.planSlot(layout, lap) },
         .chase, .mirror => {},
     }
@@ -743,8 +697,9 @@ fn settle(self: *Chomp, board: *Board, lap: *Lap, step: Step) bool {
             self.nextLevel(board);
             return true;
         },
-        .loses_game => {
-            board.phase = .{ .game_over = 0 };
+        .loses_level => {
+            self.loseLevel();
+            board.phase = .{ .flash = .{ .cause = .loss } };
             return true;
         },
     }
@@ -757,7 +712,6 @@ fn tickEvent(self: *Chomp, board: *Board, lap: *Lap) bool {
         .hunt => |*hunt| self.tickHunt(layout, lap, hunt),
         .chase => |*chase| self.tickChase(layout, lap, chase),
         .love => |*love| tickLove(layout, lap, love),
-        .nap => |*nap| self.tickNap(nap),
         .hole => |*hole| self.tickHole(layout, lap, hole),
         .music => .walks,
         .slot => |*slot| self.tickSlot(slot),
@@ -777,20 +731,8 @@ fn stepCost(lap: *const Lap) u32 {
             .run => cost_power,
             .wait, .rise, .alert, .stop, .hit, .dead => cost_walk,
         },
-        .nap => |*nap| switch (nap.*) {
-            .wait => drowsyCost(lap),
-            .hurry => cost_fast,
-            .yawn, .sleep, .wake => cost_walk,
-        },
         .love, .hole, .music, .slot, .mirror => cost_walk,
     };
-}
-
-fn drowsyCost(lap: *const Lap) u32 {
-    const item = lap.item orelse return cost_walk;
-    const distance = item.column - lap.chomper.position;
-    if (item.box or distance < 1 or distance > drowsy_cells) return cost_walk;
-    return cost_walk + cost_nap_slowdown * @as(u32, @intCast(drowsy_cells + 1 - distance));
 }
 
 fn eventBusy(lap: *const Lap) bool {
@@ -802,7 +744,7 @@ fn eventBusy(lap: *const Lap) bool {
             .win, .lose => true,
             .wait, .spin => false,
         },
-        .love, .nap, .hole, .music, .mirror => false,
+        .love, .hole, .music, .mirror => false,
     };
 }
 
@@ -957,11 +899,7 @@ fn enterChase(layout: *const Layout, lap: *const Lap, chase: *Chase) LapStep {
 }
 
 fn planChase(self: *Chomp, layout: *const Layout, lap: *const Lap, ghost: isize) Chase.Run {
-    const caught = self.chance(catchChance(&.{
-        .previous = self.chase_frames,
-        .now = self.game_frames,
-    }));
-    self.chase_frames = self.game_frames;
+    const caught = self.chance(catch_chance);
     const chomper_position = lap.chomper.position;
     const target = if (caught) target: {
         const room: f64 = @floatFromInt(layout.columnsSigned() - chomper_position);
@@ -1031,7 +969,7 @@ fn tickChase(self: *Chomp, layout: *const Layout, lap: *const Lap, chase: *Chase
         },
         .dead => |*ending| {
             ending.frames += 1;
-            return if (ending.frames >= dead_frames) .loses_game else .waits;
+            return if (ending.frames >= dead_frames) .loses_level else .waits;
         },
     }
 }
@@ -1055,40 +993,6 @@ fn tickLove(layout: *const Layout, lap: *Lap, love: *Love) Step {
             return if (meet.frames >= meet_frames) .clears_level else .waits;
         },
     }
-}
-
-fn enterNap(nap: *Nap) LapStep {
-    switch (nap.*) {
-        .hurry => |*left| {
-            left.* -|= 1;
-            if (left.* == 0) return .ends;
-        },
-        .wait, .yawn, .sleep, .wake => {},
-    }
-    return .walks;
-}
-
-fn tickNap(self: *Chomp, nap: *Nap) Step {
-    switch (nap.*) {
-        .wait, .hurry => return .walks,
-        .yawn => |*frames| {
-            frames.* += 1;
-            if (frames.* >= yawn_frames) {
-                const length = self.random().intRangeAtMost(u32, 220, 440);
-                nap.* = .{ .sleep = .{ .length = length } };
-            }
-        },
-        .sleep => |*sleep| {
-            sleep.frames += 1;
-            if (sleep.frames >= sleep.length) nap.* = .{ .wake = 0 };
-        },
-        .wake => |*frames| {
-            frames.* += 1;
-            if (frames.* >= wake_frames)
-                nap.* = .{ .hurry = self.random().intRangeAtMost(u32, 16, 32) };
-        },
-    }
-    return .waits;
 }
 
 fn tickHole(self: *const Chomp, layout: *const Layout, lap: *Lap, hole: *Hole) Step {
@@ -1160,10 +1064,6 @@ fn alternate(options: *const struct {
     return if (@divFloor(options.frames, options.period) % 2 == 1) options.odd else options.even;
 }
 
-fn chompGlyph(self: *const Chomp, glyph: []const u8, frames: u64) []const u8 {
-    return if (@divFloor(self.frame, frames) % 2 == 1) glyph else glyph_shut;
-}
-
 fn lookOf(glyph: []const u8) Look {
     return .{ .cell = .{ .glyph = glyph, .role = .chomper } };
 }
@@ -1199,15 +1099,6 @@ fn chomperLook(self: *const Chomp, lap: *const Lap) Look {
             else
                 .hidden,
             .wait, .partner => .default,
-        },
-        .nap => |*nap| switch (nap.*) {
-            .wait => .default,
-            .yawn => |frames| lookOf(if (frames < 28) glyph_right else glyph_shut),
-            .sleep => lookOf(glyph_shut),
-            .wake => |frames| lookOf(if (frames < 12)
-                glyph_shut
-            else if (@divFloor(frames - 12, 8) % 2 == 0) glyph_left else glyph_right),
-            .hurry => lookOf(self.chompGlyph(glyph_right, 2)),
         },
         .hole => |*hole| switch (hole.*) {
             .wait => .default,
@@ -1360,12 +1251,6 @@ fn eventBottom(self: *const Chomp, lap: *const Lap, column: isize) ?Cell {
             .meet => |*meet| return meetCell(meet, column),
             .wait => {},
         },
-        .nap => |*nap| switch (nap.*) {
-            .sleep => |*sleep| if (column == lap.chomper.position + 1 and
-                sleep.frames % sleep_cycle_frames < 32)
-                return .{ .glyph = glyph_sleep, .role = .text },
-            .wait, .yawn, .wake, .hurry => {},
-        },
         .hole => |*hole| switch (hole.*) {
             .crumble => |*crumble| {
                 if (column == crumble.exit) return hole_cell;
@@ -1454,20 +1339,6 @@ fn eventTop(lap: *const Lap, column: isize) ?Cell {
             }, column),
             .wait, .rise, .run, .hit => {},
         },
-        .nap => |*nap| switch (nap.*) {
-            .yawn => if (column == chomper_position) return moon_cell,
-            .sleep => |*sleep| {
-                if (column == chomper_position) return moon_cell;
-                const phase = sleep.frames % sleep_cycle_frames;
-                if (column == chomper_position + 2 and phase >= 24 and phase < 60)
-                    return .{ .glyph = "z", .role = .text };
-                if (column == chomper_position + 3 and phase >= 48 and phase < 88)
-                    return .{ .glyph = "Z", .role = .text };
-            },
-            .wake => |frames| if (column == chomper_position and frames < 28)
-                return .{ .glyph = "!", .role = .chomper },
-            .wait, .hurry => {},
-        },
         .hunt => |*hunt| switch (hunt.*) {
             .burst => |*burst| return wordCell(&.{
                 .text = score_text,
@@ -1529,7 +1400,6 @@ fn itemGlyph(kind: ItemKind) []const u8 {
         .heart => glyph_heart,
         .hole => glyph_hole,
         .note => glyph_note,
-        .moon => glyph_moon,
         .coin => glyph_coin,
         .mirror => glyph_mirror,
     };
@@ -1539,7 +1409,7 @@ fn itemCell(self: *const Chomp, item: Item) Cell {
     if (item.box) return .{ .glyph = "?", .role = .text };
     return switch (item.kind) {
         .pellet => self.pelletCell(),
-        .heart, .hole, .note, .moon, .coin, .mirror => .{
+        .heart, .hole, .note, .coin, .mirror => .{
             .glyph = itemGlyph(item.kind),
             .role = .text,
         },
@@ -1569,27 +1439,16 @@ fn levelLabelColumns(level: u32) usize {
     return level_prefix.len + digitCount(level) + 1;
 }
 
-fn labelSpan(self: *const Chomp, board: *const Board) ?Span {
-    return board.layout.titleSpan(switch (board.phase) {
-        .game_over => game_over_text.len,
-        .lap, .flash => levelLabelColumns(self.level),
-    });
-}
-
 fn labelCell(self: *const Chomp, board: *const Board, column: usize) ?Cell {
-    const span = self.labelSpan(board) orelse return null;
+    const span = board.layout.titleSpan(levelLabelColumns(self.level)) orelse return null;
     if (column < span.start or column >= span.end) return null;
     var index = column - span.start;
     const level_role: role.Name = switch (board.phase) {
-        .game_over => |frames| {
-            const shown = frames > flash_blink_start and @divFloor(frames, 10) % 2 == 0;
-            return .{
-                .glyph = game_over_text[index..][0..1],
-                .role = if (shown) .text else .ghost,
-            };
+        .flash => |*flash| if (blinking(flash.frames)) .text else switch (flash.cause) {
+            .clear => .chomper,
+            .loss => .ghost,
         },
-        .flash => |frames| if (blinking(frames)) .text else .chomper,
-        .lap => |*lap| lap.jackpotRole() orelse .chomper,
+        .lap => |*lap| if (lap.caught()) .ghost else lap.jackpotRole() orelse .chomper,
     };
     if (index < level_prefix.len)
         return .{ .glyph = level_prefix[index..][0..1], .role = level_role };
@@ -1612,7 +1471,7 @@ fn topCell(self: *const Chomp, board: *const Board, column: usize) Cell {
     if (self.labelCell(board, column)) |found| return found;
     const lap = switch (board.phase) {
         .lap => |*lap| lap,
-        .flash, .game_over => return frame_cell,
+        .flash => return frame_cell,
     };
     const position: isize = @intCast(column);
     if (!self.topFree(&board.layout, position)) return frame_cell;
@@ -1638,7 +1497,7 @@ fn bottomCell(self: *const Chomp, board: *const Board, column: usize) Cell {
     if (column < layout.laneStart()) return frame_cell;
     const lap = switch (board.phase) {
         .lap => |*lap| lap,
-        .flash, .game_over => |frames| return regrowCell(layout, column, frames),
+        .flash => |*flash| return regrowCell(layout, column, flash.frames),
     };
     const position: isize = @intCast(column);
     if (position == lap.chomper.position) switch (self.chomperLook(lap)) {
@@ -1707,7 +1566,6 @@ const item_glyphs = [_]struct { kind: ItemKind, glyph: []const u8 }{
     .{ .kind = .pellet, .glyph = glyph_shut },
     .{ .kind = .pellet, .glyph = glyph_small },
     .{ .kind = .heart, .glyph = glyph_heart },
-    .{ .kind = .moon, .glyph = glyph_moon },
     .{ .kind = .hole, .glyph = glyph_hole },
     .{ .kind = .note, .glyph = glyph_note },
     .{ .kind = .coin, .glyph = glyph_coin },
@@ -1777,7 +1635,7 @@ test "a new hidden label keeps the eaten cells and the place of the chomper" {
 
 test "every lap starts an event unlike the last, and a box never follows a box or hides a mirror" {
     var chomp: Chomp = .init(7);
-    var items: [2400]?LapItem = undefined;
+    var items: [2100]?LapItem = undefined;
     for (&items, 0..) |*slot, lap| {
         const columns = 80 + lap % 2;
         chomp.fit(&.{ .columns = columns });
@@ -1852,7 +1710,7 @@ fn expectTopClear(chomp: *const Chomp, layout: *const Layout, source: TopSource)
             const board = if (chomp.maybe_board) |*board| board else return 0;
             const lap = switch (board.phase) {
                 .lap => |*lap| lap,
-                .flash, .game_over => return 0,
+                .flash => return 0,
             };
             for (edge, 0..) |*glyph, column| {
                 if (column >= label.start and column < label.end) continue;
@@ -1890,25 +1748,6 @@ fn spells(glyphs: []const []const u8, text: []const u8) bool {
     return true;
 }
 
-test "a moon puts the chomper to sleep on its cell below the moon, and the letters rise right" {
-    var lap = try lapWith(glyph_moon);
-    const chomp = &lap.chomp;
-    var letters: [2]?usize = .{ null, null };
-    for (0..4000) |_| {
-        chomp.advance();
-        if (glyphColumn(chomp, &.{ .edge = .top, .columns = 80, .glyph = "z" })) |column| {
-            try std.testing.expectEqual(@as(?usize, lap.column), chomperColumn(chomp, 80));
-            try std.testing.expectEqualStrings(glyph_moon, chomp.cell(.top, lap.column).glyph);
-            letters[0] = column;
-        }
-        if (glyphColumn(chomp, &.{ .edge = .top, .columns = 80, .glyph = "Z" })) |column|
-            letters[1] = column;
-        if (letters[0] != null and letters[1] != null) break;
-    }
-    try std.testing.expectEqual(@as(?usize, lap.column + 2), letters[0]);
-    try std.testing.expectEqual(@as(?usize, lap.column + 3), letters[1]);
-}
-
 test "a note leaves a fading note in every second cell behind the chomper" {
     var lap = try lapWith(glyph_note);
     const chomp = &lap.chomp;
@@ -1943,7 +1782,7 @@ test "a note trail reaches the right end of the bottom edge" {
 }
 
 test "an eaten item blinks above the waiting chomper, but a hole without a box shows nothing" {
-    for ([_][]const u8{ glyph_shut, glyph_heart, glyph_note, glyph_moon, glyph_coin }) |glyph| {
+    for ([_][]const u8{ glyph_shut, glyph_heart, glyph_note, glyph_coin }) |glyph| {
         var lap = try lapWith(glyph);
         const chomp = &lap.chomp;
         for (0..4000) |_| {
@@ -2013,12 +1852,7 @@ test "the chomper waits on the coin, and only equal reels blink with the level a
         var blinks: usize = 0;
         for (0..win_frames - 1) |_| {
             chomp.advance();
-            const label = glyphColumn(&chomp, &.{
-                .edge = .top,
-                .columns = columns,
-                .glyph = "L",
-            }) orelse return error.TestExpectedLabel;
-            const label_role = chomp.cell(.top, label).role;
+            const label_role = try labelRole(&chomp, columns);
             if (!edgeShows(&chomp, &.{ .edge = .top, .columns = columns, .text = jackpot_text })) {
                 if (equal) try std.testing.expectEqual(chomp.cell(.top, start).role, label_role);
                 blinks += @intFromBool(label_role == .text);
@@ -2068,7 +1902,7 @@ fn slotEvent(chomp: *const Chomp) ?*const Slot {
     const event = lapEvent(chomp) orelse return null;
     return switch (event.*) {
         .slot => |*slot| slot,
-        .hunt, .chase, .love, .nap, .hole, .music, .mirror => null,
+        .hunt, .chase, .love, .hole, .music, .mirror => null,
     };
 }
 
@@ -2076,7 +1910,7 @@ fn lapEvent(chomp: *const Chomp) ?*const Event {
     const board = if (chomp.maybe_board) |*board| board else return null;
     const lap = switch (board.phase) {
         .lap => |*lap| lap,
-        .flash, .game_over => return null,
+        .flash => return null,
     };
     return if (lap.event) |*event| event else null;
 }
@@ -2148,7 +1982,7 @@ test "a ghost that misses the chomper curses above itself before it fades" {
 }
 
 test "a caught chomper leaves a grave under RIP on the top edge" {
-    var chomp: Chomp = .init(0);
+    var chomp: Chomp = .init(1);
     chomp.fit(&.{ .columns = 80 });
     const caught = for (0..1_000_000) |_| {
         chomp.advance();
@@ -2193,39 +2027,78 @@ fn lapWith(glyph: []const u8) !struct { chomp: Chomp, column: usize } {
     return error.TestExpectedItem;
 }
 
-test "the catch chance follows a survival curve whose median is four and a half minutes" {
-    const median: u64 = @divExact(catch_ms_median, paint.frame_ms);
-    try std.testing.expectApproxEqAbs(
-        @as(f64, 0.5),
-        catchChance(&.{ .previous = 0, .now = median }),
-        1e-9,
-    );
-    const half = @divFloor(median, 2);
-    const first = catchChance(&.{ .previous = 0, .now = half });
-    const second = catchChance(&.{ .previous = half, .now = median });
-    try std.testing.expect(first < second);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.5), (1 - first) * (1 - second), 1e-9);
-    try std.testing.expectEqual(@as(f64, 1), catchChance(&.{ .previous = 0, .now = median * 100 }));
+test "a catch costs one level after the grave, but the level never drops below 1" {
+    var caught: Chomp = .init(0);
+    caught.fit(&.{ .columns = 80 });
+    const hit = for (0..1_000_000) |_| {
+        caught.advance();
+        if (chaseStage(&caught) == .hit) break true;
+    } else false;
+    try std.testing.expect(hit);
+    for ([_]struct { before: u32, after: u32 }{
+        .{ .before = 1, .after = 1 },
+        .{ .before = 2, .after = 1 },
+        .{ .before = 10, .after = 9 },
+    }) |levels| {
+        var chomp = caught;
+        chomp.level = levels.before;
+        for (0..hit_frames + dead_frames - 1) |_| chomp.advance();
+        try std.testing.expectEqual(@as(?std.meta.Tag(Chase), .dead), chaseStage(&chomp));
+        try expectLevelLabel(&chomp, &.{ .columns = 80, .level = levels.before });
+        chomp.advance();
+        try std.testing.expect(chomp.maybe_board.?.phase == .flash);
+        try expectLevelLabel(&chomp, &.{ .columns = 80, .level = levels.after });
+    }
 }
 
-test "a game ends with a game over label, and the next game starts at level 1" {
-    var chomp: Chomp = .init(3);
+test "a catch turns the level label red until the next lap starts" {
+    var chomp: Chomp = .init(1);
     chomp.fit(&.{ .columns = 80 });
-    var level_one_left = false;
-    const ended = for (0..1_000_000) |frame| {
+    const hit = for (0..1_000_000) |_| {
         chomp.advance();
-        if (frame % game_over_frames != 0) continue;
-        if (edgeShows(&chomp, &.{ .edge = .top, .columns = 80, .text = "Game over" })) break true;
-        if (!edgeShows(&chomp, &.{ .edge = .top, .columns = 80, .text = " Level 1 " }))
-            level_one_left = true;
+        if (chaseStage(&chomp) == .hit) break true;
     } else false;
-    try std.testing.expect(ended and level_one_left);
-    for (0..game_over_frames) |_| chomp.advance();
-    try std.testing.expect(edgeShows(&chomp, &.{
-        .edge = .top,
-        .columns = 80,
-        .text = "─ Level 1 ─",
-    }));
+    try std.testing.expect(hit);
+    var flash_roles: std.EnumSet(role.Name) = .empty;
+    for (0..hit_frames + dead_frames + flash_frames) |_| {
+        const label_role = try labelRole(&chomp, 80);
+        switch (chomp.maybe_board.?.phase) {
+            .lap => try std.testing.expectEqual(role.Name.ghost, label_role),
+            .flash => flash_roles.insert(label_role),
+        }
+        chomp.advance();
+    }
+    try std.testing.expect(flash_roles.eql(.initMany(&.{ .ghost, .text })));
+    try std.testing.expect(chomp.maybe_board.?.phase == .lap);
+    try std.testing.expectEqual(role.Name.chomper, try labelRole(&chomp, 80));
+}
+
+fn labelRole(chomp: *const Chomp, columns: usize) !role.Name {
+    const label = glyphColumn(chomp, &.{ .edge = .top, .columns = columns, .glyph = "L" }) orelse
+        return error.TestExpectedLabel;
+    return chomp.cell(.top, label).role;
+}
+
+test "the flash after a loss blinks the level label red, and the flash after a clear yellow" {
+    const chomp: Chomp = .init(1);
+    const layout: Layout = .{ .columns = 80 };
+    const span = layout.titleSpan(levelLabelColumns(chomp.level)) orelse
+        return error.TestExpectedLabel;
+    for ([_]struct { cause: Flash.Cause, label_role: role.Name }{
+        .{ .cause = .clear, .label_role = .chomper },
+        .{ .cause = .loss, .label_role = .ghost },
+    }) |case| {
+        var roles: std.EnumSet(role.Name) = .empty;
+        for (0..flash_frames) |frames| {
+            const board: Board = .{
+                .layout = layout,
+                .phase = .{ .flash = .{ .cause = case.cause, .frames = @intCast(frames) } },
+            };
+            const shown = chomp.labelCell(&board, span.start) orelse return error.TestExpectedLabel;
+            roles.insert(shown.role);
+        }
+        try std.testing.expect(roles.eql(.initMany(&.{ case.label_role, .text })));
+    }
 }
 
 test "the top edge names level 1 from the start and the next level after a cleared lap" {
@@ -2265,21 +2138,18 @@ test "a resize keeps the level and starts a new lap" {
     try std.testing.expectEqual(@as(?usize, 0), chomperColumn(&chomp, 120));
 }
 
-test "a change of the width after a catch starts the next game at level 1" {
+test "a change of the width after a catch costs one level" {
     for ([_]std.meta.Tag(Chase){ .hit, .dead }) |stage| {
         var chomp: Chomp = .init(0);
         chomp.fit(&.{ .columns = 80 });
         const reached = for (0..1_000_000) |_| {
             chomp.advance();
-            if (chaseStage(&chomp) == stage) break true;
+            if (chaseStage(&chomp) == stage and chomp.level > 1) break true;
         } else false;
-        try std.testing.expect(reached and chomp.level > 1);
+        try std.testing.expect(reached);
+        const level = chomp.level;
         chomp.fit(&.{ .columns = 90 });
-        try std.testing.expect(edgeShows(&chomp, &.{
-            .edge = .top,
-            .columns = 90,
-            .text = "─ Level 1 ─",
-        }));
+        try expectLevelLabel(&chomp, &.{ .columns = 90, .level = level - 1 });
     }
 }
 
@@ -2287,29 +2157,6 @@ fn chaseStage(chomp: *const Chomp) ?std.meta.Tag(Chase) {
     const event = lapEvent(chomp) orelse return null;
     return switch (event.*) {
         .chase => |*chase| std.meta.activeTag(chase.*),
-        .hunt, .love, .nap, .hole, .music, .slot, .mirror => null,
+        .hunt, .love, .hole, .music, .slot, .mirror => null,
     };
-}
-
-test "a game ends after about five minutes at the median on a narrow and on a wide terminal" {
-    for ([_]usize{ 83, 178 }) |columns| {
-        var minutes: [61]f64 = undefined;
-        for (&minutes, 0..) |*slot, seed| {
-            var chomp: Chomp = .init(seed);
-            chomp.fit(&.{ .columns = columns });
-            var frames: u64 = 0;
-            while (frames < 1_000_000) : (frames += 1) {
-                chomp.advance();
-                if (frames % game_over_frames == 0 and edgeShows(&chomp, &.{
-                    .edge = .top,
-                    .columns = columns,
-                    .text = "Game over",
-                })) break;
-            }
-            slot.* = @as(f64, @floatFromInt(frames * paint.frame_ms)) / std.time.ms_per_min;
-        }
-        std.mem.sort(f64, &minutes, {}, std.sort.asc(f64));
-        const median = minutes[@divFloor(minutes.len, 2)];
-        try std.testing.expect(median > 4.5 and median < 6.5);
-    }
 }

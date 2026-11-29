@@ -369,9 +369,9 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "The default animation `chomp` is a small arcade game on the frame. " ++
             "A chomper eats the bottom edge. " ++
             "Each lap can hold a random event. " ++
-            "A ghost chase can end the game. " ++
+            "A ghost that catches the chomper removes a level. " ++
+            "The level does not go below 1. " ++
             "A slot jackpot adds a level. " ++
-            "At the median, a game lasts about five minutes of animation. " ++
             "The game continues across turns. " ++
             "A start of Drinky and a clear of the conversation start a new game. " ++
             "Unlike the other animations, it does not show stalled turns. " ++
