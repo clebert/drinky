@@ -4,20 +4,17 @@ A dependency-free terminal coding agent.
 
 <img src="www/drinky.svg" alt="Drinky" width="400">
 
-Drinky can read, search, and change files or run commands in the working directory. On macOS, a
-sandbox limits these changes to the project and a few temporary and cache directories. The
-conversation stays in the terminal scrollback. Drinky keeps no history of old conversations. `/gist`
-writes a compressed summary of the current task. After a review, the user can carry it into a new
-conversation at once or save it. `/gists` carries a saved gist into a new conversation. A gist
-leaves out tool calls and reasoning, so it usually works even after a context overflow.
+Drinky is one Zig program. It writes the conversation into the normal scrollback of your terminal.
 
-Drinky supports Anthropic, OpenAI, xAI, OpenRouter, DeepSeek, Thinking Machines (Tinker), and Gemini
-Enterprise Agent Platform (Vertex AI). It learns models from the providers and uses public metadata
-for prices and model capabilities. Tinker prices come from the price lists that Thinking Machines
-publishes.
+- **Use your subscription.** Sign in with your Claude, ChatGPT, or Grok subscription, or pay per
+  token through seven providers.
+- **Gists instead of compaction.** `/gist` summarizes the task, and a clean conversation continues
+  it.
+- **Get a second opinion.** A subagent with another model can review the work.
+- **Make style guides stick.** Pair a skill with a file pattern, and the agent never edits a
+  matching file without it.
 
-Drinky is a single Zig program. Instruction files and skills define how the agent works. The model
-can read the command, config, and key reference through the `describe_drinky` tool.
+Drinky also shows the cost of each session, runs headless, and takes work from MCP clients.
 
 ## Build and run
 
