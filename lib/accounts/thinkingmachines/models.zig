@@ -92,7 +92,7 @@ fn parse(gpa: std.mem.Allocator, body: []const u8) error{ OutOfMemory, BadModelL
 fn decode(value: *const std.json.Value) ?Model {
     const object = providers.json.object(value) orelse return null;
     const name = providers.json.string(object.getPtr("model_name")) orelse return null;
-    if (!std.mem.startsWith(u8, name, author)) return null;
+    if (!std.mem.startsWith(u8, name, author) or name.len == author.len) return null;
     if (!(providers.json.boolean(object.getPtr("sampleable")) orelse false)) return null;
     var model = Model.init(name) catch return null;
     model.context_window = json.positive(u64, object.getPtr("max_context_length"));
@@ -221,6 +221,7 @@ const capabilities =
     \\  {"model_name":"thinkingmachines/Inkling-Train-Only","max_context_length":65536,
     \\   "sampleable":false},
     \\  {"model_name":"thinkingmachines/Inkling-Unstated","max_context_length":65536},
+    \\  {"model_name":"thinkingmachines/","max_context_length":65536,"sampleable":true},
     \\  {"model_name":"Qwen/Qwen3.5-4B","max_context_length":65536,"sampleable":true},
     \\  {"max_context_length":65536,"sampleable":true},
     \\  "not-an-object"

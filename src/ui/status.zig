@@ -64,6 +64,7 @@ const Parts = struct {
     credits: bool,
     cache: bool,
     account: bool,
+    author: bool,
     effort: bool,
     access: bool,
 
@@ -82,6 +83,7 @@ const Parts = struct {
         .credits = true,
         .cache = true,
         .account = true,
+        .author = true,
         .effort = true,
         .access = true,
     };
@@ -100,6 +102,7 @@ const Reduction = enum {
     drop_credits,
     drop_cost,
     drop_account,
+    drop_author,
     drop_branch,
     drop_place,
     drop_effort,
@@ -148,6 +151,7 @@ fn reduce(parts: *Parts, reduction: Reduction) void {
         .drop_quota_short => parts.quota_short = false,
         .drop_credits => parts.credits = false,
         .drop_account => parts.account = false,
+        .drop_author => parts.author = false,
         .drop_branch => parts.branch = .hidden,
         .drop_place => parts.place = .hidden,
         .drop_effort => parts.effort = false,
@@ -270,7 +274,7 @@ fn writeRight(line: *Line, info: *const Info, parts: *const Parts) !void {
         line.mark(value_start, .warning);
         return writeEffort(line, info, parts);
     };
-    try line.out.writeAll(model);
+    try line.out.writeAll(if (parts.author) model else application.query.modelWithoutAuthor(model));
     line.mark(value_start, .text);
     try writeEffort(line, info, parts);
 }
@@ -692,6 +696,38 @@ test "a narrow window shortens fields before it gives up parts" {
             std.mem.find(u8, painted, "Effort:") != null,
             std.mem.find(u8, painted, "xhigh") != null,
         );
+    }
+}
+
+test "a narrow window drops the model author after the account and before the branch" {
+    const gpa = std.testing.allocator;
+    const steps = [_]struct {
+        columns: usize,
+        shows: []const []const u8,
+        hides: []const []const u8,
+    }{
+        .{
+            .columns = 87,
+            .shows = &.{ "~/…/drinky (main)", "Model: thinkingmachines/Inkling-2-Mini · " },
+            .hides = &.{"thinkingmachines-api-key"},
+        },
+        .{
+            .columns = 86,
+            .shows = &.{ "~/…/drinky (main)", "Model: Inkling-2-Mini · Effort: xhigh" },
+            .hides = &.{"thinkingmachines"},
+        },
+    };
+    for (steps) |step| {
+        var rig: testing.Rig = undefined;
+        rig.init(gpa);
+        defer rig.deinit();
+        var info = test_info;
+        info.account = "thinkingmachines-api-key";
+        info.model = "thinkingmachines/Inkling-2-Mini";
+        try renderForTest(&rig, &info, step.columns);
+        const plain = try rig.plain();
+        try testing.expectShows(plain, step.shows);
+        try testing.expectHides(plain, step.hides);
     }
 }
 

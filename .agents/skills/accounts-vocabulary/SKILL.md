@@ -9,7 +9,7 @@ description:
 
 ## Models
 
-- **author**: The slug before the slash in an OpenRouter model id, as in `openai` of
+- **author**: The slug before the slash in an OpenRouter or Tinker model id, as in `openai` of
   `openai/gpt-5.6-sol`. OpenRouter keeps `provider` for the company that serves a request.
 - **public metadata**: The price, window, effort, thinking, and tool facts of a model. Drinky stores
   them in `metadata.json`. Never write **OpenRouter** for that source.

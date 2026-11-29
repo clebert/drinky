@@ -143,6 +143,11 @@ pub fn authorOf(name: []const u8) []const u8 {
     return name[0..separator];
 }
 
+pub fn withoutAuthor(name: []const u8) []const u8 {
+    const separator = std.mem.findScalar(u8, name, '/') orelse return name;
+    return name[separator + 1 ..];
+}
+
 fn vendorAuthor(vendor: Account.Vendor) ?[]const u8 {
     return switch (vendor) {
         .anthropic => "anthropic",

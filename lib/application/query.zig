@@ -121,6 +121,10 @@ pub fn accountsOf(
     return result;
 }
 
+pub fn modelWithoutAuthor(name: []const u8) []const u8 {
+    return accounts.Metadata.withoutAuthor(name);
+}
+
 pub fn modelOf(account: usize, model: *const accounts.Model) Model {
     return .{
         .name = model.name(),
