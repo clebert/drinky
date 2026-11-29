@@ -54,6 +54,10 @@ pub fn apply(
             finishThinking(self);
             try runCall(self, turn, call, time);
         },
+        .tool_progress => |*progress| {
+            const block = turn.callById(progress.call_id) orelse return null;
+            try block.call.?.keepProgress(self.gpa, &progress.progress);
+        },
         .tool_result => |*result| {
             finishThinking(self);
             try settleCall(self, turn, result, time.awake_ms);
@@ -297,6 +301,47 @@ test "a tool call is pending while it streams and names its subject once it runs
     }
 }
 
+test "a progress report reaches the live call, and its agent reaches the result record" {
+    var reduction: testing.Reduction = undefined;
+    reduction.init(std.testing.allocator, .{ .effort = .high });
+    defer reduction.deinit();
+    try reduction.start("prompt");
+    const call: core.Tool.Call = .{
+        .id = "s1",
+        .name = "subagent",
+        .arguments = "{\"prompt\":\"Review.\"}",
+    };
+    const time: Surface.Time = .{ .awake_ms = 1, .boot_ms = 1 };
+    _ = try reduction.apply(&.{ .tool_call_started = "subagent" }, time);
+    _ = try reduction.apply(&.{ .tool_started = call }, time);
+    const progress: core.Tool.Progress = .{ .subagent = .{
+        .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .max },
+        .phase = .{ .tools = .{ .names = &.{"bash"}, .command = "zig build" } },
+        .phase_started_ms = 1,
+        .reports = 1,
+    } };
+    _ = try reduction.apply(&.{ .tool_progress = .{
+        .call_id = "s1",
+        .progress = progress,
+    } }, time);
+    _ = try reduction.apply(&.{ .tool_progress = .{
+        .call_id = "unknown",
+        .progress = .{ .output_bytes = 1 },
+    } }, time);
+    const live = lastLive(&reduction).?;
+    const shown = live.calls[0].phase.running.progress.?.subagent;
+    try std.testing.expectEqualStrings("zig build", shown.phase.tools.command.?);
+
+    _ = try reduction.apply(&.{ .tool_result = .{
+        .call = call,
+        .output = .{ .content = "Looks good." },
+    } }, time);
+    const entries = reduction.surface.transcript.entries();
+    const result = entries[entries.len - 1].record.content.tool_result;
+    try std.testing.expectEqualStrings("openai-api-key/gpt-5.6-sol", result.agent.?.model);
+    try std.testing.expectEqual(core.Provider.Effort.max, result.agent.?.effort);
+}
+
 fn lastLive(reduction: *const testing.Reduction) ?*const Live {
     var index = reduction.events.items.len;
     while (index > 0) {
@@ -374,6 +419,12 @@ fn checkReductionAllocations(gpa: std.mem.Allocator) error{OutOfMemory}!void {
         .{ .tool_call_started = "read" },
         .{ .tool_call_arguments = call.arguments },
         .{ .tool_started = call },
+        .{ .tool_progress = .{ .call_id = "call", .progress = .{ .subagent = .{
+            .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+            .phase = .{ .tools = .{ .names = &.{"bash"}, .command = "zig build" } },
+            .phase_started_ms = 1,
+            .reports = 1,
+        } } } },
         .{ .tool_result = .{ .call = call, .output = .{ .content = "text" } } },
         .committed,
         .{ .message_joined = "Also." },

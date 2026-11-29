@@ -240,6 +240,7 @@ pub const Event = union(enum) {
     tool_call_started: []const u8,
     tool_call_arguments: []const u8,
     tool_started: Tool.Call,
+    tool_progress: ToolProgress,
     tool_result: ToolResult,
     committed,
     checkpoint: u64,
@@ -257,6 +258,11 @@ pub const Event = union(enum) {
     turn_ended: Outcome,
 
     pub const RetryStart = enum { resent, continue_requested };
+
+    pub const ToolProgress = struct {
+        call_id: []const u8,
+        progress: Tool.Progress,
+    };
 
     pub const ToolResult = struct {
         call: Tool.Call,
@@ -297,6 +303,14 @@ pub const Event = union(enum) {
             .tool_call_started => |name| .{ .tool_call_started = try gpa.dupe(u8, name) },
             .tool_call_arguments => |delta| .{ .tool_call_arguments = try gpa.dupe(u8, delta) },
             .tool_started => |*call| .{ .tool_started = try call.dupe(gpa) },
+            .tool_progress => |*progress| {
+                const call_id = try gpa.dupe(u8, progress.call_id);
+                errdefer gpa.free(call_id);
+                return .{ .tool_progress = .{
+                    .call_id = call_id,
+                    .progress = try progress.progress.dupe(gpa),
+                } };
+            },
             .tool_result => |*result| {
                 const call = try result.call.dupe(gpa);
                 errdefer call.deinit(gpa);
@@ -350,6 +364,10 @@ pub const Event = union(enum) {
             => |bytes| gpa.free(bytes),
             .aside_ended => |*outcome| outcome.deinit(gpa),
             .tool_started => |*call| call.deinit(gpa),
+            .tool_progress => |*progress| {
+                gpa.free(progress.call_id);
+                progress.progress.deinit(gpa);
+            },
             .tool_result => |*result| {
                 result.call.deinit(gpa);
                 result.output.deinit(gpa);
@@ -804,6 +822,33 @@ test "tool charges reach the client before the result and survive cancellation" 
     const expected = "tool_call_started:write\ntool_started:w1\ncost:0.25\ncost:0.5\n" ++
         "tool_result:w1:" ++ fixture.canceled_text ++ ":canceled\ncommitted\nturn_ended:canceled";
     try std.testing.expectEqualStrings(expected, try harness.turn("hi"));
+}
+
+test "a canceled subagent call names its last phase for the model" {
+    var harness: testing.Harness = undefined;
+    try harness.init(std.testing.allocator, std.testing.io, &.{});
+    defer harness.deinit();
+    harness.runner.progress = .{ .subagent = .{
+        .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+        .phase = .{ .tools = .{ .names = &.{"bash"}, .command = "zig build test" } },
+        .phase_started_ms = std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds(),
+        .reports = 1,
+    } };
+    harness.runner.hook = .{
+        .session = &harness.session,
+        .command = .cancel,
+        .after_cancel = .fail,
+    };
+    harness.provider.load(&.{.{ .done = &.{
+        fixture.toolCall(fixture.write_call),
+        fixture.stop_complete,
+    } }});
+    const expected = "tool_call_started:write\ntool_started:w1\ntool_progress:w1:bash\n" ++
+        "tool_result:w1:" ++ fixture.canceled_text ++ " The subagent ran bash for ";
+    const lines = try harness.turn("hi");
+    try std.testing.expect(std.mem.startsWith(u8, lines, expected));
+    const note = ". The command was `zig build test`.:canceled";
+    try std.testing.expect(std.mem.find(u8, lines, note) != null);
 }
 
 test "a turn reports only the last usage of each attempt before it runs tools" {
@@ -2642,6 +2687,12 @@ test "a copy of each event owns its bytes, and a failed copy leaks nothing" {
         .{ .tool_call_started = "read" },
         .{ .tool_call_arguments = "{}" },
         .{ .tool_started = call },
+        .{ .tool_progress = .{ .call_id = "c1", .progress = .{ .subagent = .{
+            .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+            .phase = .{ .tools = .{ .names = &.{"bash"}, .command = "zig build" } },
+            .phase_started_ms = 1,
+            .reports = 1,
+        } } } },
         .{ .tool_result = .{ .call = call, .output = .{ .content = "done" } } },
         .{ .model_served = .{ .requested = "a", .served = "b" } },
         .{ .skill_loaded = .{ .name = "zig-style", .source = "SKILL.md" } },

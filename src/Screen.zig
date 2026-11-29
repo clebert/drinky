@@ -58,12 +58,25 @@ pub const Time = struct {
 
 const PageWait = struct {
     started_ms: i64,
-    received_bytes: usize = 0,
+    data_ms: ?i64 = null,
     thinking: bool = false,
-    seconds_shown: ?i64 = null,
+    shown: ?ui.Page.Wait = null,
 
-    fn seconds(self: *const PageWait, now_ms: i64) i64 {
-        return @divFloor(@max(now_ms - self.started_ms, 0), std.time.ms_per_s);
+    fn at(self: *const PageWait, now_ms: i64) ui.Page.Wait {
+        return .{
+            .elapsed_ms = wholeSeconds(now_ms - self.started_ms),
+            .silent_ms = if (self.data_ms) |data_ms| wholeSeconds(now_ms - data_ms) else null,
+            .thinking = self.thinking,
+        };
+    }
+
+    fn outdated(self: *const PageWait, now_ms: i64) bool {
+        const shown = self.shown orelse return true;
+        return !std.meta.eql(shown, self.at(now_ms));
+    }
+
+    fn wholeSeconds(milliseconds: i64) i64 {
+        return @divFloor(@max(milliseconds, 0), std.time.ms_per_s) * std.time.ms_per_s;
     }
 };
 
@@ -102,6 +115,7 @@ pub const Widget = union(enum) {
 pub const Turn = struct {
     calls: std.ArrayList(application.Live.Call),
     thinking: bool,
+    data_ms: ?i64,
     work_line: std.ArrayList(u8),
     work_layout: ui.Block.Work.Layout,
     work_hash: ?u64,
@@ -112,6 +126,7 @@ pub const Turn = struct {
     const empty: Turn = .{
         .calls = .empty,
         .thinking = false,
+        .data_ms = null,
         .work_line = .empty,
         .work_layout = .{},
         .work_hash = null,
@@ -145,41 +160,38 @@ pub const Turn = struct {
     fn workBox(self: *Turn, gpa: std.mem.Allocator, options: *const WorkOptions) !?ui.paint.Box {
         if (options.verbose and self.calls.items.len == 0) return null;
         const thinking = self.thinking and !options.verbose;
-        var started_ms: ?i64 = null;
-        var summary: ui.Block.Work.Summary = .{
-            .elapsed_ms = 0,
-            .tools = self.calls.items.len,
-            .received_bytes = 0,
-            .status = null,
-        };
-        if (options.open) |run| {
-            started_ms = run.started_ms;
-            summary.tools = run.tools + self.calls.items.len;
-            summary.received_bytes = run.received_bytes;
-        }
+        var started_ms: ?i64 = if (options.open) |run| run.started_ms else null;
         var activity_text: std.ArrayList(u8) = .empty;
         defer activity_text.deinit(gpa);
         if (thinking) try activity_text.appendSlice(gpa, "thinking");
         for (self.calls.items, 0..) |*call, index| {
             started_ms = @min(started_ms orelse call.opened_ms, call.opened_ms);
-            summary.received_bytes += call.argument_bytes;
             if (thinking or self.liveCallBefore(index, call.name)) continue;
-            if (activity_text.items.len > 0) try activity_text.appendSlice(gpa, ", ");
-            const name_start = activity_text.items.len;
-            try activity_text.appendSlice(gpa, call.name);
-            const shown = format.singleLine(activity_text.items[name_start..]);
-            activity_text.shrinkRetainingCapacity(name_start + shown.len);
+            try format.appendToolName(gpa, &activity_text, call.name);
         }
-        summary.elapsed_ms = options.now_ms - (started_ms orelse return null);
+        const elapsed_ms = options.now_ms - (started_ms orelse return null);
+        const silent_ms = if (self.data_ms) |data_ms| options.now_ms - data_ms else null;
         var command_buffer: [command_bytes_max]u8 = undefined;
+        var phase_text: std.ArrayList(u8) = .empty;
+        defer phase_text.deinit(gpa);
+        const open: ui.Block.Work.Summary.Open = try self.runningSubagent(gpa, &.{
+            .phase = &phase_text,
+            .command = &command_buffer,
+            .silent_ms = silent_ms,
+        }) orelse .{
+            .actor = .agent,
+            .activity = if (activity_text.items.len > 0) activity_text.items else "waiting",
+            .command = self.runningCommand(&command_buffer),
+            .silent_ms = silent_ms,
+        };
+        const summary: ui.Block.Work.Summary = .{
+            .elapsed_ms = elapsed_ms,
+            .state = .{ .open = open },
+        };
         self.work_line.clearRetainingCapacity();
         var out: std.Io.Writer.Allocating = .fromArrayList(gpa, &self.work_line);
         defer self.work_line = out.toArrayList();
-        summary.write(&out.writer, &.{
-            .activity = activity_text.items,
-            .command = self.runningCommand(&command_buffer),
-            .layout = &self.work_layout,
-        }) catch return error.OutOfMemory;
+        summary.write(&out.writer, &self.work_layout) catch return error.OutOfMemory;
         return ui.Block.Work.box(out.written(), &self.work_layout, null);
     }
 
@@ -190,8 +202,44 @@ pub const Turn = struct {
                 const subject = running.subject orelse continue;
                 switch (subject.kind) {
                     .command => return format.mainCommand(buffer, subject.text),
-                    .path, .pattern => {},
+                    .path, .pattern, .prompt => {},
                 }
+            },
+        };
+        return null;
+    }
+
+    fn runningSubagent(self: *const Turn, gpa: std.mem.Allocator, options: *const struct {
+        phase: *std.ArrayList(u8),
+        command: *[command_bytes_max]u8,
+        silent_ms: ?i64,
+    }) error{OutOfMemory}!?ui.Block.Work.Summary.Open {
+        for (self.calls.items) |*call| switch (call.phase) {
+            .pending => {},
+            .running => |running| {
+                const progress = running.progress orelse continue;
+                const subagent = switch (progress) {
+                    .subagent => |subagent| subagent,
+                    .output_bytes => continue,
+                };
+                const phase = options.phase;
+                var command: ?[]const u8 = null;
+                switch (subagent.phase) {
+                    .tools => |tools| {
+                        for (tools.names) |name| try format.appendToolName(gpa, phase, name);
+                        if (tools.command) |text|
+                            command = format.mainCommand(options.command, text);
+                    },
+                    .starting, .waiting, .thinking, .writing, .retrying => {
+                        try phase.appendSlice(gpa, @tagName(subagent.phase));
+                    },
+                }
+                return .{
+                    .actor = .subagent,
+                    .activity = phase.items,
+                    .command = command,
+                    .silent_ms = options.silent_ms,
+                };
             },
         };
         return null;
@@ -308,7 +356,7 @@ pub fn changeOf(event: *const application.Event) ?Change {
     };
 }
 
-pub fn applyChange(self: *Screen, change: *const Change) !void {
+pub fn applyChange(self: *Screen, change: *const Change, now_ms: i64) !void {
     switch (change.*) {
         .append_record => |record| {
             var block = try self.blockFrom(record);
@@ -331,7 +379,9 @@ pub fn applyChange(self: *Screen, change: *const Change) !void {
         .statistics => |statistics| self.statistics = statistics,
         .clear_conversation => try self.clearConversation(),
     }
-    if (self.activeTurn() != null) self.animation.markProgress();
+    const turn = self.activeTurn() orelse return;
+    self.animation.markProgress();
+    turn.data_ms = now_ms;
 }
 
 fn blockFrom(self: *Screen, record: *const application.Record) !ui.Block {
@@ -416,14 +466,14 @@ fn toolBlock(self: *Screen, result: *const application.Record.Result) !ui.Block 
         .subject_kind = if (result.description.subject) |value| value.kind else null,
         .output = &result.output,
         .elapsed_ms = result.elapsed_ms,
+        .agent = result.agent,
     });
     defer line.deinit(self.gpa);
     return .init(self.gpa, &.{ .tool_result = .{
         .text = line.text,
         .metadata = line.metadata,
-        .command = line.command,
+        .input = line.input,
         .started_ms = result.started_ms,
-        .received_bytes = result.received_bytes,
     } });
 }
 
@@ -561,12 +611,9 @@ fn showGenerating(
         if (!sameMessage(&page.retry, &message)) try page.setRetry(&message);
     }
     if (self.page_wait == null) self.page_wait = .{ .started_ms = generating.started_ms };
-    const shown = &self.page_wait.?;
-    if (shown.received_bytes == generating.received_bytes and
-        shown.thinking == generating.thinking) return;
-    shown.received_bytes = generating.received_bytes;
-    shown.thinking = generating.thinking;
-    shown.seconds_shown = null;
+    const wait = &self.page_wait.?;
+    wait.data_ms = generating.data_ms;
+    wait.thinking = generating.thinking;
 }
 
 fn sameMessage(maybe_shown: *const ?ui.Message, message: *const ui.Message) bool {
@@ -643,14 +690,10 @@ fn pageWaiting(self: *const Screen, page: *const ui.Page) bool {
 fn showPageWait(self: *Screen, page: *ui.Page, now_ms: i64) void {
     if (!self.pageWaiting(page)) return;
     const wait = &self.page_wait.?;
-    const seconds = wait.seconds(now_ms);
-    if (wait.seconds_shown == seconds) return;
-    page.refreshWait(&.{
-        .elapsed_ms = seconds * std.time.ms_per_s,
-        .received_bytes = wait.received_bytes,
-        .thinking = wait.thinking,
-    });
-    wait.seconds_shown = seconds;
+    if (!wait.outdated(now_ms)) return;
+    const shown = wait.at(now_ms);
+    page.refreshWait(&shown);
+    wait.shown = shown;
 }
 
 pub fn closePage(self: *Screen) void {
@@ -867,8 +910,7 @@ pub fn advanceFrame(self: *Screen, now_ms: i64) bool {
             activity_changed = true;
         },
         .page => |*page| if (self.pageWaiting(page)) {
-            const wait = &self.page_wait.?;
-            activity_changed = wait.seconds_shown != wait.seconds(now_ms);
+            activity_changed = self.page_wait.?.outdated(now_ms);
         },
         .prompt => {},
     }
@@ -1014,7 +1056,7 @@ const Rig = struct {
     }
 
     fn mirror(self: *Rig, event: *const application.Event) !void {
-        if (changeOf(event)) |*change| try self.screen.applyChange(change);
+        if (changeOf(event)) |*change| try self.screen.applyChange(change, self.time.awake_ms);
         if (event.* == .state) try self.screen.applyState(&self.shown(&event.state));
     }
 
@@ -1178,7 +1220,7 @@ test "a running tool uses the final call name instead of the streamed name" {
     defer gpa.free(painted);
     try expectSummary(
         painted,
-        "Agent: work (write) · Time: 0s · Tools: 1 · Received: 0 B",
+        "Work: agent write · Time: 0s",
     );
     try std.testing.expect(std.mem.find(u8, painted, "partial") == null);
 }
@@ -1446,7 +1488,7 @@ test "a work row in a small window keeps its current measurements and final stat
     const first = try device.snapshot(arena.allocator());
     try expectSummary(
         try std.mem.join(arena.allocator(), "\n", first.rows),
-        "Agent: work (thinking) · Time: 0s · Tools: 0 · Received: 3 B",
+        "Work: agent thinking · Time: 0s",
     );
     rig.time.awake_ms = 3_000;
     try rig.apply(&.{ .reasoning = "def" });
@@ -1455,9 +1497,9 @@ test "a work row in a small window keeps its current measurements and final stat
     const active_rows = try std.mem.join(arena.allocator(), "\n", active.rows);
     try expectSummary(
         active_rows,
-        "Agent: work (thinking) · Time: 3s · Tools: 0 · Received: 6 B",
+        "Work: agent thinking · Time: 3s",
     );
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active_rows, "Agent: work"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active_rows, "Work: "));
     rig.time.awake_ms = 4_000;
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
@@ -1466,9 +1508,9 @@ test "a work row in a small window keeps its current measurements and final stat
     const complete_rows = try std.mem.join(arena.allocator(), "\n", complete.rows);
     try expectSummary(
         complete_rows,
-        "Agent: work (complete) · Time: 4s · Tools: 0 · Received: 6 B",
+        "Work: complete · Time: 4s",
     );
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete_rows, "Agent: work"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete_rows, "Work: "));
 }
 
 test "a work update inside the frame keeps all history above the visible screen" {
@@ -1509,7 +1551,7 @@ test "a work update inside the frame keeps all history above the visible screen"
     try std.testing.expectEqual(@as(usize, 100), active_count);
     try expectSummary(
         try std.mem.join(arena.allocator(), "\n", active.rows),
-        "Agent: work (thinking) · Time: 3s · Tools: 0 · Received: 6 B",
+        "Work: agent thinking · Time: 3s",
     );
 }
 
@@ -1685,9 +1727,9 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
     defer gpa.free(empty);
     try expectSummary(
         empty,
-        "Agent: work (thinking) · Time: 2s · Tools: 0 · Received: 0 B",
+        "Work: agent thinking · Time: 2s",
     );
-    try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mAgent: work (thinking)\x1b[0m");
+    try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: agent thinking\x1b[0m");
     try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[36;7m") == null);
 
     try rig.apply(&.{ .reasoning = "alpha" });
@@ -1701,9 +1743,9 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
     defer gpa.free(active);
     try expectSummary(
         active,
-        "Agent: work (thinking) · Time: 6s · Tools: 0 · Received: 10 B",
+        "Work: agent thinking · Time: 6s",
     );
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active, "Agent: work"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active, "Work: "));
     try std.testing.expect(std.mem.find(u8, active, "alpha") == null);
     try std.testing.expect(std.mem.find(u8, active, "βeta") == null);
 
@@ -1717,7 +1759,7 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
     rig.screen.setVerbose(!rig.screen.verbose);
     const complete = try rig.paintPlain(80);
     defer gpa.free(complete);
-    try expectSummary(complete, "Agent: work (complete) · Time: 7s · Tools: 0 · Received: 10 B");
+    try expectSummary(complete, "Work: complete · Time: 7s");
     try testing.expectContains(complete, "answer");
 
     rig.screen.setVerbose(!rig.screen.verbose);
@@ -1725,7 +1767,7 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
     defer gpa.free(full);
     try testing.expectContains(full, "alpha");
     try testing.expectContains(full, "βeta");
-    try std.testing.expect(std.mem.find(u8, full, "Agent: work") == null);
+    try std.testing.expect(std.mem.find(u8, full, "Work: ") == null);
 }
 
 test "verbose on adds no rows for thinking without visible text" {
@@ -1786,13 +1828,13 @@ test "work reports each terminal outcome and freezes its measurements" {
         const painted = try rig.paintPlain(80);
         defer std.testing.allocator.free(painted);
         const expected = try std.testing.allocator.print(
-            "Agent: work ({s}) · Time: 9s · Tools: 0 · Received: 3 B",
+            "Work: {s} · Time: 9s",
             .{status},
         );
         defer std.testing.allocator.free(expected);
         try expectSummary(painted, expected);
         const colored = try std.testing.allocator.print(
-            "{s}\x1b[2mAgent: work ({s})\x1b[0m",
+            "{s}\x1b[2mWork: {s}\x1b[0m",
             .{ color, status },
         );
         defer std.testing.allocator.free(colored);
@@ -1804,7 +1846,7 @@ test "work reports each terminal outcome and freezes its measurements" {
         const thinking = try rig.paintPlain(80);
         defer std.testing.allocator.free(thinking);
         try testing.expectContains(thinking, "abc");
-        try std.testing.expect(std.mem.find(u8, thinking, "Agent: work") == null);
+        try std.testing.expect(std.mem.find(u8, thinking, "Work: ") == null);
     }
 }
 
@@ -1838,9 +1880,9 @@ test "a retry keeps the failed work summary separate from the new attempt" {
     try rig.end(&.{ .stopped = .complete });
     const painted = try rig.paintPlain(80);
     defer gpa.free(painted);
-    try expectSummary(painted, "Agent: work (failed) · Time: 9s · Tools: 0 · Received: 11 B");
-    try expectSummary(painted, "Agent: work (complete) · Time: 2s · Tools: 0 · Received: 3 B");
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, painted, "Agent: work"));
+    try expectSummary(painted, "Work: failed · Time: 9s");
+    try expectSummary(painted, "Work: complete · Time: 2s");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, painted, "Work: "));
 }
 
 test "a work row folds thinking and finished calls across steps until agent text ends it" {
@@ -1876,7 +1918,7 @@ test "a work row folds thinking and finished calls across steps until agent text
     defer gpa.free(running);
     try expectSummary(
         running,
-        "Agent: work (bash) · Time: 4s · Tools: 2 · Received: 20 B · $ zig build",
+        "Work: agent bash $ zig build · Time: 4s",
     );
     try std.testing.expect(std.mem.find(u8, running, "Tool:") == null);
 
@@ -1893,8 +1935,8 @@ test "a work row folds thinking and finished calls across steps until agent text
     try rig.end(&.{ .stopped = .complete });
     const complete = try rig.paintPlain(80);
     defer gpa.free(complete);
-    try expectSummary(complete, "Agent: work (complete) · Time: 7s · Tools: 2 · Received: 47 B");
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete, "Agent: work"));
+    try expectSummary(complete, "Work: complete · Time: 7s");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete, "Work: "));
     try std.testing.expect(std.mem.find(u8, complete, "Tool:") == null);
     try testing.expectContains(complete, "answer");
 
@@ -1903,7 +1945,7 @@ test "a work row folds thinking and finished calls across steps until agent text
     defer gpa.free(full);
     for ([_][]const u8{ "Tool: read (complete)", "Tool: bash (complete)", "plan", "done" }) |part|
         try testing.expectContains(full, part);
-    try std.testing.expect(std.mem.find(u8, full, "Agent: work") == null);
+    try std.testing.expect(std.mem.find(u8, full, "Work: ") == null);
 }
 
 test "verbose off names the work that runs now and hides the rows of running calls" {
@@ -1915,7 +1957,7 @@ test "verbose off names the work that runs now and hides the rows of running cal
     try rig.start("prompt");
     const idle = try rig.paintPlain(80);
     defer gpa.free(idle);
-    try std.testing.expect(std.mem.find(u8, idle, "Agent: work") == null);
+    try std.testing.expect(std.mem.find(u8, idle, "Work: ") == null);
 
     rig.time.awake_ms = 1_000;
     try rig.apply(&.{ .tool_call_started = "read" });
@@ -1927,7 +1969,7 @@ test "verbose off names the work that runs now and hides the rows of running cal
     defer gpa.free(streamed);
     try expectSummary(
         streamed,
-        "Agent: work (read, grep) · Time: 2s · Tools: 3 · Received: 2 B",
+        "Work: agent read, grep · Time: 2s",
     );
     try std.testing.expect(std.mem.find(u8, streamed, "Tool:") == null);
 
@@ -1944,8 +1986,8 @@ test "verbose off names the work that runs now and hides the rows of running cal
     rig.time.awake_ms = 4_000;
     const waiting = try rig.paintPlain(80);
     defer gpa.free(waiting);
-    try expectSummary(waiting, "Agent: work (waiting) · Time: 3s · Tools: 3 · Received: 6 B");
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, waiting, "Agent: work"));
+    try expectSummary(waiting, "Work: agent waiting · Time: 3s");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, waiting, "Work: "));
 
     try rig.apply(&.reasoning_started);
     try rig.apply(&.{ .reasoning = "next" });
@@ -1953,16 +1995,16 @@ test "verbose off names the work that runs now and hides the rows of running cal
     defer gpa.free(thinking);
     try expectSummary(
         thinking,
-        "Agent: work (thinking) · Time: 3s · Tools: 3 · Received: 10 B",
+        "Work: agent thinking · Time: 3s",
     );
     try rig.apply(&.committed);
     const prepared = try rig.paintPlain(80);
     defer gpa.free(prepared);
-    try expectSummary(prepared, "Agent: work (waiting) · Time: 3s · Tools: 3 · Received: 10 B");
+    try expectSummary(prepared, "Work: agent waiting · Time: 3s");
     try rig.end(&.canceled);
     const canceled = try rig.paintPlain(80);
     defer gpa.free(canceled);
-    try expectSummary(canceled, "Agent: work (canceled) · Time: 3s · Tools: 3 · Received: 10 B");
+    try expectSummary(canceled, "Work: canceled · Time: 3s");
 }
 
 test "work activities keep unfinished tools, isolate thinking, and wait between steps" {
@@ -1985,7 +2027,7 @@ test "work activities keep unfinished tools, isolate thinking, and wait between 
     defer gpa.free(streamed);
     try expectSummary(
         streamed,
-        "Agent: work (read, grep) · Time: 0s · Tools: 3 · Received: 6 B",
+        "Work: agent read, grep · Time: 0s",
     );
     try std.testing.expect(std.mem.find(u8, streamed, "Now:") == null);
 
@@ -1995,14 +2037,14 @@ test "work activities keep unfinished tools, isolate thinking, and wait between 
     defer gpa.free(thinking);
     try expectSummary(
         thinking,
-        "Agent: work (thinking) · Time: 0s · Tools: 3 · Received: 10 B",
+        "Work: agent thinking · Time: 0s",
     );
     for (&calls) |*call| try rig.apply(&.{ .tool_started = call.* });
     const running = try rig.paintPlain(80);
     defer gpa.free(running);
     try expectSummary(
         running,
-        "Agent: work (read, grep) · Time: 0s · Tools: 3 · Received: 10 B",
+        "Work: agent read, grep · Time: 0s",
     );
 
     for ([_]usize{ 0, 2 }) |index| {
@@ -2010,20 +2052,20 @@ test "work activities keep unfinished tools, isolate thinking, and wait between 
         const active = try rig.paintPlain(80);
         defer gpa.free(active);
         try expectSummary(active, if (index == 0)
-            "Agent: work (grep, read) · Time: 0s · Tools: 3 · Received: 10 B"
+            "Work: agent grep, read · Time: 0s"
         else
-            "Agent: work (grep) · Time: 0s · Tools: 3 · Received: 10 B");
+            "Work: agent grep · Time: 0s");
     }
     try rig.apply(&.{ .tool_result = .{ .call = calls[1], .output = .{} } });
     try rig.apply(&.committed);
     rig.time.awake_ms = 1_000;
     const waiting = try rig.paintPlain(80);
     defer gpa.free(waiting);
-    try expectSummary(waiting, "Agent: work (waiting) · Time: 1s · Tools: 3 · Received: 10 B");
+    try expectSummary(waiting, "Work: agent waiting · Time: 1s");
     try rig.end(&.{ .stopped = .complete });
     const complete = try rig.paintPlain(80);
     defer gpa.free(complete);
-    try expectSummary(complete, "Agent: work (complete) · Time: 1s · Tools: 3 · Received: 10 B");
+    try expectSummary(complete, "Work: complete · Time: 1s");
     rig.screen.setVerbose(!rig.screen.verbose);
     const full = try rig.paintPlain(80);
     defer gpa.free(full);
@@ -2031,7 +2073,7 @@ test "work activities keep unfinished tools, isolate thinking, and wait between 
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, full, "Tool:"));
 }
 
-test "work activities remove optional metrics before truncating inside the parentheses" {
+test "work activities remove optional metrics before truncating the activity" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -2040,14 +2082,15 @@ test "work activities remove optional metrics before truncating inside the paren
     try rig.start("prompt");
     for ([_][]const u8{ "read", "write", "edit", "find", "grep", "bash", "describe_drinky" }) |name|
         try rig.apply(&.{ .tool_call_started = name });
-    const identity = "Agent: work (read, write, edit, find, grep, bash, describe_drinky)";
+    const identity = "Work: agent read, write, edit, find, grep, bash, describe_drinky";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
         .{ .columns = 80, .expected = identity ++ " · Time: 0s" },
-        .{ .columns = 66, .expected = identity },
-        .{ .columns = 30, .expected = "Agent: work (read, write, ed…)" },
-        .{ .columns = 20, .expected = "Agent: work (read,…)" },
-        .{ .columns = 15, .expected = "Agent: work (…)" },
-        .{ .columns = 14, .expected = "Agent: work (…" },
+        .{ .columns = 75, .expected = identity ++ " · Time: 0s" },
+        .{ .columns = 74, .expected = identity },
+        .{ .columns = 30, .expected = "Work: agent read, write, edit…" },
+        .{ .columns = 20, .expected = "Work: agent read, w…" },
+        .{ .columns = 15, .expected = "Work: agent re…" },
+        .{ .columns = 7, .expected = "Work: …" },
         .{ .columns = 1, .expected = "…" },
     };
     for (cases) |case| {
@@ -2058,12 +2101,12 @@ test "work activities remove optional metrics before truncating inside the paren
         while (rows.next()) |row|
             try std.testing.expect(terminal.width.ofText(std.mem.trimEnd(u8, row, "\r")) <=
                 case.columns);
-        if (case.columns >= 15)
-            try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mAgent: work (");
+        if (case.columns >= 7)
+            try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: ");
     }
 }
 
-test "work activities keep complete Unicode graphemes and the closing parenthesis" {
+test "work activities keep complete Unicode graphemes after the prefix" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -2072,27 +2115,23 @@ test "work activities keep complete Unicode graphemes and the closing parenthesi
     try rig.start("prompt");
     try rig.apply(&.{ .tool_call_started = "読む👩‍💻" });
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{
-            .columns = 80,
-            .expected = "Agent: work (読む👩‍💻) · Time: 0s · Tools: 1 · Received: 0 B",
-        },
-        .{ .columns = 42, .expected = "Agent: work (読む👩‍💻) · Time: 0s · Tools: 1" },
-        .{ .columns = 41, .expected = "Agent: work (読む👩‍💻) · Time: 0s" },
-        .{ .columns = 31, .expected = "Agent: work (読む👩‍💻) · Time: 0s" },
-        .{ .columns = 20, .expected = "Agent: work (読む👩‍💻)" },
-        .{ .columns = 19, .expected = "Agent: work (読む…)" },
-        .{ .columns = 18, .expected = "Agent: work (読…)" },
-        .{ .columns = 16, .expected = "Agent: work (…)" },
+        .{ .columns = 80, .expected = "Work: agent 読む👩‍💻 · Time: 0s" },
+        .{ .columns = 29, .expected = "Work: agent 読む👩‍💻 · Time: 0s" },
+        .{ .columns = 28, .expected = "Work: agent 読む👩‍💻" },
+        .{ .columns = 18, .expected = "Work: agent 読む👩‍💻" },
+        .{ .columns = 17, .expected = "Work: agent 読む…" },
+        .{ .columns = 15, .expected = "Work: agent 読…" },
+        .{ .columns = 7, .expected = "Work: …" },
     };
     for (cases) |case| {
         const painted = try rig.paintPlain(case.columns);
         defer gpa.free(painted);
         try expectSummary(painted, case.expected);
-        try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mAgent: work (");
+        try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: ");
     }
 }
 
-test "work activities keep the closing parenthesis for a single overwide grapheme" {
+test "work activities keep the prefix for a single overwide grapheme" {
     const gpa = std.testing.allocator;
     for ([_][]const u8{ "読", "👩‍💻", "🇩🇪" }) |name| {
         var rig: Rig = undefined;
@@ -2101,10 +2140,10 @@ test "work activities keep the closing parenthesis for a single overwide graphem
         rig.screen.setVerbose(!rig.screen.verbose);
         try rig.start("prompt");
         try rig.apply(&.{ .tool_call_started = name });
-        const painted = try rig.paintPlain(15);
+        const painted = try rig.paintPlain(13);
         defer gpa.free(painted);
-        try expectSummary(painted, "Agent: work (…)");
-        try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mAgent: work (…)");
+        try expectSummary(painted, "Work: agent …");
+        try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: agent …");
     }
 }
 
@@ -2133,7 +2172,7 @@ test "an attempt that fails without work closes the committed work row as comple
     try rig.end(&.{ .stopped = .complete });
     const painted = try rig.paintPlain(80);
     defer gpa.free(painted);
-    try expectSummary(painted, "Agent: work (complete) · Time: 3s · Tools: 1 · Received: 2 B");
+    try expectSummary(painted, "Work: complete · Time: 3s");
 }
 
 test "agent text, a notice, and a skill note end a work run, and a commit or blank text does not" {
@@ -2168,7 +2207,7 @@ test "agent text, a notice, and a skill note end a work run, and a commit or bla
         try rig.end(&.{ .stopped = .complete });
         const painted = try rig.paintPlain(80);
         defer std.testing.allocator.free(painted);
-        try std.testing.expectEqual(case.runs, std.mem.count(u8, painted, "Agent: work"));
+        try std.testing.expectEqual(case.runs, std.mem.count(u8, painted, "Work: "));
     }
 }
 
@@ -2190,7 +2229,7 @@ test "a discard removes every part of a text run that a model notice split" {
     try std.testing.expect(std.mem.find(u8, painted, "discard-after") == null);
 }
 
-test "work after a model notice keeps its counter and terminal status" {
+test "work after a model notice starts a new run with its own time and status" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -2208,36 +2247,11 @@ test "work after a model notice keeps its counter and terminal status" {
     try rig.end(&.canceled);
     const painted = try rig.paintPlain(80);
     defer gpa.free(painted);
-    try expectSummary(painted, "Agent: work (complete) · Time: 1s · Tools: 0 · Received: 3 B");
-    try expectSummary(painted, "Agent: work (canceled) · Time: 2s · Tools: 0 · Received: 4 B");
+    try expectSummary(painted, "Work: complete · Time: 1s");
+    try expectSummary(painted, "Work: canceled · Time: 2s");
 }
 
-test "a discarded thinking block no longer contributes to its work summary" {
-    const gpa = std.testing.allocator;
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    rig.screen.setVerbose(!rig.screen.verbose);
-    try rig.start("prompt");
-    try rig.apply(&.reasoning_started);
-    try rig.apply(&.{ .reasoning = "a" });
-    rig.time.awake_ms = 2_000;
-    try rig.apply(&.reasoning_started);
-    try rig.apply(&.{ .reasoning = "discard" });
-    const active = try rig.paintPlain(80);
-    defer gpa.free(active);
-    try expectSummary(active, "Agent: work (thinking) · Time: 2s · Tools: 0 · Received: 8 B");
-    try rig.apply(&.{ .tail_discarded = 1 });
-    rig.time.awake_ms = 8_000;
-    try rig.end(&.{ .stopped = .complete });
-    rig.screen.setVerbose(!rig.screen.verbose);
-    rig.screen.setVerbose(!rig.screen.verbose);
-    const complete = try rig.paintPlain(80);
-    defer gpa.free(complete);
-    try expectSummary(complete, "Agent: work (complete) · Time: 8s · Tools: 0 · Received: 1 B");
-}
-
-test "the open work row counts a streaming call until a cancel drops the call" {
+test "the open work row names a streaming call, and a cancel closes the row" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -2252,13 +2266,13 @@ test "the open work row counts a streaming call until a cancel drops the call" {
     defer gpa.free(open);
     try expectSummary(
         open,
-        "Agent: work (read) · Time: 0s · Tools: 1 · Received: 15 B",
+        "Work: agent read · Time: 0s",
     );
     try rig.apply(&.{ .tail_discarded = 2 });
     try rig.end(&.canceled);
     const canceled = try rig.paintPlain(80);
     defer gpa.free(canceled);
-    try expectSummary(canceled, "Agent: work (canceled) · Time: 0s · Tools: 0 · Received: 3 B");
+    try expectSummary(canceled, "Work: canceled · Time: 0s");
 }
 
 test "a verbose tool call streams and runs in the work row and ends as a block" {
@@ -2271,7 +2285,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     try rig.apply(&.{ .reasoning = "plan" });
     const thinking = try rig.paintPlain(80);
     defer gpa.free(thinking);
-    try std.testing.expect(std.mem.find(u8, thinking, "Agent: work") == null);
+    try std.testing.expect(std.mem.find(u8, thinking, "Work: ") == null);
 
     try rig.apply(&.{ .tool_call_started = "bash" });
     try rig.apply(&.{ .tool_call_arguments = "{\"command\":" });
@@ -2280,7 +2294,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     defer gpa.free(streamed);
     try expectSummary(
         streamed,
-        "Agent: work (bash) · Time: 0s · Tools: 1 · Received: 27 B",
+        "Work: agent bash · Time: 0s",
     );
 
     rig.time.awake_ms = 1_000;
@@ -2292,10 +2306,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     rig.time.awake_ms = 13_400;
     const running = try rig.paintPlain(80);
     defer gpa.free(running);
-    try expectSummary(
-        running,
-        "Agent: work (bash) · Time: 13s · Tools: 1 · Received: 27 B · $ zig build",
-    );
+    try expectSummary(running, "Work: agent bash $ zig build · Time: 13s · Silent: 12s");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, running, "$ zig build"));
 
     var output: core.Tool.Output = .{ .content = "ok\n" };
@@ -2315,7 +2326,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     try std.testing.expectEqual(.success, block.metadata.identity.role);
     const done = try rig.paintPlain(80);
     defer gpa.free(done);
-    try std.testing.expect(std.mem.find(u8, done, "Agent: work") == null);
+    try std.testing.expect(std.mem.find(u8, done, "Work: ") == null);
     try testing.expectContains(done, "\r\n$ zig build");
 
     try rig.apply(&.committed);
@@ -2421,7 +2432,7 @@ test "verbose off shows the main command in the work row, and verbose on shows t
         defer gpa.free(running);
         try expectSummary(
             running,
-            "Agent: work (bash) · Time: 0s · Tools: 1 · Received: 0 B · $ echo",
+            "Work: agent bash $ echo · Time: 0s",
         );
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, running, "$ echo"));
         try std.testing.expect(std.mem.find(u8, running, case.hidden) == null);
@@ -2433,7 +2444,7 @@ test "verbose off shows the main command in the work row, and verbose on shows t
         try rig.end(&.{ .stopped = .complete });
         const complete = try rig.paintPlain(56);
         defer gpa.free(complete);
-        try testing.expectContains(complete, "Agent: work (complete)");
+        try testing.expectContains(complete, "Work: complete");
         try std.testing.expect(std.mem.find(u8, complete, "$ echo") == null);
         try std.testing.expect(std.mem.find(u8, complete, "Error:") == null);
 
@@ -2453,7 +2464,7 @@ test "verbose off shows the main command in the work row, and verbose on shows t
         rig.screen.setVerbose(!rig.screen.verbose);
         const restored = try rig.paintPlain(56);
         defer gpa.free(restored);
-        try testing.expectContains(restored, "Agent: work (complete)");
+        try testing.expectContains(restored, "Work: complete");
         try std.testing.expect(std.mem.find(u8, restored, "$ echo") == null);
     }
 }
@@ -2661,8 +2672,11 @@ test "a reasoning discard keeps a retained call result that arrived after the re
         try rig.end(&.canceled);
         const painted = try rig.paintPlain(80);
         defer std.testing.allocator.free(painted);
-        try testing.expectContains(painted, if (verbose) "Tool: write" else "Tools: 1 ·");
+        if (verbose) try testing.expectContains(painted, "Tool: write");
         try std.testing.expect(std.mem.find(u8, painted, "Tool: read") == null);
+        var results: usize = 0;
+        for (rig.blocks()) |*block| results += @intFromBool(block.content == .tool_result);
+        try std.testing.expectEqual(@as(usize, 1), results);
     }
 }
 
@@ -3007,7 +3021,7 @@ test "the authorization record renders its URL with a device code or a callback 
                 .url = "https://auth.example/device",
                 .code = case.code,
             } },
-        } });
+        } }, rig.time.awake_ms);
         const block = rig.blocks()[0];
         try std.testing.expectEqual(@as(?u64, 7), block.record_id);
         try std.testing.expectEqual(.information, block.content.event.severity);
@@ -3070,7 +3084,7 @@ test "the work row names the main command of the running bash call alone" {
     try rig.apply(&.{ .tool_call_arguments = call.arguments });
     try expectWorkCommand(&rig, null);
     try rig.apply(&.{ .tool_started = call });
-    try expectWorkCommand(&rig, "· Received: 44 B · $ git push");
+    try expectWorkCommand(&rig, "Work: agent bash $ git push · Time: 0s");
     try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{ .content = "ok" } } });
     const read: core.Tool.Call = .{
         .id = "c2",
@@ -3082,7 +3096,7 @@ test "the work row names the main command of the running bash call alone" {
     try expectWorkCommand(&rig, null);
 }
 
-test "the work row shows the command last but drops the received bytes before it" {
+test "the work row drops the silence, then the command, then the time as it narrows" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3094,15 +3108,21 @@ test "the work row shows the command last but drops the received bytes before it
         .arguments = "{\"command\":\"zig build test\"}",
     };
     try rig.apply(&.{ .tool_call_started = call.name });
+    rig.time.awake_ms = 2_000;
     try rig.apply(&.{ .tool_call_arguments = call.arguments });
     try rig.apply(&.{ .tool_started = call });
-    const head = "Agent: work (bash) · Time: 0s · Tools: 1";
+    rig.time.awake_ms = 30_000;
+    const head = "Work: agent bash $ zig build test · Time: 30s";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{ .columns = 76, .expected = head ++ " · Received: 28 B · $ zig build test" },
-        .{ .columns = 75, .expected = head ++ " · $ zig build test" },
-        .{ .columns = 59, .expected = head ++ " · $ zig build test" },
+        .{ .columns = 80, .expected = head ++ " · Silent: 28s" },
+        .{ .columns = 59, .expected = head ++ " · Silent: 28s" },
         .{ .columns = 58, .expected = head },
-        .{ .columns = 39, .expected = "Agent: work (bash) · Time: 0s" },
+        .{ .columns = 45, .expected = head },
+        .{ .columns = 44, .expected = "Work: agent bash · Time: 30s" },
+        .{ .columns = 28, .expected = "Work: agent bash · Time: 30s" },
+        .{ .columns = 27, .expected = "Work: agent bash" },
+        .{ .columns = 16, .expected = "Work: agent bash" },
+        .{ .columns = 15, .expected = "Work: agent ba…" },
     };
     for (cases) |case| {
         const painted = try rig.paintPlain(case.columns);
@@ -3117,10 +3137,10 @@ fn expectWorkCommand(rig: *Rig, maybe_segment: ?[]const u8) !void {
     var lines = std.mem.splitScalar(u8, painted, '\n');
     while (lines.next()) |line| {
         const row = std.mem.trim(u8, line, "\r ");
-        if (!std.mem.startsWith(u8, row, "Agent: work (") or
-            std.mem.startsWith(u8, row, "Agent: work (complete)")) continue;
+        if (!std.mem.startsWith(u8, row, "Work: ") or
+            std.mem.startsWith(u8, row, "Work: complete")) continue;
         if (maybe_segment) |segment| {
-            if (std.mem.endsWith(u8, row, segment)) return;
+            if (std.mem.find(u8, row, segment) != null) return;
         } else if (std.mem.find(u8, row, "$ ") == null) return;
     }
     std.debug.print("expected a work row that ends with \"{?s}\" in:\n{s}\n", .{
@@ -3261,6 +3281,99 @@ test "a turn segment grows without an update and an update returns it to its bas
     try rig.apply(&.{ .tool_call_arguments = "{" });
     try rig.paintInto(&emulator, size);
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
+
+    try rig.apply(&.{ .tool_started = .{ .id = "c1", .name = "bash", .arguments = "{}" } });
+    for (0..37) |_| _ = rig.screen.advanceFrame(0);
+    try rig.paintInto(&emulator, size);
+    try std.testing.expectEqual(@as(usize, 8), activityCells(&emulator));
+
+    try rig.apply(&.{ .tool_progress = .{ .call_id = "c1", .progress = .{ .output_bytes = 5 } } });
+    try rig.paintInto(&emulator, size);
+    try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
+}
+
+test "a running subagent shows its phase in the work identity and its silence as a field" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.screen.setVerbose(!rig.screen.verbose);
+    try rig.start("prompt");
+    const call: core.Tool.Call = .{
+        .id = "s1",
+        .name = "subagent",
+        .arguments = "{\"prompt\":\"Review.\"}",
+    };
+    try rig.apply(&.{ .tool_call_started = call.name });
+    try rig.apply(&.{ .tool_call_arguments = call.arguments });
+    try rig.apply(&.{ .tool_started = call });
+    const agent: core.Tool.Agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high };
+    try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
+        .agent = agent,
+        .phase = .thinking,
+        .phase_started_ms = 0,
+        .reports = 1,
+    } } } });
+    rig.time.awake_ms = 180_000;
+    const thinking = try rig.paintPlain(120);
+    defer gpa.free(thinking);
+    try expectSummary(thinking, "Work: subagent thinking · Time: 3m 0s");
+
+    rig.time.awake_ms = 184_000;
+    try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
+        .agent = agent,
+        .phase = .{ .tools = .{
+            .names = &.{"bash"},
+            .command = "cd lib && zig build test --summary all",
+        } },
+        .phase_started_ms = 184_000,
+        .reports = 2,
+    } } } });
+    rig.time.awake_ms = 904_000;
+    const identity = "Work: subagent bash $ zig build test · Time: 15m 4s";
+    const reduced = "Work: subagent bash";
+    const cases = [_]struct { columns: usize, expected: []const u8 }{
+        .{ .columns = 80, .expected = identity ++ " · Silent: 12m 0s" },
+        .{ .columns = 68, .expected = identity ++ " · Silent: 12m 0s" },
+        .{ .columns = 67, .expected = identity },
+        .{ .columns = 51, .expected = identity },
+        .{ .columns = 50, .expected = reduced ++ " · Time: 15m 4s" },
+        .{ .columns = 34, .expected = reduced ++ " · Time: 15m 4s" },
+        .{ .columns = 33, .expected = reduced },
+        .{ .columns = 19, .expected = reduced },
+        .{ .columns = 18, .expected = "Work: subagent ba…" },
+    };
+    for (cases) |case| {
+        const painted = try rig.paintPlain(case.columns);
+        defer gpa.free(painted);
+        try expectSummary(painted, case.expected);
+    }
+}
+
+test "a subagent phase shows each tool name on one row" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.screen.setVerbose(!rig.screen.verbose);
+    try rig.start("prompt");
+    const call: core.Tool.Call = .{
+        .id = "s1",
+        .name = "subagent",
+        .arguments = "{\"prompt\":\"Review.\"}",
+    };
+    try rig.apply(&.{ .tool_call_started = call.name });
+    try rig.apply(&.{ .tool_call_arguments = call.arguments });
+    try rig.apply(&.{ .tool_started = call });
+    try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
+        .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+        .phase = .{ .tools = .{ .names = &.{ "read\n\x1b[31mfile", "grep" }, .command = null } },
+        .phase_started_ms = 0,
+        .reports = 1,
+    } } } });
+    const painted = try rig.paintPlain(120);
+    defer gpa.free(painted);
+    try expectSummary(painted, "Work: subagent read [31mfile, grep · Time: 0s");
 }
 
 test "a turn keeps the caret of the editor visible on every frame" {
@@ -3470,7 +3583,7 @@ test "a picker wait keeps its text after the event text is gone and the next pai
     try testing.expectContains(painted, Flow.fetch_wait_text);
 }
 
-test "a waiting page ticks its time, counts reasoning bytes, adds a note, and stops at text" {
+test "a waiting page ticks its time, adds a note, shows silence after reasoning, and ends at text" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3484,7 +3597,7 @@ test "a waiting page ticks its time, counts reasoning bytes, adds a note, and st
     try std.testing.expect(rig.screen.animating());
     const waiting = try rig.paintPlain(80);
     defer gpa.free(waiting);
-    try testing.expectContains(waiting, "Agent: work (waiting) · Time: 0s · Received: 0 B");
+    try testing.expectContains(waiting, "Work: agent waiting · Time: 0s");
     try std.testing.expect(!rig.screen.advanceFrame(1_999));
     try std.testing.expect(rig.screen.advanceFrame(3_000));
 
@@ -3494,23 +3607,31 @@ test "a waiting page ticks its time, counts reasoning bytes, adds a note, and st
         .text = "",
         .phase = .{ .generating = .{
             .started_ms = 1_000,
-            .received_bytes = 2048,
+            .data_ms = 2_000,
             .thinking = true,
             .retry = overloaded_attempt,
         } },
     });
     const thinking = try rig.paintPlain(80);
     defer gpa.free(thinking);
-    try testing.expectContains(thinking, "Agent: work (thinking) · Time: 2s · Received: 2.0 KiB");
+    try testing.expectContains(thinking, "Work: agent thinking · Time: 2s");
+    try std.testing.expect(std.mem.find(u8, thinking, "Silent:") == null);
     try testing.expectContains(thinking, "Attempt 1 failed.");
+
+    try std.testing.expect(!rig.screen.advanceFrame(3_999));
+    try std.testing.expect(rig.screen.advanceFrame(9_000));
+    rig.time.awake_ms = 9_000;
+    const silent = try rig.paintPlain(80);
+    defer gpa.free(silent);
+    try testing.expectContains(silent, "Work: agent thinking · Time: 8s · Silent: 7s");
 
     try rig.screen.activePage().?.append("Gist.");
     try std.testing.expect(!rig.screen.animating());
-    try std.testing.expect(!rig.screen.advanceFrame(9_000));
+    try std.testing.expect(!rig.screen.advanceFrame(12_000));
     const answered = try rig.paintPlain(80);
     defer gpa.free(answered);
     try testing.expectContains(answered, "Gist.");
-    try std.testing.expect(std.mem.find(u8, answered, "Agent: work") == null);
+    try std.testing.expect(std.mem.find(u8, answered, "Work: ") == null);
     rig.screen.closePage();
 }
 
@@ -3519,22 +3640,23 @@ test "page wait lines keep one adaptive row with the transcript work style" {
     const cases = [_]struct { columns: usize, waiting: []const u8, thinking: []const u8 }{
         .{
             .columns = 80,
-            .waiting = "Agent: work (waiting) · Time: 0s · Received: 0 B",
-            .thinking = "Agent: work (thinking) · Time: 0s · Received: 2.0 KiB",
+            .waiting = "Work: agent waiting · Time: 0s",
+            .thinking = "Work: agent thinking · Time: 0s",
         },
         .{
-            .columns = 40,
-            .waiting = "Agent: work (waiting) · Time: 0s",
-            .thinking = "Agent: work (thinking) · Time: 0s",
+            .columns = 31,
+            .waiting = "Work: agent waiting · Time: 0s",
+            .thinking = "Work: agent thinking · Time: 0s",
         },
         .{
             .columns = 30,
-            .waiting = "Agent: work (waiting)",
-            .thinking = "Agent: work (thinking)",
+            .waiting = "Work: agent waiting · Time: 0s",
+            .thinking = "Work: agent thinking",
         },
-        .{ .columns = 20, .waiting = "Agent: work (waiti…)", .thinking = "Agent: work (think…)" },
-        .{ .columns = 15, .waiting = "Agent: work (…)", .thinking = "Agent: work (…)" },
-        .{ .columns = 14, .waiting = "Agent: work (…", .thinking = "Agent: work (…" },
+        .{ .columns = 20, .waiting = "Work: agent waiting", .thinking = "Work: agent thinking" },
+        .{ .columns = 19, .waiting = "Work: agent waiting", .thinking = "Work: agent thinki…" },
+        .{ .columns = 12, .waiting = "Work: agent…", .thinking = "Work: agent…" },
+        .{ .columns = 7, .waiting = "Work: …", .thinking = "Work: …" },
         .{ .columns = 1, .waiting = "…", .thinking = "…" },
     };
     for ([_]ui.Page.Presentation{ .markdown, .source }) |presentation| {
@@ -3548,7 +3670,7 @@ test "page wait lines keep one adaptive row with the transcript work style" {
                     .text = "",
                     .phase = .{ .generating = .{
                         .started_ms = 0,
-                        .received_bytes = if (thinking) 2048 else 0,
+                        .data_ms = if (thinking) 0 else null,
                         .thinking = thinking,
                     } },
                 });
@@ -3563,11 +3685,11 @@ test "page wait lines keep one adaptive row with the transcript work style" {
                 try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, plain, "\r\n"));
                 const colored = try gpa.print(
                     "\x1b[36m\x1b[2m{s}",
-                    .{expected[0..@min(expected.len, "Agent: work (".len)]},
+                    .{expected[0..@min(expected.len, "Work: ".len)]},
                 );
                 defer gpa.free(colored);
                 try testing.expectContains(rig.out.written(), colored);
-                if (case.columns >= 40)
+                if (case.columns >= 31)
                     try testing.expectContains(rig.out.written(), "\x1b[2;39m · Time: 0s");
             }
         }
@@ -3622,7 +3744,7 @@ test "a result that completes without text ends its wait line" {
         .phase = .{ .generating = .{ .started_ms = 0 } },
     });
     try rig.paintInto(&emulator, size);
-    try expectBodyRows(&emulator, &.{"Agent: work (waiting) · Time: 0s · Received: 0 B"});
+    try expectBodyRows(&emulator, &.{"Work: agent waiting · Time: 0s"});
     try rig.showResult(&.{ .id = 1, .phase = .complete, .text = "" });
     try std.testing.expect(!rig.screen.animating());
     try rig.paintInto(&emulator, size);
@@ -3631,7 +3753,7 @@ test "a result that completes without text ends its wait line" {
         "Gist · Enter: Save",
     );
     for (emulator.document.items) |row|
-        try std.testing.expect(std.mem.find(u8, row.items, "Agent: work") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "Work: ") == null);
 }
 
 test "a tick of the wait line keeps the scroll position, and a new note returns to the top" {
@@ -3660,7 +3782,7 @@ test "a tick of the wait line keeps the scroll position, and a new note returns 
 
     try rig.setRetry("M1");
     try rig.paintInto(&emulator, size);
-    try expectBodyRows(&emulator, &.{ "Agent: work (waiting) · Time: 1s · Received: 0 B", "ℹ M1" });
+    try expectBodyRows(&emulator, &.{ "Work: agent waiting · Time: 1s", "ℹ M1" });
     rig.screen.closePage();
 }
 

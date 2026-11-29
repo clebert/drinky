@@ -52,14 +52,17 @@ pub fn allows(self: *const Sandbox, path: []const u8) bool {
 pub fn argv(
     self: *const Sandbox,
     arena: std.mem.Allocator,
-    command: [:0]const u8,
+    program: []const ?[*:0]const u8,
 ) error{OutOfMemory}![:null]?[*:0]const u8 {
     var profile: std.Io.Writer.Allocating = .init(arena);
     self.writeProfile(&profile.writer) catch return error.OutOfMemory;
     const text = try profile.toOwnedSliceSentinel(0);
-    return arena.dupeSentinel(?[*:0]const u8, &[_]?[*:0]const u8{
-        executable, "-p", text.ptr, "bash", "-c", command.ptr,
-    }, null);
+    const wrapped = try arena.allocSentinel(?[*:0]const u8, program.len + 3, null);
+    wrapped[0] = executable;
+    wrapped[1] = "-p";
+    wrapped[2] = text.ptr;
+    @memcpy(wrapped[3..], program);
+    return wrapped;
 }
 
 fn contains(options: *const struct { directory: []const u8, path: []const u8 }) bool {

@@ -51,7 +51,7 @@ pub const Result = struct {
     output: core.Tool.Output,
     elapsed_ms: ?i64 = null,
     started_ms: i64,
-    received_bytes: usize,
+    agent: ?core.Tool.Agent = null,
 };
 
 pub const Authorization = struct {
@@ -420,6 +420,8 @@ pub fn init(gpa: std.mem.Allocator, id: u64, source: *const Source) error{OutOfM
                 owned.description = try dupeDescription(gpa, &result.description);
                 errdefer owned.description.deinit(gpa);
                 owned.output = try result.output.dupe(gpa);
+                errdefer owned.output.deinit(gpa);
+                owned.agent = if (result.agent) |*agent| try agent.dupe(gpa) else null;
                 break :result .{ .tool_result = owned };
             },
             inline else => |text, tag| @unionInit(Content, @tagName(tag), try copy(gpa, text)),
@@ -483,6 +485,7 @@ pub fn deinit(self: *Record, gpa: std.mem.Allocator) void {
             gpa.free(result.name);
             result.description.deinit(gpa);
             result.output.deinit(gpa);
+            if (result.agent) |*agent| agent.deinit(gpa);
         },
         inline else => |*list| list.deinit(gpa),
     }

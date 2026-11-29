@@ -45,16 +45,20 @@ pub const Directories = accounts.json_store.Directories;
 pub const Transport = providers.Transport;
 pub const Browser = accounts.oauth.login.Browser;
 pub const Loopback = accounts.oauth.callback.Loopback;
-pub const CostReporter = tools.CostPipe.Writer;
-pub const CostReportError = tools.CostPipe.Error;
-pub const cost_report_environment = tools.CostPipe.environment;
+pub const ReportWriter = tools.ReportPipe.Writer;
+pub const ReportError = tools.ReportPipe.Error;
+pub const report_environment = tools.ReportPipe.environment;
+pub const report_names_max = tools.ReportPipe.names_max;
+pub const ToolProgress = core.Tool.Progress;
+pub const ToolAgent = core.Tool.Agent;
 pub const branch_bytes_max = @import("project.zig").head_bytes_max;
 pub const reference = @import("reference.zig");
 pub const support = struct {
+    pub const effort_levels = core.Provider.effort_levels;
     pub const repeat = core.text.repeat;
     pub const pluralSuffix = core.text.pluralSuffix;
     pub const timeout = core.timeout.run;
-    pub const duration = tools.format.duration;
+    pub const duration = core.text.duration;
     pub const entryNoun = tools.walk.entryNoun;
     pub const diagnostic = @import("escape.zig").diagnostic;
     pub const display = @import("escape.zig").display;
@@ -62,12 +66,16 @@ pub const support = struct {
         pub const relativeTo = tools.format.relativeTo;
         pub const contains = tools.format.contains;
     };
-    pub const environment = @import("tool_environment.zig");
+    pub const environment = struct {
+        pub const model = tools.Context.model_variable;
+        pub const effort = tools.Context.effort_variable;
+        pub const bash = tools.bash.marker_variable;
+    };
     pub const config = struct {
         pub const keyPath = @import("Config.zig").keyPath;
     };
     pub const outOfMemory = core.fatal.outOfMemory;
-    pub const stopCommands = tools.bash.stopCommands;
+    pub const stopCommands = tools.process.stopCommands;
 };
 
 pub const testing = @import("testing.zig");

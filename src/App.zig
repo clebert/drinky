@@ -56,7 +56,8 @@ const queue_capacity = 256;
 const pending_max = 4;
 const draft_delay_ms = 1000;
 const executable_failure = "Drinky could not find the path of its executable because of error " ++
-    "{s}. A restart of the terminal cannot resume this session.";
+    "{s}. The model cannot start a subagent.";
+const executable_resume_failure = " A restart of the terminal cannot resume this session.";
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -117,7 +118,12 @@ const Options = struct {
     loopback: ?application.Loopback = null,
     saving: application.Saving = .off,
     resume_owner: ?ResumeOwner = null,
-    executable_error: ?[]const u8 = null,
+    executable: ?[]const u8 = null,
+    executable_error: ?ExecutableError = null,
+};
+pub const ExecutableError = struct {
+    cause: []const u8,
+    resume_lost: bool,
 };
 pub const ResumeOwner = struct {
     token: []const u8,
@@ -323,6 +329,7 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
         .sink = .{ .ptr = self, .vtable = &sink_vtable },
         .mailbox = .{ .ptr = self, .vtable = &mailbox_vtable },
         .saving = options.saving,
+        .executable = options.executable,
     });
     errdefer {
         self.stopQueue();
@@ -334,8 +341,11 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
         self.gpa.free(self.directory_label);
     }
     errdefer self.herdr.deinit();
-    if (options.executable_error) |cause| {
-        const text = try gpa.print(executable_failure, .{cause});
+    if (options.executable_error) |failure| {
+        const text = if (failure.resume_lost)
+            try gpa.print(executable_failure ++ executable_resume_failure, .{failure.cause})
+        else
+            try gpa.print(executable_failure, .{failure.cause});
         defer gpa.free(text);
         try self.screen.addStartupFailure(text);
     }
@@ -921,7 +931,7 @@ fn serveRemote(self: *App, request: *mcp.Endpoint.Request) !void {
     try self.settle();
 }
 fn applyEvent(self: *App, event: *const application.Event) !void {
-    if (Screen.changeOf(event)) |*change| try self.screen.applyChange(change);
+    if (Screen.changeOf(event)) |*change| try self.screen.applyChange(change, self.nowMs());
     switch (event.*) {
         .snapshot => |*snapshot| try self.applySnapshot(snapshot),
         .state => |*value| {
@@ -1764,6 +1774,10 @@ fn showMessage(self: *App, message: *const ui.Message) !void {
     try self.reportNotice(message.severity, "{s}", .{message.content});
 }
 test "the startup failures stay in the transcript with the branch and the notice across snapshots" {
+    for ([_]bool{ false, true }) |resume_lost| try checkStartupFailures(resume_lost);
+}
+
+fn checkStartupFailures(resume_lost: bool) !void {
     const gpa = std.testing.allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(2) });
     defer threaded.deinit();
@@ -1785,9 +1799,16 @@ test "the startup failures stay in the transcript with the branch and the notice
         .environment = &environment,
         .device = device.device(),
         .herdr = .{ .socket_path = "/unused", .pane_id = "p1" },
+        .executable_error = .{ .cause = "FileNotFound", .resume_lost = resume_lost },
     });
     defer app.deinit();
+    const executable = "Drinky could not find the path of its executable because of error " ++
+        "FileNotFound. The model cannot start a subagent.";
     const failures = [_][]const u8{
+        if (resume_lost)
+            executable ++ " A restart of the terminal cannot resume this session."
+        else
+            executable,
         "Drinky could not start the state reports to Herdr because of error " ++
             "ConcurrencyUnavailable.",
         "Drinky could not turn on MCP access because of error NotDir.",
@@ -2970,8 +2991,8 @@ test "startup verbosity selects thinking text or summaries at the terminal bound
         });
         defer rig.deinit();
         try rig.keys("hello\r");
-        const shown = if (case.verbose) "visible thinking" else "Agent: work (complete)";
-        const hidden = if (case.verbose) "Agent: work" else "visible thinking";
+        const shown = if (case.verbose) "visible thinking" else "Work: complete";
+        const hidden = if (case.verbose) "Work: " else "visible thinking";
         try rig.waitFor(&.{
             .{ .rows = &.{ "hello", shown, "done" } },
             .{ .absent = hidden },
@@ -2989,7 +3010,7 @@ test "startup verbosity selects thinking text or summaries at the terminal bound
         try rig.keys("\r");
         try rig.waitFor(&.{
             .{ .absent = "visible thinking" },
-            .{ .absent = "Agent: work" },
+            .{ .absent = "Work: " },
             .{ .absent = "done" },
             .{ .editor = "hello" },
         });
@@ -4028,7 +4049,7 @@ const gist_wait_caption = "Gist · Esc: Discard";
 const gist_page_caption = "Gist · Enter: Save · A: Apply · Esc: Discard";
 const gist_preview_caption = "Gist · A: Apply · Esc: Back";
 const gist_picker = "Gist · ↑/↓: Move · Enter: Select · Backspace: Delete · Esc: Cancel";
-const wait_line = "Agent: work (waiting) · Time: 0s · Received: 0 B";
+const wait_line = "Work: agent waiting · Time: 0s";
 
 const partial_failure_stream = "data: {\"type\":\"response.output_text.delta\"," ++
     "\"item_id\":\"msg_1\",\"delta\":\"partial\"}\n" ++

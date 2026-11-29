@@ -2,6 +2,7 @@ const std = @import("std");
 
 const core = @import("core");
 
+const ReportPipe = @import("ReportPipe.zig");
 const SkillGuard = @import("SkillGuard.zig");
 
 pub const discard_sink: core.Runner.Sink = .{
@@ -13,49 +14,95 @@ const discard_vtable: core.Runner.Sink.VTable = .{ .emit = discardEvent };
 
 fn discardEvent(_: *anyopaque, _: *const core.Runner.Event) void {}
 
-pub const Costs = struct {
+pub const Events = struct {
     io: std.Io = std.testing.io,
+    gpa: std.mem.Allocator = std.testing.allocator,
     mutex: std.Io.Mutex = .init,
     events: [64]core.Runner.Event = undefined,
     count: usize = 0,
     overflowed: bool = false,
     arrived: std.Io.Event = .unset,
+    arrivals: std.atomic.Value(u32) = .init(0),
 
     const vtable: core.Runner.Sink.VTable = .{ .emit = emit };
 
-    pub fn sink(self: *Costs) core.Runner.Sink {
+    pub fn sink(self: *Events) core.Runner.Sink {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    pub fn deinit(self: *Costs) void {
-        for (self.events[0..self.count]) |*event| event.deinit();
+    pub fn deinit(self: *Events) void {
+        for (self.events[0..self.count]) |*event| event.deinit(self.gpa);
     }
 
-    pub fn wait(self: *Costs) !void {
+    pub fn wait(self: *Events) !void {
         try self.arrived.wait(self.io);
     }
 
-    pub fn expect(self: *Costs, expected: []const f64) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        try std.testing.expect(!self.overflowed);
-        try std.testing.expectEqual(expected.len, self.count);
-        for (expected, self.events[0..self.count]) |amount, event| {
-            try std.testing.expectApproxEqAbs(amount, event.cost, 1e-9);
+    pub fn waitFor(self: *Events, count: u32) !void {
+        while (true) {
+            const seen = self.arrivals.load(.acquire);
+            if (seen >= count) return;
+            try self.io.futexWait(u32, &self.arrivals.raw, seen);
         }
     }
 
+    pub fn expectCosts(self: *Events, expected: []const f64) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try std.testing.expect(!self.overflowed);
+        var seen: usize = 0;
+        for (self.events[0..self.count]) |event| switch (event) {
+            .cost => |amount| {
+                try std.testing.expect(seen < expected.len);
+                try std.testing.expectApproxEqAbs(expected[seen], amount, 1e-9);
+                seen += 1;
+            },
+            .progress => {},
+        };
+        try std.testing.expectEqual(expected.len, seen);
+    }
+
+    pub fn expectOutputBytes(self: *Events, expected: []const u64) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var seen: usize = 0;
+        for (self.events[0..self.count]) |event| switch (event) {
+            .progress => |progress| switch (progress) {
+                .output_bytes => |bytes| {
+                    try std.testing.expect(seen < expected.len);
+                    try std.testing.expectEqual(expected[seen], bytes);
+                    seen += 1;
+                },
+                .subagent => {},
+            },
+            .cost => {},
+        };
+        try std.testing.expectEqual(expected.len, seen);
+    }
+
+    pub fn recorded(self: *Events) []const core.Runner.Event {
+        return self.events[0..self.count];
+    }
+
     fn emit(ptr: *anyopaque, event: *const core.Runner.Event) void {
-        const self: *Costs = @ptrCast(@alignCast(ptr));
+        const self: *Events = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.count < self.events.len) {
-            self.events[self.count] = event.dupe();
+            self.events[self.count] = event.dupe(self.gpa) catch core.fatal.outOfMemory();
             self.count += 1;
         } else self.overflowed = true;
         self.arrived.set(self.io);
+        _ = self.arrivals.fetchAdd(1, .acq_rel);
+        self.io.futexWake(u32, &self.arrivals.raw, std.math.maxInt(u32));
     }
 };
+
+pub fn reportWriter(pipe: *const ReportPipe) !ReportPipe.Writer {
+    var handle_buffer: [32]u8 = undefined;
+    const value = try std.mem.print(&handle_buffer, "{d}", .{pipe.writer.?.handle});
+    return ReportPipe.Writer.fromEnvironment(std.testing.io, value);
+}
 
 const Measured = struct { core.Tool.Measure, u64 };
 

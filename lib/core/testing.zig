@@ -121,6 +121,7 @@ const FakeRunner = struct {
     canceled: u32 = 0,
     resets: u32 = 0,
     charges: []const f64 = &.{},
+    progress: ?Tool.Progress = null,
     probe: ?*Session = null,
     probed: std.ArrayList([]u8) = .empty,
 
@@ -178,6 +179,7 @@ const FakeRunner = struct {
     ) Runner.Error!Tool.Output {
         const self: *FakeRunner = @ptrCast(@alignCast(ptr));
         for (self.charges) |amount| sink.emit(self.io, &.{ .cost = amount });
+        if (self.progress) |progress| sink.emit(self.io, &.{ .progress = progress });
         if (self.probe) |session| try self.probeDurable(session);
         const recorded = try self.record(call, items.len, variables);
         if (recorded.fired) |hook| {
@@ -598,6 +600,21 @@ fn writeEvent(writer: *std.Io.Writer, event: *const Session.Event) std.Io.Writer
         .tool_call_started => |name| try writer.print("tool_call_started:{s}", .{name}),
         .tool_call_arguments => |delta| try writer.print("tool_call_arguments:{s}", .{delta}),
         .tool_started => |call| try writer.print("tool_started:{s}", .{call.id}),
+        .tool_progress => |*progress| {
+            try writer.print("tool_progress:{s}", .{progress.call_id});
+            switch (progress.progress) {
+                .output_bytes => |bytes| try writer.print(":{d}", .{bytes}),
+                .subagent => |*subagent| switch (subagent.phase) {
+                    .tools => |*running| for (running.names) |name| {
+                        try writer.print(":{s}", .{name});
+                    },
+                    .starting, .waiting, .thinking, .writing, .retrying => try writer.print(
+                        ":{t}",
+                        .{subagent.phase},
+                    ),
+                },
+            }
+        },
         .tool_result => |result| {
             try writer.print("tool_result:{s}:{s}", .{ result.call.id, result.output.content });
             var conditions = result.output.conditions.iterator();

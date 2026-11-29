@@ -41,24 +41,6 @@ pub fn lines(text: []const u8) usize {
     return if (text[text.len - 1] == '\n') breaks else breaks + 1;
 }
 
-pub fn duration(buffer: []u8, milliseconds: i64) []const u8 {
-    const total: u64 = @intCast(@max(milliseconds, 0));
-    if (total < std.time.ms_per_s)
-        return std.mem.print(buffer, "{d}ms", .{total}) catch unreachable;
-    if (total < std.time.ms_per_min) {
-        const tenths = @divFloor(total, 100);
-        return std.mem.print(buffer, "{d}.{d}s", .{
-            @divFloor(tenths, 10),
-            @mod(tenths, 10),
-        }) catch unreachable;
-    }
-    const seconds = @divFloor(total, std.time.ms_per_s);
-    return std.mem.print(buffer, "{d}m {d}s", .{
-        @divFloor(seconds, std.time.s_per_min),
-        @mod(seconds, std.time.s_per_min),
-    }) catch unreachable;
-}
-
 test relativeTo {
     try std.testing.expectEqualStrings(
         "src/App.zig",
@@ -111,17 +93,4 @@ test lines {
     try std.testing.expectEqual(@as(usize, 3), lines("a\nb\nc"));
     try std.testing.expectEqual(@as(usize, 3), lines("a\nb\nc\n"));
     try std.testing.expectEqual(@as(usize, 2), lines("a\n\n"));
-}
-
-test duration {
-    var buffer: [24]u8 = undefined;
-    try std.testing.expectEqualStrings("0ms", duration(&buffer, 0));
-    try std.testing.expectEqualStrings("42ms", duration(&buffer, 42));
-    try std.testing.expectEqualStrings("999ms", duration(&buffer, 999));
-    try std.testing.expectEqualStrings("1.0s", duration(&buffer, 1_000));
-    try std.testing.expectEqualStrings("41.6s", duration(&buffer, 41_600));
-    try std.testing.expectEqualStrings("59.9s", duration(&buffer, 59_999));
-    try std.testing.expectEqualStrings("1m 0s", duration(&buffer, 60_000));
-    try std.testing.expectEqualStrings("2m 5s", duration(&buffer, 125_400));
-    try std.testing.expectEqualStrings("0ms", duration(&buffer, -1));
 }

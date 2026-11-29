@@ -7,20 +7,6 @@ pub const Roots = struct {
     home_directory: []const u8 = "",
 };
 
-pub fn bytes(buffer: []u8, count: usize) []const u8 {
-    if (count < 1024) return std.mem.print(buffer, "{d} B", .{count}) catch unreachable;
-    const tenths_kib = @divFloor(count * 10, 1024);
-    if (tenths_kib < 10 * 1024) return std.mem.print(buffer, "{d}.{d} KiB", .{
-        @divFloor(tenths_kib, 10),
-        @mod(tenths_kib, 10),
-    }) catch unreachable;
-    const tenths_mib = @divFloor(count * 10, 1024 * 1024);
-    return std.mem.print(buffer, "{d}.{d} MiB", .{
-        @divFloor(tenths_mib, 10),
-        @mod(tenths_mib, 10),
-    }) catch unreachable;
-}
-
 pub fn path(
     gpa: std.mem.Allocator,
     target: []const u8,
@@ -61,6 +47,18 @@ pub fn coarseDuration(buffer: []u8, seconds: u64) []const u8 {
         .{ .size = std.time.s_per_day, .suffix = "d" };
     return std.mem.print(buffer, "{d}{s}", .{ @divFloor(seconds, unit.size), unit.suffix }) catch
         unreachable;
+}
+
+pub fn appendToolName(
+    gpa: std.mem.Allocator,
+    names: *std.ArrayList(u8),
+    name: []const u8,
+) error{OutOfMemory}!void {
+    if (names.items.len > 0) try names.appendSlice(gpa, ", ");
+    const start = names.items.len;
+    try names.appendSlice(gpa, name);
+    const shown = singleLine(names.items[start..]);
+    names.shrinkRetainingCapacity(start + shown.len);
 }
 
 pub fn gistLabel(gpa: std.mem.Allocator, title: []const u8) error{OutOfMemory}![]u8 {
@@ -463,13 +461,4 @@ test coarseDuration {
     };
     for (cases) |case|
         try std.testing.expectEqualStrings(case.text, coarseDuration(&buffer, case.seconds));
-}
-
-test bytes {
-    var buffer: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("0 B", bytes(&buffer, 0));
-    try std.testing.expectEqualStrings("1023 B", bytes(&buffer, 1023));
-    try std.testing.expectEqualStrings("1.0 KiB", bytes(&buffer, 1024));
-    try std.testing.expectEqualStrings("3.1 KiB", bytes(&buffer, 3200));
-    try std.testing.expectEqualStrings("1.0 MiB", bytes(&buffer, 1024 * 1024));
 }

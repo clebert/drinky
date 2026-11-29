@@ -13,6 +13,7 @@ const output = @import("output.zig");
 const read = @import("read.zig");
 const search = @import("search.zig");
 const SkillGuard = @import("SkillGuard.zig");
+const subagent = @import("subagent.zig");
 const testing = @import("testing.zig");
 const write = @import("write.zig");
 
@@ -41,7 +42,7 @@ pub const Description = struct {
         text: []const u8,
     };
 
-    pub const Kind = enum { path, pattern, command };
+    pub const Kind = enum { path, pattern, command, prompt };
 
     pub fn deinit(self: *const Description, gpa: std.mem.Allocator) void {
         if (self.subject) |subject| gpa.free(subject.text);
@@ -85,7 +86,18 @@ const entries = [_]Entry{
         .subject = .{ .argument = "command", .kind = .command },
     },
     .{ .tool = describe_drinky.spec, .run = describe_drinky.run },
+    .{
+        .tool = subagent.spec,
+        .run = subagent.run,
+        .subject = .{ .argument = "prompt", .kind = .prompt },
+    },
 };
+
+const subagent_index = entries.len - 1;
+
+comptime {
+    std.debug.assert(std.mem.eql(u8, entries[subagent_index].tool.name, subagent.spec.name));
+}
 
 pub const specs = blk: {
     var list: [entries.len]core.Tool = undefined;
@@ -99,6 +111,14 @@ pub fn runner(self: *Registry) core.Runner {
     return .{ .ptr = self, .vtable = &vtable };
 }
 
+pub fn offered(self: *const Registry) []const core.Tool {
+    return specs[0..self.offeredCount()];
+}
+
+fn offeredCount(self: *const Registry) usize {
+    return if (self.host.executable == null) subagent_index else entries.len;
+}
+
 fn run(
     ptr: *anyopaque,
     gpa: std.mem.Allocator,
@@ -108,7 +128,8 @@ fn run(
     sink: core.Runner.Sink,
 ) core.Runner.Error!core.Tool.Output {
     const self: *Registry = @ptrCast(@alignCast(ptr));
-    const entry = entryNamed(call.name) orelse return output.failure(
+    const available = entries[0..self.offeredCount()];
+    const entry = entryNamed(available, call.name) orelse return output.failure(
         gpa,
         .unknown_tool,
         "Drinky does not recognize the tool {s}.",
@@ -183,7 +204,7 @@ pub fn describe(
     gpa: std.mem.Allocator,
     call: *const core.Tool.Call,
 ) error{OutOfMemory}!Description {
-    const entry = entryNamed(call.name) orelse return .{ .subject = null };
+    const entry = entryNamed(&entries, call.name) orelse return .{ .subject = null };
     const subject = entry.subject orelse return .{ .subject = null };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -193,8 +214,8 @@ pub fn describe(
     return .{ .subject = .{ .kind = subject.kind, .text = try gpa.dupe(u8, text) } };
 }
 
-fn entryNamed(name: []const u8) ?*const Entry {
-    for (&entries) |*entry| {
+fn entryNamed(available: []const Entry, name: []const u8) ?*const Entry {
+    for (available) |*entry| {
         if (std.mem.eql(u8, name, entry.tool.name)) return entry;
     }
     return null;
@@ -246,12 +267,32 @@ test "the specs mark the tools that change files or run commands" {
         .{ .name = "grep", .mutates = false },
         .{ .name = "bash", .mutates = true },
         .{ .name = "describe_drinky", .mutates = false },
+        .{ .name = "subagent", .mutates = true },
     };
     try std.testing.expectEqual(expected.len, specs.len);
     for (expected, specs) |want, spec| {
         try std.testing.expectEqualStrings(want.name, spec.name);
         try std.testing.expectEqual(want.mutates, spec.mutates);
     }
+}
+
+test "a host without an executable offers no subagent and refuses its call" {
+    const gpa = std.testing.allocator;
+    var registry: Registry = .{ .host = .{ .io = std.testing.io } };
+    try std.testing.expectEqual(specs.len - 1, registry.offered().len);
+    for (registry.offered()) |tool| try std.testing.expect(!std.mem.eql(u8, tool.name, "subagent"));
+    const refused = try registry.runner().run(
+        gpa,
+        &.{ .id = "1", .name = "subagent", .arguments = "{\"prompt\":\"Review.\"}" },
+        &.{},
+        &.{},
+        testing.discard_sink,
+    );
+    defer refused.deinit(gpa);
+    try testing.expectConditions(&refused, &.{.unknown_tool});
+
+    registry.host.executable = "/usr/local/bin/drinky";
+    try std.testing.expectEqual(specs.len, registry.offered().len);
 }
 
 test "an unknown tool and invalid arguments come back as failed outputs" {

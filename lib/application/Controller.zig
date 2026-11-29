@@ -20,7 +20,6 @@ const Snapshot = @import("Snapshot.zig");
 const State = @import("State.zig");
 const Surface = @import("Surface.zig");
 const testing = @import("testing.zig");
-const tool_environment = @import("tool_environment.zig");
 const Transcript = @import("Transcript.zig");
 const Turns = @import("Turns.zig");
 const Controller = @This();
@@ -266,6 +265,7 @@ pub const Options = struct {
     sink: Sink,
     mailbox: Mailbox,
     saving: SessionFile.Request = .off,
+    executable: ?[]const u8 = null,
 };
 pub const Command = union(enum) {
     send_message: []const u8,
@@ -334,6 +334,7 @@ pub const Refusal = union(enum) {
 };
 pub const StartupRefusal = union(enum) {
     nested,
+    bash_command,
     prompt_missing,
     prompt_not_utf8,
     unknown_model: []const u8,
@@ -348,6 +349,7 @@ pub const StartupRefusal = union(enum) {
         return switch (self.*) {
             .unknown_model => |value| .{ .unknown_model = try gpa.dupe(u8, value) },
             .nested,
+            .bash_command,
             .prompt_missing,
             .prompt_not_utf8,
             .account_unloaded,
@@ -361,6 +363,7 @@ pub const StartupRefusal = union(enum) {
         switch (self.*) {
             .unknown_model => |value| gpa.free(value),
             .nested,
+            .bash_command,
             .prompt_missing,
             .prompt_not_utf8,
             .account_unloaded,
@@ -651,7 +654,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
         }
         var environment = try options.environment.clone(gpa);
         defer environment.deinit();
-        _ = environment.swapRemove(tools.CostPipe.environment);
+        _ = environment.swapRemove(tools.ReportPipe.environment);
         try environment.put(reference.nested, "1");
         self.run_block = try environment.createPosixBlock(gpa, .{});
         environ = .{ .block = self.run_block.? };
@@ -665,6 +668,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
             .environ = environ,
             .surface = if (options.startup == .run) .run else .session,
             .frontend = options.frontend,
+            .executable = if (options.startup == .run) null else options.executable,
         },
     );
     errdefer self.harness.deinit(gpa);
@@ -741,6 +745,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
 }
 fn startupRefusal(options: *const Options) ?StartupRefusal {
     if (options.environment.get(reference.nested) != null) return .nested;
+    if (options.environment.get(tools.bash.marker_variable) != null) return .bash_command;
     const prompt = options.startup.run.prompt;
     if (!std.unicode.utf8ValidateSlice(prompt)) return .prompt_not_utf8;
     if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) return .prompt_missing;
@@ -996,7 +1001,7 @@ fn configure(self: *Controller) !void {
     const account_id = accounts.Account.table[current.account].id;
     const model_value = try self.gpa.print("{s}/{s}", .{ account_id, model.name() });
     defer self.gpa.free(model_value);
-    const variables = tool_environment.variables(model_value, self.choice.effort);
+    const variables = tools.Context.sessionVariables(model_value, self.choice.effort);
     try self.session.send(&.{ .configure = .{
         .provider = current.client.provider(),
         .account = account_id,
@@ -1389,10 +1394,10 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
             try self.activeResult().text.appendSlice(self.gpa, text);
             return self.changed();
         },
-        .aside_reasoning => |reasoning| {
+        .aside_reasoning => {
             const generating = self.generatingResult();
             generating.thinking = true;
-            generating.received_bytes +|= reasoning.len;
+            generating.data_ms = self.nowMs();
             return self.changed();
         },
         .aside_attempt_failed => |*attempt| {
@@ -1400,6 +1405,7 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
             const generating = self.generatingResult();
             Record.freeData(self.gpa, &generating.retry);
             generating.retry = failed;
+            generating.data_ms = self.nowMs();
             return self.changed();
         },
         .aside_ended => |*outcome| {
@@ -1425,6 +1431,7 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
         .reasoning,
         .tool_call_started,
         .tool_call_arguments,
+        .tool_progress,
         .tool_result,
         .committed,
         .tail_discarded,
@@ -2994,6 +3001,62 @@ test "a result state carries the text that grows until the result completes" {
     const discarded = try rig.snapshot();
     defer discarded.deinit(std.testing.allocator);
     try std.testing.expect(discarded.state.result == null);
+}
+
+test "a generating result marks new data at reasoning text and at a failed attempt" {
+    const gpa = std.testing.allocator;
+    const reply = providers.testing.reply_stream;
+    const reasoning = "data: {\"type\":\"response.reasoning_summary_text.delta\"," ++
+        "\"item_id\":\"rs_1\",\"summary_index\":0,\"delta\":\"plan\"}\n\n" ++ reply;
+    const Source = enum { reasoning, attempt };
+    const cases = [_]struct {
+        replies: []const providers.testing.FakeTransport.Reply,
+        source: Source,
+    }{
+        .{ .replies = &.{ .{ .body = reply }, .{ .body = reasoning } }, .source = .reasoning },
+        .{
+            .replies = &.{
+                .{ .body = reply },
+                .{ .status = .internal_server_error },
+                .{ .body = reply },
+            },
+            .source = .attempt,
+        },
+    };
+    for (cases) |case| {
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{ .replies = case.replies });
+        defer rig.deinit();
+        _ = rig.send(&.{ .send_message = "hello" });
+        try rig.expectTurn(.stopped);
+        rig.skip();
+        _ = rig.send(&.{ .prepare_gist = "" });
+        const started = try rig.state(.aside);
+        defer started.deinit(gpa);
+        switch (started.result.?.phase) {
+            .generating => |generating| try std.testing.expect(generating.data_ms == null),
+            .complete, .incomplete => return error.TestExpectedGenerating,
+        }
+        var marked = false;
+        for (0..4096) |_| {
+            const event = try rig.next();
+            defer event.deinit(gpa);
+            if (event != .state) continue;
+            const result = event.state.result orelse continue;
+            switch (result.phase) {
+                .generating => |generating| {
+                    const reached = switch (case.source) {
+                        .reasoning => generating.thinking,
+                        .attempt => generating.retry != null,
+                    };
+                    if (reached) marked = generating.data_ms != null;
+                },
+                .complete, .incomplete => {},
+            }
+            if (event.state.work == .idle) break;
+        } else return error.TestExpectedEnd;
+        try std.testing.expect(marked);
+    }
 }
 
 test "a new turn publishes no previous retry or removal offer" {

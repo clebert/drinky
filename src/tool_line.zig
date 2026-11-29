@@ -10,7 +10,7 @@ const ui = @import("ui/root.zig");
 pub const Line = struct {
     text: []u8,
     metadata: ui.paint.Metadata,
-    command: ?ui.paint.Box.Range,
+    input: ?ui.paint.Box.Input,
 
     pub fn deinit(self: *const Line, gpa: std.mem.Allocator) void {
         gpa.free(self.text);
@@ -26,13 +26,14 @@ pub const Options = struct {
     subject_kind: ?application.ToolDescription.Kind = null,
     output: *const application.ToolOutput,
     elapsed_ms: ?i64 = null,
+    agent: ?application.ToolAgent = null,
 };
 
 const Parts = struct {
     gpa: std.mem.Allocator,
     writer: *std.Io.Writer,
     fields: *std.ArrayList(ui.paint.Metadata.Field),
-    command: ?ui.paint.Box.Range = null,
+    input: ?ui.paint.Box.Input = null,
 
     fn print(self: *Parts, comptime template: []const u8, args: anytype) !void {
         try self.field(template, args, false);
@@ -58,23 +59,15 @@ pub fn subject(
     roots: *const format.Roots,
 ) error{OutOfMemory}![]u8 {
     const value = description.subject orelse return gpa.dupe(u8, "");
-    if (value.kind == .command) return gpa.dupe(u8, value.text);
-    const shown = switch (value.kind) {
-        .path => try format.path(gpa, value.text, roots),
-        .pattern => try gpa.dupe(u8, value.text),
-        .command => unreachable,
+    const label, const shown = switch (value.kind) {
+        .command, .prompt => return gpa.dupe(u8, value.text),
+        .path => .{ "File", try format.path(gpa, value.text, roots) },
+        .pattern => .{ "Pattern", try gpa.dupe(u8, value.text) },
     };
     defer gpa.free(shown);
     const line = format.singleLine(shown);
     if (line.len == 0) return gpa.dupe(u8, "");
-    return gpa.print("{s}: {s}", .{
-        switch (value.kind) {
-            .path => "File",
-            .pattern => "Pattern",
-            .command => unreachable,
-        },
-        line,
-    });
+    return gpa.print("{s}: {s}", .{ label, line });
 }
 
 pub fn render(gpa: std.mem.Allocator, options: *const Options) error{OutOfMemory}!Line {
@@ -89,7 +82,7 @@ pub fn render(gpa: std.mem.Allocator, options: *const Options) error{OutOfMemory
     return .{
         .text = text,
         .metadata = .{ .identity = identity, .fields = try fields.toOwnedSlice(gpa) },
-        .command = parts.command,
+        .input = parts.input,
     };
 }
 
@@ -122,8 +115,13 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
         );
     }
     if (output.measures.get(.exit_code)) |code| try parts.print("Exit code: {d}", .{code});
-    const command = options.subject_kind == .command;
-    if (!command and options.subject.len > 0) try parts.print("{s}", .{options.subject});
+    if (options.agent) |*agent| try writeAgent(parts, agent);
+    const input_kind: ?ui.paint.Box.Input.Kind = if (options.subject_kind) |kind| switch (kind) {
+        .command => .command,
+        .prompt => .prompt,
+        .path, .pattern => null,
+    } else null;
+    if (input_kind == null and options.subject.len > 0) try parts.print("{s}", .{options.subject});
     if (output.conditions.contains(.terminated)) try parts.print("Status: terminated", .{});
     if (output.conditions.contains(.timed_out)) try parts.print("Status: timed out", .{});
     if (output.conditions.contains(.overflowed)) try parts.print("Status: output limit", .{});
@@ -144,15 +142,22 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
     if (output.measures.get(.matches_omitted)) |count| {
         try parts.print("Omitted matches: {d}", .{count});
     }
-    if (command) {
+    if (input_kind) |kind| {
         const start = parts.writer.buffered().len + 1;
         try parts.writer.print("\n{s}", .{options.subject});
-        parts.command = .{ .start = start, .end = parts.writer.buffered().len };
+        parts.input = .{ .start = start, .end = parts.writer.buffered().len, .kind = kind };
     }
     if (state == .failed and output.measures.count() == 0) {
         try parts.writer.print("\nError: {s}", .{output.content});
     }
     return identity;
+}
+
+fn writeAgent(parts: *Parts, agent: *const application.ToolAgent) !void {
+    const model = try parts.gpa.dupe(u8, agent.model);
+    defer parts.gpa.free(model);
+    try parts.print("Model: {s}", .{format.singleLine(model)});
+    try parts.print("Effort: {s}", .{@tagName(agent.effort)});
 }
 
 const stops = [_]struct { condition: application.ToolCondition, name: []const u8 }{
@@ -428,6 +433,11 @@ test "a tool names its subject and preserves each command line below its metadat
             .expected = "Tool: bash (complete)\ncat <<'EOF'\n  one\n\n  two\nEOF",
         },
         .{
+            .name = "subagent",
+            .subject = .{ .kind = .prompt, .text = "Review only these changes:\nChange no files." },
+            .expected = "Tool: subagent (complete)\nReview only these changes:\nChange no files.",
+        },
+        .{
             .name = "grep",
             .subject = .{ .kind = .pattern, .text = " \t " },
             .expected = "Tool: grep (complete)",
@@ -452,4 +462,24 @@ test "a tool names its subject and preserves each command line below its metadat
         defer line.deinit(gpa);
         try std.testing.expectEqualStrings(case.expected, line.text);
     }
+}
+
+test "a subagent row names its time, model, and effort and keeps its prompt as input" {
+    const gpa = std.testing.allocator;
+    var output: core.Tool.Output = .{ .content = "Looks good." };
+    output.measures.put(.duration_ms, 2_050_000);
+    const line = try render(gpa, &.{
+        .name = "subagent",
+        .subject = "Review.",
+        .subject_kind = .prompt,
+        .output = &output,
+        .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+    });
+    defer line.deinit(gpa);
+    const head = "Tool: subagent (complete) · Time: 34m 10s · " ++
+        "Model: openai-api-key/gpt-5.6-sol · Effort: high";
+    try std.testing.expectEqualStrings(head ++ "\nReview.", line.text);
+    const input = line.input.?;
+    try std.testing.expectEqual(.prompt, input.kind);
+    try std.testing.expectEqualStrings("Review.", line.text[input.start..input.end]);
 }

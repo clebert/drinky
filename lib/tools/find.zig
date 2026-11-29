@@ -3,7 +3,6 @@ const std = @import("std");
 const core = @import("core");
 
 const Context = @import("Context.zig");
-const format = @import("format.zig");
 const output = @import("output.zig");
 const parse = @import("parse.zig");
 const search = @import("search.zig");
@@ -79,7 +78,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
 
     const elapsed_ms = timer.elapsedMs();
     var elapsed_buffer: [24]u8 = undefined;
-    const elapsed = format.duration(&elapsed_buffer, elapsed_ms);
+    const elapsed = core.text.duration(&elapsed_buffer, elapsed_ms);
     const shown = matches.paths.len;
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();

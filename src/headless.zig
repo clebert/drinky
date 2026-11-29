@@ -10,6 +10,8 @@ const describe = @import("describe.zig");
 const testing = @import("testing.zig");
 const wording = @import("wording.zig");
 const nested_refusal = "Drinky cannot start drinky run inside another drinky run process.";
+const bash_refusal = "Drinky cannot start drinky run from the bash tool. Start a subagent with " ++
+    "the subagent tool.";
 const prompt_missing = "Drinky received no prompt on stdin.";
 const prompt_not_utf8 = "Drinky cannot use the prompt because it is not valid UTF-8.";
 const models_missing = "No signed-in account has a saved model list. Sign in and fetch a " ++
@@ -23,16 +25,18 @@ pub const Options = struct {
 };
 pub const Request = struct { run: command_line.Run, prompt: []const u8 };
 const queue_capacity = 64;
+const report_interval_ms = 250;
 const Listener = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    reporter: ?application.CostReporter,
-    cost_error: ?application.CostReportError = null,
+    reporter: ?application.ReportWriter,
+    cost_error: ?application.ReportError = null,
     final: std.ArrayList(u8) = .empty,
     outcome: ?application.Outcome = null,
     refusal: ?application.StartupRefusal = null,
     mail: std.Io.Queue(application.Mail),
     mail_buffer: [queue_capacity]application.Mail = undefined,
+    activity: Activity = .{},
 
     const sink_vtable: application.Sink.VTable = .{ .emit = emit };
     const mailbox_vtable: application.Mailbox.VTable = .{ .post = post };
@@ -41,7 +45,7 @@ const Listener = struct {
         self: *Listener,
         gpa: std.mem.Allocator,
         io: std.Io,
-        reporter: ?application.CostReporter,
+        reporter: ?application.ReportWriter,
     ) void {
         self.* = .{ .gpa = gpa, .io = io, .reporter = reporter, .mail = undefined };
         self.mail = .init(&self.mail_buffer);
@@ -50,6 +54,7 @@ const Listener = struct {
     fn deinit(self: *Listener) void {
         self.closeMail();
         self.final.deinit(self.gpa);
+        self.activity.deinit(self.gpa);
         if (self.outcome) |*outcome| outcome.deinit(self.gpa);
         if (self.refusal) |*refusal| refusal.deinit(self.gpa);
     }
@@ -87,14 +92,23 @@ const Listener = struct {
                 self.final.appendSlice(self.gpa, turn.answer) catch
                     application.support.outOfMemory();
             },
+            .live => |*live| {
+                self.activity.observeLive(self.gpa, live);
+                self.reportPhase();
+            },
+            .append_record => |*record| {
+                self.activity.observeRecord(record);
+                self.reportPhase();
+            },
+            .record_text => |text| {
+                self.activity.observeText(text.id);
+                self.reportPhase();
+            },
+            .state => self.reportPhase(),
             .snapshot,
-            .append_record,
-            .record_text,
             .replace_record,
             .remove_records,
-            .live,
             .statistics,
-            .state,
             .clear_conversation,
             .paste_replayed,
             .messages_returned,
@@ -112,9 +126,25 @@ const Listener = struct {
 
     fn charge(self: *Listener, amount: f64) void {
         const reporter = self.reporter orelse return;
-        reporter.send(amount) catch |err| {
+        reporter.send(&.{ .cost = amount }) catch |err| {
             self.cost_error = err;
         };
+    }
+
+    fn reportPhase(self: *Listener) void {
+        const reporter = self.reporter orelse return;
+        var names: [application.report_names_max][]const u8 = undefined;
+        const phase = self.activity.phase(&names);
+        const hash = phaseHash(&phase);
+        const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        const activity = &self.activity;
+        if (activity.sent) |sent| if (sent.hash == hash) {
+            if (!activity.data) return;
+            if (now_ms - sent.time_ms < report_interval_ms) return;
+        };
+        reporter.send(&.{ .phase = phase }) catch return;
+        activity.sent = .{ .hash = hash, .time_ms = now_ms };
+        activity.data = false;
     }
 
     fn report(self: *Listener, options: *const Options) !bool {
@@ -150,14 +180,109 @@ const Listener = struct {
     }
 };
 
+const Activity = struct {
+    live: ?application.Live = null,
+    model_record: ?u64 = null,
+    idle: Idle = .waiting,
+    data: bool = false,
+    sent: ?Sent = null,
+
+    const Idle = enum { waiting, writing, retrying };
+    const Sent = struct { hash: u64, time_ms: i64 };
+
+    fn deinit(self: *Activity, gpa: std.mem.Allocator) void {
+        if (self.live) |*live| live.deinit(gpa);
+    }
+
+    fn observeLive(self: *Activity, gpa: std.mem.Allocator, live: *const application.Live) void {
+        const copy = live.dupe(gpa) catch application.support.outOfMemory();
+        if (self.live) |*previous| previous.deinit(gpa);
+        self.live = copy;
+        self.data = true;
+        if (live.calls.len > 0 or live.thinking) self.idle = .waiting;
+    }
+
+    fn observeRecord(self: *Activity, record: *const application.Record) void {
+        switch (record.content) {
+            .model => {
+                self.model_record = record.id;
+                self.idle = .writing;
+                self.data = true;
+            },
+            .tool_result => self.idle = .waiting,
+            .event => |*event| if (event.* == .attempt_failed) {
+                self.idle = .retrying;
+            },
+            .user, .user_note, .thinking, .authorization => {},
+        }
+    }
+
+    fn observeText(self: *Activity, id: u64) void {
+        self.data = true;
+        if (self.model_record == id) self.idle = .writing;
+    }
+
+    fn phase(
+        self: *const Activity,
+        names: *[application.report_names_max][]const u8,
+    ) application.ToolProgress.Phase {
+        const live = if (self.live) |*live| live else return self.idlePhase();
+        if (live.calls.len == 0) return if (live.thinking) .thinking else self.idlePhase();
+        var count: usize = 0;
+        var command: ?[]const u8 = null;
+        for (live.calls) |*call| {
+            const known = for (names[0..count]) |name| {
+                if (std.mem.eql(u8, name, call.name)) break true;
+            } else false;
+            if (!known and count < names.len) {
+                names[count] = call.name;
+                count += 1;
+            }
+            if (command != null) continue;
+            switch (call.phase) {
+                .pending => {},
+                .running => |running| if (running.subject) |subject| switch (subject.kind) {
+                    .command => command = subject.text,
+                    .path, .pattern, .prompt => {},
+                },
+            }
+        }
+        return .{ .tools = .{ .names = names[0..count], .command = command } };
+    }
+
+    fn idlePhase(self: *const Activity) application.ToolProgress.Phase {
+        return switch (self.idle) {
+            .waiting => .waiting,
+            .writing => .writing,
+            .retrying => .retrying,
+        };
+    }
+};
+
+fn phaseHash(phase: *const application.ToolProgress.Phase) u64 {
+    var hasher: std.hash.Wyhash = .init(0);
+    std.hash.autoHash(&hasher, std.meta.activeTag(phase.*));
+    switch (phase.*) {
+        .tools => |*running| {
+            for (running.names) |name| {
+                std.hash.autoHash(&hasher, name.len);
+                hasher.update(name);
+            }
+            if (running.command) |command| hasher.update(command);
+        },
+        .starting, .waiting, .thinking, .writing, .retrying => {},
+    }
+    return hasher.final();
+}
+
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
     options: *const Options,
     request: *const Request,
 ) !bool {
-    const reporter = if (options.environment.get(application.cost_report_environment)) |value|
-        application.CostReporter.fromEnvironment(io, value) catch |err|
+    const reporter = if (options.environment.get(application.report_environment)) |value|
+        application.ReportWriter.fromEnvironment(io, value) catch |err|
             return refuseCostReport(options.stderr, err)
     else
         null;
@@ -209,7 +334,7 @@ fn refuse(writer: *std.Io.Writer, sentence: []const u8) std.Io.Writer.Error!bool
 
 fn refuseCostReport(
     writer: *std.Io.Writer,
-    err: application.CostReportError,
+    err: application.ReportError,
 ) std.Io.Writer.Error!bool {
     try writer.print("Drinky could not report the run cost because of error {s}.\n", .{
         @errorName(err),
@@ -234,6 +359,7 @@ fn refuseStartup(
 ) (std.Io.Writer.Error || error{OutOfMemory})!bool {
     switch (refusal.*) {
         .nested => try writer.writeAll(nested_refusal),
+        .bash_command => try writer.writeAll(bash_refusal),
         .prompt_missing => try writer.writeAll(prompt_missing),
         .prompt_not_utf8 => try writer.writeAll(prompt_not_utf8),
         .unknown_model => |value| {
@@ -295,14 +421,15 @@ test "a run reports its charge internally and keeps its answer output unchanged"
     var rig: Rig = undefined;
     try rig.init(&.{ .replies = &.{.{ .body = charged_stream }} });
     defer rig.deinit();
-    var pipe = try tools.CostPipe.init();
-    defer pipe.deinit(std.testing.io);
-    try rig.reportTo(&pipe);
+    var reports: Reports = undefined;
+    try reports.init();
+    defer reports.deinit();
+    try rig.reportTo(&reports.pipe);
 
     try std.testing.expect(try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
     try std.testing.expectEqualStrings("done\n", rig.stdout.written());
     try std.testing.expectEqualStrings("", rig.stderr.written());
-    try expectCosts(&pipe, &.{0.42});
+    try reports.expectCosts(&.{0.42});
 }
 
 test "a run reports a failed attempt before the next attempt ends" {
@@ -314,9 +441,10 @@ test "a run reports a failed attempt before the next attempt ends" {
         .{ .body = charged_stream, .hold = &hold },
     } });
     defer rig.deinit();
-    var pipe = try tools.CostPipe.init();
-    defer pipe.deinit(io);
-    try rig.reportTo(&pipe);
+    var reports: Reports = undefined;
+    try reports.init();
+    defer reports.deinit();
+    try rig.reportTo(&reports.pipe);
     var future = try io.concurrent(Rig.ask, .{
         &rig, .high, "openai-api-key/gpt-5.6-sol", "check",
     });
@@ -326,13 +454,13 @@ test "a run reports a failed attempt before the next attempt ends" {
         _ = future.await(io) catch {};
     };
     try hold.reached.wait(io);
-    try expectFirstCost(&pipe, 0.1);
+    try std.testing.expectEqual(@as(f64, 0.1), try reports.nextCost());
     try std.testing.expectEqualStrings("", rig.stdout.written());
     hold.released.set(io);
     const succeeded = future.await(io);
     joined = true;
     try std.testing.expect(try succeeded);
-    try expectCosts(&pipe, &.{0.42});
+    try reports.expectCosts(&.{0.42});
     try std.testing.expectEqualStrings("done\n", rig.stdout.written());
 }
 
@@ -343,11 +471,12 @@ test "a failed run keeps every reported attempt charge" {
         .{ .body = charged_empty_stream },
     } });
     defer rig.deinit();
-    var pipe = try tools.CostPipe.init();
-    defer pipe.deinit(std.testing.io);
-    try rig.reportTo(&pipe);
+    var reports: Reports = undefined;
+    try reports.init();
+    defer reports.deinit();
+    try rig.reportTo(&reports.pipe);
     try std.testing.expect(!try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
-    try expectCosts(&pipe, &.{ 0.1, 0.1 });
+    try reports.expectCosts(&.{ 0.1, 0.1 });
     try std.testing.expectEqualStrings("", rig.stdout.written());
     try std.testing.expect(rig.stderr.written().len > 0);
 }
@@ -370,47 +499,138 @@ test "a run estimates each charge from its own model prices and skips unknown pr
         model.context_window = 1000;
         model.price = price;
         try catalog.registry.catalog.setAccount(accounts.testing.openai_api_key, &.{model});
-        var pipe = try tools.CostPipe.init();
-        defer pipe.deinit(io);
-        try rig.reportTo(&pipe);
+        var reports: Reports = undefined;
+        try reports.init();
+        defer reports.deinit();
+        try rig.reportTo(&reports.pipe);
         try std.testing.expect(try rig.ask(.high, "openai-api-key/priced-child", "check"));
         if (expected) |amount| {
-            try expectCosts(&pipe, &.{amount});
-        } else try expectCosts(&pipe, &.{});
+            try reports.expectCosts(&.{amount});
+        } else try reports.expectCosts(&.{});
     }
 }
 
-test "an invalid cost channel refuses the run before it sends a request" {
+test "a run reports each change of its phase for the subagent tool" {
+    var rig: Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = marker_call_stream },
+        .{ .body = providers.testing.reply_stream },
+    } });
+    defer rig.deinit();
+    var reports: Reports = undefined;
+    try reports.init();
+    defer reports.deinit();
+    try rig.reportTo(&reports.pipe);
+
+    try std.testing.expect(try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
+    try reports.collect();
+    const phases = reports.phases.items;
+    try std.testing.expect(phases.len >= 3);
+    try std.testing.expectEqual(.waiting, phases[0]);
+    try std.testing.expect(std.mem.findScalar(Reports.Tag, phases, .tools) != null);
+    try std.testing.expectEqual(.writing, phases[phases.len - 1]);
+    try std.testing.expectEqualStrings("bash", reports.tool_name.items);
+    try std.testing.expect(std.mem.startsWith(u8, reports.command.items, "echo marker:"));
+}
+
+test "an invalid report channel refuses the run before it sends a request" {
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
-    try rig.environment.put(tools.CostPipe.environment, "2");
+    try rig.environment.put(application.report_environment, "2");
     try std.testing.expect(!try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
-    try testing.expectContains(rig.stderr.written(), "error InvalidCostReport.");
+    try testing.expectContains(rig.stderr.written(), "error InvalidReport.");
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
-fn expectFirstCost(pipe: *tools.CostPipe, expected: f64) !void {
-    var buffer: [64]u8 = undefined;
-    const count = try core.timeout.run(std.testing.io, 5_000, readPipe, .{ pipe, &buffer }, null);
-    var costs: tools.testing.Costs = .{};
-    defer costs.deinit();
-    var decoder: tools.CostPipe.Decoder = .{ .sink = costs.sink() };
-    try decoder.feed(std.testing.io, buffer[0..count]);
-    try costs.expect(&.{expected});
-}
+const Reports = struct {
+    pipe: tools.ReportPipe,
+    decoder: tools.ReportPipe.Decoder = .{},
+    costs: std.ArrayList(f64) = .empty,
+    phases: std.ArrayList(Tag) = .empty,
+    tool_name: std.ArrayList(u8) = .empty,
+    command: std.ArrayList(u8) = .empty,
 
-fn readPipe(pipe: *tools.CostPipe, buffer: *[64]u8) std.Io.File.ReadStreamingError!usize {
+    const Tag = std.meta.Tag(application.ToolProgress.Phase);
+    const gpa = std.testing.allocator;
+
+    fn init(self: *Reports) !void {
+        self.* = .{ .pipe = try tools.ReportPipe.init() };
+    }
+
+    fn deinit(self: *Reports) void {
+        self.pipe.deinit(std.testing.io);
+        self.costs.deinit(gpa);
+        self.phases.deinit(gpa);
+        self.tool_name.deinit(gpa);
+        self.command.deinit(gpa);
+    }
+
+    fn nextCost(self: *Reports) !f64 {
+        const seen = self.costs.items.len;
+        for (0..64) |_| {
+            var buffer: [64]u8 = undefined;
+            const count = try core.timeout.run(std.testing.io, 5_000, readPipe, .{
+                &self.pipe,
+                &buffer,
+            }, null);
+            try self.feed(buffer[0..count]);
+            if (self.costs.items.len > seen) return self.costs.items[seen];
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    fn collect(self: *Reports) !void {
+        self.pipe.closeWriter(std.testing.io);
+        var buffer: [4096]u8 = undefined;
+        while (true) {
+            const count = self.pipe.reader.readStreaming(std.testing.io, &.{&buffer}) catch |err|
+                switch (err) {
+                    error.EndOfStream => break,
+                    else => return err,
+                };
+            try self.feed(buffer[0..count]);
+        }
+        try self.decoder.finish();
+    }
+
+    fn expectCosts(self: *Reports, expected: []const f64) !void {
+        const seen = self.costs.items.len;
+        try self.collect();
+        const costs = self.costs.items[seen..];
+        try std.testing.expectEqual(expected.len, costs.len);
+        for (expected, costs) |amount, cost| try std.testing.expectApproxEqAbs(amount, cost, 1e-9);
+    }
+
+    fn feed(self: *Reports, data: []const u8) !void {
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const decoded = try self.decoder.decode(data[offset..]);
+            offset += decoded.consumed;
+            const report = decoded.report orelse continue;
+            switch (report) {
+                .cost => |amount| try self.costs.append(gpa, amount),
+                .phase => |phase| {
+                    try self.phases.append(gpa, std.meta.activeTag(phase));
+                    switch (phase) {
+                        .tools => |running| {
+                            self.tool_name.clearRetainingCapacity();
+                            try self.tool_name.appendSlice(gpa, running.names[0]);
+                            if (running.command) |command| {
+                                self.command.clearRetainingCapacity();
+                                try self.command.appendSlice(gpa, command);
+                            }
+                        },
+                        .starting, .waiting, .thinking, .writing, .retrying => {},
+                    }
+                },
+            }
+        }
+    }
+};
+
+fn readPipe(pipe: *tools.ReportPipe, buffer: *[64]u8) std.Io.File.ReadStreamingError!usize {
     return pipe.reader.readStreaming(std.testing.io, &.{buffer});
-}
-
-fn expectCosts(pipe: *tools.CostPipe, expected: []const f64) !void {
-    var costs: tools.testing.Costs = .{};
-    defer costs.deinit();
-    var decoder: tools.CostPipe.Decoder = .{ .sink = costs.sink() };
-    try pipe.drain(std.testing.io, &decoder);
-    try decoder.finish();
-    try costs.expect(expected);
 }
 
 const charged_empty_stream = frame(
@@ -505,10 +725,10 @@ const Rig = struct {
         return models(std.testing.allocator, std.testing.io, &self.setup());
     }
 
-    fn reportTo(self: *Rig, pipe: *const tools.CostPipe) !void {
+    fn reportTo(self: *Rig, pipe: *const tools.ReportPipe) !void {
         const value = try std.testing.allocator.print("{d}", .{pipe.writer.?.handle});
         defer std.testing.allocator.free(value);
-        try self.environment.put(tools.CostPipe.environment, value);
+        try self.environment.put(application.report_environment, value);
     }
 };
 
@@ -598,7 +818,7 @@ test "a failed turn writes its failure to stderr and nothing to stdout" {
     try testing.expectContains(rig.stderr.written(), ": down\n");
 }
 
-test "a run refuses a nested start, then a blank or non-UTF-8 prompt, before it checks the model" {
+test "a run refuses a nested start, a bash start, then a bad prompt, before it checks the model" {
     const Case = struct {
         variables: []const [2][]const u8 = &.{},
         prompt: []const u8,
@@ -606,9 +826,17 @@ test "a run refuses a nested start, then a blank or non-UTF-8 prompt, before it 
     };
     const cases = [_]Case{
         .{
-            .variables = &.{.{ application.reference.nested, "1" }},
+            .variables = &.{
+                .{ application.reference.nested, "1" },
+                .{ tools.bash.marker_variable, "1" },
+            },
             .prompt = " \n\t",
             .refusal = nested_refusal,
+        },
+        .{
+            .variables = &.{.{ tools.bash.marker_variable, "1" }},
+            .prompt = " \n\t",
+            .refusal = bash_refusal,
         },
         .{ .prompt = " \n\t", .refusal = prompt_missing },
         .{ .prompt = "review \xff", .refusal = prompt_not_utf8 },

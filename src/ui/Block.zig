@@ -25,7 +25,8 @@ pub const Work = struct {
     hidden: bool = false,
     summary: Row = .{},
 
-    const identity_prefix = "Agent: work (";
+    const identity_prefix = "Work: ";
+    const silence_ms_min = 5 * std.time.ms_per_s;
 
     pub const End = struct {
         time_ms: i64,
@@ -34,51 +35,72 @@ pub const Work = struct {
 
     pub const Summary = struct {
         elapsed_ms: i64,
-        tools: ?usize,
-        received_bytes: usize,
-        status: ?application.Record.Work.Status,
+        state: State,
+
+        pub const State = union(enum) {
+            open: Open,
+            closed: application.Record.Work.Status,
+        };
+
+        pub const Open = struct {
+            actor: Actor,
+            activity: []const u8,
+            command: ?[]const u8,
+            silent_ms: ?i64,
+
+            pub const Actor = enum { agent, subagent };
+        };
 
         pub fn write(
             self: *const Summary,
             writer: *std.Io.Writer,
-            options: *const struct {
-                activity: []const u8,
-                command: ?[]const u8,
-                layout: *Layout,
-            },
+            layout: *Layout,
         ) std.Io.Writer.Error!void {
-            const layout = options.layout;
-            const value = if (self.status) |status|
-                @tagName(status)
-            else if (options.activity.len > 0) options.activity else "waiting";
-            try writer.print("{s}{s})", .{ identity_prefix, value });
-            layout.* = .{ .identity_end = writer.buffered().len };
+            var detail: ?paint.Box.Range = null;
+            var silent_ms: ?i64 = null;
+            switch (self.state) {
+                .open => |*open| {
+                    try writer.print("{s}{t} {s}", .{ identity_prefix, open.actor, open.activity });
+                    if (open.command) |command| {
+                        const start = writer.buffered().len;
+                        try writer.print(" {s}{s}", .{ paint.command_marker, command });
+                        detail = .{ .start = start, .end = writer.buffered().len };
+                    }
+                    silent_ms = self.shownSilence(open);
+                },
+                .closed => |closed| try writer.print("{s}{t}", .{ identity_prefix, closed }),
+            }
+            layout.* = .{ .identity_end = writer.buffered().len, .detail = detail };
             var time_buffer: [24]u8 = undefined;
             const time = format.durationSeconds(&time_buffer, self.elapsed_ms);
             try writer.print("{s}Time: {s}", .{ paint.separator, time });
             layout.add(.{ .end = writer.buffered().len });
-            if (self.tools) |tools| {
-                try writer.print("{s}Tools: {d}", .{ paint.separator, tools });
-                layout.add(.{ .end = writer.buffered().len });
-            }
-            var bytes_buffer: [16]u8 = undefined;
-            const bytes = format.bytes(&bytes_buffer, self.received_bytes);
-            try writer.print("{s}Received: {s}", .{ paint.separator, bytes });
+            const silent = silent_ms orelse return;
+            var silent_buffer: [24]u8 = undefined;
+            const shown = format.durationSeconds(&silent_buffer, silent);
+            try writer.print("{s}Silent: {s}", .{ paint.separator, shown });
             layout.add(.{ .end = writer.buffered().len, .priority = .low });
-            if (options.command) |command| {
-                try writer.print("{s}{s}{s}", .{ paint.separator, paint.command_marker, command });
-                layout.add(.{ .end = writer.buffered().len });
-            }
         }
 
-        pub fn row(self: *const Summary, options: *const struct { thinking: bool }) Row {
-            var result: Row = .{ .status = self.status };
+        fn shownSilence(self: *const Summary, open: *const Open) ?i64 {
+            const silent_ms = open.silent_ms orelse return null;
+            if (silent_ms < silence_ms_min) return null;
+            const silent_seconds = @divFloor(silent_ms, std.time.ms_per_s);
+            const elapsed_seconds = @divFloor(self.elapsed_ms, std.time.ms_per_s);
+            return if (silent_seconds < elapsed_seconds) silent_ms else null;
+        }
+
+        fn status(self: *const Summary) ?application.Record.Work.Status {
+            return switch (self.state) {
+                .open => null,
+                .closed => |closed| closed,
+            };
+        }
+
+        pub fn row(self: *const Summary) Row {
+            var result: Row = .{ .status = self.status() };
             var writer: std.Io.Writer = .fixed(&result.buffer);
-            self.write(&writer, &.{
-                .activity = if (options.thinking) "thinking" else "",
-                .command = null,
-                .layout = &result.layout,
-            }) catch unreachable;
+            self.write(&writer, &result.layout) catch unreachable;
             result.length = writer.buffered().len;
             return result;
         }
@@ -86,10 +108,11 @@ pub const Work = struct {
 
     pub const Layout = struct {
         identity_end: usize = 0,
+        detail: ?paint.Box.Range = null,
         fields: [field_capacity]paint.Metadata.Field = undefined,
         field_count: usize = 0,
 
-        const field_capacity = 4;
+        const field_capacity = 2;
 
         fn add(self: *Layout, field: paint.Metadata.Field) void {
             self.fields[self.field_count] = field;
@@ -122,7 +145,8 @@ pub const Work = struct {
             .metadata = .{
                 .identity = .{
                     .end = layout.identity_end,
-                    .value = .{ .start = identity_prefix.len, .end = layout.identity_end - 1 },
+                    .value = .{ .start = identity_prefix.len, .end = layout.identity_end },
+                    .detail = layout.detail,
                     .role = if (maybe_status) |status| switch (status) {
                         .complete => .success,
                         .canceled, .truncated => .warning,
@@ -170,15 +194,13 @@ const UserNote = struct {
 const ToolResult = struct {
     text: std.ArrayList(u8),
     metadata: paint.Metadata,
-    command: ?paint.Box.Range,
-    received_bytes: usize,
+    input: ?paint.Box.Input,
 
     const Payload = struct {
         text: []const u8,
         metadata: paint.Metadata,
-        command: ?paint.Box.Range = null,
+        input: ?paint.Box.Input = null,
         started_ms: i64 = 0,
-        received_bytes: usize = 0,
     };
 };
 
@@ -253,8 +275,7 @@ pub fn init(gpa: std.mem.Allocator, source: *const Source) !Block {
                 break :tool_result .{ .tool_result = .{
                     .text = try copy(gpa, result.text),
                     .metadata = metadata,
-                    .command = result.command,
-                    .received_bytes = result.received_bytes,
+                    .input = result.input,
                 } };
             },
             .user_note => |*note| user_note: {
@@ -352,10 +373,6 @@ pub fn stampEpoch(self: *Block, epoch: u64) void {
     self.cache.epoch = epoch;
 }
 
-pub fn receivedBytes(self: *const Block) usize {
-    return self.content.tool_result.received_bytes;
-}
-
 pub fn present(self: *Block, verbose: bool) void {
     if (self.verbose == verbose) return;
     self.verbose = verbose;
@@ -368,7 +385,7 @@ pub fn presentWork(self: *Block, maybe_summary: ?*const Work.Summary) void {
     if (hidden != work.hidden) self.cache.invalidate();
     work.hidden = hidden;
     const summary = maybe_summary orelse return;
-    const row = summary.row(&.{ .thinking = false });
+    const row = summary.row();
     if (std.mem.eql(u8, work.summary.text(), row.text())) return;
     work.summary = row;
     self.cache.invalidate();
@@ -406,7 +423,7 @@ fn look(self: *const Block) Look {
             .body = .{
                 .text = result.text.items,
                 .metadata = result.metadata,
-                .command = result.command,
+                .input = result.input,
             },
         } },
         .event => |*event| .{ .notice = .{
@@ -506,7 +523,7 @@ test "each block variant renders exactly the rows it counts" {
                 .identity = .{ .end = bash_identity.len, .role = .success },
                 .fields = &.{.{ .end = bash_head.len }},
             },
-            .command = .{
+            .input = .{
                 .start = bash_head.len + 1,
                 .end = bash_head.len + 1 + bash_command.len,
             },
@@ -676,7 +693,7 @@ test "command ranges keep the gutter and every detail through wrapping replay an
                 .identity = .{ .end = identity.len, .role = .success },
                 .fields = &.{.{ .end = head.len }},
             },
-            .command = .{ .start = head.len + 1, .end = head.len + 1 + command.len },
+            .input = .{ .start = head.len + 1, .end = head.len + 1 + command.len },
         } };
         var block = try Block.init(gpa, &source);
         defer block.deinit(gpa);
@@ -1007,7 +1024,7 @@ test "each notice paints the symbol of its kind in its role" {
     try testing.expectHides(painted, &.{"Error: "});
 }
 
-test "work summaries keep time before tools and bytes and reduce to one row" {
+test "a work summary reduces to one row and takes the color of its state" {
     const gpa = std.testing.allocator;
     var block = try Block.init(gpa, &.{ .tool_result = .{
         .text = "Tool: read (complete)",
@@ -1015,22 +1032,14 @@ test "work summaries keep time before tools and bytes and reduce to one row" {
     } });
     defer block.deinit(gpa);
     block.present(false);
-    block.presentWork(&.{
-        .elapsed_ms = 3_000,
-        .tools = 2,
-        .received_bytes = 1024,
-        .status = .complete,
-    });
+    block.presentWork(&.{ .elapsed_ms = 3_000, .state = .{ .closed = .complete } });
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{
-            .columns = 80,
-            .expected = "Agent: work (complete) · Time: 3s · Tools: 2 · Received: 1.0 KiB",
-        },
-        .{ .columns = 63, .expected = "Agent: work (complete) · Time: 3s · Tools: 2" },
-        .{ .columns = 43, .expected = "Agent: work (complete) · Time: 3s" },
-        .{ .columns = 32, .expected = "Agent: work (complete)" },
-        .{ .columns = 22, .expected = "Agent: work (complete)" },
-        .{ .columns = 15, .expected = "Agent: work (…)" },
+        .{ .columns = 80, .expected = "Work: complete · Time: 3s" },
+        .{ .columns = 25, .expected = "Work: complete · Time: 3s" },
+        .{ .columns = 24, .expected = "Work: complete" },
+        .{ .columns = 14, .expected = "Work: complete" },
+        .{ .columns = 13, .expected = "Work: comple…" },
+        .{ .columns = 7, .expected = "Work: …" },
         .{ .columns = 1, .expected = "…" },
     };
     for (cases) |case| {
@@ -1042,23 +1051,49 @@ test "work summaries keep time before tools and bytes and reduce to one row" {
         if (case.columns == 1) {
             try testing.expectShows(painted, &.{"\x1b[32m\x1b[2m…"});
         } else {
-            try testing.expectShows(painted, &.{"\x1b[32m\x1b[2mAgent: work"});
+            try testing.expectShows(painted, &.{"\x1b[32m\x1b[2mWork: "});
         }
         try testing.expectHides(plain, &.{"Tool: read"});
         try std.testing.expectEqual(@as(usize, 1), block.rows(case.columns));
         try std.testing.expectEqual(@as(usize, 1), testing.paintedRows(painted));
     }
 
-    block.presentWork(&.{ .elapsed_ms = 0, .tools = 1, .received_bytes = 5, .status = null });
+    block.presentWork(&.{ .elapsed_ms = 0, .state = .{ .open = .{
+        .actor = .agent,
+        .activity = "waiting",
+        .command = null,
+        .silent_ms = null,
+    } } });
     const running = try rendered(gpa, &block, 80, 0);
     defer gpa.free(running);
     const plain = try terminal.testing.plainText(gpa, running);
     defer gpa.free(plain);
     try std.testing.expectEqualStrings(
-        "Agent: work (waiting) · Time: 0s · Tools: 1 · Received: 5 B",
+        "Work: agent waiting · Time: 0s",
         std.mem.trimEnd(u8, plain, " "),
     );
-    try testing.expectShows(running, &.{"\x1b[36m\x1b[2mAgent: work (waiting)"});
+    try testing.expectShows(running, &.{"\x1b[36m\x1b[2mWork: agent waiting"});
+}
+
+test "an open work summary shows the silence from 5 seconds when it differs from the time" {
+    const head = "Work: agent waiting · Time: ";
+    const cases = [_]struct { silent_ms: ?i64, elapsed_ms: i64, expected: []const u8 }{
+        .{ .silent_ms = null, .elapsed_ms = 60_000, .expected = head ++ "1m 0s" },
+        .{ .silent_ms = 4_999, .elapsed_ms = 60_000, .expected = head ++ "1m 0s" },
+        .{ .silent_ms = 5_000, .elapsed_ms = 60_000, .expected = head ++ "1m 0s · Silent: 5s" },
+        .{ .silent_ms = 11_999, .elapsed_ms = 12_000, .expected = head ++ "12s · Silent: 11s" },
+        .{ .silent_ms = 12_000, .elapsed_ms = 12_999, .expected = head ++ "12s" },
+    };
+    for (cases) |case| {
+        const summary: Work.Summary = .{ .elapsed_ms = case.elapsed_ms, .state = .{ .open = .{
+            .actor = .agent,
+            .activity = "waiting",
+            .command = null,
+            .silent_ms = case.silent_ms,
+        } } };
+        const row = summary.row();
+        try std.testing.expectEqualStrings(case.expected, row.text());
+    }
 }
 
 test "user notes keep one row while session events can use multiple rows" {

@@ -50,14 +50,14 @@ pub const Refusal = union(enum) {
             ),
             .effort_missing => try writer.writeAll(
                 "Add the flag --effort with one of the levels " ++
-                    application.reference.effort_levels ++ ".\n",
+                    application.support.effort_levels ++ ".\n",
             ),
             .effort_unknown => |level| {
                 const shown = try application.support.diagnostic(gpa, level);
                 defer gpa.free(shown);
                 try writer.print("Drinky does not know the effort level \"{s}\". Use {s}.\n", .{
                     shown,
-                    application.reference.effort_levels,
+                    application.support.effort_levels,
                 });
             },
         }

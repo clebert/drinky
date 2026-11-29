@@ -118,6 +118,7 @@ const Staging = struct {
                 .call => |pending| {
                     pending.call.deinit(gpa);
                     if (pending.output) |output| output.deinit(gpa);
+                    if (pending.progress) |progress| progress.deinit(gpa);
                 },
             }
         }
@@ -127,6 +128,7 @@ const Staging = struct {
         call: Tool.Call,
         output: ?Tool.Output,
         started: bool,
+        progress: ?Tool.Progress = null,
     };
 
     const Block = enum { text, reasoning, call };
@@ -356,8 +358,50 @@ const Staging = struct {
     }
 };
 
+const CallSink = struct {
+    turn: *Turn,
+    pending: *Staging.Pending,
+
+    const vtable: Runner.Sink.VTable = .{ .emit = forward };
+
+    fn sink(self: *CallSink) Runner.Sink {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn forward(ptr: *anyopaque, event: *const Runner.Event) void {
+        const self: *CallSink = @ptrCast(@alignCast(ptr));
+        const turn = self.turn;
+        switch (event.*) {
+            .cost => |amount| turn.emit(&.{ .cost = amount }),
+            .progress => |*progress| {
+                const kept = progress.dupe(turn.gpa) catch fatal.outOfMemory();
+                if (self.pending.progress) |*previous| previous.deinit(turn.gpa);
+                self.pending.progress = kept;
+                turn.emit(&.{ .tool_progress = .{
+                    .call_id = self.pending.call.id,
+                    .progress = progress.*,
+                } });
+            },
+        }
+    }
+};
+
 fn closedCallText(pending: *const Staging.Pending) []const u8 {
     return if (pending.started) canceled_call_text else unstarted_call_text;
+}
+
+fn closedCallContent(self: *const Turn, pending: *const Staging.Pending) error{OutOfMemory}![]u8 {
+    const subagent = if (pending.progress) |*progress| switch (progress.*) {
+        .subagent => |*subagent| subagent,
+        .output_bytes => null,
+    } else null;
+    const known = subagent orelse return self.gpa.dupe(u8, closedCallText(pending));
+    var content: std.Io.Writer.Allocating = .init(self.gpa);
+    errdefer content.deinit();
+    const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+    content.writer.print("{s} ", .{closedCallText(pending)}) catch return error.OutOfMemory;
+    known.writeNote(&content.writer, now_ms) catch return error.OutOfMemory;
+    return content.toOwnedSlice();
 }
 
 pub fn run(self: *Turn) End {
@@ -571,12 +615,13 @@ fn answer(self: *Turn, staging: *Staging) AnswerError!void {
             pending.started = true;
             self.emit(&.{ .tool_started = pending.call });
             self.publishPending(staging);
+            var sink: CallSink = .{ .turn = self, .pending = pending };
             const output = try self.options.runner.run(
                 self.gpa,
                 &pending.call,
                 self.history(),
                 self.setup.variables,
-                self.runnerSink(),
+                sink.sink(),
             );
             self.settle(staging, calls[position], output);
             position += 1;
@@ -597,13 +642,15 @@ fn answerBatch(
     batch: Batch,
 ) AnswerError!usize {
     var futures: [read_only_calls_max]std.Io.Future(Runner.Error!Tool.Output) = undefined;
+    var sinks: [read_only_calls_max]CallSink = undefined;
     var spawned: usize = 0;
     const items = self.history();
     for (calls[batch.start..batch.end]) |index| {
         const pending = staging.pendingAt(index);
         const call = &pending.call;
+        sinks[spawned] = .{ .turn = self, .pending = pending };
         const arguments = .{
-            self.options.runner, self.gpa, call, items, self.setup.variables, self.runnerSink(),
+            self.options.runner, self.gpa, call, items, self.setup.variables, sinks[spawned].sink(),
         };
         futures[spawned] = self.io.concurrent(runCall, arguments) catch break;
         spawned += 1;
@@ -638,19 +685,6 @@ fn runCall(
     return runner.run(gpa, call, items, variables, sink);
 }
 
-const runner_sink_vtable: Runner.Sink.VTable = .{ .emit = emitRunnerEvent };
-
-fn runnerSink(self: *Turn) Runner.Sink {
-    return .{ .ptr = self, .vtable = &runner_sink_vtable };
-}
-
-fn emitRunnerEvent(ptr: *anyopaque, event: *const Runner.Event) void {
-    const self: *Turn = @ptrCast(@alignCast(ptr));
-    switch (event.*) {
-        .cost => |amount| self.emit(&.{ .cost = amount }),
-    }
-}
-
 fn history(self: *const Turn) []const Conversation.Item {
     return self.conversation.items.items;
 }
@@ -680,7 +714,7 @@ fn answerCanceled(self: *Turn, staging: *Staging) void {
     for (staging.callIndexes(&buffer)) |index| {
         const pending = staging.pendingAt(index);
         if (pending.output != null) continue;
-        const content = self.gpa.dupe(u8, closedCallText(pending)) catch fatal.outOfMemory();
+        const content = self.closedCallContent(pending) catch fatal.outOfMemory();
         self.settle(staging, index, .{ .content = content, .conditions = .initOne(.canceled) });
     }
 }
@@ -775,6 +809,7 @@ fn appendKept(self: *Turn, staging: *Staging, kept_count: usize) error{OutOfMemo
             items.appendAssumeCapacity(.{
                 .tool_result = .{ .call_id = ids.items[id_index], .output = pending.output.? },
             });
+            if (pending.progress) |progress| progress.deinit(self.gpa);
             id_index += 1;
         },
         .item, .text => {},

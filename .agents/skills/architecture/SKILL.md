@@ -72,8 +72,8 @@ paints Markdown through one shared layout walk. `Herdr.Endpoint` stays terminal 
 
 A turn and an aside report the final available usage of each model attempt to the controller. The
 controller adds each cost to the session total. `lib/application/billing.zig` holds the charge rule.
-The runner reports tool costs through its own sink. A `drinky run` under the `bash` tool reports its
-costs through a private pipe to that sink. The pipe ends with the `bash` invocation.
+The runner reports tool costs and tool progress through its own sink. The `subagent` tool reads the
+costs and the phases of its `drinky run` through a private report pipe. The pipe ends with the call.
 
 ## Design
 

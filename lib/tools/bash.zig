@@ -4,11 +4,10 @@ const builtin = @import("builtin");
 const core = @import("core");
 
 const Context = @import("Context.zig");
-const CostPipe = @import("CostPipe.zig");
 const format = @import("format.zig");
 const output = @import("output.zig");
 const parse = @import("parse.zig");
-const process_tree = @import("process_tree.zig");
+const process = @import("process.zig");
 const Sandbox = @import("Sandbox.zig");
 const testing = @import("testing.zig");
 
@@ -16,20 +15,12 @@ const capture_bytes_max = 8 << 20;
 
 const read_buffer_bytes = 64 * 1024;
 
-const child_setup_attempts_max = 64;
-
-const child_error_exit_code = 1;
-
-const ChildErrorInt = @Int(.unsigned, @sizeOf(anyerror) * 8);
-
-const replacement = "\u{FFFD}";
+const progress_interval_ms = 200;
 
 const processes_stopped =
     "Drinky stopped every process that it found in the process tree of the command.";
 
-const groups_tracked_max = 16;
-
-var running_groups: [groups_tracked_max]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
+pub const marker_variable = "DRINKY_BASH";
 
 pub const spec: core.Tool = .{
     .name = "bash",
@@ -74,18 +65,6 @@ const Input = struct {
 comptime {
     parse.check(Input, spec.parameters);
 }
-
-const ChildSetup = struct {
-    in_handle: std.posix.fd_t,
-    out_handle: std.posix.fd_t,
-    error_handle: std.posix.fd_t,
-    cost_handle: std.posix.fd_t,
-    argv: [*:null]const ?[*:0]const u8,
-    environ: [*:null]const ?[*:0]const u8,
-    path: []const u8,
-};
-
-const Duplication = struct { source: std.posix.fd_t, target: std.posix.fd_t };
 
 const Stop = union(enum) {
     completed: std.process.Child.Term,
@@ -139,14 +118,14 @@ fn runWithTimeout(
             .{@errorName(err)},
         ),
     };
-    const text = try sanitize(gpa, captured.written());
+    const text = try output.sanitize(gpa, captured.written());
     defer gpa.free(text);
     return render(gpa, text, limits, stop, elapsed_ms);
 }
 
-const CollectError = std.process.SpawnError || std.process.Child.WaitError ||
-    std.Io.Threaded.PipeError || std.Io.File.ReadStreamingError || std.Io.ConcurrentError ||
-    CostPipe.Error || error{ StreamTooLong, ReadFailed };
+const CollectError = process.SpawnError || std.process.Child.WaitError ||
+    std.Io.Threaded.PipeError || std.Io.File.OpenError ||
+    error{ StreamTooLong, ReadFailed };
 
 fn collect(
     context: *const Context,
@@ -154,404 +133,88 @@ fn collect(
     captured: *std.Io.Writer.Allocating,
 ) CollectError!std.process.Child.Term {
     const io = context.host.io;
-    const handles = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    const output_files = [2]std.Io.File{
-        .{ .handle = handles[0], .flags = .{ .nonblocking = false } },
-        .{ .handle = handles[1], .flags = .{ .nonblocking = false } },
-    };
+    const output_files = try process.pipe();
     var pipe_owned = true;
     defer if (pipe_owned) std.Io.File.closeMany(io, &output_files);
-    var costs = try CostPipe.init();
-    defer costs.deinit(io);
-
-    var child = try spawnCommand(context, command, .{
-        .output = output_files[1],
-        .cost = costs.writer.?,
-    });
-    const process_group = child.id.?;
-    const slot = trackGroup(process_group);
-    defer untrackGroup(slot);
+    var tracked = try spawnCommand(context, command, output_files[1]);
+    defer tracked.release();
     output_files[1].close(io);
     defer output_files[0].close(io);
     pipe_owned = false;
-    costs.closeWriter(io);
+    var reaped = false;
+    defer if (!reaped) tracked.stop(io);
 
-    var decoder: CostPipe.Decoder = .{ .sink = context.sink };
-    var reports: ?std.Io.Future((std.Io.File.ReadStreamingError || CostPipe.Error)!void) = null;
-    var phase: enum { running, reaped, complete } = .running;
-    defer {
-        if (phase == .running) stopAndReap(&child, io, process_group);
-        if (reports) |*future| _ = future.cancel(io) catch {};
-        if (phase != .complete) costs.drain(io, &decoder) catch {};
-    }
-    reports = try io.concurrent(CostPipe.collect, .{ &costs, io, &decoder });
-
+    var progress: OutputProgress = .{ .context = context };
     var read_buffer: [read_buffer_bytes]u8 = undefined;
     var reader = std.Io.File.Reader.initStreaming(output_files[0], io, &read_buffer);
     while (captured.written().len <= capture_bytes_max) {
         const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
             error.EndOfStream => {
-                const term = try child.wait(io);
-                phase = .reaped;
-                const reported = reports.?.cancel(io);
-                reports = null;
-                reported catch |known| switch (known) {
-                    error.Canceled => {},
-                    else => return known,
-                };
-                try costs.drain(io, &decoder);
-                try decoder.finish();
-                phase = .complete;
+                const term = try tracked.wait(io);
+                reaped = true;
                 return term;
             },
             error.ReadFailed => return reader.err orelse error.ReadFailed,
         };
         captured.writer.writeAll(chunk) catch return error.OutOfMemory;
         reader.interface.toss(chunk.len);
+        progress.report(captured.written().len);
     }
     return error.StreamTooLong;
 }
 
-pub fn stopCommands() void {
-    for (&running_groups) |*group| {
-        const process_group = group.load(.acquire);
-        if (process_group > 0) process_tree.kill(process_group);
-    }
-}
+const OutputProgress = struct {
+    context: *const Context,
+    sent_ms: ?i64 = null,
 
-fn trackGroup(process_group: std.posix.pid_t) ?usize {
-    for (&running_groups, 0..) |*group, index| {
-        if (group.cmpxchgStrong(0, process_group, .acq_rel, .acquire) == null) return index;
+    fn report(self: *OutputProgress, bytes: usize) void {
+        const io = self.context.host.io;
+        const now_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        if (self.sent_ms) |sent_ms| {
+            if (now_ms - sent_ms < progress_interval_ms) return;
+        }
+        self.sent_ms = now_ms;
+        self.context.sink.emit(io, &.{ .progress = .{ .output_bytes = bytes } });
     }
-    return null;
-}
-
-fn untrackGroup(maybe_slot: ?usize) void {
-    const slot = maybe_slot orelse return;
-    running_groups[slot].store(0, .release);
-}
+};
 
 fn spawnCommand(
     context: *const Context,
     command: []const u8,
-    files: struct { output: std.Io.File, cost: std.Io.File },
-) (std.process.SpawnError || std.Io.File.ReadStreamingError)!std.process.Child {
+    output_file: std.Io.File,
+) (process.SpawnError || std.Io.File.OpenError)!process.Tracked {
     const io = context.host.io;
     var dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .read_write });
     defer dev_null.close(io);
     var arena: std.heap.ArenaAllocator = .init(context.gpa);
     defer arena.deinit();
     const command_z = try arena.allocator().dupeSentinel(u8, command, 0);
-    const unsandboxed = [_:null]?[*:0]const u8{ "bash", "-c", command_z.ptr };
-    var argv: [*:null]const ?[*:0]const u8 = &unsandboxed;
-    if (context.host.sandbox) |sandbox| {
-        if (!Sandbox.inherited()) argv = (try sandbox.argv(arena.allocator(), command_z)).ptr;
-    }
-    const environ = try commandEnviron(arena.allocator(), context, files.cost.handle);
-    const path = context.host.environ.getPosix("PATH") orelse std.Io.Threaded.default_PATH;
-
-    const error_handles = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    const error_files = [2]std.Io.File{
-        .{ .handle = error_handles[0], .flags = .{ .nonblocking = false } },
-        .{ .handle = error_handles[1], .flags = .{ .nonblocking = false } },
-    };
-    var error_files_owned = true;
-    defer if (error_files_owned) std.Io.File.closeMany(io, &error_files);
-
-    const setup: ChildSetup = .{
-        .in_handle = dev_null.handle,
-        .out_handle = files.output.handle,
-        .error_handle = error_files[1].handle,
-        .cost_handle = files.cost.handle,
-        .argv = argv,
+    const environ = try commandEnviron(arena.allocator(), context);
+    return process.spawn(context, &.{
+        .program = &.{ "bash", "-c", command_z.ptr },
         .environ = environ.ptr,
-        .path = path,
-    };
-
-    const fork_result = std.posix.system.fork();
-    switch (std.posix.errno(fork_result)) {
-        .SUCCESS => {},
-        .AGAIN, .NOMEM => return error.SystemResources,
-        .NOSYS => return error.OperationUnsupported,
-        else => |err| return std.posix.unexpectedErrno(err),
-    }
-    const process_id: std.posix.pid_t = @intCast(fork_result);
-    if (process_id == 0) runCommandChild(&setup);
-
-    error_files[1].close(io);
-    defer error_files[0].close(io);
-    error_files_owned = false;
-    const maybe_child_error = readCommandChildError(io, error_files[0]) catch |err| {
-        killAndReapCommandChild(process_id);
-        return err;
-    };
-    if (maybe_child_error) |child_error| {
-        reapCommandChild(process_id);
-        return child_error;
-    }
-
-    return .{
-        .id = process_id,
-        .thread_handle = {},
-        .stdin = null,
-        .stdout = null,
-        .stderr = null,
-        .request_resource_usage_statistics = false,
-    };
+        .files = .{
+            .input = dev_null.handle,
+            .output = output_file.handle,
+            .errors = output_file.handle,
+        },
+    });
 }
 
 fn commandEnviron(
     arena: std.mem.Allocator,
     context: *const Context,
-    cost_handle: std.posix.fd_t,
 ) error{OutOfMemory}![:null]const ?[*:0]const u8 {
-    const inherited = context.host.environ.block.slice;
-    const variables = context.variables;
-    var entries: std.ArrayList(?[*:0]const u8) =
-        try .initCapacity(arena, variables.len + inherited.len + 2);
-    const report = try arena.printSentinel("{s}={d}", .{ CostPipe.environment, cost_handle }, 0);
-    entries.appendAssumeCapacity(report.ptr);
-    for (variables) |variable| {
-        if (std.mem.eql(u8, variable.name, CostPipe.environment)) continue;
-        const entry = try arena.printSentinel("{s}={s}", .{
+    var set: std.ArrayList([:0]const u8) = try .initCapacity(arena, context.variables.len + 1);
+    set.appendAssumeCapacity(marker_variable ++ "=1");
+    for (context.variables) |variable| {
+        if (std.mem.eql(u8, variable.name, marker_variable)) continue;
+        set.appendAssumeCapacity(try arena.printSentinel("{s}={s}", .{
             variable.name,
             variable.value,
-        }, 0);
-        entries.appendAssumeCapacity(entry.ptr);
+        }, 0));
     }
-    for (inherited) |maybe_entry| {
-        const entry = maybe_entry.?;
-        const name = std.mem.sliceTo(entry, '=');
-        if (std.mem.eql(u8, name, CostPipe.environment)) continue;
-        const replaced = for (variables) |variable| {
-            if (std.mem.eql(u8, variable.name, name)) break true;
-        } else false;
-        if (!replaced) entries.appendAssumeCapacity(entry);
-    }
-    return entries.toOwnedSliceSentinel(arena, null);
-}
-
-fn runCommandChild(setup: *const ChildSetup) noreturn {
-    const duplications = [_]Duplication{
-        .{ .source = setup.in_handle, .target = std.posix.STDIN_FILENO },
-        .{ .source = setup.out_handle, .target = std.posix.STDOUT_FILENO },
-        .{ .source = setup.out_handle, .target = std.posix.STDERR_FILENO },
-    };
-    for (duplications) |handles| duplicateCommandHandle(handles) catch |err|
-        failCommandChild(setup.error_handle, err);
-    CostPipe.inherit(setup.cost_handle) catch |err| failCommandChild(setup.error_handle, err);
-    createCommandSession() catch |err| failCommandChild(setup.error_handle, err);
-    failCommandChild(setup.error_handle, execCommand(setup));
-}
-
-fn duplicateCommandHandle(handles: Duplication) !void {
-    for (0..child_setup_attempts_max) |_| switch (std.posix.errno(
-        std.posix.system.dup2(handles.source, handles.target),
-    )) {
-        .SUCCESS => return,
-        .BUSY, .INTR => continue,
-        .MFILE => return error.ProcessFdQuotaExceeded,
-        .NOMEM => return error.SystemResources,
-        else => return error.Unexpected,
-    };
-    return error.SystemResources;
-}
-
-fn createCommandSession() !void {
-    switch (std.posix.errno(std.posix.system.setsid())) {
-        .SUCCESS => {},
-        .PERM => return error.PermissionDenied,
-        else => return error.Unexpected,
-    }
-}
-
-fn execCommand(setup: *const ChildSetup) std.process.SpawnError {
-    const name = std.mem.span(setup.argv[0].?);
-    if (std.mem.findScalar(u8, name, '/') != null) return commandExecError(std.posix.errno(
-        std.posix.system.execve(setup.argv[0].?, setup.argv, setup.environ),
-    ));
-    var path_buffer: [std.posix.PATH_MAX]u8 = undefined;
-    var search = std.mem.tokenizeScalar(u8, setup.path, ':');
-    var access_denied = false;
-    while (search.next()) |directory| {
-        const path_len = directory.len + name.len + 1;
-        if (path_buffer.len < path_len + 1) return error.NameTooLong;
-        @memcpy(path_buffer[0..directory.len], directory);
-        path_buffer[directory.len] = '/';
-        @memcpy(path_buffer[directory.len + 1 ..][0..name.len], name);
-        path_buffer[path_len] = 0;
-        const executable_path = path_buffer[0..path_len :0];
-        const exec_error = commandExecError(std.posix.errno(std.posix.system.execve(
-            executable_path,
-            setup.argv,
-            setup.environ,
-        )));
-        switch (exec_error) {
-            error.AccessDenied => access_denied = true,
-            error.FileNotFound, error.NotDir => {},
-            else => return exec_error,
-        }
-    }
-    if (access_denied) return error.AccessDenied;
-    return error.FileNotFound;
-}
-
-fn commandExecError(err: std.posix.E) std.process.SpawnError {
-    return switch (err) {
-        .@"2BIG", .NOMEM => error.SystemResources,
-        .MFILE => error.ProcessFdQuotaExceeded,
-        .NAMETOOLONG => error.NameTooLong,
-        .NFILE => error.SystemFdQuotaExceeded,
-        .ACCES => error.AccessDenied,
-        .PERM => error.PermissionDenied,
-        .INVAL, .NOEXEC => error.InvalidExe,
-        .IO, .LOOP => error.FileSystem,
-        .ISDIR => error.IsDir,
-        .NOENT => error.FileNotFound,
-        .NOTDIR => error.NotDir,
-        .TXTBSY => error.FileBusy,
-        else => switch (builtin.target.os.tag) {
-            .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => switch (err) {
-                .BADEXEC, .BADARCH => error.InvalidExe,
-                else => error.Unexpected,
-            },
-            .linux => switch (err) {
-                .LIBBAD => error.InvalidExe,
-                else => error.Unexpected,
-            },
-            else => error.Unexpected,
-        },
-    };
-}
-
-fn failCommandChild(error_handle: std.posix.fd_t, child_error: std.process.SpawnError) noreturn {
-    var buffer: [@sizeOf(ChildErrorInt)]u8 = undefined;
-    std.mem.writeInt(ChildErrorInt, &buffer, @intFromError(child_error), .little);
-    var offset: usize = 0;
-    for (0..child_setup_attempts_max) |_| {
-        const write_result = std.posix.system.write(
-            error_handle,
-            buffer[offset..].ptr,
-            buffer.len - offset,
-        );
-        switch (std.posix.errno(write_result)) {
-            .SUCCESS => {
-                const count: usize = @intCast(write_result);
-                offset += count;
-                if (offset == buffer.len) break;
-            },
-            .INTR => continue,
-            else => break,
-        }
-    }
-    exitCommandChild(child_error_exit_code);
-}
-
-fn readCommandChildError(io: std.Io, error_file: std.Io.File) !?std.process.SpawnError {
-    var buffer: [@sizeOf(ChildErrorInt)]u8 = undefined;
-    var offset: usize = 0;
-    for (0..child_setup_attempts_max) |_| {
-        const count = error_file.readStreaming(io, &.{buffer[offset..]}) catch |err| switch (err) {
-            error.EndOfStream => return if (offset == 0) null else error.Unexpected,
-            else => |read_error| return read_error,
-        };
-        offset += count;
-        if (offset == buffer.len) {
-            const child_error: std.process.SpawnError = @errorCast(@errorFromInt(
-                std.mem.readInt(ChildErrorInt, &buffer, .little),
-            ));
-            return @as(?std.process.SpawnError, child_error);
-        }
-    }
-    return error.SystemResources;
-}
-
-fn reapCommandChild(process_id: std.posix.pid_t) void {
-    var status: if (builtin.link_libc) c_int else i32 = undefined;
-    for (0..child_setup_attempts_max) |_| switch (std.posix.errno(
-        std.posix.system.waitpid(process_id, &status, 0),
-    )) {
-        .INTR => continue,
-        else => return,
-    };
-}
-
-fn killAndReapCommandChild(process_id: std.posix.pid_t) void {
-    _ = std.posix.system.kill(-process_id, .KILL);
-    _ = std.posix.system.kill(process_id, .KILL);
-    reapCommandChild(process_id);
-}
-
-fn exitCommandChild(code: u8) noreturn {
-    if (comptime builtin.link_libc) {
-        std.c._exit(code);
-    } else if (comptime builtin.target.os.tag == .linux) {
-        std.os.linux.exit_group(code);
-    } else {
-        @compileError("The command child exit path needs a POSIX implementation.");
-    }
-}
-
-fn stopAndReap(
-    child: *std.process.Child,
-    io: std.Io,
-    process_group: std.posix.pid_t,
-) void {
-    process_tree.kill(process_group);
-    if (child.id == null) child.id = process_group;
-    child.kill(io);
-}
-
-fn sanitize(gpa: std.mem.Allocator, input: []const u8) ![]u8 {
-    var output_writer: std.Io.Writer.Allocating = .init(gpa);
-    errdefer output_writer.deinit();
-    var index: usize = 0;
-    while (index < input.len) {
-        const byte = input[index];
-        if (byte == '\n' or byte == '\t') {
-            try output_writer.writer.writeByte(byte);
-            index += 1;
-        } else if (byte == 0x1b) {
-            index = controlSequenceEnd(input, index) orelse index + 1;
-        } else if (byte < 0x20 or byte == 0x7f) {
-            index += 1;
-        } else if (byte < 0x80) {
-            try output_writer.writer.writeByte(byte);
-            index += 1;
-        } else if (decodeAt(input, index)) |length| {
-            try output_writer.writer.writeAll(input[index .. index + length]);
-            index += length;
-        } else {
-            try output_writer.writer.writeAll(replacement);
-            index += 1;
-        }
-    }
-    return output_writer.toOwnedSlice();
-}
-
-fn controlSequenceEnd(input: []const u8, start: usize) ?usize {
-    std.debug.assert(start < input.len and input[start] == 0x1b);
-    if (input.len - start < 3 or input[start + 1] != '[') return null;
-
-    var index = start + 2;
-    while (index < input.len and input[index] >= 0x30 and input[index] <= 0x3f) {
-        index += 1;
-    }
-    while (index < input.len and input[index] >= 0x20 and input[index] <= 0x2f) {
-        index += 1;
-    }
-    if (index < input.len and input[index] >= 0x40 and input[index] <= 0x7e) {
-        return index + 1;
-    }
-    return null;
-}
-
-fn decodeAt(bytes: []const u8, index: usize) ?usize {
-    const length = std.unicode.utf8ByteSequenceLength(bytes[index]) catch return null;
-    if (index + length > bytes.len) return null;
-    const sequence = bytes[index .. index + length];
-    _ = std.unicode.utf8Decode(sequence) catch return null;
-    return length;
+    return process.environ(arena, context.host.environ, &.{ .set = set.items, .dropped = &.{} });
 }
 
 fn render(
@@ -604,7 +267,7 @@ fn render(
             .timed_out => |timeout_ms| {
                 var limit_buffer: [24]u8 = undefined;
                 try result_writer.writer.print("[The command timed out after {s}. {s}]", .{
-                    format.duration(&limit_buffer, @intCast(timeout_ms)),
+                    core.text.duration(&limit_buffer, @intCast(timeout_ms)),
                     processes_stopped,
                 });
             },
@@ -675,80 +338,21 @@ test "bash runs a command and returns its output" {
     try std.testing.expectEqualStrings("hello\n", result.content);
 }
 
-const charge_command =
-    \\printf 'drinky\000\001\000\000\000\000\000\000\004\100' >&"$DRINKY_COST_FD"
-;
-
-test "bash reports parallel child charges apart from failed or truncated output" {
+test "bash marks its command and reports the bytes of its output as progress" {
     const gpa = std.testing.allocator;
-    const inherited = [_:null]?[*:0]const u8{"DRINKY_COST_FD=1"};
-    for ([_]bool{ false, true }) |truncate| {
-        var costs: testing.Costs = .{};
-        defer costs.deinit();
-        const context: Context = .{
-            .gpa = gpa,
-            .host = .{
-                .io = std.testing.io,
-                .environ = .{ .block = .{ .slice = &inherited } },
-                .bash = .{ .bytes_max = if (truncate) 1 else 1024 },
-            },
-            .variables = &.{.{ .name = CostPipe.environment, .value = "2" }},
-            .sink = costs.sink(),
-        };
-        const input = try std.json.Stringify.valueAlloc(gpa, .{
-            .command = "(" ++ charge_command ++ ") & (" ++ charge_command ++
-                ") & wait; printf hello; exit 7",
-        }, .{});
-        defer gpa.free(input);
-        const result = try run(&context, input);
-        defer result.deinit(gpa);
-        try costs.expect(&.{ 2.5, 2.5 });
-        try std.testing.expectEqual(@as(?u64, 7), result.measures.get(.exit_code));
-        try std.testing.expect(result.hasFailure());
-        if (!truncate) try std.testing.expectEqualStrings(
-            "hello\n\n[The command exited with code 7.]",
-            result.content,
-        );
-        try std.testing.expectEqual(truncate, result.conditions.contains(.output_truncated));
-    }
-}
-
-test "a malformed cost report fails the tool after the shell ends without another reap" {
-    const gpa = std.testing.allocator;
+    var events: testing.Events = .{};
+    defer events.deinit();
     const context: Context = .{
-        .sink = testing.discard_sink,
         .gpa = gpa,
         .host = .{ .io = std.testing.io },
+        .sink = events.sink(),
     };
     const result = try run(&context,
-        \\{"command":"printf 'malformed record' >&$DRINKY_COST_FD; echo done"}
+        \\{"command":"printf %s \"$DRINKY_BASH\""}
     );
     defer result.deinit(gpa);
-    try std.testing.expect(result.hasFailure());
-    try std.testing.expect(std.mem.find(u8, result.content, "InvalidCostReport") != null);
-}
-
-test "bash retains received child charges when cancellation stops the command" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var costs: testing.Costs = .{};
-    defer costs.deinit();
-    const context: Context = .{ .gpa = gpa, .host = .{ .io = io }, .sink = costs.sink() };
-    const input = try std.json.Stringify.valueAlloc(gpa, .{
-        .command = charge_command ++ "; kill -STOP $$",
-    }, .{});
-    defer gpa.free(input);
-    var future = try io.concurrent(run, .{ &context, input });
-    var joined = false;
-    defer if (!joined) {
-        const result = future.cancel(io) catch null;
-        if (result) |output_value| output_value.deinit(gpa);
-    };
-    try costs.wait();
-    const result = future.cancel(io);
-    joined = true;
-    try std.testing.expectError(error.Canceled, result);
-    try costs.expect(&.{2.5});
+    try std.testing.expectEqualStrings("1", result.content);
+    try events.expectOutputBytes(&.{1});
 }
 
 test "a cancel and a stop of the commands also kill a process in another process group" {
@@ -759,7 +363,7 @@ const EscapeStop = enum { cancel, stop_commands };
 
 const escape_script =
     \\echo $PPID > group
-++ "\n" ++ charge_command ++ "\n" ++
+    \\echo armed
     \\exec 3> fifo
     \\kill -STOP $$
     \\
@@ -774,9 +378,9 @@ fn checkEscapeStop(stop: EscapeStop) !void {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "script.sh", .data = escape_script });
     defer killEscapedGroup(gpa, io, &tmp);
-    var costs: testing.Costs = .{};
-    defer costs.deinit();
-    const context: Context = .{ .gpa = gpa, .host = .{ .io = io }, .sink = costs.sink() };
+    var events: testing.Events = .{};
+    defer events.deinit();
+    const context: Context = .{ .gpa = gpa, .host = .{ .io = io }, .sink = events.sink() };
     const command = try gpa.print(
         "cd .zig-cache/tmp/{s} && mkfifo fifo && timeout 600 sh script.sh; echo done",
         .{tmp.sub_path},
@@ -790,7 +394,7 @@ fn checkEscapeStop(stop: EscapeStop) !void {
         const result = future.cancel(io) catch null;
         if (result) |output_value| output_value.deinit(gpa);
     };
-    try costs.wait();
+    try events.wait();
     var fifo = try tmp.dir.openFile(io, "fifo", .{});
     defer fifo.close(io);
     switch (stop) {
@@ -800,7 +404,7 @@ fn checkEscapeStop(stop: EscapeStop) !void {
             try std.testing.expectError(error.Canceled, result);
         },
         .stop_commands => {
-            stopCommands();
+            process.stopCommands();
             const result = try future.await(io);
             joined = true;
             defer result.deinit(gpa);
@@ -822,79 +426,6 @@ fn killEscapedGroup(gpa: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir
     const group = std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10) catch
         return;
     std.posix.kill(-group, .KILL) catch {};
-}
-
-test "bash drains queued child charges when its time limit stops the command" {
-    const gpa = std.testing.allocator;
-    var clock: OutputClock = undefined;
-    clock.init(gpa, &.{ .marker = "armed\n" });
-    defer clock.deinit();
-    var costs: testing.Costs = .{ .io = clock.io() };
-    defer costs.deinit();
-    const context: Context = .{
-        .gpa = gpa,
-        .host = .{ .io = clock.io(), .bash = .{ .timeout_ms = 1000 } },
-        .sink = costs.sink(),
-    };
-    const input = try std.json.Stringify.valueAlloc(gpa, .{
-        .command = charge_command ++ "; echo armed; kill -STOP $$",
-    }, .{});
-    defer gpa.free(input);
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
-    try testing.expectConditions(&result, &.{.timed_out});
-    try costs.expect(&.{2.5});
-    try std.testing.expectEqualSlices(u64, &.{1000}, clock.slept());
-}
-
-test "a completed command does not wait for a background process to close the cost pipe" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    defer {
-        const process_id = readProcessId(gpa, io, &tmp) catch 0;
-        if (process_id > 0) std.posix.kill(process_id, .KILL) catch {};
-    }
-    var clock: OutputClock = undefined;
-    clock.init(gpa, &.{ .marker = "The command sends no such marker." });
-    defer clock.deinit();
-    const command = try gpa.print(
-        "/bin/sh -c 'kill -STOP $$' drinky-cost-background >/dev/null 2>&1 & " ++
-            "echo $! > .zig-cache/tmp/{s}/pid; echo done",
-        .{tmp.sub_path},
-    );
-    defer gpa.free(command);
-    const input = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
-    defer gpa.free(input);
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = clock.io() },
-    };
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
-    try std.testing.expect(!result.hasFailure());
-    try std.testing.expectEqualStrings("done\n", result.content);
-    const process_id = try readProcessId(gpa, io, &tmp);
-    try std.posix.kill(process_id, @fromBackingInt(0));
-}
-
-test "bash reports unavailable concurrency when its cost reader cannot start" {
-    const gpa = std.testing.allocator;
-    var threaded: std.Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(2) });
-    defer threaded.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = threaded.io() },
-    };
-    const result = try run(&context,
-        \\{"command":"kill -STOP $$"}
-    );
-    defer result.deinit(gpa);
-    try std.testing.expect(result.hasFailure());
-    try std.testing.expect(std.mem.find(u8, result.content, "ConcurrencyUnavailable") != null);
 }
 
 test "bash preserves stdout and stderr order" {
@@ -958,7 +489,7 @@ test "a command inside an inherited sandbox starts no second sandbox" {
     try std.testing.expectEqualStrings("started\n", result.content);
 }
 
-test "a sandboxed command writes only to its sandbox, opens a pty, and reports its costs" {
+test "a sandboxed command writes only to its sandbox and opens a pty" {
     if (!Sandbox.available or Sandbox.inherited()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -977,20 +508,17 @@ test "a sandboxed command writes only to its sandbox, opens a pty, and reports i
     defer atomic.deinit(io);
     const replacement_name = std.fmt.hex(atomic.file_basename_hex);
 
-    var costs: testing.Costs = .{};
-    defer costs.deinit();
     const sandbox: Sandbox = .{ .directories = &.{inside}, .files = &.{store_file} };
     const context: Context = .{
         .gpa = gpa,
         .host = .{ .io = io, .sandbox = &sandbox },
-        .sink = costs.sink(),
+        .sink = testing.discard_sink,
     };
     const command = try gpa.print(
         "cd '{s}' && : > '{s}/new' && : > store/auth.json && : > store/{s} && echo allowed; " ++
             "{{ : > outside; }} 2>/dev/null || echo outside denied; " ++
             "{{ : > store/other; }} 2>/dev/null || echo sibling denied; " ++
-            "{{ script -q /dev/null true; }} >/dev/null 2>&1 && echo pty opened; " ++
-            charge_command,
+            "{{ script -q /dev/null true; }} >/dev/null 2>&1 && echo pty opened",
         .{ root, inside_name, &replacement_name },
     );
     defer gpa.free(command);
@@ -1000,7 +528,6 @@ test "a sandboxed command writes only to its sandbox, opens a pty, and reports i
         "allowed\noutside denied\nsibling denied\npty opened\n",
         result.content,
     );
-    try costs.expect(&.{2.5});
 }
 
 test "bash hands the environment of its host to the command" {
@@ -1160,30 +687,6 @@ test "the timeout of a call comes from either source and takes the clamp" {
         .timeout_seconds = case.timeout_seconds,
         .timeout_ms_configured = case.timeout_ms_configured,
     }));
-}
-
-test "sanitize keeps text, drops controls, and replaces invalid bytes" {
-    const gpa = std.testing.allocator;
-    const input = [_]u8{ 'a', '\t', 'b', '\r', '\n', 0x1b, 0xff, '!' };
-    const clean = try sanitize(gpa, &input);
-    defer gpa.free(clean);
-    try std.testing.expectEqualStrings("a\tb\n" ++ replacement ++ "!", clean);
-}
-
-test "sanitize strips complete terminal control sequences" {
-    const gpa = std.testing.allocator;
-    const input = "\x1b[1mBACKLOG.md:1:1: \x1b[31merror:\x1b[0m " ++
-        "\x1b[?25lhidden cursor\x1b[2 q";
-    const clean = try sanitize(gpa, input);
-    defer gpa.free(clean);
-    try std.testing.expectEqualStrings("BACKLOG.md:1:1: error: hidden cursor", clean);
-}
-
-test "sanitize preserves malformed terminal control sequence tails" {
-    const gpa = std.testing.allocator;
-    const clean = try sanitize(gpa, "\x1b[ 3m\n\x1b[31");
-    defer gpa.free(clean);
-    try std.testing.expectEqualStrings("[ 3m\n[31", clean);
 }
 
 test "render measures the whole output and marks a cut tail" {

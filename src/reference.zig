@@ -51,7 +51,7 @@ pub const commands: std.enums.EnumArray(Command, Command.Facts) = .init(.{
     .sources = .{ .summary = "Show the loaded instruction files and skills" },
     .system = .{ .summary = "Show the complete system prompt" },
     .verbose = .{
-        .summary = "Toggle thinking text, tool rows, and complete bash commands",
+        .summary = "Toggle thinking text, tool rows, commands, and prompts",
         .during_work = true,
     },
 });

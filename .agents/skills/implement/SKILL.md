@@ -61,8 +61,8 @@ skill starts.
 
 - When a check that passed at step 3 fails and you cannot fix it, do not commit. Report the failure
   and the state of the work.
-- When a review run fails or reaches its time limit, start it again once. If it fails again, skip
-  the remaining rounds and report the gap.
+- When a review run fails, start it again once. If it fails again, skip the remaining rounds and
+  report the gap.
 
 ## Report
 

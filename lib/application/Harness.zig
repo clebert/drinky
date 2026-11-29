@@ -22,6 +22,7 @@ sandbox_arena: std.heap.ArenaAllocator,
 sandbox_policy: ?tools.Sandbox,
 system: []const u8,
 document: []const u8,
+executable: ?[]const u8,
 tool_registry: tools.Registry,
 
 const reference = @import("reference.zig");
@@ -31,6 +32,7 @@ pub const Options = struct {
     environ: std.process.Environ,
     surface: discovery.skills.Skill.Surface,
     frontend: Frontend,
+    executable: ?[]const u8 = null,
 };
 
 pub const Frontend = struct {
@@ -88,6 +90,8 @@ pub fn init(self: *Harness, gpa: std.mem.Allocator, io: std.Io, options: *const 
         .effort_default = reference.effort_default,
         .frontend_reference = options.frontend.reference,
     });
+    self.executable = if (options.executable) |path| try gpa.dupe(u8, path) else null;
+    errdefer if (self.executable) |path| gpa.free(path);
     self.tool_registry = .{
         .host = .{
             .io = io,
@@ -95,12 +99,14 @@ pub fn init(self: *Harness, gpa: std.mem.Allocator, io: std.Io, options: *const 
             .bash = self.config.bash,
             .document = self.document,
             .sandbox = tool_sandbox,
+            .executable = self.executable,
         },
         .skill_guard = &self.skill_guard,
     };
 }
 
 pub fn deinit(self: *Harness, gpa: std.mem.Allocator) void {
+    if (self.executable) |path| gpa.free(path);
     gpa.free(self.document);
     gpa.free(self.system);
     self.sandbox_arena.deinit();
@@ -119,7 +125,7 @@ pub fn session(
     return .init(gpa, io, &.{
         .sink = sink,
         .runner = self.tool_registry.runner(),
-        .tools = &tools.Registry.specs,
+        .tools = self.tool_registry.offered(),
         .retry = self.config.retry,
     });
 }

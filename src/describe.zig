@@ -18,7 +18,6 @@ const config_keys = struct {
     );
     const gauge_percent_error = application.support.config.keyPath("interface.gauge_percent_error");
     const animation = application.support.config.keyPath("interface.animation");
-    const bash_timeout = application.support.config.keyPath("bash.timeout_ms");
 };
 
 const head =
@@ -54,6 +53,8 @@ fn write(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writeCommands(writer);
     try writeKeys(writer);
     try writePreferences(writer);
+    try writeSubagents(writer);
+    try writer.writeAll(tool_processes);
     try writeHeadless(writer);
     try writeAccess(writer);
     try writeResume(writer);
@@ -92,7 +93,8 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\The complete `Tool: name (state)` identity uses dim text and takes the status color.
         \\The `Stopped`, `Unreadable`, and `Skipped` details of a search use dim yellow text.
         \\File windows, omitted matches, and truncated output use neutral metadata.
-        \\The complete `Agent: work (activity or status)` identity uses dim text.
+        \\The complete work identity, such as `Work: agent thinking` or `Work: complete`, uses dim
+        \\text.
         \\An open work identity uses cyan, and a finished work identity takes the status color.
         \\Other metadata and command text use dim text with the default foreground color.
         \\Tool error sentences use dim text with the default foreground color.
@@ -100,25 +102,29 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\The tool statuses `partial` and `canceled` use yellow.
         \\The work statuses `truncated` and `canceled` use yellow too.
         \\
-        \\Verbose on shows complete thinking text, a row for each finished tool call, and
-        \\complete bash commands.
+        \\Verbose on shows complete thinking text, a row for each finished tool call, complete bash
+        \\commands, and complete subagent prompts.
         \\A tool call row joins the transcript when its call finishes.
-        \\Complete commands keep their source line breaks.
+        \\Complete commands and prompts keep their source line breaks.
         \\Verbose off folds each run of thinking and tool calls into one work row.
         \\Agent text, a session event, or a user note ends a run. A new model step does not end it.
-        \\The open work row shows the activity in parentheses and the time of the run.
-        \\Each work row shows the count of tool calls and the received bytes.
-        \\The open work row counts finished and unfinished calls.
-        \\The open work row updates these values while the run continues.
+        \\The open work row shows the actor and its activity after `Work: `, for example
+        \\`Work: agent thinking`.
+        \\Each work row shows the time of the run, and the open work row updates it.
         \\While a `bash` call runs, the open work row shows the main command of the call after the
-        \\received bytes.
-        \\An example is `$ zig build test` for `cd lib && zig build test --summary all`.
+        \\activity.
+        \\An example is `Work: agent bash $ zig build test` for
+        \\`cd lib && zig build test --summary all`.
         \\The main command has the program and at most two words after it.
         \\Other tools and commands without a main command show no command.
-        \\Verbose on and verbose off show the command in the same way.
-        \\The received bytes count the thinking text and the arguments of each tool call.
-        \\A retry, a cancel, or a failure can drop an unfinished call.
-        \\The tool count and the received bytes then lose that call.
+        \\While a `subagent` call runs, the actor is `subagent`, and the activity is the phase of
+        \\the subagent, for example `Work: subagent bash $ zig build test`.
+        \\The phase shows the main command of a running `bash` call of the subagent in the same way.
+        \\Verbose on and verbose off show the command and the phase in the same way.
+        \\The open work row adds the silence, such as `Silent: 12s`, after the turn reported no new
+        \\data for 5 seconds.
+        \\New data is the same data that gives the animation segment its normal length.
+        \\The row hides the silence when it shows the same seconds as the time.
         \\The activity is `thinking` while thinking is active.
         \\Otherwise, it lists each unfinished tool name once, without a call count.
         \\The list includes calls that stream, wait in the queue, or run.
@@ -137,31 +143,33 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\Tool metadata stays on one row, with the tool name and state first.
         \\The row removes lower-priority segments as the viewport narrows.
         \\It never removes the first segment, and it truncates that segment only when necessary.
-        \\Time has the next priority, followed by the bash exit code, file or pattern, limit
-        \\details, counts, and secondary measures.
+        \\Time has the next priority, followed by the bash exit code, the model and the effort of a
+        \\subagent, file or pattern, limit details, counts, and secondary measures.
         \\The time comes from the tool.
-        \\`bash`, `find`, and `grep` measure it, except after an early failure.
+        \\`bash`, `find`, `grep`, and `subagent` measure it, except after an early failure.
         \\A canceled call that started shows the time until the cancel.
         \\A search that stops at a limit or skips entries shows `partial`.
         \\A file window or truncated output still shows `complete`.
-        \\Bash commands and complete tool error sentences appear below the metadata.
+        \\Bash commands, subagent prompts, and complete tool error sentences appear below the
+        \\metadata.
         \\A command starts with `$ ` in a two-column gutter.
-        \\Each further command line starts with two spaces.
-        \\A wrapped command row starts with `↪ `.
+        \\A prompt starts with two spaces in the same gutter.
+        \\Each further command or prompt line starts with two spaces.
+        \\A wrapped command or prompt row starts with `↪ `.
         \\Source indentation stays after the gutter.
         \\At a width of two columns, the gutter has one column.
         \\At a width of one column, the row has no gutter.
         \\Tool error sentences start at the left edge.
         \\Complete tool error sentences wrap, even at very small widths.
-        \\Work rows start with `Agent: work (activity)` while open and `Agent: work (status)` after
+        \\Work rows start with `Work: actor activity` while open and `Work: status` after
         \\completion.
-        \\The time has the next priority, followed by the tool count, the command, and the received
-        \\bytes.
-        \\The row removes the received bytes before the command, although the command comes last.
-        \\A work row truncates the value in parentheses only when its complete identity
-        \\does not fit.
-        \\It keeps the complete prefix and closing parenthesis when at least 15 columns remain.
-        \\Below 15 columns, it truncates the complete identity.
+        \\The identity holds the command.
+        \\The time has the next priority, followed by the silence.
+        \\The row removes the silence, the command, and then the time.
+        \\A work row truncates its identity only when the identity without the command does not
+        \\fit.
+        \\It keeps the complete `Work: ` prefix when at least 7 columns remain.
+        \\Below 7 columns, it truncates the complete identity.
         \\The intro and user notes use one row.
         \\Session events can use multiple rows.
         \\User and model messages keep their complete text.
@@ -185,12 +193,13 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\offers no tools and uses the effort of normal turns. A last user message asks for the
         \\gist, and an optional instruction after the command joins it. The command leaves the
         \\conversation unchanged and streams the gist into a read-only page. Until the first text
-        \\arrives, the page shows a wait line as `Agent: work (waiting) · Time: 0s · Received: 0 B`.
-        \\The time ticks every second. The state changes to thinking when reasoning text arrives,
-        \\and Received counts its bytes.
+        \\arrives, the page shows a wait line as `Work: agent waiting · Time: 0s`.
+        \\The time ticks every second. The state changes to thinking when reasoning text arrives.
+        \\Reasoning text and a failed attempt are new data. Five seconds after the last new data,
+        \\the line adds the silence, such as `Silent: 7s`.
         \\A failed attempt adds its note below the line.
         \\The wait line uses the transcript work-row layout.
-        \\It stays on one row and removes Received before Time as the terminal narrows.
+        \\It stays on one row and removes the silence before the time as the terminal narrows.
         \\It shortens the identity only when the identity cannot fit.
         \\The complete identity uses dim cyan text. Metadata uses dim default foreground text.
         \\The notes use the transcript symbols and severity colors. A retry note uses cyan with ℹ.
@@ -340,7 +349,8 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll(
         "\n## Terminal preferences\n\n" ++
             "The config key `" ++ config_keys.verbose ++ "` sets the initial detail level. " ++
-            "The value true shows complete thinking text, tool rows, and bash commands. " ++
+            "The value true shows complete thinking text, tool rows, bash commands, and " ++
+            "subagent prompts. " ++
             "The value false folds each run of thinking and tool calls into one work row. " ++
             "The /verbose command changes only the current session.\n\n" ++
             "The config key `" ++ config_keys.mcp_access ++ "` sets the initial MCP access. " ++
@@ -370,73 +380,105 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "A sweep segment crosses the top edge, then the bottom edge. " ++
             "In a turn, the segment grows when the turn reports no new data for " ++
             "0.5 seconds. A running timer does not count as new data. " ++
+            "The output of a running bash command and each report of a subagent " ++
+            "count as new data. The silence of the work row uses the same new data. " ++
             "The segment stops at the width of one frame edge. " ++
             "New data gives it its normal length again. " ++
             "The segment uses the cyan color of the terminal palette.\n",
     );
 }
 
+fn writeSubagents(writer: *std.Io.Writer) !void {
+    try writer.print(
+        \\
+        \\## Subagents
+        \\
+        \\The `subagent` tool starts a subagent. A subagent is a second Drinky agent that answers
+        \\one prompt in its own conversation, for example a review of your work.
+        \\
+        \\- The tool takes a `prompt`. The optional `model` takes an `account/model` value, and the
+        \\  optional `effort` takes {[levels]s}. Without them, the subagent uses the model and the
+        \\  effort of this session.
+        \\- Each `bash` command gets `{[model_variable]s}` with the `account/model` value of this
+        \\  session. It also gets `{[effort_variable]s}` with the effort level that the user chose.
+        \\  Both follow `/model` and `/effort`.
+        \\- The subagent sees no part of this conversation, so the prompt must hold the whole task.
+        \\- The subagent uses the config file, the instruction files, the skills, and the tools of a
+        \\  session, but it has no `subagent` tool. It saves no choice and signs in to no account.
+        \\- The skill list of a subagent leaves out each skill that sets `drinky-run: hidden` in the
+        \\  block map of its `metadata`.
+        \\- A subagent drops the start reports of a session, such as an unknown config key or an
+        \\  instruction file that Drinky cannot read.
+        \\- The tool starts the executable file of this Drinky with `drinky run`, not a `drinky`
+        \\  from `PATH`. When Drinky cannot find the path of its executable, it offers no
+        \\  `subagent` tool.
+        \\- The call has no time limit. The limits of the subagent stop each of its tool calls and
+        \\  model requests. Esc cancels the whole turn, as during a `bash` call.
+        \\- Subagent calls run one at a time, because a subagent can change files.
+        \\- While the call runs, the work row shows the phase of the subagent, for example
+        \\  `Work: subagent bash $ zig build test`. The phase is `starting`, `waiting`, `thinking`,
+        \\  `writing`, `retrying`, or the names of the running tools of the subagent. Each report of
+        \\  the subagent is new data for the animation and the silence of the work row.
+        \\- The result holds the head of the final reply, within 2000 lines and 50 KiB. A cut reply
+        \\  states the cut. When the subagent fails or stops at a limit, the result adds the
+        \\  failure after the reply text.
+        \\- After a cancel, the result also names the last phase of the subagent and its time. A
+        \\  resume after a restart ends the call as canceled without the phase.
+        \\- The available costs of a subagent go into the session total. Each model attempt reports
+        \\  its cost when it ends, including a failed attempt with usage. A subagent uses its own
+        \\  model prices unless the provider reports a charge. A subagent adds no summary to the
+        \\  transcript.
+        \\- Under `/verbose`, the result row shows the time, the model, and the effort of the
+        \\  subagent. The complete prompt follows below the metadata.
+        \\
+    , .{
+        .levels = application.support.effort_levels,
+        .model_variable = application.support.environment.model,
+        .effort_variable = application.support.environment.effort,
+    });
+}
+
+const tool_processes =
+    \\
+    \\## Tool processes
+    \\
+    \\- A `bash` call ends when its command ends and every process closes the output of the
+    \\  call. A background process that keeps that output open holds the call.
+    \\- The time limit, the output limit, and a cancel stop every process that Drinky finds in
+    \\  the process tree of a `bash` command. A cancel also stops the process tree of a
+    \\  subagent. This also covers a process in another process group. A process that leaves
+    \\  the process tree before the stop can escape, for example a daemon.
+    \\- On SIGHUP and SIGTERM, Drinky stops every process that it finds in the process tree of
+    \\  each running command and subagent. A signal that the parent process ignores stays
+    \\  ignored, for example SIGHUP under `nohup`.
+    \\
+;
+
 fn writeHeadless(writer: *std.Io.Writer) !void {
     try writer.print(
         \\
         \\## Headless mode
         \\
-        \\The command `drinky run` answers one prompt without a terminal. It is not a slash command,
-        \\so you can start it through the `bash` tool. A run can review your work as a second agent.
+        \\The command `drinky run` answers one prompt without a terminal. It is not a slash command.
+        \\The `subagent` tool starts it.
         \\
         \\- A run reads the prompt from stdin and writes the text of its final reply to stdout.
-        \\- A run through the `bash` tool adds its available costs to the parent session total.
-        \\  Each model attempt reports its cost when it ends, including a failed attempt with usage.
-        \\  A run uses its own model prices unless the provider reports a charge.
-        \\  A run adds no summary to the transcript or tool output.
-        \\- A `bash` call ends when its command ends and every process closes the output of the
-        \\  call. A background process that keeps that output open holds the call. The time limit,
-        \\  the output limit, and a cancel stop every process that Drinky finds in the process tree
-        \\  of the command. This also covers a process in another process group. A process that
-        \\  leaves the process tree before the stop can escape, for example a daemon.
-        \\- On SIGHUP and SIGTERM, Drinky stops every process that it finds in the process tree of
-        \\  each running command. A signal that the parent process ignores stays ignored, for
-        \\  example SIGHUP under `nohup`.
-        \\- A run loses each cost that it reports after its `bash` call ends. A lost cost fails the
-        \\  run with exit code 1 after its reply. Keep the call open with `wait` for a background
-        \\  run.
         \\- The `--model` flag and the `--effort` flag are required.
         \\- The `--model` flag takes an `account/model` value. The command `drinky models` lists
         \\  the values of each signed-in account with a saved model list. The user fetches a list
         \\  with `/model`.
         \\- The `--effort` flag takes {[levels]s}. Drinky uses the nearest
         \\  level that the model takes.
-        \\- Each `bash` command gets `{[model_variable]s}` with the `account/model` value of this
-        \\  session. It also gets `{[effort_variable]s}` with the effort level that the user chose.
-        \\  Both follow `/model` and `/effort`.
-        \\- A run starts with an empty conversation. It sees no part of this conversation, so the
-        \\  prompt must hold the whole task.
-        \\- A run uses the config file, the instruction files, the skills, and the tools of a
-        \\  session. It saves no choice and signs in to no account.
-        \\- The skill list of a run leaves out each skill that sets `drinky-run: hidden` in the
-        \\  block map of its `metadata`.
-        \\- A run drops the start reports of a session, such as an unknown config key or an
-        \\  instruction file that Drinky cannot read.
         \\- A failure of the run goes to stderr, and the exit code is then 1. A run that stops at
         \\  a limit also fails, but its last reply text still reaches stdout.
-        \\- A run can take longer than the `{[timeout_key]s}` limit. Give the `bash` call a
-        \\  `timeout_seconds` value that covers the run.
+        \\- Each `bash` command gets `{[bash_variable]s}`. Drinky refuses to start a run where that
+        \\  variable is set, so a subagent always starts through the `subagent` tool.
         \\- A run sets `{[nested_variable]s}` for its commands. Drinky refuses to start a run where
         \\  that variable is set, so a run cannot start another run.
         \\
-        \\Quote the delimiter of the heredoc, so that the shell does not change the prompt:
-        \\
-        \\```sh
-        \\drinky run --model "${[model_variable]s}" --effort "${[effort_variable]s}" <<'EOF'
-        \\Review the uncommitted changes.
-        \\EOF
-        \\```
-        \\
     , .{
-        .levels = application.reference.effort_levels,
-        .timeout_key = config_keys.bash_timeout,
-        .model_variable = application.support.environment.model,
-        .effort_variable = application.support.environment.effort,
+        .levels = application.support.effort_levels,
+        .bash_variable = application.support.environment.bash,
         .nested_variable = application.reference.nested,
     });
 }
@@ -546,11 +588,13 @@ fn checkReference(gpa: std.mem.Allocator) !void {
     const commands = std.mem.find(u8, text, "## Commands").?;
     const keys = std.mem.find(u8, text, "## Key bindings").?;
     const preferences = std.mem.find(u8, text, "## Terminal preferences").?;
+    const subagents = std.mem.find(u8, text, "## Subagents").?;
     const headless = std.mem.find(u8, text, "## Headless mode").?;
     const access = std.mem.find(u8, text, "## MCP access").?;
     const resume_index = std.mem.find(u8, text, "## Program resume").?;
-    try std.testing.expect(commands < keys and keys < preferences and preferences < headless);
-    try std.testing.expect(headless < access and access < resume_index);
+    try std.testing.expect(commands < keys and keys < preferences and preferences < subagents);
+    try std.testing.expect(subagents < headless and headless < access);
+    try std.testing.expect(access < resume_index);
     const resume_text = text[resume_index..];
     try std.testing.expect(std.mem.find(u8, resume_text, "OSC7577_TOKEN") != null);
     try std.testing.expect(std.mem.find(u8, text[access..], "`drinky mcp`") != null);
@@ -569,10 +613,14 @@ fn checkReference(gpa: std.mem.Allocator) !void {
         config_keys.verbose,             config_keys.mcp_access,
         config_keys.window_pages,        config_keys.gauge_percent_warning,
         config_keys.gauge_percent_error, config_keys.animation,
-    }) |key| try std.testing.expect(std.mem.find(u8, text[preferences..headless], key) != null);
+    }) |key| try std.testing.expect(std.mem.find(u8, text[preferences..subagents], key) != null);
     for ([_][]const u8{
-        application.reference.effort_levels,    application.support.environment.model,
-        application.support.environment.effort, application.reference.nested,
-        "available costs",                      "no summary",
+        application.support.effort_levels,      application.support.environment.model,
+        application.support.environment.effort, "available costs",
+        "no summary",
+    }) |fact| try std.testing.expect(std.mem.find(u8, text[subagents..headless], fact) != null);
+    for ([_][]const u8{
+        application.support.effort_levels,    application.reference.nested,
+        application.support.environment.bash,
     }) |fact| try std.testing.expect(std.mem.find(u8, text[headless..access], fact) != null);
 }

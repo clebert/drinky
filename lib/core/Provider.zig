@@ -21,6 +21,16 @@ pub const reply_events_max: usize = 1 << 20;
 
 pub const Effort = enum { low, medium, high, xhigh, max };
 
+pub const effort_levels = levels: {
+    const names = @typeInfo(Effort).@"enum".field_names;
+    var text: []const u8 = "";
+    for (names, 0..) |name, index| {
+        const separator = if (index == 0) "" else if (index + 1 == names.len) ", or " else ", ";
+        text = text ++ separator ++ name;
+    }
+    break :levels text;
+};
+
 pub const Request = struct {
     model: []const u8,
     system: []const u8,

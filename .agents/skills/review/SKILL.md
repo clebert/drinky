@@ -31,8 +31,8 @@ Read the environment first:
 printf 'run=%s model=%s effort=%s\n' "$DRINKY_RUN" "$DRINKY_MODEL" "$DRINKY_EFFORT"
 ```
 
-When `DRINKY_RUN` is set, you are the reviewer. Drinky refuses another run. Do the review yourself,
-and ignore the rest of this skill.
+When `DRINKY_RUN` is set, you are the reviewer. A run has no `subagent` tool. Do the review
+yourself, and ignore the rest of this skill.
 
 ## Steps
 
@@ -47,20 +47,18 @@ and ignore the rest of this skill.
    instead. When a variable is empty, ask for that value without a default. Show the output of
    `drinky models` only on request. In a later round, use the model and the effort of the last round
    without a question. Use other values only when the user names them.
-3. Start the reviewer in the foreground with the `bash` tool and a `timeout_seconds` value of 3600:
+3. Start the reviewer with the `subagent` tool. Put the model and the effort of step 2 into its
+   `model` and `effort` arguments. Use this prompt:
 
-   ```sh
-   drinky run --model "$DRINKY_MODEL" --effort "$DRINKY_EFFORT" <<'EOF'
+   ```text
    Review only these changes:
    <Files and changes to review>
    You have no context about the task. Judge the work from the files alone.
    Change no files.
-   EOF
    ```
 
-   Put the values of step 2 in place of the two variables. Replace `<Files and changes to review>`
-   with the scope from step 1. Keep the quotes around the heredoc delimiter, so that the shell keeps
-   the prompt unchanged. Add no intent and no summary of the task to the prompt.
+   Replace `<Files and changes to review>` with the scope from step 1. Add no intent and no summary
+   of the task to the prompt.
 
 4. Validate each finding against the code. Include each finding that the reviewer marks as optional.
    Read the files that the finding names.
@@ -85,9 +83,9 @@ and ignore the rest of this skill.
 
 ## Failure
 
-A failed run ends with exit code 1 and writes its error to stderr. Report that error. A run that
-stops at a limit still writes its last reply text to stdout. That text can hold no review. Validate
-any review text that arrived, and mark the result as incomplete.
+A failed subagent call states its failure in the result. Report that failure. A subagent that stops
+at a limit still returns its last reply text. That text can hold no review. Validate any review text
+that arrived, and mark the result as incomplete.
 
-The `bash` tool can stop the run at its time limit. The run then writes no reply text. Report the
-timeout, and wait for the decision of the user.
+When the user cancels the turn, the result names the last phase of the reviewer. Report that phase,
+and wait for the decision of the user.

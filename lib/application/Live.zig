@@ -21,6 +21,7 @@ pub const Call = struct {
 
     pub const Running = struct {
         subject: ?tools.Registry.Description.Subject,
+        progress: ?core.Tool.Progress = null,
     };
 
     pub fn dupe(self: *const Call, gpa: std.mem.Allocator) error{OutOfMemory}!Call {
@@ -28,12 +29,18 @@ pub const Call = struct {
         errdefer gpa.free(name);
         const phase: Phase = switch (self.phase) {
             .pending => .pending,
-            .running => |running| .{ .running = .{
-                .subject = if (running.subject) |subject| .{
-                    .kind = subject.kind,
-                    .text = try gpa.dupe(u8, subject.text),
-                } else null,
-            } },
+            .running => |running| running: {
+                const subject: ?tools.Registry.Description.Subject =
+                    if (running.subject) |subject| .{
+                        .kind = subject.kind,
+                        .text = try gpa.dupe(u8, subject.text),
+                    } else null;
+                errdefer if (subject) |kept| gpa.free(kept.text);
+                break :running .{ .running = .{
+                    .subject = subject,
+                    .progress = if (running.progress) |*progress| try progress.dupe(gpa) else null,
+                } };
+            },
         };
         return .{
             .name = name,
@@ -47,7 +54,10 @@ pub const Call = struct {
         gpa.free(self.name);
         switch (self.phase) {
             .pending => {},
-            .running => |running| if (running.subject) |subject| gpa.free(subject.text),
+            .running => |running| {
+                if (running.subject) |subject| gpa.free(subject.text);
+                if (running.progress) |*progress| progress.deinit(gpa);
+            },
         }
     }
 };
@@ -82,6 +92,15 @@ fn checkCopyAllocations(gpa: std.mem.Allocator) !void {
         .{ .name = "read", .argument_bytes = 4, .opened_ms = 1, .phase = .pending },
         .{ .name = "bash", .argument_bytes = 9, .opened_ms = 2, .phase = .{ .running = .{
             .subject = .{ .kind = .command, .text = "git push" },
+        } } },
+        .{ .name = "subagent", .argument_bytes = 9, .opened_ms = 3, .phase = .{ .running = .{
+            .subject = .{ .kind = .prompt, .text = "Review." },
+            .progress = .{ .subagent = .{
+                .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+                .phase = .{ .tools = .{ .names = &.{"bash"}, .command = "zig build" } },
+                .phase_started_ms = 3,
+                .reports = 1,
+            } },
         } } },
     } };
     const copy = try live.dupe(gpa);

@@ -1,0 +1,447 @@
+const std = @import("std");
+
+const core = @import("core");
+
+const process = @import("process.zig");
+const testing = @import("testing.zig");
+
+const ReportPipe = @This();
+
+reader: std.Io.File,
+writer: ?std.Io.File,
+
+pub const environment = "DRINKY_REPORT_FD";
+pub const names_max = 4;
+
+const header = "drinky\x00\x02";
+const prefix_bytes = header.len + 1 + 2;
+const atomic_bytes_max = 512;
+const payload_bytes_max = atomic_bytes_max - prefix_bytes;
+const system_attempts_max = 64;
+const name_bytes_max = 32;
+const command_bytes_max = 256;
+
+comptime {
+    const tools_bytes = 1 + 1 + names_max * (1 + name_bytes_max) + 1 + 2 + command_bytes_max;
+    std.debug.assert(tools_bytes <= payload_bytes_max);
+}
+
+pub const Error = error{ InvalidReport, ReportUnavailable };
+
+pub const Report = union(enum) {
+    cost: f64,
+    phase: core.Tool.Progress.Phase,
+};
+
+const Kind = enum(u8) { cost = 1, phase = 2 };
+
+const PhaseTag = std.meta.Tag(core.Tool.Progress.Phase);
+
+pub const Writer = struct {
+    file: std.Io.File,
+
+    pub fn fromEnvironment(io: std.Io, value: []const u8) Error!Writer {
+        const handle = std.fmt.parseInt(std.posix.fd_t, value, 10) catch
+            return error.InvalidReport;
+        if (handle <= std.posix.STDERR_FILENO) return error.InvalidReport;
+        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
+        const stat = file.stat(io) catch return error.ReportUnavailable;
+        if (stat.kind != .named_pipe) return error.InvalidReport;
+        setFlags(handle, .{ .command = std.posix.F.SETFD, .flags = std.posix.FD_CLOEXEC }) catch
+            return error.ReportUnavailable;
+        nonblocking(handle) catch return error.ReportUnavailable;
+        return .{ .file = file };
+    }
+
+    pub fn send(self: Writer, report: *const Report) Error!void {
+        var record: [atomic_bytes_max]u8 = undefined;
+        var payload: std.Io.Writer = .fixed(record[prefix_bytes..]);
+        const kind: Kind = switch (report.*) {
+            .cost => |amount| cost: {
+                if (!valid(amount)) return error.InvalidReport;
+                payload.writeInt(u64, @bitCast(amount), .little) catch unreachable;
+                break :cost .cost;
+            },
+            .phase => |*phase| phase: {
+                writePhase(&payload, phase) catch unreachable;
+                break :phase .phase;
+            },
+        };
+        @memcpy(record[0..header.len], header);
+        record[header.len] = @backingInt(kind);
+        const length: u16 = @intCast(payload.buffered().len);
+        std.mem.writeInt(u16, record[header.len + 1 ..][0..2], length, .little);
+        const bytes = record[0 .. prefix_bytes + length];
+        const room: Room = switch (report.*) {
+            .cost => .wait,
+            .phase => .drop,
+        };
+        for (0..system_attempts_max) |_| {
+            const result = std.posix.system.write(self.file.handle, bytes.ptr, bytes.len);
+            switch (std.posix.errno(result)) {
+                .SUCCESS => {
+                    if (result != bytes.len) return error.ReportUnavailable;
+                    return;
+                },
+                .INTR => continue,
+                .AGAIN => switch (room) {
+                    .wait => try self.awaitRoom(),
+                    .drop => return error.ReportUnavailable,
+                },
+                else => return error.ReportUnavailable,
+            }
+        }
+        return error.ReportUnavailable;
+    }
+
+    fn awaitRoom(self: Writer) Error!void {
+        var descriptors = [_]std.posix.pollfd{.{
+            .fd = self.file.handle,
+            .events = std.posix.POLL.OUT,
+            .revents = 0,
+        }};
+        _ = std.posix.poll(&descriptors, -1) catch return error.ReportUnavailable;
+    }
+};
+
+const Room = enum { wait, drop };
+
+pub const Decoder = struct {
+    record: [atomic_bytes_max]u8 = undefined,
+    length: usize = 0,
+    names: [names_max][]const u8 = undefined,
+
+    pub const Decoded = struct { consumed: usize, report: ?Report };
+
+    pub fn decode(self: *Decoder, data: []const u8) Error!Decoded {
+        return self.take(data) catch |err| {
+            self.length = 0;
+            return err;
+        };
+    }
+
+    fn take(self: *Decoder, data: []const u8) Error!Decoded {
+        var consumed: usize = 0;
+        for (0..2) |_| {
+            const payload_bytes = if (self.length < prefix_bytes) 0 else self.payloadLength();
+            const needed = prefix_bytes + payload_bytes;
+            const count = @min(data.len - consumed, needed - self.length);
+            @memcpy(self.record[self.length..][0..count], data[consumed..][0..count]);
+            self.length += count;
+            consumed += count;
+            if (self.length < needed) return .{ .consumed = consumed, .report = null };
+            if (needed == prefix_bytes) {
+                const known = std.mem.eql(u8, self.record[0..header.len], header);
+                if (!known) return error.InvalidReport;
+                if (self.payloadLength() > payload_bytes_max) return error.InvalidReport;
+                if (self.payloadLength() > 0) continue;
+            }
+            self.length = 0;
+            const kind = std.enums.fromInt(Kind, self.record[header.len]) orelse
+                return error.InvalidReport;
+            var payload: std.Io.Reader = .fixed(self.record[prefix_bytes..needed]);
+            const report = self.read(kind, &payload) catch return error.InvalidReport;
+            if (payload.bufferedLen() != 0) return error.InvalidReport;
+            return .{ .consumed = consumed, .report = report };
+        }
+        unreachable;
+    }
+
+    fn payloadLength(self: *const Decoder) u16 {
+        return std.mem.readInt(u16, self.record[header.len + 1 ..][0..2], .little);
+    }
+
+    pub fn finish(self: *const Decoder) Error!void {
+        if (self.length != 0) return error.InvalidReport;
+    }
+
+    fn read(self: *Decoder, kind: Kind, payload: *std.Io.Reader) !Report {
+        switch (kind) {
+            .cost => {
+                const amount: f64 = @bitCast(try payload.takeInt(u64, .little));
+                if (!valid(amount)) return error.InvalidReport;
+                return .{ .cost = amount };
+            },
+            .phase => {
+                const tag = std.enums.fromInt(PhaseTag, try payload.takeByte()) orelse
+                    return error.InvalidReport;
+                return .{ .phase = switch (tag) {
+                    .starting => .starting,
+                    .waiting => .waiting,
+                    .thinking => .thinking,
+                    .writing => .writing,
+                    .retrying => .retrying,
+                    .tools => try self.readTools(payload),
+                } };
+            },
+        }
+    }
+
+    fn readTools(self: *Decoder, payload: *std.Io.Reader) !core.Tool.Progress.Phase {
+        const count = try payload.takeByte();
+        if (count > names_max) return error.InvalidReport;
+        for (self.names[0..count]) |*name| {
+            const length = try payload.takeByte();
+            if (length > name_bytes_max) return error.InvalidReport;
+            name.* = try payload.take(length);
+            if (!std.unicode.utf8ValidateSlice(name.*)) return error.InvalidReport;
+        }
+        const command: ?[]const u8 = switch (try payload.takeByte()) {
+            0 => null,
+            1 => command: {
+                const length = try payload.takeInt(u16, .little);
+                if (length > command_bytes_max) return error.InvalidReport;
+                const text = try payload.take(length);
+                if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidReport;
+                break :command text;
+            },
+            else => return error.InvalidReport,
+        };
+        return .{ .tools = .{ .names = self.names[0..count], .command = command } };
+    }
+};
+
+fn writePhase(
+    payload: *std.Io.Writer,
+    phase: *const core.Tool.Progress.Phase,
+) std.Io.Writer.Error!void {
+    try payload.writeByte(@backingInt(std.meta.activeTag(phase.*)));
+    const tools = switch (phase.*) {
+        .tools => |*tools| tools,
+        .starting, .waiting, .thinking, .writing, .retrying => return,
+    };
+    const names = tools.names[0..@min(tools.names.len, names_max)];
+    try payload.writeByte(@intCast(names.len));
+    for (names) |name| {
+        const shown = core.text.validPrefix(name[0..@min(name.len, name_bytes_max)]);
+        try payload.writeByte(@intCast(shown.len));
+        try payload.writeAll(shown);
+    }
+    const command = tools.command orelse return payload.writeByte(0);
+    const shown = core.text.validPrefix(command[0..@min(command.len, command_bytes_max)]);
+    try payload.writeByte(1);
+    try payload.writeInt(u16, @intCast(shown.len), .little);
+    try payload.writeAll(shown);
+}
+
+pub fn init() std.Io.Threaded.PipeError!ReportPipe {
+    const files = try process.pipe();
+    return .{ .reader = files[0], .writer = files[1] };
+}
+
+pub fn closeWriter(self: *ReportPipe, io: std.Io) void {
+    if (self.writer) |file| file.close(io);
+    self.writer = null;
+}
+
+pub fn deinit(self: *ReportPipe, io: std.Io) void {
+    self.closeWriter(io);
+    self.reader.close(io);
+}
+
+pub fn readQueued(self: *ReportPipe, buffer: []u8) Error!usize {
+    nonblocking(self.reader.handle) catch return error.ReportUnavailable;
+    for (0..system_attempts_max) |_| {
+        const result = std.posix.system.read(self.reader.handle, buffer.ptr, buffer.len);
+        switch (std.posix.errno(result)) {
+            .SUCCESS => return @intCast(result),
+            .INTR => continue,
+            .AGAIN => return 0,
+            else => return error.ReportUnavailable,
+        }
+    }
+    return error.ReportUnavailable;
+}
+
+pub fn inherit(handle: std.posix.fd_t) error{ SystemResources, Unexpected }!void {
+    try setFlags(handle, .{ .command = std.posix.F.SETFD, .flags = 0 });
+}
+
+fn valid(amount: f64) bool {
+    return std.math.isFinite(amount) and amount >= 0 and amount <= core.Provider.amount_usd_max;
+}
+
+fn nonblocking(handle: std.posix.fd_t) error{ SystemResources, Unexpected }!void {
+    const flags: std.posix.O = .{ .NONBLOCK = true };
+    try setFlags(handle, .{ .command = std.posix.F.SETFL, .flags = @bitCast(flags) });
+}
+
+fn setFlags(
+    handle: std.posix.fd_t,
+    options: struct { command: i32, flags: u32 },
+) error{ SystemResources, Unexpected }!void {
+    for (0..system_attempts_max) |_| {
+        const result = std.posix.system.fcntl(handle, options.command, options.flags);
+        switch (std.posix.errno(result)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+    }
+    return error.SystemResources;
+}
+
+test "the report pipe carries costs and phases and decodes split records" {
+    const io = std.testing.io;
+    var pipe = try init();
+    defer pipe.deinit(io);
+    const writer = try testing.reportWriter(&pipe);
+    const long_name = core.text.repeat("n", name_bytes_max + 8);
+    const long_command = core.text.repeat("c", command_bytes_max + 8);
+    try writer.send(&.{ .cost = 0.42 });
+    try writer.send(&.{ .phase = .thinking });
+    try writer.send(&.{ .phase = .{ .tools = .{
+        .names = &.{ "bash", long_name, "c", "d", "e" },
+        .command = long_command,
+    } } });
+    try writer.send(&.{ .phase = .{ .tools = .{ .names = &.{"read"}, .command = null } } });
+    pipe.closeWriter(io);
+
+    var decoder: Decoder = .{};
+    var seen: usize = 0;
+    var buffer: [3]u8 = undefined;
+    while (true) {
+        const count = pipe.reader.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        var offset: usize = 0;
+        while (offset < count) {
+            const decoded = try decoder.decode(buffer[offset..count]);
+            offset += decoded.consumed;
+            const report = decoded.report orelse continue;
+            switch (seen) {
+                0 => try std.testing.expectEqual(@as(f64, 0.42), report.cost),
+                1 => try std.testing.expect(report.phase == .thinking),
+                2 => {
+                    const tools = report.phase.tools;
+                    try std.testing.expectEqual(@as(usize, names_max), tools.names.len);
+                    try std.testing.expectEqualStrings("bash", tools.names[0]);
+                    const cut_name = long_name[0..name_bytes_max];
+                    try std.testing.expectEqualStrings(cut_name, tools.names[1]);
+                    try std.testing.expectEqualStrings(
+                        long_command[0..command_bytes_max],
+                        tools.command.?,
+                    );
+                },
+                3 => {
+                    const tools = report.phase.tools;
+                    try std.testing.expectEqualStrings("read", tools.names[0]);
+                    try std.testing.expect(tools.command == null);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+            seen += 1;
+        }
+    }
+    try decoder.finish();
+    try std.testing.expectEqual(@as(usize, 4), seen);
+}
+
+test "a full pipe drops a phase report and keeps a cost until the reader makes room" {
+    const io = std.testing.io;
+    var pipe = try init();
+    defer pipe.deinit(io);
+    const writer = try testing.reportWriter(&pipe);
+    var sent: usize = 0;
+    var full = false;
+    for (0..65_536) |_| {
+        writer.send(&.{ .phase = .thinking }) catch |err| {
+            try std.testing.expectEqual(error.ReportUnavailable, err);
+            full = true;
+            break;
+        };
+        sent += 1;
+    }
+    try std.testing.expect(full);
+    var future = try io.concurrent(readAll, .{&pipe});
+    var joined = false;
+    defer if (!joined) {
+        pipe.closeWriter(io);
+        _ = future.await(io) catch {};
+    };
+    try writer.send(&.{ .cost = 3 });
+    pipe.closeWriter(io);
+    const received = try future.await(io);
+    joined = true;
+    try std.testing.expectEqual(sent * (prefix_bytes + 1) + prefix_bytes + 8, received);
+    try std.testing.expectError(error.ReportUnavailable, writer.send(&.{ .cost = 3 }));
+}
+
+fn readAll(pipe: *ReportPipe) std.Io.File.ReadStreamingError!usize {
+    var buffer: [4096]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        total += pipe.reader.readStreaming(std.testing.io, &.{&buffer}) catch |err| switch (err) {
+            error.EndOfStream => return total,
+            else => |known| return known,
+        };
+    }
+}
+
+test "a queued read takes the bytes that wait in the pipe and returns at once without bytes" {
+    const io = std.testing.io;
+    var pipe = try init();
+    defer pipe.deinit(io);
+    const writer = try testing.reportWriter(&pipe);
+    try writer.send(&.{ .cost = 0.5 });
+    var buffer: [64]u8 = undefined;
+    const count = try pipe.readQueued(&buffer);
+    var decoder: Decoder = .{};
+    const decoded = try decoder.decode(buffer[0..count]);
+    try std.testing.expectEqual(@as(f64, 0.5), decoded.report.?.cost);
+    try std.testing.expectEqual(@as(usize, 0), try pipe.readQueued(&buffer));
+}
+
+test "a report descriptor cannot name a regular file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "report", .{});
+    defer file.close(io);
+    var handle_buffer: [32]u8 = undefined;
+    const value = try std.mem.print(&handle_buffer, "{d}", .{file.handle});
+    try std.testing.expectError(error.InvalidReport, Writer.fromEnvironment(io, value));
+}
+
+test "the report pipe rejects invalid charges, descriptors, records, and incomplete records" {
+    const io = std.testing.io;
+    var pipe = try init();
+    defer pipe.deinit(io);
+    const writer = try testing.reportWriter(&pipe);
+    const invalid_amounts = [_]f64{
+        -1, std.math.nan(f64), std.math.inf(f64), core.Provider.amount_usd_max + 1,
+    };
+    for (invalid_amounts) |amount| {
+        try std.testing.expectError(error.InvalidReport, writer.send(&.{ .cost = amount }));
+        var record: [prefix_bytes + 8]u8 = undefined;
+        @memcpy(record[0..header.len], header);
+        record[header.len] = @backingInt(Kind.cost);
+        std.mem.writeInt(u16, record[header.len + 1 ..][0..2], 8, .little);
+        std.mem.writeInt(u64, record[prefix_bytes..][0..8], @bitCast(amount), .little);
+        var decoder: Decoder = .{};
+        try std.testing.expectError(error.InvalidReport, decoder.decode(&record));
+    }
+    for ([_][]const u8{ "", "-1", "2", "text" }) |invalid| {
+        try std.testing.expectError(error.InvalidReport, Writer.fromEnvironment(io, invalid));
+    }
+    var partial: Decoder = .{};
+    _ = try partial.decode("partial");
+    try std.testing.expectError(error.InvalidReport, partial.finish());
+    var malformed: Decoder = .{};
+    try std.testing.expectError(error.InvalidReport, malformed.decode("malformed record"));
+    var unknown: Decoder = .{};
+    const unknown_phase = header ++ [_]u8{ @backingInt(Kind.phase), 1, 0, 9 };
+    try std.testing.expectError(error.InvalidReport, unknown.decode(unknown_phase));
+}
+
+test "a rejected record leaves the decoder ready for the next record" {
+    var decoder: Decoder = .{};
+    const oversized = header ++ [_]u8{ @backingInt(Kind.phase), 0xff, 0xff };
+    try std.testing.expectError(error.InvalidReport, decoder.decode(oversized));
+    const padding = core.text.repeat("x", atomic_bytes_max + 100);
+    try std.testing.expectError(error.InvalidReport, decoder.decode(padding));
+    const thinking = header ++ [_]u8{ @backingInt(Kind.phase), 1, 0, 2 };
+    const decoded = try decoder.decode(thinking);
+    try std.testing.expect(decoded.report.?.phase == .thinking);
+}

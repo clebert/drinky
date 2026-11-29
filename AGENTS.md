@@ -22,8 +22,9 @@ infrastructure modules for its existing fakes.
   classifies failures, and decodes frames into core events. A per-account switch is a dialect
   option.
 - `lib/tools` implements the tool seam. It owns the tool registry, required-skill checks, the write
-  sandbox of the tools, and the process-wide list of running commands. Tool outputs separate model
-  content from the conditions and measures that a client shows.
+  sandbox of the tools, the report pipe of a subagent, and the process-wide list of running
+  commands. Tool outputs separate model content from the conditions and measures that a client
+  shows.
 - `lib/accounts` owns the account table, credentials, sign-in flows, model catalog, public metadata,
   usage sources, and saved state.
 - `lib/application` owns the shared controller, workflows, canonical transcript, work state,

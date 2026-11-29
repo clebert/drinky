@@ -125,7 +125,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
 
     const elapsed_ms = timer.elapsedMs();
     var elapsed_buffer: [24]u8 = undefined;
-    const elapsed = format.duration(&elapsed_buffer, elapsed_ms);
+    const elapsed = core.text.duration(&elapsed_buffer, elapsed_ms);
     const files_unsearched = files_incomplete and !timed_out and !line_capped and !bytes_capped;
     if (count == 0) {
         if (timed_out) {

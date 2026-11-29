@@ -151,9 +151,17 @@ pub const Box = struct {
     text: []const u8,
     padded: bool = false,
     metadata: ?Metadata = null,
-    command: ?Range = null,
+    input: ?Input = null,
 
     pub const Range = struct { start: usize, end: usize };
+
+    pub const Input = struct {
+        start: usize,
+        end: usize,
+        kind: Kind = .command,
+
+        pub const Kind = enum { command, prompt };
+    };
 };
 
 pub const Metadata = struct {
@@ -163,6 +171,7 @@ pub const Metadata = struct {
     pub const Identity = struct {
         end: usize,
         value: ?Box.Range = null,
+        detail: ?Box.Range = null,
         role: ?role.Name = null,
     };
 
@@ -184,20 +193,18 @@ pub const Metadata = struct {
 const BoxLines = struct {
     lines: std.mem.SplitIterator(u8, .scalar),
     offset: usize = 0,
-    command: ?Box.Range,
+    input: ?Box.Input,
 
     const Line = struct {
         text: []const u8,
         offset: usize,
-        part: Part,
-
-        const Part = enum { detail, command_start, command_rest };
+        lead: ?[]const u8,
     };
 
     fn init(body: *const Box) BoxLines {
         return .{
             .lines = std.mem.splitScalar(u8, body.text, '\n'),
-            .command = body.command,
+            .input = body.input,
         };
     }
 
@@ -205,15 +212,21 @@ const BoxLines = struct {
         const source = self.lines.next() orelse return null;
         const offset = self.offset;
         self.offset += source.len + 1;
-        const part: Line.Part = if (self.command) |range|
-            if (offset == range.start)
-                .command_start
-            else if (offset > range.start and offset <= range.end) .command_rest else .detail
-        else
-            .detail;
-        return .{ .text = lineText(source), .offset = offset, .part = part };
+        return .{ .text = lineText(source), .offset = offset, .lead = self.lead(offset) };
+    }
+
+    fn lead(self: *const BoxLines, offset: usize) ?[]const u8 {
+        const input = self.input orelse return null;
+        if (offset < input.start or offset > input.end) return null;
+        if (offset > input.start) return input_indent;
+        return switch (input.kind) {
+            .command => command_marker,
+            .prompt => input_indent,
+        };
     }
 };
+
+const input_indent = "  ";
 
 const BoxWrap = struct {
     iterator: terminal.width.Wrapper,
@@ -223,11 +236,7 @@ const BoxWrap = struct {
     const Shown = struct { marker: []const u8, text: []const u8 };
 
     fn init(line: *const BoxLines.Line, room: usize) BoxWrap {
-        const lead = terminal.width.truncate(switch (line.part) {
-            .detail => "",
-            .command_start => command_marker,
-            .command_rest => "  ",
-        }, room -| 1);
+        const lead = terminal.width.truncate(line.lead orelse "", room -| 1);
         const lead_columns = terminal.width.ofText(lead);
         return .{
             .iterator = terminal.width.wrapper(line.text, room - lead_columns),
@@ -516,10 +525,38 @@ pub fn boxRows(body: *const Box, columns: usize) usize {
     return count;
 }
 
-fn keptFields(text: []const u8, metadata: *const Metadata, columns: usize) ?Metadata.Kept {
-    const identity_columns = terminal.width.ofText(text[0..metadata.identity.end]);
-    if (identity_columns > columns) return null;
-    var room = columns - identity_columns;
+const identity_bytes_max = 1024;
+
+const Fitted = struct { whole: bool, kept: ?Metadata.Kept };
+
+fn fitMetadata(text: []const u8, metadata: *const Metadata, columns: usize) Fitted {
+    if (metadata.identity.detail == null) return .{
+        .whole = true,
+        .kept = keptFields(text, metadata, .{ .columns = columns, .whole = true }),
+    };
+    if (keptFields(text, metadata, .{ .columns = columns, .whole = true })) |kept| {
+        const first_kept = metadata.fields.len == 0 or kept.get(metadata.fields[0].priority) > 0;
+        if (first_kept) return .{ .whole = true, .kept = kept };
+    }
+    const reduced = keptFields(text, metadata, .{ .columns = columns, .whole = false }) orelse
+        return .{ .whole = false, .kept = null };
+    var first: Metadata.Kept = .initFill(0);
+    if (metadata.fields.len > 0) {
+        const priority = metadata.fields[0].priority;
+        first.set(priority, @min(reduced.get(priority), 1));
+    }
+    return .{ .whole = false, .kept = first };
+}
+
+fn keptFields(text: []const u8, metadata: *const Metadata, options: struct {
+    columns: usize,
+    whole: bool,
+}) ?Metadata.Kept {
+    var buffer: [identity_bytes_max]u8 = undefined;
+    const shown = shownIdentity(&buffer, text, &metadata.identity, options.whole);
+    const identity_columns = terminal.width.ofText(shown.text);
+    if (identity_columns > options.columns) return null;
+    var room = options.columns - identity_columns;
     var kept: Metadata.Kept = .initFill(0);
     for (std.enums.values(Metadata.Priority)) |priority| {
         for (metadata.fields, 0..) |field, index| {
@@ -532,6 +569,30 @@ fn keptFields(text: []const u8, metadata: *const Metadata, columns: usize) ?Meta
         }
     }
     return kept;
+}
+
+const ShownIdentity = struct { text: []const u8, identity: Metadata.Identity };
+
+fn shownIdentity(
+    buffer: *[identity_bytes_max]u8,
+    text: []const u8,
+    identity: *const Metadata.Identity,
+    whole: bool,
+) ShownIdentity {
+    const full: ShownIdentity = .{ .text = text[0..identity.end], .identity = identity.* };
+    if (whole) return full;
+    const detail = identity.detail orelse return full;
+    var writer: std.Io.Writer = .fixed(buffer);
+    writer.writeAll(text[0..detail.start]) catch {};
+    writer.writeAll(text[detail.end..identity.end]) catch {};
+    const joined = writer.buffered();
+    const removed = detail.end - detail.start;
+    var shown: Metadata.Identity = .{ .end = joined.len, .role = identity.role };
+    if (identity.value) |value| {
+        const end = if (value.end >= detail.end) value.end - removed else value.end;
+        shown.value = .{ .start = @min(value.start, joined.len), .end = @min(end, joined.len) };
+    }
+    return .{ .text = joined, .identity = shown };
 }
 
 fn identityCut(text: []const u8, identity: *const Metadata.Identity, columns: usize) Cut {
@@ -558,13 +619,15 @@ fn metadataCells(sink: *terminal.View.Sink, metadata: *const Metadata, options: 
     role: role.Name,
 }) !void {
     const text = options.text;
-    const identity = &metadata.identity;
-    const kept = keptFields(text, metadata, options.columns) orelse {
-        const shown = identityCut(text, identity, options.columns);
-        return dimCut(sink, &shown, &.{ .role = identity.role, .base = options.role });
+    const fitted = fitMetadata(text, metadata, options.columns);
+    var buffer: [identity_bytes_max]u8 = undefined;
+    const identity = shownIdentity(&buffer, text, &metadata.identity, fitted.whole);
+    const kept = fitted.kept orelse {
+        const shown = identityCut(identity.text, &identity.identity, options.columns);
+        return dimCut(sink, &shown, &.{ .role = identity.identity.role, .base = options.role });
     };
-    const whole: Cut = .{ .kept = text[0..identity.end], .shortened = false };
-    try dimCut(sink, &whole, &.{ .role = identity.role, .base = options.role });
+    const whole: Cut = .{ .kept = identity.text, .shortened = false };
+    try dimCut(sink, &whole, &.{ .role = identity.identity.role, .base = options.role });
     var seen: Metadata.Kept = .initFill(0);
     for (metadata.fields, 0..) |field, index| {
         const position = seen.get(field.priority);
@@ -671,7 +734,7 @@ fn noticeHead(placement: *const Placement, style: *const NoticeStyle, options: *
     const label = terminal.width.truncate(style.prefix, columns);
     const room = columns -| terminal.width.ofText(label);
     const overflows = if (options.metadata.*) |*metadata|
-        keptFields(text, metadata, 0) == null
+        fitMetadata(text, metadata, 0).kept == null
     else
         headCut(text, 0).shortened;
     const filled = room == 0 and overflows;
@@ -709,7 +772,7 @@ pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void
             try boxRow(placement, &line, &.{
                 .content = shown.text,
                 .marker = shown.marker,
-                .role = if (plain or source.part != .detail) .muted else base_role,
+                .role = if (plain or source.lead != null) .muted else base_role,
             });
         }
     }
@@ -1046,7 +1109,7 @@ test "the command gutter narrows with the row and keeps one column for text" {
     const body: Box = .{
         .text = identity ++ "\n" ++ command,
         .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
-        .command = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
+        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
     };
     const cases = [_]struct { columns: usize, rows: []const []const u8 }{
         .{ .columns = 3, .rows = &.{ "$ a", "↪ b", "  c", "↪ d" } },
@@ -1075,7 +1138,7 @@ test "a command row starts in the gutter, and a detail row starts at the edge" {
     const body: Box = .{
         .text = identity ++ "\n" ++ command ++ "\nError: Drinky could not run the command.",
         .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
-        .command = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
+        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
     };
     var rig: testing.Rig = undefined;
     rig.init(std.testing.allocator);
@@ -1097,6 +1160,37 @@ test "a command row starts in the gutter, and a detail row starts at the edge" {
     try std.testing.expectEqual(@as(usize, 6), boxRows(&body, 20));
     const muted = comptime role.sequence(.muted);
     try testing.expectShows(try rig.painted(), &.{ muted ++ "$ git", muted ++ "↪ -- paint" });
+}
+
+test "a prompt row starts in the gutter without a marker and wraps with the command marker" {
+    const identity = "Tool: subagent (complete)";
+    const prompt = "Review the stop of the group.\nChange no files.";
+    const body: Box = .{
+        .text = identity ++ "\n" ++ prompt,
+        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
+        .input = .{
+            .start = identity.len + 1,
+            .end = identity.len + 1 + prompt.len,
+            .kind = .prompt,
+        },
+    };
+    var rig: testing.Rig = undefined;
+    rig.init(std.testing.allocator);
+    defer rig.deinit();
+    const placement = try rig.begin(&.{ .columns = 20, .rows = 10 });
+    try box(&placement, .text, &body);
+    var lines = std.mem.splitSequence(u8, try rig.plain(), "\r\n");
+    _ = lines.next().?;
+    for ([_][]const u8{
+        "  Review the stop of",
+        "↪ the group.",
+        "  Change no files.",
+    }) |expected| {
+        try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, lines.next().?, " "));
+    }
+    try std.testing.expect(lines.next() == null);
+    const muted = comptime role.sequence(.muted);
+    try testing.expectShows(try rig.painted(), &.{ muted ++ "  Review", muted ++ "↪ the" });
 }
 
 test "box rows preserve message whitespace, and padding adds a full-width role row on each side" {

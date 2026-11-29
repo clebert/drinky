@@ -32,13 +32,20 @@ pub const Sink = actor.Sink(Event);
 
 pub const Event = union(enum) {
     cost: f64,
+    progress: Tool.Progress,
 
-    pub fn dupe(self: *const Event) Event {
-        return self.*;
+    pub fn dupe(self: *const Event, gpa: std.mem.Allocator) error{OutOfMemory}!Event {
+        return switch (self.*) {
+            .cost => self.*,
+            .progress => |*progress| .{ .progress = try progress.dupe(gpa) },
+        };
     }
 
-    pub fn deinit(self: *const Event) void {
-        _ = self;
+    pub fn deinit(self: *const Event, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .cost => {},
+            .progress => |*progress| progress.deinit(gpa),
+        }
     }
 };
 

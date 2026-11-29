@@ -110,19 +110,24 @@ fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void
     const directories = &start.directories;
     const block = try start.environment.createPosixBlock(gpa, .{});
     defer block.deinit(gpa);
-    var maybe_executable_error: ?[]const u8 = null;
     const maybe_token = program_resume.token(init.environ_map);
-    const maybe_owner: ?App.ResumeOwner = if (maybe_token) |token| owner: {
-        const path = std.process.executablePathAlloc(io, gpa) catch |err| switch (err) {
+    var maybe_executable_error: ?App.ExecutableError = null;
+    const maybe_executable: ?[:0]u8 = std.process.executablePathAlloc(io, gpa) catch |err|
+        switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                maybe_executable_error = @errorName(err);
-                break :owner null;
+            else => executable: {
+                maybe_executable_error = .{
+                    .cause = @errorName(err),
+                    .resume_lost = maybe_token != null,
+                };
+                break :executable null;
             },
         };
-        break :owner .{ .token = token, .executable = path };
-    } else null;
-    defer if (maybe_owner) |owner| gpa.free(owner.executable);
+    defer if (maybe_executable) |path| gpa.free(path);
+    const maybe_owner: ?App.ResumeOwner = if (maybe_token) |token|
+        if (maybe_executable) |path| .{ .token = token, .executable = path } else null
+    else
+        null;
     const saving: application.Saving = if (start.resume_path) |path|
         .{ .@"resume" = path }
     else if (maybe_owner != null) .new else .off;
@@ -142,6 +147,7 @@ fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void
         .herdr = Herdr.fromEnviron(init.environ_map),
         .saving = saving,
         .resume_owner = maybe_owner,
+        .executable = maybe_executable,
         .executable_error = maybe_executable_error,
     });
     defer app.deinit();

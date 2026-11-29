@@ -56,7 +56,7 @@ pub const Result = struct {
     };
     pub const Generating = struct {
         started_ms: i64,
-        received_bytes: usize = 0,
+        data_ms: ?i64 = null,
         thinking: bool = false,
         retry: ?Record.Event.Attempt = null,
     };

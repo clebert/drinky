@@ -64,8 +64,8 @@ the conversation holds the skill.
 ## Headless mode
 
 Use `drinky run` to answer a prompt without a terminal. A run reads the prompt from stdin and writes
-the final reply to stdout. It uses the instructions and tools of a terminal session. The command
-`drinky models` lists the values of the `--model` flag.
+the final reply to stdout. It uses the instructions and tools of a terminal session, except the
+subagent tool. The command `drinky models` lists the values of the `--model` flag.
 
 ```sh
 ./zig-out/bin/drinky run --model openai-plan/gpt-5.5 --effort high <<'EOF'
@@ -73,8 +73,8 @@ Review the uncommitted changes.
 EOF
 ```
 
-The model can start a run through the bash tool, for example to review its work as a second agent.
-The session total then includes the available costs of the run.
+The model can start a run as a subagent through the subagent tool, for example to review its work.
+The work row shows the phase of the subagent, and the session total includes its costs.
 
 ## MCP
 

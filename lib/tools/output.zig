@@ -2,6 +2,8 @@ const std = @import("std");
 
 const core = @import("core");
 
+const replacement = "\u{FFFD}";
+
 pub fn sentence(
     gpa: std.mem.Allocator,
     comptime format: []const u8,
@@ -47,6 +49,58 @@ fn condition(err: anyerror) core.Tool.Condition {
     };
 }
 
+pub fn sanitize(gpa: std.mem.Allocator, input: []const u8) ![]u8 {
+    var output_writer: std.Io.Writer.Allocating = .init(gpa);
+    errdefer output_writer.deinit();
+    var index: usize = 0;
+    while (index < input.len) {
+        const byte = input[index];
+        if (byte == '\n' or byte == '\t') {
+            try output_writer.writer.writeByte(byte);
+            index += 1;
+        } else if (byte == 0x1b) {
+            index = controlSequenceEnd(input, index) orelse index + 1;
+        } else if (byte < 0x20 or byte == 0x7f) {
+            index += 1;
+        } else if (byte < 0x80) {
+            try output_writer.writer.writeByte(byte);
+            index += 1;
+        } else if (decodeAt(input, index)) |length| {
+            try output_writer.writer.writeAll(input[index .. index + length]);
+            index += length;
+        } else {
+            try output_writer.writer.writeAll(replacement);
+            index += 1;
+        }
+    }
+    return output_writer.toOwnedSlice();
+}
+
+fn controlSequenceEnd(input: []const u8, start: usize) ?usize {
+    std.debug.assert(start < input.len and input[start] == 0x1b);
+    if (input.len - start < 3 or input[start + 1] != '[') return null;
+
+    var index = start + 2;
+    while (index < input.len and input[index] >= 0x30 and input[index] <= 0x3f) {
+        index += 1;
+    }
+    while (index < input.len and input[index] >= 0x20 and input[index] <= 0x2f) {
+        index += 1;
+    }
+    if (index < input.len and input[index] >= 0x40 and input[index] <= 0x7e) {
+        return index + 1;
+    }
+    return null;
+}
+
+fn decodeAt(bytes: []const u8, index: usize) ?usize {
+    const length = std.unicode.utf8ByteSequenceLength(bytes[index]) catch return null;
+    if (index + length > bytes.len) return null;
+    const sequence = bytes[index .. index + length];
+    _ = std.unicode.utf8Decode(sequence) catch return null;
+    return length;
+}
+
 test "a failure carries its sentence and one failing condition" {
     const gpa = std.testing.allocator;
     const failed = try failure(gpa, .path_not_text, "Drinky cannot read {s}.", .{"a.bin"});
@@ -81,4 +135,28 @@ test "cannot names an empty path and maps the error to a condition" {
     try std.testing.expect(denied.conditions.eql(.initOne(.failed)));
 
     try std.testing.expectError(error.Canceled, cannot(gpa, error.Canceled, "read", "a.zig"));
+}
+
+test "sanitize keeps text, drops controls, and replaces invalid bytes" {
+    const gpa = std.testing.allocator;
+    const input = [_]u8{ 'a', '\t', 'b', '\r', '\n', 0x1b, 0xff, '!' };
+    const clean = try sanitize(gpa, &input);
+    defer gpa.free(clean);
+    try std.testing.expectEqualStrings("a\tb\n" ++ replacement ++ "!", clean);
+}
+
+test "sanitize strips complete terminal control sequences" {
+    const gpa = std.testing.allocator;
+    const input = "\x1b[1mBACKLOG.md:1:1: \x1b[31merror:\x1b[0m " ++
+        "\x1b[?25lhidden cursor\x1b[2 q";
+    const clean = try sanitize(gpa, input);
+    defer gpa.free(clean);
+    try std.testing.expectEqualStrings("BACKLOG.md:1:1: error: hidden cursor", clean);
+}
+
+test "sanitize preserves malformed terminal control sequence tails" {
+    const gpa = std.testing.allocator;
+    const clean = try sanitize(gpa, "\x1b[ 3m\n\x1b[31");
+    defer gpa.free(clean);
+    try std.testing.expectEqualStrings("[ 3m\n[31", clean);
 }

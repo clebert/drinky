@@ -64,3 +64,6 @@ when the user drops it.
   and `edit` tools.
 - The sandbox has a fixed list of writable caches: `~/.cache/zig` and `~/.npm`. A config key can add
   more directories.
+- A restart ends a running subagent call as canceled, and the subagent loses its work. A run can
+  save its own session file, and the `subagent` tool can continue that subagent when the parent
+  repeats the call after a resume.

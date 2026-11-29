@@ -86,6 +86,7 @@ pub const Statistics = struct {
             .tool_call_started,
             .tool_call_arguments,
             .tool_started,
+            .tool_progress,
             .tool_result,
             .committed,
             .checkpoint,
@@ -164,6 +165,7 @@ pub const Call = struct {
     bytes: usize = 0,
     opened_ms: i64,
     description: tools.Registry.Description = .{ .subject = null },
+    progress: ?core.Tool.Progress = null,
 
     pub const Phase = union(enum) { streaming, queued, running: Running, done };
     const Running = struct { started_ms: i64 };
@@ -186,6 +188,25 @@ pub const Call = struct {
         gpa.free(self.name);
         gpa.free(self.id);
         self.description.deinit(gpa);
+        if (self.progress) |*progress| progress.deinit(gpa);
+    }
+
+    pub fn keepProgress(
+        self: *Call,
+        gpa: std.mem.Allocator,
+        progress: *const core.Tool.Progress,
+    ) error{OutOfMemory}!void {
+        const kept = try progress.dupe(gpa);
+        if (self.progress) |*previous| previous.deinit(gpa);
+        self.progress = kept;
+    }
+
+    fn agent(self: *const Call) ?core.Tool.Agent {
+        const progress = self.progress orelse return null;
+        return switch (progress) {
+            .subagent => |subagent| subagent.agent,
+            .output_bytes => null,
+        };
     }
 };
 pub fn init(
@@ -239,7 +260,10 @@ pub fn live(self: *Surface) Live {
         const call = if (block.call) |*call| call else continue;
         const phase: Live.Call.Phase = switch (call.phase) {
             .streaming, .queued => .pending,
-            .running => .{ .running = .{ .subject = call.description.subject } },
+            .running => .{ .running = .{
+                .subject = call.description.subject,
+                .progress = call.progress,
+            } },
             .done => continue,
         };
         self.live_calls.appendAssumeCapacity(.{
@@ -263,13 +287,41 @@ fn hashLive(state: *const Live) u64 {
         std.hash.autoHash(&hasher, std.meta.activeTag(call.phase));
         switch (call.phase) {
             .pending => {},
-            .running => |running| if (running.subject) |subject| {
-                std.hash.autoHash(&hasher, .{ subject.kind, subject.text.len });
-                hasher.update(subject.text);
+            .running => |running| {
+                if (running.subject) |subject| {
+                    std.hash.autoHash(&hasher, .{ subject.kind, subject.text.len });
+                    hasher.update(subject.text);
+                }
+                if (running.progress) |*progress| hashProgress(&hasher, progress);
             },
         }
     }
     return hasher.final();
+}
+fn hashProgress(hasher: *std.hash.Wyhash, progress: *const core.Tool.Progress) void {
+    std.hash.autoHash(hasher, std.meta.activeTag(progress.*));
+    switch (progress.*) {
+        .output_bytes => |count| std.hash.autoHash(hasher, count),
+        .subagent => |*subagent| {
+            std.hash.autoHash(hasher, .{
+                subagent.agent.effort,
+                subagent.phase_started_ms,
+                subagent.reports,
+                std.meta.activeTag(subagent.phase),
+            });
+            hasher.update(subagent.agent.model);
+            switch (subagent.phase) {
+                .tools => |*running| {
+                    for (running.names) |name| {
+                        std.hash.autoHash(hasher, name.len);
+                        hasher.update(name);
+                    }
+                    if (running.command) |command| hasher.update(command);
+                },
+                .starting, .waiting, .thinking, .writing, .retrying => {},
+            }
+        },
+    }
 }
 pub fn beginTurn(self: *Surface) void {
     std.debug.assert(self.turn == null);
@@ -313,7 +365,6 @@ pub fn appendUnknownResult(
         .description = description,
         .output = result.output,
         .started_ms = now_ms,
-        .received_bytes = result.call.arguments.len,
     } }, .{});
 }
 
@@ -336,7 +387,7 @@ pub fn appendCallResult(
             .streaming, .queued, .done => null,
         },
         .started_ms = call.opened_ms,
-        .received_bytes = result.call.arguments.len,
+        .agent = call.agent(),
     } }, .{ .id = call.record_id });
     return index;
 }

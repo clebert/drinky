@@ -44,8 +44,9 @@ const sandbox =
     \\
     \\## Sandbox
     \\
-    \\On macOS, Drinky starts each command of the `bash` tool through `/usr/bin/sandbox-exec`. The
-    \\`write` and `edit` tools check the same rules. A tool can write only to these places:
+    \\On macOS, Drinky starts each command of the `bash` tool and each subagent through
+    \\`/usr/bin/sandbox-exec`. The `write` and `edit` tools check the same rules. A tool can write
+    \\only to these places:
     \\
     \\- The Git root, or the working directory outside a repository.
     \\- The Git directory of the root, also when it is outside the root, such as the shared
@@ -54,14 +55,14 @@ const sandbox =
     \\- The cache directory of the user below `/var/folders/`. Clang and Swift keep their module
     \\  caches there.
     \\- `~/.cache/zig` and `~/.npm`.
-    \\- `auth.json` and `models.json` in `~/.drinky/`, so that a nested `drinky run` can save a
-    \\  refreshed sign-in and drop the models of a rejected account.
+    \\- `auth.json` and `models.json` in `~/.drinky/`, so that a subagent can save a refreshed
+    \\  sign-in and drop the models of a rejected account.
     \\
     \\A command fails with `Operation not permitted` when it writes elsewhere, and the `write` and
     \\`edit` tools refuse such a path. Reads and the network stay open. Programs with the setuid
     \\bit, such as `ps` and `sudo`, do not start. A program that starts its own sandbox fails, so
     \\`swift build` needs `--disable-sandbox`. Drinky starts no second sandbox when it already runs
-    \\in one, such as in a nested `drinky run`. Its commands then stay in the outer sandbox. The
+    \\in one, such as in a subagent. Its commands then stay in the outer sandbox. The
     \\sandbox guards against mistakes of the agent, not against a hostile agent. On other systems,
     \\Drinky runs the tools without a sandbox. For protection against a hostile agent or an
     \\untrusted repository, run Drinky in a container or a virtual machine.
