@@ -3,8 +3,8 @@ name: review
 description:
   Get an independent review of changes that the current agent implemented. Use it only when the user
   asks to assess those changes. A second agent starts without the implementation context to reduce
-  bias. Assess other work directly without this skill. Validate each finding and recommend which
-  fixes to apply.
+  bias. Assess other work directly without this skill. Validate each finding, and recommend which
+  fixes to apply and whether another round is worthwhile.
 metadata:
   drinky-run: hidden
 ---
@@ -12,7 +12,8 @@ metadata:
 # Review
 
 A second Drinky agent reviews your changes without the implementation conversation. Validate each
-finding against the code and recommend which fixes to apply. The user decides what to fix.
+finding against the code. Recommend which fixes to apply and whether another round is worthwhile.
+The user decides what to fix and whether another round follows.
 
 ## When to use this skill
 
@@ -74,12 +75,18 @@ yourself, and ignore the rest of this skill.
    - **Recommendation:** fix, defer, or skip, with a brief reason based on impact, risk, and effort.
 7. List the recommended fixes in priority order. Do not recommend a fix solely because a finding is
    valid or optional.
-8. Stop and wait for the decision of the user. Change no file before that decision. When you
-   recommend at least one fix, end the answer with this question:
-   `Do you want me to apply the recommended fixes?` Treat a reply of `yes` as a decision for every
-   recommended fix.
-9. Apply the fixes that the user chooses. Then offer a new round in one sentence that names the
-   model and the effort of that round, and wait.
+8. When you recommend at least one fix, end the answer with a question that asks whether to apply
+   them. When you recommend no fix, ask no question about fixes, and end the answer with the round
+   recommendation. Stop and wait for the decision of the user. Change no file before that decision.
+9. Apply the fixes that the user chooses. A reply of `yes` chooses every recommended fix. Then give
+   the round recommendation, and wait.
+
+## Round recommendation
+
+The round recommendation states whether another round is worthwhile, with a brief reason. Another
+round is worthwhile when the applied fixes correct a significant defect or change substantial code.
+Otherwise, recommend no further round, because the returns diminish. Name the model and the effort
+of a recommended round.
 
 ## Failure
 

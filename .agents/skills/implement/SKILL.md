@@ -27,7 +27,7 @@ skill starts.
   - The rule that only the user rejects a finding.
   - The presentation of the findings in the chat. The report holds them.
   - The wait for the decision of the user.
-  - The offer of a new round.
+  - The round recommendation.
 - Apply the fixes and start the next round yourself.
 - Do all steps in one turn. End the turn with the report.
 
