@@ -560,9 +560,10 @@ test "the subagent starts the run with the session values and reports its phases
         \\printf '%s\n' "$*" > arguments
         \\cat > prompt
         \\printf '%s' "${DRINKY_BASH:-unset}" > marker
-        \\printf 'drinky\000\003\002\001\000\003' >&"$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\003\001\010\000\000\000\000\000\000\000\004\100' >&"$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\003\002\001\000\002' >&"$DRINKY_REPORT_FD"
+        \\report="/dev/fd/$DRINKY_REPORT_FD"
+        \\printf 'drinky\000\003\002\001\000\003' >"$report"
+        \\printf 'drinky\000\003\001\010\000\000\000\000\000\000\000\004\100' >"$report"
+        \\printf 'drinky\000\003\002\001\000\002' >"$report"
         \\printf 'All good.\n'
         \\
     ;
@@ -638,8 +639,9 @@ test "a cancel stops the subagent process and keeps its costs" {
         \\cd "$(dirname "$0")"
         \\cat > /dev/null
         \\echo $$ > pid
-        \\printf 'drinky\000\003\001\010\000\000\000\000\000\000\000\004\100' >&"$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\003\002\001\000\002' >&"$DRINKY_REPORT_FD"
+        \\report="/dev/fd/$DRINKY_REPORT_FD"
+        \\printf 'drinky\000\003\001\010\000\000\000\000\000\000\000\004\100' >"$report"
+        \\printf 'drinky\000\003\002\001\000\002' >"$report"
         \\kill -STOP $$
         \\
     ;
