@@ -2,7 +2,7 @@
 
 A dependency-free terminal coding agent.
 
-<img src="www/drinky.svg" alt="Drinky" width="400">
+<img src="www/drinky.svg" alt="Drinky" width="224">
 
 Drinky is one Zig program. It writes the conversation into the normal scrollback of your terminal.
 
