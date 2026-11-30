@@ -172,6 +172,11 @@ facts. In this repository, the running binary can be older than the working tree
 `README.md`. `BACKLOG.md` holds the open direction, and a line leaves it when its work lands.
 `TODO.md` is its inbox, and Git ignores it.
 
+`www/index.html` is the website of `drinky.dev`. Prettier formats it too. Its demo terminal copies
+the key hints, the transcript blocks, the work row, the input frame with its animation, and the
+status line. The demo terminal copies their wording, roles, width reductions, and timings. When a
+change alters one of them, update the demo terminal too.
+
 The Writing rules of the user instructions also apply to each user-facing text in the code. The
 rules below add to the Writing rules:
 

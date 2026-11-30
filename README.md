@@ -1,10 +1,7 @@
 # Drinky
 
-A dependency-free terminal coding agent.
-
-<img src="www/drinky.svg" alt="Drinky" width="224">
-
-Drinky is one Zig program. It writes the conversation into the normal scrollback of your terminal.
+Drinky is a dependency-free terminal coding agent in one Zig program. It writes the conversation
+into the normal scrollback of your terminal.
 
 - **Use your subscription.** Sign in with your Claude, ChatGPT, or Grok subscription, or pay per
   token through seven providers.
