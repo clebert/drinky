@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1254" height="1254" viewBox="0 0 1254 1254">
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="880" viewBox="158 186 880 880">
   <title>Drinky</title>
   <defs>
     <clipPath id="ring-clip">
-      <path d="M 363 232 C 456 232 533 305 533 395 C 533 487 457 561 363 561 C 270 561 194 488 194 397 C 194 306 269 232 363 232 Z M 361 329 C 399 329 430 360 430 398 C 430 437 400 468 361 468 C 323 468 292 437 292 398 C 292 360 322 329 361 329 Z" clip-rule="evenodd"/>
+      <path d="M 363 232 C 456 232 533 305 533 395 C 533 487 457 561 363 561 C 270 561 194 488 194 397 C 194 306 269 232 363 232 Z M 361 329 C 322 329 292 360 292 398 C 292 437 323 468 361 468 C 400 468 430 437 430 398 C 430 360 399 329 361 329 Z" clip-rule="evenodd"/>
     </clipPath>
     <clipPath id="shaft-clip">
       <path d="M 493 394 L 681 547 C 719 580 765 637 806 694 L 858 869 Q 850 874 841 866 L 427 540 Z" clip-rule="evenodd"/>
@@ -19,12 +19,12 @@
     <filter id="blur8" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
       <feGaussianBlur stdDeviation="8"/>
     </filter>
-    <radialGradient id="bg-button" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(842 993) scale(330 80)">
+    <radialGradient id="bg-button" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(842 993) scale(190 70)">
       <stop offset="0" stop-color="#f811df" stop-opacity="0.55"/>
       <stop offset="0.45" stop-color="#f811df" stop-opacity="0.1485"/>
       <stop offset="1" stop-color="#f811df" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="bg-reflect" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(846 1010) scale(190 115)">
+    <radialGradient id="bg-reflect" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(846 1010) scale(185 54)">
       <stop offset="0" stop-color="#ff1749" stop-opacity="0.48"/>
       <stop offset="0.45" stop-color="#ff1749" stop-opacity="0.1296"/>
       <stop offset="1" stop-color="#ff1749" stop-opacity="0"/>
@@ -238,7 +238,7 @@
     <path d="M 679 545 C 709 513 748 497 790 497 C 870 495 936 560 936 640 C 914 683 865 700 815 695 C 756 690 698 660 650 629 C 654 597 664 568 679 545 Z" fill="none" stroke="url(#head-rim)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" opacity=".85"/>
   </g>
   <g id="counterweight-ring" clip-path="url(#ring-clip)">
-    <path d="M 363 232 C 456 232 533 305 533 395 C 533 487 457 561 363 561 C 270 561 194 488 194 397 C 194 306 269 232 363 232 Z M 361 329 C 399 329 430 360 430 398 C 430 437 400 468 361 468 C 323 468 292 437 292 398 C 292 360 322 329 361 329 Z" fill="url(#ring-body)" fill-rule="evenodd"/>
+    <path d="M 363 232 C 456 232 533 305 533 395 C 533 487 457 561 363 561 C 270 561 194 488 194 397 C 194 306 269 232 363 232 Z M 361 329 C 322 329 292 360 292 398 C 292 437 323 468 361 468 C 400 468 430 437 430 398 C 430 360 399 329 361 329 Z" fill="url(#ring-body)" fill-rule="evenodd"/>
     <rect width="1254" height="1254" fill="url(#ring-blue)"/>
     <rect width="1254" height="1254" fill="url(#ring-cyan)"/>
     <rect width="1254" height="1254" fill="url(#ring-pink)"/>
@@ -250,7 +250,7 @@
     <rect width="1254" height="1254" fill="url(#ring-white-refraction)"/>
     <path d="M 363 232 C 456 232 533 305 533 395 C 533 487 457 561 363 561 C 270 561 194 488 194 397 C 194 306 269 232 363 232 Z" fill="none" stroke="url(#ring-rim)" stroke-width="17" stroke-linejoin="round" stroke-linecap="round" filter="url(#blur8)" opacity=".87"/>
     <path d="M 363 232 C 456 232 533 305 533 395 C 533 487 457 561 363 561 C 270 561 194 488 194 397 C 194 306 269 232 363 232 Z" fill="none" stroke="url(#ring-rim)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
-    <path d="M 361 329 C 399 329 430 360 430 398 C 430 437 400 468 361 468 C 323 468 292 437 292 398 C 292 360 322 329 361 329 Z" fill="none" stroke="url(#ring-inner-rim)" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M 361 329 C 322 329 292 360 292 398 C 292 437 323 468 361 468 C 400 468 430 437 430 398 C 430 360 399 329 361 329 Z" fill="none" stroke="url(#ring-inner-rim)" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
   </g>
   <g id="button" clip-path="url(#button-clip)">
     <path d="M 704 888 C 744 885 933 885 978 889 C 993 890 1003 903 1003 919 L 1003 979 Q 1003 993 981 994 L 702 994 Q 680 993 680 979 L 680 918 C 680 904 691 890 704 888 Z" fill="url(#button-body)"/>
