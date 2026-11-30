@@ -284,6 +284,12 @@
         }
       }
 
+      @container (width < 46ch) {
+        .tool-calls {
+          display: none;
+        }
+      }
+
       .install {
         box-sizing: border-box;
         max-width: 100%;
@@ -329,7 +335,8 @@
             Add a --version flag that prints the version from build.zig.zon, and test it.
           </p>
           <p class="row">
-            <span class="dim success">Work: complete</span><span class="dim"> · Time: 1m 48s</span>
+            <span class="dim success">Work: complete</span><span class="dim"> · Time: 1m 48s</span
+            ><span class="dim tool-calls"> · Tool calls: 15</span>
           </p>
           <p>
             I added the <code>--version</code> flag to <code>src/main.zig</code>. It prints the

@@ -92,9 +92,16 @@ pub fn present(self: *Transcript, verbose: bool) void {
         const run = runAt(items, index);
         for (items[index + 1 .. run.end]) |*block| block.presentWork(null);
         if (items[run.end - 1].work.?.end) |closed| {
+            var tool_call_count: usize = 0;
+            for (items[index..run.end]) |*block| {
+                tool_call_count += @intFromBool(block.content == .tool_result);
+            }
             items[index].presentWork(&.{
                 .elapsed_ms = closed.time_ms - run.started_ms,
-                .state = .{ .closed = closed.status },
+                .state = .{ .closed = .{
+                    .status = closed.status,
+                    .tool_call_count = tool_call_count,
+                } },
             });
         } else {
             items[index].presentWork(null);

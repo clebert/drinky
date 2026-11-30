@@ -39,7 +39,7 @@ pub const Work = struct {
 
         pub const State = union(enum) {
             open: Open,
-            closed: application.Record.Work.Status,
+            closed: Closed,
         };
 
         pub const Open = struct {
@@ -47,6 +47,11 @@ pub const Work = struct {
             phase: application.ToolProgress.Phase,
 
             pub const Actor = enum { agent, subagent };
+        };
+
+        pub const Closed = struct {
+            status: application.Record.Work.Status,
+            tool_call_count: usize,
         };
 
         pub fn write(
@@ -60,13 +65,25 @@ pub const Work = struct {
                     try writer.print("{s}{t} ", .{ identity_prefix, open.actor });
                     detail = try writeActivity(writer, &open.phase);
                 },
-                .closed => |closed| try writer.print("{s}{t}", .{ identity_prefix, closed }),
+                .closed => |*closed| {
+                    try writer.print("{s}{t}", .{ identity_prefix, closed.status });
+                },
             }
             layout.* = .{ .identity_end = writer.buffered().len, .detail = detail };
             var time_buffer: [24]u8 = undefined;
             const time = format.durationSeconds(&time_buffer, self.elapsed_ms);
             try writer.print("{s}Time: {s}", .{ paint.separator, time });
-            layout.time = .{ .end = writer.buffered().len };
+            layout.appendField(writer.buffered().len);
+            switch (self.state) {
+                .open => {},
+                .closed => |*closed| {
+                    try writer.print(
+                        "{s}Tool calls: {d}",
+                        .{ paint.separator, closed.tool_call_count },
+                    );
+                    layout.appendField(writer.buffered().len);
+                },
+            }
         }
 
         fn writeActivity(
@@ -109,7 +126,7 @@ pub const Work = struct {
         fn status(self: *const Summary) ?application.Record.Work.Status {
             return switch (self.state) {
                 .open => null,
-                .closed => |closed| closed,
+                .closed => |*closed| closed.status,
             };
         }
 
@@ -125,7 +142,17 @@ pub const Work = struct {
     pub const Layout = struct {
         identity_end: usize = 0,
         detail: ?paint.Box.Range = null,
-        time: paint.Metadata.Field = .{ .end = 0 },
+        field_buffer: [2]paint.Metadata.Field = @splat(.{ .end = 0 }),
+        field_count: usize = 0,
+
+        fn appendField(self: *Layout, end: usize) void {
+            self.field_buffer[self.field_count] = .{ .end = end };
+            self.field_count += 1;
+        }
+
+        fn fields(self: *const Layout) []const paint.Metadata.Field {
+            return self.field_buffer[0..self.field_count];
+        }
     };
 
     pub const Row = struct {
@@ -161,7 +188,7 @@ pub const Work = struct {
                         .failed => .@"error",
                     } else .activity,
                 },
-                .fields = (&layout.time)[0..1],
+                .fields = layout.fields(),
             },
         };
     }
@@ -1040,9 +1067,14 @@ test "a work summary reduces to one row and takes the color of its state" {
     } });
     defer block.deinit(gpa);
     block.present(false);
-    block.presentWork(&.{ .elapsed_ms = 3_000, .state = .{ .closed = .complete } });
+    block.presentWork(&.{
+        .elapsed_ms = 3_000,
+        .state = .{ .closed = .{ .status = .complete, .tool_call_count = 1 } },
+    });
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{ .columns = 80, .expected = "Work: complete · Time: 3s" },
+        .{ .columns = 80, .expected = "Work: complete · Time: 3s · Tool calls: 1" },
+        .{ .columns = 41, .expected = "Work: complete · Time: 3s · Tool calls: 1" },
+        .{ .columns = 40, .expected = "Work: complete · Time: 3s" },
         .{ .columns = 25, .expected = "Work: complete · Time: 3s" },
         .{ .columns = 24, .expected = "Work: complete" },
         .{ .columns = 14, .expected = "Work: complete" },

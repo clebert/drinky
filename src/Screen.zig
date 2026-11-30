@@ -1460,7 +1460,7 @@ test "a work row in a small window keeps its current measurements and final stat
     const complete_rows = try std.mem.join(arena.allocator(), "\n", complete.rows);
     try expectSummary(
         complete_rows,
-        "Work: complete · Time: 4s",
+        "Work: complete · Time: 4s · Tool calls: 0",
     );
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete_rows, "Work: "));
 }
@@ -1711,7 +1711,7 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
     rig.screen.setVerbose(!rig.screen.verbose);
     const complete = try rig.paintPlain(80);
     defer gpa.free(complete);
-    try expectSummary(complete, "Work: complete · Time: 7s");
+    try expectSummary(complete, "Work: complete · Time: 7s · Tool calls: 0");
     try testing.expectContains(complete, "answer");
 
     rig.screen.setVerbose(!rig.screen.verbose);
@@ -1780,7 +1780,7 @@ test "work reports each terminal outcome and freezes its measurements" {
         const painted = try rig.paintPlain(80);
         defer std.testing.allocator.free(painted);
         const expected = try std.testing.allocator.print(
-            "Work: {s} · Time: 9s",
+            "Work: {s} · Time: 9s · Tool calls: 0",
             .{status},
         );
         defer std.testing.allocator.free(expected);
@@ -1832,8 +1832,8 @@ test "a retry keeps the failed work summary separate from the new attempt" {
     try rig.end(&.{ .stopped = .complete });
     const painted = try rig.paintPlain(80);
     defer gpa.free(painted);
-    try expectSummary(painted, "Work: failed · Time: 9s");
-    try expectSummary(painted, "Work: complete · Time: 2s");
+    try expectSummary(painted, "Work: failed · Time: 9s · Tool calls: 0");
+    try expectSummary(painted, "Work: complete · Time: 2s · Tool calls: 0");
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, painted, "Work: "));
 }
 
@@ -1887,7 +1887,7 @@ test "a work row folds thinking and finished calls across steps until agent text
     try rig.end(&.{ .stopped = .complete });
     const complete = try rig.paintPlain(80);
     defer gpa.free(complete);
-    try expectSummary(complete, "Work: complete · Time: 7s");
+    try expectSummary(complete, "Work: complete · Time: 7s · Tool calls: 2");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete, "Work: "));
     try std.testing.expect(std.mem.find(u8, complete, "Tool:") == null);
     try testing.expectContains(complete, "answer");
@@ -1956,7 +1956,7 @@ test "verbose off names the work that runs now and hides the rows of running cal
     try rig.end(&.canceled);
     const canceled = try rig.paintPlain(80);
     defer gpa.free(canceled);
-    try expectSummary(canceled, "Work: canceled · Time: 3s");
+    try expectSummary(canceled, "Work: canceled · Time: 3s · Tool calls: 3");
 }
 
 test "work activities name requested calls until a call runs, isolate thinking, and wait" {
@@ -2021,7 +2021,7 @@ test "work activities name requested calls until a call runs, isolate thinking, 
     try rig.end(&.{ .stopped = .complete });
     const complete = try rig.paintPlain(80);
     defer gpa.free(complete);
-    try expectSummary(complete, "Work: complete · Time: 1s");
+    try expectSummary(complete, "Work: complete · Time: 1s · Tool calls: 3");
     rig.screen.setVerbose(!rig.screen.verbose);
     const full = try rig.paintPlain(80);
     defer gpa.free(full);
@@ -2130,7 +2130,7 @@ test "an attempt that fails without work closes the committed work row as comple
     try rig.end(&.{ .stopped = .complete });
     const painted = try rig.paintPlain(80);
     defer gpa.free(painted);
-    try expectSummary(painted, "Work: complete · Time: 3s");
+    try expectSummary(painted, "Work: complete · Time: 3s · Tool calls: 1");
 }
 
 test "agent text, a notice, and a skill note end a work run, and a commit or blank text does not" {
@@ -2205,8 +2205,8 @@ test "work after a model notice starts a new run with its own time and status" {
     try rig.end(&.canceled);
     const painted = try rig.paintPlain(80);
     defer gpa.free(painted);
-    try expectSummary(painted, "Work: complete · Time: 1s");
-    try expectSummary(painted, "Work: canceled · Time: 2s");
+    try expectSummary(painted, "Work: complete · Time: 1s · Tool calls: 0");
+    try expectSummary(painted, "Work: canceled · Time: 2s · Tool calls: 0");
 }
 
 test "the open work row names a streaming call, and a cancel closes the row" {
@@ -2230,7 +2230,7 @@ test "the open work row names a streaming call, and a cancel closes the row" {
     try rig.end(&.canceled);
     const canceled = try rig.paintPlain(80);
     defer gpa.free(canceled);
-    try expectSummary(canceled, "Work: canceled · Time: 0s");
+    try expectSummary(canceled, "Work: canceled · Time: 0s · Tool calls: 0");
 }
 
 test "a verbose tool call streams and runs in the work row and ends as a block" {

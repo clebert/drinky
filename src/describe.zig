@@ -102,6 +102,8 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\Each work row shows the time of the run.
         \\Verbose on shows the open work row only while a tool call is unfinished.
         \\A finished work row shows the status `complete`, `canceled`, `failed`, or `truncated`.
+        \\A finished work row also shows the number of tool calls of the run, for example
+        \\`Tool calls: 3`.
         \\
         \\A tool row shows the tool name, the state, and further metadata.
         \\A `bash`, `find`, `grep`, or `subagent` row also shows the time.
