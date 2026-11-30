@@ -8,7 +8,7 @@ const Model = @import("../Model.zig");
 const net = @import("../net.zig");
 const paging = @import("../paging.zig");
 
-const client_version = "0.160.0";
+const client_version = "99.0.0";
 const codex_endpoint = "https://chatgpt.com/backend-api/codex/models?client_version=" ++
     client_version;
 const body_bytes_max = 4 * 1024 * 1024;
@@ -144,7 +144,7 @@ const codex_sample =
     \\] }
 ;
 
-test "the Codex list asks as a client version that the newest models require" {
+test "the Codex list asks as a client version above the minimum of every model" {
     const gpa = std.testing.allocator;
     var transport: providers.testing.FakeTransport = .{
         .gpa = gpa,
@@ -162,7 +162,7 @@ test "the Codex list asks as a client version that the newest models require" {
     defer gpa.free(models);
     var lines = std.mem.splitScalar(u8, transport.requests.items[0], '\n');
     try std.testing.expectEqualStrings(
-        "GET https://chatgpt.com/backend-api/codex/models?client_version=0.160.0",
+        "GET https://chatgpt.com/backend-api/codex/models?client_version=99.0.0",
         lines.first(),
     );
 }
