@@ -2361,7 +2361,6 @@ test "a reasoning item whose own call stays unanswered leaves with the call" {
             fixture.toolCall(fixture.call),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
     });
     try std.testing.expectEqualStrings(
         \\reasoning_started
@@ -2374,11 +2373,13 @@ test "a reasoning item whose own call stays unanswered leaves with the call" {
         \\committed
         \\turn_ended:failed:concurrency_unavailable:
     , try harness.turn("hi"));
-    _ = try harness.turn("next");
-    try std.testing.expectEqualStrings(
-        "model-a|user:hi|reasoning:account-a:p1|call:w1:write:{}|result:w1:done|user:next",
-        harness.provider.requests.items[1],
-    );
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    const items = locked.durable.items;
+    try std.testing.expectEqual(@as(usize, 4), items.len);
+    try std.testing.expectEqualDeep(Conversation.Item{ .reasoning = fixture.proof }, items[1]);
+    try std.testing.expectEqualDeep(Conversation.Item{ .tool_call = fixture.write_call }, items[2]);
+    try std.testing.expectEqualStrings("w1", items[3].tool_result.call_id);
 }
 
 test "the session opens a block for a reasoning delta or an output that arrived without a start" {
