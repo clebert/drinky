@@ -57,6 +57,7 @@ const sandbox =
     \\- `~/.cache/zig` and `~/.npm`.
     \\- `auth.json` and `models.json` in `~/.drinky/`, so that a subagent can save a refreshed
     \\  sign-in and drop the models of a rejected account.
+    \\- `config.json` in `~/.drinky/`, so that the agent can change the config file for the user.
     \\
     \\A command fails with `Operation not permitted` when it writes elsewhere, and the `write` and
     \\`edit` tools refuse such a path. Reads and the network stay open. Programs with the setuid

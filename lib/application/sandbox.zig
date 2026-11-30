@@ -55,22 +55,30 @@ pub fn policy(
     var files: std.ArrayList([]const u8) = .empty;
     const located: accounts.json_store.Directories = .{ .working_directory = cwd, .home = home };
     for (std.enums.values(accounts.json_store.Name)) |name| {
-        if (!savedByRun(name)) continue;
+        const locked = switch (toolAccess(name)) {
+            .denied => continue,
+            .plain => false,
+            .locked => true,
+        };
         const located_path = try accounts.json_store.locate(arena, &located, name);
         const parent = try physicalPath(arena, io, std.Io.Dir.path.dirname(located_path).?);
         const path = try std.Io.Dir.path.join(
             arena,
             &.{ parent, std.Io.Dir.path.basename(located_path) },
         );
-        try files.appendSlice(arena, &.{ path, try accounts.json_store.lockPath(arena, path) });
+        try files.append(arena, path);
+        if (locked) try files.append(arena, try accounts.json_store.lockPath(arena, path));
     }
     return .{ .directories = directories.items, .files = files.items };
 }
 
-fn savedByRun(name: accounts.json_store.Name) bool {
+const Access = enum { denied, plain, locked };
+
+fn toolAccess(name: accounts.json_store.Name) Access {
     return switch (name) {
-        .auth, .models => true,
-        .config, .metadata, .state => false,
+        .auth, .models => .locked,
+        .config => .plain,
+        .metadata, .state => .denied,
     };
 }
 
@@ -115,7 +123,7 @@ fn realPath(
     };
 }
 
-test "the sandbox of a worktree holds its root, its Git directory, caches, and run files" {
+test "the sandbox of a worktree holds its root, its Git directory, caches, and Drinky files" {
     if (!tools.Sandbox.available) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -163,6 +171,7 @@ test "the sandbox of a worktree holds its root, its Git directory, caches, and r
     const expected_files = [_][]const u8{
         try tree.path("home/.drinky/auth.json"),
         try tree.path("home/.drinky/auth.json.lock"),
+        try tree.path("home/.drinky/config.json"),
         try tree.path("home/.drinky/models.json"),
         try tree.path("home/.drinky/models.json.lock"),
     };

@@ -79,7 +79,8 @@ when the user drops it.
 - A `--readonly` flag can block every write of the tools. Drinky then also leaves out the `write`
   and `edit` tools.
 - The sandbox has a fixed list of writable caches: `~/.cache/zig` and `~/.npm`. A config key can add
-  more directories.
+  more directories. The tools can write `~/.drinky/config.json`, so the key must live in a file that
+  the tools cannot write.
 - A restart ends a running subagent call as canceled, and the subagent loses its work. A run can
   save its own session file, and the `subagent` tool can continue that subagent when the parent
   repeats the call after a resume.

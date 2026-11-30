@@ -175,7 +175,8 @@ fn writeSandbox(
     const sandbox = maybe_sandbox orelse
         return writer.writeAll("Drinky runs the tools without a sandbox on this system.");
     try writer.writeAll(
-        "Commands and the file tools can write only in the directories below.\n" ++
+        "Commands and the file tools can write only in the directories below and in the " ++
+            "files of Drinky that the describe_drinky tool names.\n" ++
             "A command fails with \"Operation not permitted\" when it writes elsewhere.\n" ++
             "The write tool and the edit tool refuse a path elsewhere.\n" ++
             "Programs with the setuid bit, such as ps and sudo, do not start.\n" ++
@@ -556,7 +557,8 @@ test "the sandbox section lists each writable directory after the environment" {
         u8,
         prompt,
         "</environment>\n\n## Sandbox\n\n" ++
-            "Commands and the file tools can write only in the directories below.\n" ++
+            "Commands and the file tools can write only in the directories below and in the " ++
+            "files of Drinky that the describe_drinky tool names.\n" ++
             "A command fails with \"Operation not permitted\" when it writes elsewhere.\n" ++
             "The write tool and the edit tool refuse a path elsewhere.\n" ++
             "Programs with the setuid bit, such as ps and sudo, do not start.\n" ++
