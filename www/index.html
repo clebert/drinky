@@ -4,12 +4,18 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark" />
-    <meta name="description" content="A dependency-free terminal coding agent." />
+    <meta
+      name="description"
+      content="A terminal coding agent in one Zig program, with no dependencies."
+    />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Drinky" />
-    <meta property="og:description" content="A dependency-free terminal coding agent." />
+    <meta
+      property="og:description"
+      content="A terminal coding agent in one Zig program, with no dependencies."
+    />
     <meta property="og:url" content="https://drinky.dev/" />
-    <title>Drinky</title>
+    <title>Drinky: A terminal coding agent in one Zig program, with no dependencies</title>
     <style>
       :root {
         --bg: #10151f;
@@ -74,6 +80,25 @@
         margin: 0;
         max-width: 34ch;
         color: var(--muted);
+        text-wrap: balance;
+      }
+
+      main > .tagline {
+        color: var(--fg);
+      }
+
+      main > .requirements {
+        max-width: 48ch;
+      }
+
+      .facts {
+        margin: 0;
+        padding: 0;
+        display: grid;
+        gap: 0.5rem;
+        list-style: none;
+        color: var(--muted);
+        text-wrap: balance;
       }
 
       a {
@@ -88,10 +113,18 @@
         color: var(--accent);
       }
 
-      .terminal {
-        box-sizing: border-box;
+      .demo {
         width: 100%;
         margin: 1rem 0;
+      }
+
+      figcaption {
+        margin-top: 0.75rem;
+        color: var(--muted);
+        font-size: 0.875rem;
+      }
+
+      .terminal {
         overflow: hidden;
         border: 1px solid var(--terminal-border);
         border-radius: 10px;
@@ -242,43 +275,43 @@
         }
       }
 
-      @container (width < 117ch) {
+      @container (width < 111ch) {
         .context-tokens {
           display: none;
         }
       }
 
-      @container (width < 106ch) {
+      @container (width < 100ch) {
         .quota-wait {
           display: none;
         }
       }
 
-      @container (width < 101ch) {
+      @container (width < 95ch) {
         .cache {
           display: none;
         }
       }
 
-      @container (width < 88ch) {
+      @container (width < 82ch) {
         .quota {
           display: none;
         }
       }
 
-      @container (width < 79ch) {
+      @container (width < 73ch) {
         .cost {
           display: none;
         }
       }
 
-      @container (width < 64ch) {
+      @container (width < 58ch) {
         .account {
           display: none;
         }
       }
 
-      @container (width < 49ch) {
+      @container (width < 46ch) {
         .effort {
           display: none;
         }
@@ -319,60 +352,72 @@
   <body>
     <main>
       <h1>Drinky</h1>
-      <p>A dependency-free terminal coding agent.</p>
-      <figure class="terminal" aria-label="An example Drinky session">
-        <div class="chrome" aria-hidden="true"><span></span><span></span><span></span></div>
-        <div class="screen">
-          <p class="row">
-            <span class="accent">Drinky</span
-            ><span class="dim hints"
-              ><span> · Enter: Send</span><span> · Shift+Enter: New line</span
-              ><span> · Esc: Cancel</span><span> · Ctrl+C: Clear</span><span> · Ctrl+D: Quit</span
-              ><span> · /help: Commands</span></span
-            >
-          </p>
-          <p class="user">
-            Add a --version flag that prints the version from build.zig.zon, and test it.
-          </p>
-          <p class="row">
-            <span class="dim success">Work: complete</span><span class="dim"> · Time: 1m 48s</span
-            ><span class="dim tool-calls"> · Tool calls: 15</span>
-          </p>
-          <p>
-            I added the <code>--version</code> flag to <code>src/main.zig</code>. It prints the
-            version from <code>build.zig.zon</code>.
-          </p>
-          <ul>
-            <li>
-              <b>Test:</b> <code>--version prints the package version</code> checks the output.
-            </li>
-            <li><b>Check:</b> <code>zig build test</code> passes.</li>
-          </ul>
-          <p class="user">Get a second opinion from GPT-5.5 before I commit.</p>
-          <p class="row">
-            <span class="dim accent"
-              ><span class="activity">Work: agent thinks</span><span class="command"></span></span
-            ><span class="dim time"> · Time: <span class="elapsed">0s</span></span>
-          </p>
-          <div class="edge top"></div>
-          <div class="editor"><span class="cursor"></span></div>
-          <div class="edge bottom"></div>
-          <div class="status">
-            <span class="dim"
-              >Context: 3%<span class="context-tokens"> (34k/1.0M)</span
-              ><span class="cost"> · Cost: ~$0.42</span
-              ><span class="quota"> · 5h: 8%<span class="quota-wait"> (4h)</span></span
-              ><span class="cache"> · Cache: 96%</span></span
-            >
-            <span
-              ><span class="dim">Model: </span
-              ><span class="account">anthropic-plan/</span>claude-opus-5-5<span class="effort"
-                ><span class="dim"> · Effort: </span>high</span
-              ></span
-            >
+      <p class="tagline">A terminal coding agent in one Zig program, with no dependencies.</p>
+      <ul class="facts">
+        <li>The fixed core of the system prompt has seven lines.</li>
+        <li>Drinky keeps no history and sends no telemetry.</li>
+        <li>Fork it, and let your agent change what you do not like.</li>
+      </ul>
+      <figure class="demo">
+        <div class="terminal">
+          <div class="chrome" aria-hidden="true"><span></span><span></span><span></span></div>
+          <div class="screen">
+            <p class="row">
+              <span class="accent">Drinky</span
+              ><span class="dim hints"
+                ><span> · Enter: Send</span><span> · Shift+Enter: New line</span
+                ><span> · Esc: Cancel</span><span> · Ctrl+C: Clear</span><span> · Ctrl+D: Quit</span
+                ><span> · /help: Commands</span></span
+              >
+            </p>
+            <p class="user">
+              Add a --version flag that prints the version from build.zig.zon, and test it.
+            </p>
+            <p class="row">
+              <span class="dim success">Work: complete</span><span class="dim"> · Time: 1m 48s</span
+              ><span class="dim tool-calls"> · Tool calls: 15</span>
+            </p>
+            <p>
+              I added the <code>--version</code> flag to <code>src/main.zig</code>. It prints the
+              version from <code>build.zig.zon</code>.
+            </p>
+            <ul>
+              <li>
+                <b>Test:</b> <code>--version prints the package version</code> checks the output.
+              </li>
+              <li><b>Check:</b> <code>zig build test</code> passes.</li>
+            </ul>
+            <p class="user">Get a review from Opus 5.5 before I commit.</p>
+            <p class="row">
+              <span class="dim accent"
+                ><span class="activity">Work: agent thinks</span><span class="command"></span></span
+              ><span class="dim time"> · Time: <span class="elapsed">0s</span></span>
+            </p>
+            <div class="edge top"></div>
+            <div class="editor"><span class="cursor"></span></div>
+            <div class="edge bottom"></div>
+            <div class="status">
+              <span class="dim"
+                >Context: 7%<span class="context-tokens"> (34k/500k)</span
+                ><span class="cost"> · Cost: ~$0.42</span
+                ><span class="quota"> · 5h: 8%<span class="quota-wait"> (4h)</span></span
+                ><span class="cache"> · Cache: 96%</span></span
+              >
+              <span
+                ><span class="dim">Model: </span
+                ><span class="account">openai-plan/</span>gpt-6.2-sol<span class="effort"
+                  ><span class="dim"> · Effort: </span>xhigh</span
+                ></span
+              >
+            </div>
           </div>
         </div>
+        <figcaption>Example session</figcaption>
       </figure>
+      <p class="requirements">
+        Drinky requires Zig 0.17.1 and macOS or Linux. It has no prebuilt binary. It asks for no
+        approval before a tool call.
+      </p>
       <pre class="install"><code>git clone https://github.com/clebert/drinky
 cd drinky
 zig build -Doptimize=safe

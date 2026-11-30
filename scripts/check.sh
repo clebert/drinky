@@ -10,6 +10,15 @@ if [ "$running" != "$pinned" ]; then
     exit 1
 fi
 
+for file in README.md www/index.html; do
+    named=$(grep -oE 'Zig [0-9]+\.[0-9]+\.[0-9]+' "$file" | sort -u)
+    if [ "$named" != "Zig $pinned" ]; then
+        printf 'check: %s must name Zig %s, the version that build.zig.zon pins.\n' \
+            "$file" "$pinned" >&2
+        exit 1
+    fi
+done
+
 zig build
 zig fmt --check build.zig build.zig.zon src lib scripts
 zig run scripts/comment_scan.zig -- build.zig build.zig.zon src lib scripts

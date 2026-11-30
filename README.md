@@ -1,124 +1,119 @@
 # Drinky
 
-Drinky is a dependency-free terminal coding agent in one Zig program. It writes the conversation
-into the normal scrollback of your terminal.
+Drinky is a terminal coding agent in one Zig program, with no dependencies. The website
+[drinky.dev](https://drinky.dev) shows an example session.
 
-- **Use your subscription.** Sign in with your Claude, ChatGPT, or Grok subscription, or pay per
-  token through seven providers.
-- **Gists instead of compaction.** `/gist` summarizes the task, and a clean conversation continues
-  it.
-- **Get a second opinion.** A subagent with another model can review the work.
-- **Make style guides stick.** Pair a skill with a file pattern, and the agent never edits a
-  matching file without it.
+## Why Drinky
 
-Drinky also shows the cost of each session, runs headless, and takes work from MCP clients.
+A coding agent reads your code, runs commands, and holds your credentials. Drinky is one program
+that you can read, build from source, and change.
+
+- **No dependencies.** `build.zig.zon` names no package. The build downloads no third-party code and
+  makes one binary.
+- **A visible prompt.** The [fixed core](lib/application/system_prompt.zig) of the system prompt has
+  seven lines. `/system` shows the system prompt with your instructions.
+- **Eight tools.** The model gets `read`, `write`, `edit`, `find`, `grep`, `bash`, `subagent`, and
+  `describe_drinky`. Drinky has no plugin system and calls no MCP server.
+- **Fork it and own it.** The repository holds the instructions, the skills, and the check script
+  that a coding agent needs. Let your agent change what you do not like.
+- **No history, no telemetry.** Old conversations are a privacy risk, so Drinky keeps none. A quit
+  ends the conversation. `/gist` carries a task into a clean conversation.
+- **No vendor lock-in.** Sign in with a Claude, ChatGPT, or Grok plan, or pay per token at seven
+  providers.
 
 ## Build and run
 
-Drinky requires Zig 0.17.1, a POSIX system, and the `HOME` variable. A terminal with the Kitty
-keyboard protocol and grapheme cluster processing gives the best experience.
+Drinky requires [Zig 0.17.1](https://ziglang.org/download/) and macOS or Linux. Drinky has no
+prebuilt binary. Read [Sandbox and security](#sandbox-and-security) before the first run, because
+Drinky asks for no approval before a tool call.
 
 ```sh
+git clone https://github.com/clebert/drinky
+cd drinky
 zig build -Doptimize=safe
 ./zig-out/bin/drinky
 ```
 
-Type `/` to list the commands. Ask Drinky about its commands, key bindings, or config.
+Type `/login` to sign in and `/model` to select a model. To use Drinky in another project, copy
+`zig-out/bin/drinky` to a directory on your `PATH`. A terminal with the Kitty keyboard protocol and
+grapheme cluster processing gives the best experience.
 
 ## Accounts
 
-| Account                    | Credential                                                   |
-| -------------------------- | ------------------------------------------------------------ |
-| `anthropic-plan`           | Claude Pro or Max login                                      |
-| `anthropic-api`            | Anthropic Console login, which mints and stores an API key   |
-| `anthropic-api-key`        | Anthropic API key                                            |
-| `openai-plan`              | ChatGPT login                                                |
-| `openai-api-key`           | OpenAI API key                                               |
-| `xai-plan`                 | SuperGrok or X Premium login with a device code              |
-| `xai-api-key`              | xAI API key                                                  |
-| `openrouter-api`           | OpenRouter login, which mints and stores an API key          |
-| `openrouter-api-key`       | OpenRouter API key                                           |
-| `deepseek-api-key`         | DeepSeek API key                                             |
-| `google-cloud-key`         | `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_LOCATION` |
-| `thinkingmachines-api-key` | Thinking Machines Tinker API key                             |
+| Provider          | Plan    | Pay per token       |
+| ----------------- | ------- | ------------------- |
+| Anthropic         | Claude  | Login or API key    |
+| OpenAI            | ChatGPT | API key             |
+| xAI               | Grok    | API key             |
+| OpenRouter        |         | Login or API key    |
+| DeepSeek          |         | API key             |
+| Google            |         | Service account key |
+| Thinking Machines |         | Tinker API key      |
 
-Use `/login` to sign in or switch accounts. An API key account takes its key in the editor. Drinky
-saves the key after a check with the provider. Use `/model` to select a model.
+The Google account reads `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_LOCATION`. It uses
+Gemini on Gemini Enterprise Agent Platform (Vertex AI). `/model` fetches the model list from the
+provider, so a new model needs no Drinky update.
 
-Drinky is not affiliated with the providers.
+Drinky is not affiliated with the providers. You use each account at your own risk. Make sure that
+the terms of your provider allow this use.
 
-## Instructions and skills
+## Use
 
-Drinky reads each `AGENTS.md` file from the Git root down to the working directory. It finds skills
-in `~/.agents/skills/` and in each `.agents/skills/` directory on that path, and loads a skill on
-demand.
+Type `/` to list the commands. Ask Drinky about its commands, key bindings, or config. The agent
+reads a built-in reference and can change the config file for you.
 
-The `user_instructions` config key loads instruction files into every system prompt.
-[`.agents/SYSTEM.md`](.agents/SYSTEM.md) holds the working style of the author. Use it as an
-orientation for your own file, and adopt only the rules that fit your work.
+| Command                       | Effect                                                         |
+| ----------------------------- | -------------------------------------------------------------- |
+| `/login`, `/model`, `/effort` | Select the account, the model, and the reasoning effort.       |
+| `/gist`, `/gists`             | Write a gist of the task, or continue a task from a gist.      |
+| `/rewind`                     | Return to an earlier prompt. Tool changes stay.                |
+| `/verbose`                    | Show or hide each tool call and the thinking text.             |
+| `/system`, `/sources`         | Show the system prompt, the instruction files, and the skills. |
+| `/new`                        | Clear the conversation.                                        |
 
-The `required_skills` config key pairs a path pattern with a skill. Drinky sends the skill to the
-model when a tool first touches a matching file. It refuses a write or an edit of that file until
-the conversation holds the skill.
+- **Terminal.** Drinky writes the conversation into the normal scrollback of the terminal. Search,
+  selection, and copy work as in the shell. The layout adapts to a phone screen.
+- **Instructions and skills.** Drinky reads each `AGENTS.md` file from the Git root down to the
+  working directory. It finds skills in `~/.agents/skills/` and in each `.agents/skills/` directory
+  on that path.
+- **Required skills.** The `required_skills` config key pairs a path pattern with a skill. The
+  `write` and `edit` tools refuse a matching file until the conversation holds the skill.
+- **Subagents.** The `subagent` tool starts a second Drinky with a model of any signed-in account.
+  For example, a GPT model can review the work of a Claude conversation.
+- **Headless mode and MCP.** The `drinky run` command answers one prompt from stdin. The
+  `drinky mcp` command lets a local MCP client send work to a running Drinky instance. `/mcp` turns
+  this access on or off.
 
-## Headless mode
+The optional `~/.drinky/config.json` file sets instruction files, required skills, limits, and
+interface settings. [`.agents/SYSTEM.md`](.agents/SYSTEM.md) is an example of an instruction file.
 
-Use `drinky run` to answer a prompt without a terminal. A run reads the prompt from stdin and writes
-the final reply to stdout. It uses the instructions and tools of a terminal session, except the
-subagent tool. The command `drinky models` lists the values of the `--model` flag.
+## Rex
 
-```sh
-./zig-out/bin/drinky run --model openai-plan/gpt-5.5 --effort high <<'EOF'
-Review the uncommitted changes.
-EOF
-```
+[Rex](https://www.superlogical.com/) is a terminal multiplexer. Drinky runs in any terminal, and Rex
+adds the functions below.
 
-The model can start a run as a subagent through the subagent tool, for example to review its work.
-The work row shows the phase of the subagent, and the session total includes its costs.
+- **Status.** Rex shows when Drinky works, waits for you, or has a result. Drinky reports its state
+  through the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)
+  (OSC 7501). [Herdr](https://herdr.dev) gets the same status.
+- **Resume.** After a reboot, Rex can start Drinky again, and the conversation continues. Drinky
+  uses the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume)
+  (OSC 7577).
+- **Tabs.** `rex skill setup` installs a Rex skill that Drinky finds. The agent can then open a dev
+  server or a preview in a separate Rex tab. The dev server continues after the turn.
+- **Remote access.** A Rex app on another device, such as a phone, shows the same tab.
 
-## MCP
-
-A local MCP client can control running Drinky instances. For example, a ChatGPT voice chat can
-delegate project work to Drinky through the Codex runtime of the ChatGPT desktop app.
-
-Type `/mcp` in an instance to turn MCP access to that instance on or off. Access starts off unless
-the config file turns it on. The client starts `drinky mcp` as its stdio server. The server speaks
-MCP `2026-07-28` and finds each instance with MCP access, so one server entry covers all instances.
-
-The client can read the state, send messages, load skills, cancel work, clear the conversation,
-fetch a model list, and select the model and the effort. It cannot rewind the conversation, use
-gists, or sign in.
-
-## Config file
-
-The optional `~/.drinky/config.json` file controls instructions, required skills, request and
-command limits, the default effort, and interface settings. The `describe_drinky` reference
-documents each key, so Drinky can explain the file.
-
-## Rex and Herdr
-
-Drinky reports its state through the
-[Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501) and
-to [Herdr](https://herdr.dev). A terminal such as [Rex](https://www.superlogical.com/) can then show
-when Drinky works, waits for the user, or has a result.
-
-Drinky also supports the
-[Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577). A
-terminal that supports it can start Drinky again after a restart. Drinky then continues the session.
-Drinky keeps the session file in `~/.drinky/sessions/` while the session holds work. A quit deletes
-the file. Each start without `--resume` deletes the session files that are older than 30 days. Rex
-resumes only the programs that its config allows.
+In Rex, a conversation lives as long as its tab. For the resume, Drinky keeps the open conversation
+in an owner-only file in `~/.drinky/sessions/`. A quit deletes the file. A signal or the loss of the
+terminal keeps the file. A start without `--resume` deletes each file that is older than 30 days.
 
 ## Sandbox and security
 
-On macOS, Drinky starts each command through `sandbox-exec`. Commands and the file tools can write
-only in the project, the temporary and cache directories of the user, `~/.cache/zig`, `~/.npm`, and
-the account files of Drinky. Reads and the network stay open. Other systems have no sandbox.
+On macOS, a sandbox lets the tools write only to the project, the temporary and cache directories,
+and the account and config files of Drinky. Reads and the network stay open. Linux has no sandbox.
 
-The sandbox guards against mistakes of the agent, not against a hostile agent. For protection
-against a hostile agent or an untrusted repository, run Drinky in a container or a virtual machine.
-Drinky has no permission gate. MCP access lets any process of the same user submit work to the
-instance.
+The sandbox guards against mistakes of the agent, not against a hostile agent. Run Drinky in a
+container or a virtual machine for an untrusted repository. MCP access starts off unless the config
+file turns it on. While it is on, any process of the same user can submit work to the instance.
 
 ## License
 
