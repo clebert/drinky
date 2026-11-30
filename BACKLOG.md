@@ -59,6 +59,14 @@ when the user drops it.
   the test fail. A screen wait cannot give background work real time and keep the fake clock still,
   because each new frame needs a tick of the fake clock. Each test that checks a fake-time window
   across a wait for background work has the same risk.
+- `.github/workflows/pages.yml` retries `actions/deploy-pages` three times, after waits of 5 s, 20
+  s, and 60 s. `deploy-pages` v5.0.1 reads the artifact list of the run once. The artifact service
+  can omit a new artifact from that list. Reports in
+  [actions/deploy-pages#451](https://github.com/actions/deploy-pages/issues/451) measured delays
+  from 0.4 s to 46 s. The pull request
+  [actions/deploy-pages#455](https://github.com/actions/deploy-pages/pull/455) adds a retry to the
+  lookup, with waits of 15 s in total. The workflow can drop its retries when a release covers the
+  longer delays. Trigger: a `deploy-pages` release that contains a lookup retry.
 
 ## Ideas
 
