@@ -51,6 +51,14 @@ when the user drops it.
   after the turn, so its confirmation must list the changed files. Each snapshot writes the large
   untracked files that `.gitignore` does not cover into `.git/objects`. The snapshot needs a size
   limit.
+- The App test `Ctrl+D in the same input as a sign-in selection cancels it and guards the next quit`
+  can fail on a busy runner. Each frame of a screen wait in the App tests moves the fake clock by 16
+  ms. The quit guard holds for 500 ms (`reference.repeat_window_ms`) after the Ctrl+D that cancels
+  the sign-in. So the wait for the cancel must end within 31 frames. Under heavy CPU load, a screen
+  wait for background work needed up to 105 frames. A delay of 300 ms in `FakeBrowser.launch` makes
+  the test fail. A screen wait cannot give background work real time and keep the fake clock still,
+  because each new frame needs a tick of the fake clock. Each test that checks a fake-time window
+  across a wait for background work has the same risk.
 
 ## Ideas
 

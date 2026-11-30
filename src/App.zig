@@ -1975,7 +1975,8 @@ const Rig = struct {
     };
 
     const frame_interval_ms = @divExact(FrameGrid.interval_ns, std.time.ns_per_ms);
-    const frames_max = 1024;
+    const resize_frames_max = 1024;
+    const change_frames_max = 32;
 
     fn init(self: *Rig, options: *const Rig.Options) !void {
         const gpa = std.testing.allocator;
@@ -2121,7 +2122,13 @@ const Rig = struct {
     }
 
     fn waitFor(self: *Rig, sights: []const Sight) !void {
+        const started = std.Io.Timestamp.now(std.testing.io, .awake);
         self.paintUntil(sights) catch |err| {
+            const elapsed = started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake));
+            std.debug.print(
+                "the wait ended with error {t} after {d} ms.\n",
+                .{ err, elapsed.toMilliseconds() },
+            );
             self.printMiss(sights);
             return err;
         };
@@ -2134,13 +2141,14 @@ const Rig = struct {
     }
 
     fn paintUntil(self: *Rig, sights: []const Sight) !void {
-        for (0..frames_max) |_| {
-            if (try self.seesAll(sights)) return;
+        for (0..resize_frames_max + change_frames_max) |frame| {
             const seen = self.device.frameCount();
-            try self.device.resize(self.device.window);
+            if (try self.seesAll(sights)) return;
+            if (frame < resize_frames_max) try self.device.resize(self.device.window);
             self.clock.advance(frame_interval_ms);
             try self.device.waitFrame(seen);
         }
+        if (try self.seesAll(sights)) return;
         return error.TestFrameNotReached;
     }
 
@@ -2200,7 +2208,16 @@ const Rig = struct {
         defer gpa.free(lead);
         const caption_row = try gpa.print("{s} · ", .{sign_in_titles[account]});
         defer gpa.free(caption_row);
-        try self.waitFor(&.{ .{ .text = lead }, .{ .text = caption_row } });
+        const browser_notice = try gpa.print(
+            "Drinky could not open the browser for the sign-in to {s}.",
+            .{id},
+        );
+        defer gpa.free(browser_notice);
+        try self.waitFor(&.{
+            .{ .text = lead },
+            .{ .text = caption_row },
+            .{ .status = browser_notice },
+        });
     }
 
     fn authorizationUrl(self: *Rig) ![]u8 {
@@ -3218,14 +3235,11 @@ test "a sign-in shows its URL, and a pasted callback line reaches its listener" 
     defer rig.deinit();
 
     try rig.startLoginOf(anthropic_plan);
-    try rig.waitFor(&.{
-        .{ .rows = &.{
-            "ℹ Open this URL to authorize the sign-in to anthropic-plan:",
-            "https://claude.ai/oauth/authorize?",
-            "paste the callback URL from its address bar and press Enter.",
-        } },
-        .{ .status = "Drinky could not open the browser for the sign-in to anthropic-plan." },
-    });
+    try rig.waitFor(&.{.{ .rows = &.{
+        "ℹ Open this URL to authorize the sign-in to anthropic-plan:",
+        "https://claude.ai/oauth/authorize?",
+        "paste the callback URL from its address bar and press Enter.",
+    } }});
 
     const wrong_line = "http://localhost:53692/callback?error=access_denied&state=unknown";
     try rig.keys(wrong_line);
@@ -4389,7 +4403,7 @@ test "a failed save keeps the page and shows its failure on the page" {
     try rig.keys("Task.\r");
     try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
     try rig.keys("/gist\r");
-    try rig.waitFor(&.{.{ .text = "Kept gist." }});
+    try rig.waitFor(&.{ .{ .text = gist_page_caption }, .{ .text = "Kept gist." } });
     try rig.keys("\r");
     try rig.waitFor(&.{
         .{ .alternate_screen = true },

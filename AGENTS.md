@@ -123,6 +123,8 @@ These rules outrank existing behavior and repository precedent.
   checks for cleanup where functions return `error.OutOfMemory`.
 - Prefer tests that reach state through commands, events, keys, and options, with a hand-written
   fake. Read state through public functions when you test a module boundary.
+- Before a test sends an input, it must wait for the state that the input needs. It must also wait
+  for each pending event that can change the output that it checks.
 - Use no network and no sleep. A test takes `std.testing.io`. Build an `Io` only to set a limit or
   to control the clock.
 - Run `std.testing.checkAllAllocationFailures` on `core.testing.no_resize_allocator`.
