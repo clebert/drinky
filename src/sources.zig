@@ -111,6 +111,7 @@ test "the page names every file, skill, and required skill with its flags" {
     const gpa = std.testing.allocator;
     const page = try compose(gpa, &.{
         .documents = &.{
+            .system_header = null,
             .system_prompt = "",
             .user_instructions = &.{.{ .path = "/home/first.md", .content = "", .identity = "" }},
             .project_instructions = &.{.{
@@ -169,6 +170,7 @@ test "an empty source states its empty state" {
     const gpa = std.testing.allocator;
     const page = try compose(gpa, &.{
         .documents = &.{
+            .system_header = null,
             .system_prompt = "",
             .user_instructions = &.{},
             .project_instructions = &.{},

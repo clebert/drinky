@@ -1,4 +1,5 @@
 const std = @import("std");
+const accounts = @import("accounts");
 const core = @import("core");
 const tools = @import("tools");
 const Config = @import("Config.zig");
@@ -100,7 +101,32 @@ fn write(
     try writer.writeAll(discovery);
     try writeSkillRules(writer);
     try writer.writeAll(sandbox);
+    try writeSystemHeaders(writer);
     try writer.writeAll(repository);
+}
+
+fn writeSystemHeaders(writer: *std.Io.Writer) !void {
+    try writer.writeAll(
+        \\
+        \\## Fixed system block
+        \\
+        \\Each request of the accounts below starts with a fixed system block before the system
+        \\prompt:
+        \\
+        \\
+    );
+    for (&accounts.Account.table) |*account| {
+        const header = account.systemHeader() orelse continue;
+        try writer.print("- `{s}`: `{s}`\n", .{ account.id, header });
+    }
+    try writer.writeAll(
+        \\
+        \\These accounts sign in through the OAuth app of Claude Code. Drinky sends the block of the
+        \\Claude Code client, because these credentials reach every model only with it. Anthropic
+        \\does not document this behavior, so it can change. The model reads the block too. The
+        \\system prompt after it names Drinky as the harness. The other accounts send no such block.
+        \\
+    );
 }
 
 fn writeSkillRules(writer: *std.Io.Writer) !void {
@@ -142,4 +168,17 @@ test "the shared reference separates frontend text from config and preserves dis
     defer gpa.free(window);
     const discovery_text = text[discovery_index..repository_index];
     try std.testing.expect(std.mem.find(u8, discovery_text, window) != null);
+}
+
+test "the fixed system block section names each account that sends the block" {
+    const gpa = std.testing.allocator;
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try writeSystemHeaders(&output.writer);
+    const text = output.written();
+    const line = "`: `You are Claude Code, Anthropic's official CLI for Claude.`\n";
+    try std.testing.expect(std.mem.find(u8, text, "- `anthropic-plan" ++ line) != null);
+    try std.testing.expect(std.mem.find(u8, text, "- `anthropic-api" ++ line) != null);
+    try std.testing.expect(std.mem.find(u8, text, "anthropic-api-key") == null);
+    try std.testing.expect(std.mem.find(u8, text, "thinkingmachines") == null);
 }

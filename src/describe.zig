@@ -81,6 +81,9 @@ fn writeCommands(writer: *std.Io.Writer) !void {
     );
     try writer.print(
         \\
+        \\`/system` shows the system prompt. When the selected account sends a fixed system block
+        \\first, the page shows that block above the system prompt.
+        \\
         \\`/verbose` toggles the displayed detail for the current session, even during a turn.
         \\Verbose starts off by default. The config key `{[verbose]s}` can change that default.
         \\The command changes no config file, sends no model message, and does not change the model

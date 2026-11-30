@@ -249,6 +249,13 @@ pub fn setting(self: *const Account) ?[]const u8 {
     };
 }
 
+pub fn systemHeader(self: *const Account) ?[]const u8 {
+    return switch (self.dialect) {
+        .messages => |messages| messages.identity.systemHeader(),
+        .responses, .gemini => null,
+    };
+}
+
 test "an account identifier starts with its vendor and ends in -key without a login" {
     for (&table, 0..) |*account, position| {
         const prefix = @tagName(account.vendor);

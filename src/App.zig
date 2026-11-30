@@ -1246,8 +1246,13 @@ fn runCommand(
         },
         .system => {
             self.closeFlow();
-            const prompt = self.controller.documents().system_prompt;
-            try self.screen.openPage(&.{ .title = "System prompt", .content = prompt });
+            const documents = self.controller.documents();
+            const page = if (documents.system_header) |header|
+                try std.mem.concat(self.gpa, u8, &.{ header, "\n\n", documents.system_prompt })
+            else
+                try self.gpa.dupe(u8, documents.system_prompt);
+            defer self.gpa.free(page);
+            try self.screen.openPage(&.{ .title = "System prompt", .content = page });
             if (origin == .line) self.clearDraft();
         },
         .verbose => {
@@ -4056,6 +4061,22 @@ test "a page on the alternate screen scrolls, toggles the source, and closes on 
         .{ .alternate_screen = false },
         .{ .text = "/help: Commands" },
         .{ .absent = "System prompt" },
+    });
+}
+
+test "the system prompt page shows the fixed system block of the account above the prompt" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "anthropic-api", "sk-ant-api03" }},
+        .model = "claude-fable-5",
+        .model_accounts = &.{accounts.testing.anthropic_api},
+    });
+    defer rig.deinit();
+    try rig.waitFor(&.{.{ .status = "Model: anthropic-api/claude-fable-5" }});
+    try rig.keys("/system\r");
+    try rig.waitFor(&.{
+        .{ .text = "System prompt · Esc: Close" },
+        .{ .rows = &.{ "You are Claude Code, Anthropic's official CLI for Claude.", system_lead } },
     });
 }
 

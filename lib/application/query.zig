@@ -74,6 +74,7 @@ pub const FetchOutcome = union(enum) {
 };
 
 pub const Documents = struct {
+    system_header: ?[]const u8,
     system_prompt: []const u8,
     user_instructions: []const discovery.instructions.File,
     project_instructions: []const discovery.instructions.File,

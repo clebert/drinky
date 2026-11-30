@@ -230,8 +230,13 @@ pub const Handle = opaque {
         return file.path;
     }
     pub fn documents(handle: *Handle) query.Documents {
-        const harness = &controllerOf(handle).harness;
+        const self = controllerOf(handle);
+        const harness = &self.harness;
         return .{
+            .system_header = if (self.choice.account) |account|
+                accounts.Account.table[account].systemHeader()
+            else
+                null,
             .system_prompt = harness.system,
             .user_instructions = harness.config.user_instructions.files(),
             .project_instructions = harness.project_instructions.files(),
@@ -3484,6 +3489,27 @@ test "skill and document facts list complete descriptions, the system prompt, an
     try testing.expectContains(documents.system_prompt, "You are a coding assistant.");
     try std.testing.expectEqual(@as(usize, 1), documents.skills.len);
     try std.testing.expectEqualStrings("demo", documents.skills[0].name);
+}
+
+test "document facts name the fixed system block that the selected account sends first" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "anthropic-api", "sk-ant-api03" }},
+        .models = &.{
+            .{ .account = accounts.testing.openai_api_key, .names = &.{"gpt-5.6-sol"} },
+            .{ .account = accounts.testing.anthropic_api, .names = &.{"claude-fable-5"} },
+        },
+    });
+    defer rig.deinit();
+    try std.testing.expect(rig.controller.documents().system_header == null);
+    try std.testing.expect(rig.send(&.{ .select_model = .{
+        .account = accounts.testing.anthropic_api,
+        .model = "claude-fable-5",
+    } }).accepted());
+    try std.testing.expectEqualStrings(
+        "You are Claude Code, Anthropic's official CLI for Claude.",
+        rig.controller.documents().system_header.?,
+    );
 }
 
 test "session initialization releases every partial allocation" {

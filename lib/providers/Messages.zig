@@ -50,10 +50,10 @@ pub const Identity = enum {
     console,
     api_key,
 
-    fn sendsSystemHeader(self: Identity) bool {
+    pub fn systemHeader(self: Identity) ?[]const u8 {
         return switch (self) {
-            .subscription, .console => true,
-            .api_key => false,
+            .subscription, .console => system_header,
+            .api_key => null,
         };
     }
 };
@@ -255,8 +255,8 @@ fn writeBody(
 
     try stringify.objectField("system");
     try stringify.beginArray();
-    if (self.options.identity.sendsSystemHeader())
-        try stringify.write(TextBlock{ .text = system_header });
+    if (self.options.identity.systemHeader()) |header|
+        try stringify.write(TextBlock{ .text = header });
     try stringify.write(TextBlock{ .text = request.system, .cache_control = .{} });
     try stringify.endArray();
 
