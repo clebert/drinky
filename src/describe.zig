@@ -21,6 +21,8 @@ const config_keys = struct {
     );
     const gauge_percent_error = application.support.config.keyPath("interface.gauge_percent_error");
     const animation = application.support.config.keyPath("interface.animation");
+    const session_resume = application.support.config.keyPath("session.resume");
+    const session_retention_days = application.support.config.keyPath("session.retention_days");
 };
 
 const head =
@@ -430,16 +432,20 @@ fn writeAccess(writer: *std.Io.Writer) std.Io.Writer.Error!void {
 }
 
 fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    try writer.writeAll(
+    try writer.print(
         \\
         \\## Program resume
         \\
         \\A terminal that sets `OSC7577_TOKEN` can start Drinky again after a restart, for example
         \\after a reboot. The Program Resume Protocol (OSC 7577) defines the token and the report.
+        \\The resume is off by default. The config key `{[resume_key]s}` turns it on. Rex sets the
+        \\token in each pane, but it resumes Drinky only with a trust rule in its `init.lua`. The
+        \\`command` list of the rule holds the absolute path of the executable, `"--resume"`, and
+        \\`rex.match.under("~/.drinky/sessions")`. Rex never matches a program name to a path.
         \\
-        \\- With the token, Drinky saves the session in a file in `~/.drinky/sessions/`. Only the
-        \\  owner can read the files. Drinky creates a missing directory with access for the owner
-        \\  only.
+        \\- While the resume is on and the terminal sets the token, Drinky saves the session in a
+        \\  file in `~/.drinky/sessions/`. Only the owner can read the files. Drinky creates a
+        \\  missing directory with access for the owner only.
         \\- At startup, Drinky reports the command `<executable> --resume <file>` and the working
         \\  directory to the terminal. The executable is the absolute path of the running program.
         \\  When Drinky has no session file, it tells the terminal to forget the command. When it
@@ -467,21 +473,25 @@ fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\  account, it uses the saved choices of the project. It does not change the saved choices.
         \\- Drinky reads only an unchanged file of its own format version. A checksum detects a
         \\  damaged or edited file. Drinky keeps a file that it cannot read, a file of another
-        \\  version, and a file that another instance uses. It then starts a new session in a new
-        \\  file and shows a warning.
+        \\  version, and a file that another instance uses. It then starts a new session and shows
+        \\  a warning. The new session gets a new file only while the resume is on.
         \\- A missing file starts an empty conversation and keeps the path. When its directory is
-        \\  missing, Drinky starts a new session in a new file and shows a warning.
+        \\  missing, Drinky also starts a new session and shows a warning.
         \\- A failed save shows one warning. Drinky warns again only after a successful save.
-        \\- Each start without `--resume` deletes the session files that are older than 30 days,
-        \\  unless an instance uses them. A resume deletes no old session file, because the
-        \\  terminal can resume other sessions at the same time.
+        \\- Each start without `--resume` deletes the session files that are older than the
+        \\  retention of the config key `{[retention_key]s}`. A start deletes no file that an
+        \\  instance uses. A resume deletes no old session file, because the terminal can resume
+        \\  other sessions at the same time.
         \\- Each `bash` command and the browser of a sign-in start without `OSC7577_TOKEN`.
         \\- Drinky saves no draft while a sign-in runs, because the editor then holds the callback
         \\  URL.
-        \\- The command `drinky --resume <file>` also resumes a session file without the token.
-        \\  Drinky then sends no report to the terminal.
+        \\- The command `drinky --resume <file>` also resumes a session file while the resume is
+        \\  off or the token is absent. Without the token, Drinky sends no report to the terminal.
         \\
-    );
+    , .{
+        .resume_key = config_keys.session_resume,
+        .retention_key = config_keys.session_retention_days,
+    });
 }
 
 test "the native reference avoids shared text and preserves facts across allocation failures" {
@@ -512,6 +522,10 @@ fn checkReference(gpa: std.mem.Allocator) !void {
     try std.testing.expect(access < resume_index);
     const resume_text = text[resume_index..];
     try std.testing.expect(std.mem.find(u8, resume_text, "OSC7577_TOKEN") != null);
+    try std.testing.expect(std.mem.find(u8, resume_text, config_keys.session_resume) != null);
+    try std.testing.expect(
+        std.mem.find(u8, resume_text, config_keys.session_retention_days) != null,
+    );
     try std.testing.expect(std.mem.find(u8, text[access..], "`drinky mcp`") != null);
     try std.testing.expect(std.mem.find(u8, text[access..], config_keys.mcp_access) != null);
     for (reference.summaries) |summary| {

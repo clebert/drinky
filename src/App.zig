@@ -3755,6 +3755,7 @@ test "the start reports each dropped config value and each notice" {
         .config = "{\"default_effort\":\"turbo\",\"bash\":{\"timeout_ms\":1}," ++
             "\"interface\":{\"window_pages\":0,\"gauge_percent_warning\":90," ++
             "\"gauge_percent_error\":10,\"animation\":\"bounce\"}," ++
+            "\"session\":{\"retention_days\":0}," ++
             "\"user_instructions\":[{\"path\":\"missing.md\"}]," ++
             "\"required_skills\":[" ++ core.text.repeat(rule ++ ",", tools.SkillGuard.rules_max) ++
             rule ++ "]," ++
@@ -3779,6 +3780,8 @@ test "the start reports each dropped config value and each notice" {
         .{ .text = "Drinky ignored the configured window page count 0 because the count must " ++
             "be from 1 to 64. Drinky uses the default count of 8 pages." },
         .{ .text = "Drinky ignored the gauge shares 90 and 10." },
+        .{ .text = "Drinky ignored the configured session retention of 0 days because the " ++
+            "retention must be from 1 to 365 days. Drinky uses the default retention of 7 days." },
         .{ .text = "Drinky ignored the unknown config key \"mystery\" in " },
         .{ .text = "missing.md" },
         .{ .text = "because the YAML front matter is missing." },
@@ -4878,6 +4881,7 @@ test "a resume token reports the resume command, and an explicit quit clears it 
         .keys = &.{.{ "openai-api-key", "sk-openai" }},
         .model = "gpt-5.6-sol",
         .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .config = application.testing.config_resume,
         .saving = .new,
         .resume_owner = test_owner,
     });
@@ -4918,6 +4922,7 @@ test "a closed input keeps the session and its draft, and a resume repaints and 
             .keys = &.{.{ "openai-api-key", "sk-openai" }},
             .model = "gpt-5.6-sol",
             .replies = &.{.{ .body = providers.testing.reply_stream }},
+            .config = application.testing.config_resume,
             .saving = .new,
             .resume_owner = test_owner,
         });

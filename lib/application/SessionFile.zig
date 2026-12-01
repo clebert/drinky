@@ -16,7 +16,6 @@ const lock_suffix = ".lock";
 const temporary_suffix = ".tmp";
 const directory_mode = 0o700;
 const file_mode = 0o600;
-const age_ms_max = 30 * std.time.ms_per_day;
 const names_scanned_max = 1 << 16;
 
 gpa: std.mem.Allocator,
@@ -203,8 +202,10 @@ pub fn sweep(
     gpa: std.mem.Allocator,
     io: std.Io,
     home: []const u8,
+    retention_days: usize,
     now_ms: i64,
 ) error{ OutOfMemory, Canceled }!void {
+    const retention_ms = std.time.ms_per_day * @as(i64, @intCast(retention_days));
     const root = try directory(gpa, home);
     defer gpa.free(root);
     var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| switch (err) {
@@ -228,7 +229,7 @@ pub fn sweep(
             error.Canceled => return error.Canceled,
             else => continue,
         };
-        if (now_ms - stat.mtime.toMilliseconds() <= age_ms_max) continue;
+        if (now_ms - stat.mtime.toMilliseconds() <= retention_ms) continue;
         for (stale.items) |known| {
             if (std.mem.eql(u8, known, name)) break;
         } else {
@@ -236,7 +237,7 @@ pub fn sweep(
             stale.appendAssumeCapacity(try gpa.dupe(u8, name));
         }
     }
-    for (stale.items) |name| try removeStale(gpa, io, dir, name);
+    for (stale.items) |name| try removeStale(gpa, io, dir, name, retention_ms);
 }
 
 fn removeStale(
@@ -244,6 +245,7 @@ fn removeStale(
     io: std.Io,
     dir: std.Io.Dir,
     name: []const u8,
+    retention_ms: i64,
 ) error{ OutOfMemory, Canceled }!void {
     const lock_name = try lockPath(gpa, name);
     defer gpa.free(lock_name);
@@ -257,7 +259,7 @@ fn removeStale(
         else => return,
     };
     defer lock.close(io);
-    if (try isFresh(io, dir, name)) return;
+    if (try isFresh(io, dir, name, retention_ms)) return;
     const temporary_name = try std.mem.concat(gpa, u8, &.{ name, temporary_suffix });
     defer gpa.free(temporary_name);
     for ([_][]const u8{ name, temporary_name, lock_name }) |stale| {
@@ -268,13 +270,13 @@ fn removeStale(
     }
 }
 
-fn isFresh(io: std.Io, dir: std.Io.Dir, name: []const u8) error{Canceled}!bool {
+fn isFresh(io: std.Io, dir: std.Io.Dir, name: []const u8, retention_ms: i64) error{Canceled}!bool {
     const stat = dir.statFile(io, name, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };
     const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
-    return now_ms - stat.mtime.toMilliseconds() <= age_ms_max;
+    return now_ms - stat.mtime.toMilliseconds() <= retention_ms;
 }
 
 fn sessionName(name: []const u8) ?[]const u8 {
@@ -407,7 +409,7 @@ test "a file of another format or with broken JSON loads as foreign or unreadabl
     try std.testing.expectEqualStrings("MissingField", partial.unreadable);
 }
 
-test "a sweep deletes the unlocked session files older than the age limit" {
+test "a sweep deletes the unlocked session files older than the retention" {
     var tree: testing.Tree = try .init();
     defer tree.deinit();
     const gpa = std.testing.allocator;
@@ -420,19 +422,18 @@ test "a sweep deletes the unlocked session files older than the age limit" {
     try tree.write(old ++ temporary_suffix, "{");
     try tree.write(".drinky/sessions/notes.txt", "keep");
     const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    const age_ms = 5 * std.time.ms_per_day;
     for ([_][]const u8{ try tree.path(old), held.path }) |path| {
         var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
         defer file.close(io);
         try file.setTimestamps(io, .{ .modify_timestamp = .{
-            .new = .fromNanoseconds(@as(i96, now_ms - age_ms_max - 1) * std.time.ns_per_ms),
+            .new = .fromNanoseconds(@as(i96, now_ms - age_ms) * std.time.ns_per_ms),
         } });
     }
-    try sweep(gpa, io, tree.root, now_ms);
-    try std.testing.expectError(
-        error.FileNotFound,
-        tree.tmp.dir.access(io, old, .{}),
-    );
-    for ([_][]const u8{ old ++ lock_suffix, old ++ temporary_suffix }) |stale| {
+    try sweep(gpa, io, tree.root, 7, now_ms);
+    try tree.tmp.dir.access(io, old, .{});
+    try sweep(gpa, io, tree.root, 3, now_ms);
+    for ([_][]const u8{ old, old ++ lock_suffix, old ++ temporary_suffix }) |stale| {
         try std.testing.expectError(error.FileNotFound, tree.tmp.dir.access(io, stale, .{}));
     }
     try std.Io.Dir.cwd().access(io, held.path, .{});

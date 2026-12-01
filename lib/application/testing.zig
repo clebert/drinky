@@ -25,6 +25,8 @@ pub const expired_plan_store =
     "\"expires_ms\":0,\"account_id\":\"account-1\"}}";
 pub const plan_models_body =
     "{\"models\":[{\"slug\":\"gpt-next\",\"visibility\":\"list\",\"context_window\":400000}]}";
+pub const config_resume =
+    "{\"request\":{\"delay_ms_initial\":0,\"delay_ms_max\":0},\"session\":{\"resume\":true}}";
 
 pub fn expectContains(text: []const u8, needle: []const u8) !void {
     if (std.mem.find(u8, text, needle) != null) return;

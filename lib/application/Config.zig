@@ -21,6 +21,8 @@ verbose: bool = (Settings{}).verbose,
 mcp_access: bool = (Settings{}).mcp_access,
 gauge: Settings.Gauge = .{},
 animation: Settings.Animation = (Settings{}).animation,
+session_resume: bool = (File.Session{}).@"resume",
+session_retention_days: usize = session_retention_days_default,
 effort_default: ?core.Provider.Effort = null,
 user_instructions: discovery.instructions.Result,
 required_skills: []const RequiredSkill = &.{},
@@ -29,6 +31,7 @@ animation_dropped: ?[]const u8 = null,
 bash_timeout_ms_dropped: ?u64 = null,
 window_pages_dropped: ?usize = null,
 gauge_dropped: ?Settings.Gauge = null,
+session_retention_days_dropped: ?usize = null,
 unknown_keys: []const []const u8 = &.{},
 unknown_keys_omitted: bool = false,
 load_error: ?LoadError = null,
@@ -53,6 +56,7 @@ const File = struct {
     request: Request = .{},
     bash: Bash = .{},
     interface: Interface = .{},
+    session: Session = .{},
     default_effort: ?JsonString = null,
 
     const JsonString = struct {
@@ -96,6 +100,11 @@ const File = struct {
         gauge_percent_error: f64 = gauge_default.percent_error,
         animation: JsonString = .{ .value = @tagName((Settings{}).animation) },
     };
+
+    const Session = struct {
+        @"resume": bool = false,
+        retention_days: usize = session_retention_days_default,
+    };
 };
 
 const DataOptions = struct {
@@ -114,6 +123,9 @@ const transport_timeouts_default: providers.Transport.Timeouts = .{};
 const retry_default: core.Retry = .{};
 const bash_default: tools.Context.Bash = .{};
 const gauge_default: Settings.Gauge = .{};
+const session_retention_days_default: usize = 7;
+const session_retention_days_min: usize = 1;
+const session_retention_days_max: usize = 365;
 
 const unknown_keys_max = 16;
 
@@ -263,6 +275,23 @@ const keys = [_]Key{
         .description = "The frame animation of the frontend while Drinky works. It takes one " ++
             "of: " ++ animation_names ++ ". Drinky reports a name that it does not know and " ++
             "keeps the default.",
+    },
+    .{
+        .path = "session.resume",
+        .description = "The program resume switch. While it is true, a terminal that supports " ++
+            "program resume can start the session again after a restart. Drinky then saves the " ++
+            "session in a file in `~/.drinky/sessions/`. While it is false, Drinky creates no " ++
+            "new session file.",
+    },
+    .{
+        .path = "session.retention_days",
+        .description = std.fmt.comptimePrint(
+            "The number of days that a session file stays after its last save. Each start " ++
+                "that resumes no session deletes an older file that no instance uses. The " ++
+                "count must be from {d} to {d}. Drinky reports a value it cannot use and keeps " ++
+                "the default.",
+            .{ session_retention_days_min, session_retention_days_max },
+        ),
     },
     .{
         .path = "default_effort",
@@ -553,6 +582,13 @@ pub fn reports(
         .min = Settings.Gauge.percent_min,
         .max = Settings.Gauge.percent_max,
     } });
+    if (self.session_retention_days_dropped) |dropped|
+        try result.add(gpa, &.{ .session_retention_ignored = .{
+            .value = dropped,
+            .min = session_retention_days_min,
+            .max = session_retention_days_max,
+            .used = self.session_retention_days,
+        } });
     if (options.required_capped) try result.add(gpa, &.{ .required_skills_capped = .{
         .path = self.path,
         .limit = tools.SkillGuard.rules_max,
@@ -617,6 +653,7 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
     const request = parsed.value.request;
     const bash = parsed.value.bash;
     const interface = parsed.value.interface;
+    const session = parsed.value.session;
 
     var path_buffer: [discovery.instructions.files_max + 1][]const u8 = undefined;
     const path_count = @min(parsed.value.user_instructions.len, path_buffer.len);
@@ -668,6 +705,11 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
     const window_pages = resolveWindowPages(&window_pages_dropped, interface.window_pages);
     var gauge_dropped: ?Settings.Gauge = null;
     const gauge = resolveGauge(&gauge_dropped, &interface);
+    var session_retention_days_dropped: ?usize = null;
+    const session_retention_days = resolveRetentionDays(
+        &session_retention_days_dropped,
+        session.retention_days,
+    );
     var unknown: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (unknown.items) |key| gpa.free(key);
@@ -702,6 +744,8 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         .mcp_access = interface.mcp_access,
         .gauge = gauge,
         .animation = animation,
+        .session_resume = session.@"resume",
+        .session_retention_days = session_retention_days,
         .effort_default = effort_default,
         .user_instructions = user_instructions,
         .required_skills = required_skills,
@@ -710,6 +754,7 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         .bash_timeout_ms_dropped = bash_timeout_ms_dropped,
         .window_pages_dropped = window_pages_dropped,
         .gauge_dropped = gauge_dropped,
+        .session_retention_days_dropped = session_retention_days_dropped,
         .unknown_keys = unknown_keys,
         .unknown_keys_omitted = unknown_keys_omitted,
     };
@@ -834,6 +879,13 @@ fn resolveWindowPages(dropped: *?usize, configured: usize) usize {
         return configured;
     dropped.* = configured;
     return Settings.window_pages_default;
+}
+
+fn resolveRetentionDays(dropped: *?usize, configured: usize) usize {
+    if (configured >= session_retention_days_min and configured <= session_retention_days_max)
+        return configured;
+    dropped.* = configured;
+    return session_retention_days_default;
 }
 
 fn resolveGauge(dropped: *?Settings.Gauge, configured: *const File.Interface) Settings.Gauge {
@@ -977,31 +1029,77 @@ test "verbosity rejects nonboolean values through the existing config error" {
     try expectLoadError(error.UnexpectedToken, "{\"interface\":{\"verbose\":\"false\"}}");
 }
 
-test "a page count Drinky cannot use falls back to the default and is reported" {
-    const cases = [_]usize{ 0, Settings.window_pages_max + 1, 100_000 };
-    for (cases) |configured| {
-        const data = try std.testing.allocator.print(
-            "{{ \"interface\": {{ \"window_pages\": {d} }} }}",
-            .{configured},
-        );
-        defer std.testing.allocator.free(data);
-        var config = try loadDataForTest(data);
-        defer config.deinit(std.testing.allocator);
-        try std.testing.expectEqual(Settings.window_pages_default, config.window_pages);
-        try std.testing.expectEqual(@as(?usize, configured), config.window_pages_dropped);
-    }
+test "load reads the session section, and resume stays off without the key" {
+    var config = try loadDataForTest(
+        \\{ "session": { "resume": true, "retention_days": 30 } }
+    );
+    defer config.deinit(std.testing.allocator);
+    try std.testing.expect(config.session_resume);
+    try std.testing.expectEqual(@as(usize, 30), config.session_retention_days);
 
-    const edges = [_]usize{ Settings.window_pages_min, Settings.window_pages_max };
-    for (edges) |configured| {
-        const data = try std.testing.allocator.print(
-            "{{ \"interface\": {{ \"window_pages\": {d} }} }}",
-            .{configured},
+    var empty = try loadDataForTest("{}");
+    defer empty.deinit(std.testing.allocator);
+    try std.testing.expect(!empty.session_resume);
+    try std.testing.expectEqual(session_retention_days_default, empty.session_retention_days);
+}
+
+test "a session retention outside its range keeps the default and is reported" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { configured: usize, used: usize }{
+        .{ .configured = 0, .used = session_retention_days_default },
+        .{ .configured = session_retention_days_min, .used = session_retention_days_min },
+        .{ .configured = session_retention_days_max, .used = session_retention_days_max },
+        .{ .configured = session_retention_days_max + 1, .used = session_retention_days_default },
+    };
+    for (cases) |case| {
+        const data = try gpa.print(
+            "{{ \"session\": {{ \"retention_days\": {d} }} }}",
+            .{case.configured},
         );
-        defer std.testing.allocator.free(data);
+        defer gpa.free(data);
         var config = try loadDataForTest(data);
-        defer config.deinit(std.testing.allocator);
-        try std.testing.expectEqual(configured, config.window_pages);
-        try std.testing.expect(config.window_pages_dropped == null);
+        defer config.deinit(gpa);
+        try std.testing.expectEqual(case.used, config.session_retention_days);
+        var report = try config.reports(gpa, .{ .effort = .high, .required_capped = false });
+        defer report.deinit(gpa);
+        if (case.used == case.configured) {
+            try std.testing.expectEqual(@as(usize, 0), report.events().len);
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 1), report.events().len);
+        const ignored = report.events()[0].session_retention_ignored;
+        try std.testing.expectEqual(@as(u64, case.configured), ignored.value);
+        try std.testing.expectEqual(@as(u64, case.used), ignored.used);
+    }
+}
+
+test "a page count outside its range keeps the default and is reported" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { configured: usize, used: usize }{
+        .{ .configured = 0, .used = Settings.window_pages_default },
+        .{ .configured = Settings.window_pages_min, .used = Settings.window_pages_min },
+        .{ .configured = Settings.window_pages_max, .used = Settings.window_pages_max },
+        .{ .configured = Settings.window_pages_max + 1, .used = Settings.window_pages_default },
+    };
+    for (cases) |case| {
+        const data = try gpa.print(
+            "{{ \"interface\": {{ \"window_pages\": {d} }} }}",
+            .{case.configured},
+        );
+        defer gpa.free(data);
+        var config = try loadDataForTest(data);
+        defer config.deinit(gpa);
+        try std.testing.expectEqual(case.used, config.window_pages);
+        var report = try config.reports(gpa, .{ .effort = .high, .required_capped = false });
+        defer report.deinit(gpa);
+        if (case.used == case.configured) {
+            try std.testing.expectEqual(@as(usize, 0), report.events().len);
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 1), report.events().len);
+        const ignored = report.events()[0].window_pages_ignored;
+        try std.testing.expectEqual(@as(u64, case.configured), ignored.value);
+        try std.testing.expectEqual(@as(u64, case.used), ignored.used);
     }
 }
 
@@ -1298,6 +1396,11 @@ test "the config document names the file, each key, and each limit, and its exam
         "- `default_effort` — string, default: unset.",
         "- `interface.verbose` — boolean, default: false.",
         "- `interface.animation` — string, default: orbit.",
+        "- `session.resume` — boolean, default: false.",
+        std.fmt.comptimePrint(
+            "- `session.retention_days` — integer, default: {d}.",
+            .{session_retention_days_default},
+        ),
         "- `user_instructions[].path` — string, required.",
     };
     for (stated_keys) |line| try std.testing.expect(std.mem.find(u8, text, line) != null);

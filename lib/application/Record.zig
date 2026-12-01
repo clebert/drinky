@@ -99,6 +99,7 @@ pub const Event = union(enum) {
     bash_timeout_ignored: Range,
     window_pages_ignored: Range,
     gauge_ignored: GaugeShares,
+    session_retention_ignored: Range,
     required_skills_capped: PathLimit,
     config_unread: PathCause,
     config_key_unknown: ConfigKey,

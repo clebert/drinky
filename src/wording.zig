@@ -209,6 +209,7 @@ fn startupReport(value: *const application.Record.Event) bool {
         .bash_timeout_ignored,
         .window_pages_ignored,
         .gauge_ignored,
+        .session_retention_ignored,
         .required_skills_capped,
         .config_unread,
         .config_key_unknown,
@@ -304,6 +305,7 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .bash_timeout_ignored,
         .window_pages_ignored,
         .gauge_ignored,
+        .session_retention_ignored,
         .required_skills_capped,
         .config_unread,
         .config_key_unknown,
@@ -566,6 +568,12 @@ fn writeEvent(
                 shares.used.percent_warning,
                 shares.used.percent_error,
             },
+        ),
+        .session_retention_ignored => |range| try writer.print(
+            "Drinky ignored the configured session retention of {d} days because the " ++
+                "retention must be from {d} to {d} days. Drinky uses the default retention " ++
+                "of {d} days.",
+            .{ range.value, range.min, range.max, range.used },
         ),
         .required_skills_capped => |capped| try writer.print(
             "Drinky used only the first {d} required skills in {s}.",

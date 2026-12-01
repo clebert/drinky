@@ -17,7 +17,8 @@ that you can read, build from source, and change.
 - **Fork it and own it.** The repository holds the instructions, the skills, and the check script
   that a coding agent needs. Let your agent change what you do not like.
 - **No history, no telemetry.** Old conversations are a privacy risk, so Drinky keeps none. A quit
-  ends the conversation. `/gist` carries a task into a clean conversation.
+  ends the conversation. `/gist` carries a task into a clean conversation. Only the [resume](#rex),
+  which is off by default, keeps the open conversation in a file.
 - **No vendor lock-in.** Sign in with a Claude, ChatGPT, or Grok plan, or pay per token at seven
   providers.
 
@@ -81,8 +82,8 @@ reads a built-in reference and can change the config file for you.
 - **Subagents.** The `subagent` tool starts a second Drinky with a model of any signed-in account.
   For example, a GPT model can review the work of a Claude conversation.
 - **Headless mode and MCP.** The `drinky run` command answers one prompt from stdin. The
-  `drinky mcp` command lets a local MCP client send work to a running Drinky instance. `/mcp` turns
-  this access on or off.
+  `drinky mcp` command lets a local MCP client send work to a running Drinky instance. For example,
+  you can control Drinky by voice through Codex. `/mcp` turns this access on or off.
 
 The optional `~/.drinky/config.json` file sets instruction files, required skills, limits, and
 interface settings. [`.agents/SYSTEM.md`](.agents/SYSTEM.md) is an example of an instruction file.
@@ -97,14 +98,17 @@ adds the functions below.
   (OSC 7501). [Herdr](https://herdr.dev) gets the same status.
 - **Resume.** After a reboot, Rex can start Drinky again, and the conversation continues. Drinky
   uses the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume)
-  (OSC 7577).
+  (OSC 7577). Resume is off by default. To turn it on, set the `session.resume` config key to
+  `true`. Then add a [trust rule](https://www.superlogical.com/rex/docs/customize/resume-rules) for
+  the absolute path of Drinky to the Rex config.
 - **Tabs.** `rex skill setup` installs a Rex skill that Drinky finds. The agent can then open a dev
   server or a preview in a separate Rex tab. The dev server continues after the turn.
 - **Remote access.** A Rex app on another device, such as a phone, shows the same tab.
 
-In Rex, a conversation lives as long as its tab. For the resume, Drinky keeps the open conversation
+With resume on, a conversation in Rex lives as long as its tab. Drinky keeps the open conversation
 in an owner-only file in `~/.drinky/sessions/`. A quit deletes the file. A signal or the loss of the
-terminal keeps the file. A start without `--resume` deletes each file that is older than 30 days.
+terminal keeps the file. A start without `--resume` deletes each file that is older than 7 days. The
+`session.retention_days` config key sets that number of days.
 
 ## Sandbox and security
 

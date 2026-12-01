@@ -2183,10 +2183,17 @@ fn openSessionFile(self: *Controller, request: SessionFile.Request) !void {
         .@"resume" => |path| return self.resumeSessionFile(path),
     }
     const now_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-    try SessionFile.sweep(self.gpa, self.io, self.home_directory, now_ms);
+    try SessionFile.sweep(
+        self.gpa,
+        self.io,
+        self.home_directory,
+        self.harness.config.session_retention_days,
+        now_ms,
+    );
 }
 
 fn createSessionFile(self: *Controller) !void {
+    if (!self.harness.config.session_resume) return;
     self.session_file = SessionFile.create(self.gpa, self.io, self.home_directory) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -4559,6 +4566,7 @@ test "a resume restores the conversation, the transcript, the choice, and the in
             .{ .body = providers.testing.replyStream("Fixed.") },
             .{ .body = providers.testing.reply_stream },
         },
+        .config = testing.config_resume,
         .saving = .new,
     });
     defer rig.deinit();
@@ -4610,7 +4618,11 @@ test "a new conversation deletes the session file, a draft keeps it, and an end 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }}, .saving = .new });
+    try rig.init(&.{
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .config = testing.config_resume,
+        .saving = .new,
+    });
     defer rig.deinit();
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
@@ -4736,7 +4748,7 @@ test "a resume refuses a locked, foreign, or broken file, keeps it, and starts a
         var held: ?SessionFile = if (case.lock) try SessionFile.claim(gpa, io, path) else null;
         defer if (held) |*file| file.close(io, .release);
         var rig: testing.Rig = undefined;
-        try rig.init(&.{ .saving = .{ .@"resume" = path } });
+        try rig.init(&.{ .config = testing.config_resume, .saving = .{ .@"resume" = path } });
         defer rig.deinit();
         const started = try rig.snapshot();
         defer started.deinit(gpa);
@@ -4755,7 +4767,7 @@ test "a resume refuses a locked, foreign, or broken file, keeps it, and starts a
 test "a failed save warns once until a save succeeds again" {
     const gpa = std.testing.allocator;
     var rig: testing.Rig = undefined;
-    try rig.init(&.{ .saving = .new });
+    try rig.init(&.{ .config = testing.config_resume, .saving = .new });
     defer rig.deinit();
     const drafts = [_]struct { text: []const u8, directory: bool }{
         .{ .text = "A", .directory = false },
@@ -4783,7 +4795,7 @@ test "a failed save warns once until a save succeeds again" {
     try std.testing.expectEqual(@as(usize, 2), warnings);
 }
 
-test "a resume restores a session file older than the age limit" {
+test "a resume restores a session file older than the retention" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const content: SessionFile.Content = .{
@@ -4844,6 +4856,52 @@ test "only a start without a resume deletes an old session file of another sessi
 
         try rig.restart(case.saving);
         const lookup = rig.tree.tmp.dir.access(io, other_sub_path, .{});
+        if (case.kept) try lookup else try std.testing.expectError(error.FileNotFound, lookup);
+    }
+}
+
+test "a start creates a new session file only while the config turns resume on" {
+    const broken = ".drinky/sessions/0123456789abcdef.json";
+    const cases = [_]struct { config: []const u8, saving: SessionFile.Request, saved: bool }{
+        .{ .config = "{}", .saving = .new, .saved = false },
+        .{ .config = "{\"session\":{\"resume\":false}}", .saving = .new, .saved = false },
+        .{ .config = testing.config_resume, .saving = .new, .saved = true },
+        .{ .config = "{}", .saving = .{ .@"resume" = broken }, .saved = false },
+        .{ .config = testing.config_resume, .saving = .{ .@"resume" = broken }, .saved = true },
+    };
+    for (cases) |case| {
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{
+            .config = case.config,
+            .files = &.{.{ broken, "{" }},
+            .saving = case.saving,
+        });
+        defer rig.deinit();
+        try std.testing.expectEqual(case.saved, rig.controller.sessionFile() != null);
+    }
+}
+
+test "a start without a resume deletes a session file older than the configured retention" {
+    const io = std.testing.io;
+    const sub_path = ".drinky/sessions/fedcba9876543210.json";
+    const cases = [_]struct { config: []const u8, kept: bool }{
+        .{ .config = "{}", .kept = false },
+        .{ .config = "{\"session\":{\"retention_days\":30}}", .kept = true },
+    };
+    for (cases) |case| {
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{ .config = case.config, .files = &.{.{ sub_path, "{}" }} });
+        defer rig.deinit();
+        const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        const age_ms = 10 * std.time.ms_per_day;
+        var file = try rig.tree.tmp.dir.openFile(io, sub_path, .{ .mode = .read_write });
+        try file.setTimestamps(io, .{ .modify_timestamp = .{
+            .new = .fromNanoseconds(@as(i96, now_ms - age_ms) * std.time.ns_per_ms),
+        } });
+        file.close(io);
+
+        try rig.restart(.off);
+        const lookup = rig.tree.tmp.dir.access(io, sub_path, .{});
         if (case.kept) try lookup else try std.testing.expectError(error.FileNotFound, lookup);
     }
 }
