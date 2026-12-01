@@ -75,6 +75,9 @@ when the user drops it.
   [actions/deploy-pages#455](https://github.com/actions/deploy-pages/pull/455) adds a retry to the
   lookup, with waits of 15 s in total. The workflow can drop its retries when a release covers the
   longer delays. Trigger: a `deploy-pages` release that contains a lookup retry.
+- Drinky has no account for the [Hetzner Inference API](https://www.hetzner.com/ai/inference-api/).
+  The API serves open-weight models through OpenAI- and Anthropic-compatible endpoints. Source:
+  <https://docs.hetzner.com/ai/inference-api/overview>.
 
 ## Ideas
 
