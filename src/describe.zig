@@ -345,6 +345,8 @@ fn writeSubagents(writer: *std.Io.Writer) !void {
         \\  its cost when it ends, including a failed attempt with usage. A subagent uses its own
         \\  model prices unless the provider reports a charge. A subagent adds no summary to the
         \\  transcript.
+        \\- When the subagent uses the account of this session, the status line shows each quota
+        \\  and credit reading of the subagent.
         \\- Under `/verbose`, the result row shows the time, the model, and the effort of the
         \\  subagent. The row also shows the complete prompt.
         \\

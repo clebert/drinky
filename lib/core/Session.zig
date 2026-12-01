@@ -805,11 +805,16 @@ test "a turn streams the reply and keeps what the model completed" {
     );
 }
 
-test "tool charges reach the client before the result and survive cancellation" {
+test "tool charges, quota, and credits reach the client before the result and survive a cancel" {
     var harness: testing.Harness = undefined;
     try harness.init(std.testing.allocator, std.testing.io, &.{});
     defer harness.deinit();
-    harness.runner.charges = &.{ 0.25, 0.5 };
+    harness.runner.reports = &.{
+        .{ .cost = 0.25 },
+        .{ .quota = .{ .primary = .{ .used_percent = 42 } } },
+        .{ .credits = .{ .total = 10, .used = 4 } },
+        .{ .cost = 0.5 },
+    };
     harness.runner.hook = .{
         .session = &harness.session,
         .command = .cancel,
@@ -819,8 +824,9 @@ test "tool charges reach the client before the result and survive cancellation" 
         fixture.toolCall(fixture.write_call),
         fixture.stop_complete,
     } }});
-    const expected = "tool_call_started:write\ntool_started:w1\ncost:0.25\ncost:0.5\n" ++
-        "tool_result:w1:" ++ fixture.canceled_text ++ ":canceled\ncommitted\nturn_ended:canceled";
+    const expected = "tool_call_started:write\ntool_started:w1\ncost:0.25\nquota:42\n" ++
+        "credits:10/4\ncost:0.5\ntool_result:w1:" ++ fixture.canceled_text ++
+        ":canceled\ncommitted\nturn_ended:canceled";
     try std.testing.expectEqualStrings(expected, try harness.turn("hi"));
 }
 

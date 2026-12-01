@@ -37,6 +37,8 @@ const Listener = struct {
     mail: std.Io.Queue(application.Mail),
     mail_buffer: [queue_capacity]application.Mail = undefined,
     activity: Activity = .{},
+    quota_sent: ?application.Statistics.QuotaReading = null,
+    credits_sent: ?application.Credits = null,
 
     const sink_vtable: application.Sink.VTable = .{ .emit = emit };
     const mailbox_vtable: application.Mailbox.VTable = .{ .post = post };
@@ -105,10 +107,10 @@ const Listener = struct {
                 self.reportPhase();
             },
             .state => self.reportPhase(),
+            .statistics => |*statistics| self.reportReadings(statistics),
             .snapshot,
             .replace_record,
             .remove_records,
-            .statistics,
             .clear_conversation,
             .paste_replayed,
             .messages_returned,
@@ -145,6 +147,18 @@ const Listener = struct {
         reporter.send(&.{ .phase = phase }) catch return;
         activity.sent = .{ .hash = hash, .time_ms = now_ms };
         activity.data = false;
+    }
+
+    fn reportReadings(self: *Listener, statistics: *const application.Statistics) void {
+        const reporter = self.reporter orelse return;
+        if (!std.meta.eql(statistics.quota, self.quota_sent)) {
+            self.quota_sent = statistics.quota;
+            if (statistics.quota) |reading| reporter.send(&.{ .quota = reading.windows }) catch {};
+        }
+        if (!std.meta.eql(statistics.credits, self.credits_sent)) {
+            self.credits_sent = statistics.credits;
+            if (statistics.credits) |credits| reporter.send(&.{ .credits = credits }) catch {};
+        }
     }
 
     fn report(self: *Listener, options: *const Options) !bool {
@@ -507,6 +521,56 @@ test "a run reports each change of its phase for the subagent tool" {
     try std.testing.expect(std.mem.startsWith(u8, reports.command.items, "echo marker:"));
 }
 
+test "a run reports each new quota and credit reading once for the subagent tool" {
+    const quota_headers = [_]std.http.Header{
+        .{ .name = "x-codex-primary-used-percent", .value = "42" },
+        .{ .name = "x-codex-primary-window-minutes", .value = "300" },
+    };
+    const balance = "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"7.14\"}]}";
+    const cases = [_]struct {
+        fixture: Rig.Fixture,
+        model: []const u8,
+        quotas: []const application.Quota,
+        credits: []const application.Credits,
+    }{
+        .{
+            .fixture = .{ .replies = &.{.{
+                .headers = &quota_headers,
+                .body = providers.testing.reply_stream,
+            }} },
+            .model = "openai-api-key/gpt-5.6-sol",
+            .quotas = &.{.{ .primary = .{ .used_percent = 42, .window_minutes = 300 } }},
+            .credits = &.{},
+        },
+        .{
+            .fixture = .{
+                .keys = &.{.{ "deepseek-api-key", "sk-deepseek" }},
+                .seeds = &.{.{
+                    .account = accounts.testing.deepseek_api_key,
+                    .names = &.{"deepseek-v4-pro"},
+                }},
+                .replies = &.{ .{ .body = providers.testing.reply_stream }, .{ .body = balance } },
+            },
+            .model = "deepseek-api-key/deepseek-v4-pro",
+            .quotas = &.{},
+            .credits = &.{.{ .total = 7.14, .used = 0 }},
+        },
+    };
+    for (&cases) |*case| {
+        var rig: Rig = undefined;
+        try rig.init(&case.fixture);
+        defer rig.deinit();
+        var reports: Reports = undefined;
+        try reports.init();
+        defer reports.deinit();
+        try rig.reportTo(&reports.pipe);
+        try std.testing.expect(try rig.ask(.high, case.model, "check"));
+        try reports.collect();
+        try std.testing.expectEqualDeep(case.quotas, reports.quotas.items);
+        try std.testing.expectEqualSlices(application.Credits, case.credits, reports.credits.items);
+    }
+}
+
 test "an invalid report channel refuses the run before it sends a request" {
     var rig: Rig = undefined;
     try rig.init(&.{});
@@ -522,6 +586,8 @@ const Reports = struct {
     decoder: tools.ReportPipe.Decoder = .{},
     costs: std.ArrayList(f64) = .empty,
     phases: std.ArrayList(Tag) = .empty,
+    quotas: std.ArrayList(application.Quota) = .empty,
+    credits: std.ArrayList(application.Credits) = .empty,
     tool_name: std.ArrayList(u8) = .empty,
     command: std.ArrayList(u8) = .empty,
 
@@ -536,6 +602,8 @@ const Reports = struct {
         self.pipe.deinit(std.testing.io);
         self.costs.deinit(gpa);
         self.phases.deinit(gpa);
+        self.quotas.deinit(gpa);
+        self.credits.deinit(gpa);
         self.tool_name.deinit(gpa);
         self.command.deinit(gpa);
     }
@@ -584,6 +652,8 @@ const Reports = struct {
             const report = decoded.report orelse continue;
             switch (report) {
                 .cost => |amount| try self.costs.append(gpa, amount),
+                .quota => |quota| try self.quotas.append(gpa, quota),
+                .credits => |credits| try self.credits.append(gpa, credits),
                 .phase => |phase| {
                     try self.phases.append(gpa, std.meta.activeTag(phase));
                     switch (phase) {

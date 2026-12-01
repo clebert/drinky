@@ -13,7 +13,7 @@ writer: ?std.Io.File,
 pub const environment = "DRINKY_REPORT_FD";
 pub const names_max = 4;
 
-const header = "drinky\x00\x03";
+const header = "drinky\x00\x04";
 const prefix_bytes = header.len + 1 + 2;
 const atomic_bytes_max = 512;
 const payload_bytes_max = atomic_bytes_max - prefix_bytes;
@@ -31,9 +31,11 @@ pub const Error = error{ InvalidReport, ReportUnavailable };
 pub const Report = union(enum) {
     cost: f64,
     phase: core.Tool.Progress.Phase,
+    quota: core.Provider.Quota,
+    credits: core.Provider.Credits,
 };
 
-const Kind = enum(u8) { cost = 1, phase = 2 };
+const Kind = enum(u8) { cost = 1, phase = 2, quota = 3, credits = 4 };
 
 const PhaseTag = std.meta.Tag(core.Tool.Progress.Phase);
 
@@ -66,6 +68,20 @@ pub const Writer = struct {
                 writePhase(&payload, phase) catch unreachable;
                 break :phase .phase;
             },
+            .quota => |*quota| quota: {
+                for (windows(quota)) |maybe_window| {
+                    const window = maybe_window orelse continue;
+                    if (!validPercent(window.used_percent)) return error.InvalidReport;
+                }
+                writeQuota(&payload, quota) catch unreachable;
+                break :quota .quota;
+            },
+            .credits => |credits| credits: {
+                if (!valid(credits.total) or !valid(credits.used)) return error.InvalidReport;
+                payload.writeInt(u64, @bitCast(credits.total), .little) catch unreachable;
+                payload.writeInt(u64, @bitCast(credits.used), .little) catch unreachable;
+                break :credits .credits;
+            },
         };
         @memcpy(record[0..header.len], header);
         record[header.len] = @backingInt(kind);
@@ -74,7 +90,7 @@ pub const Writer = struct {
         const bytes = record[0 .. prefix_bytes + length];
         const room: Room = switch (report.*) {
             .cost => .wait,
-            .phase => .drop,
+            .phase, .quota, .credits => .drop,
         };
         for (0..system_attempts_max) |_| {
             const result = std.posix.system.write(self.file.handle, bytes.ptr, bytes.len);
@@ -175,6 +191,16 @@ pub const Decoder = struct {
                     .running => try self.readTools(payload),
                 } };
             },
+            .quota => {
+                const primary = try readWindow(payload);
+                return .{ .quota = .{ .primary = primary, .secondary = try readWindow(payload) } };
+            },
+            .credits => {
+                const total: f64 = @bitCast(try payload.takeInt(u64, .little));
+                const used: f64 = @bitCast(try payload.takeInt(u64, .little));
+                if (!valid(total) or !valid(used)) return error.InvalidReport;
+                return .{ .credits = .{ .total = total, .used = used } };
+            },
         }
     }
 
@@ -192,20 +218,70 @@ pub const Decoder = struct {
 
     fn readTools(self: *Decoder, payload: *std.Io.Reader) !core.Tool.Progress.Phase {
         const names = try self.readNames(payload);
-        const command: ?[]const u8 = switch (try payload.takeByte()) {
-            0 => null,
-            1 => command: {
-                const length = try payload.takeInt(u16, .little);
-                if (length > command_bytes_max) return error.InvalidReport;
-                const text = try payload.take(length);
-                if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidReport;
-                break :command text;
-            },
-            else => return error.InvalidReport,
-        };
+        const command: ?[]const u8 = if (try readPresence(payload)) command: {
+            const length = try payload.takeInt(u16, .little);
+            if (length > command_bytes_max) return error.InvalidReport;
+            const text = try payload.take(length);
+            if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidReport;
+            break :command text;
+        } else null;
         return .{ .running = .{ .names = names, .command = command } };
     }
 };
+
+fn readWindow(payload: *std.Io.Reader) !?core.Provider.Quota.Window {
+    if (!try readPresence(payload)) return null;
+    const used_percent: f64 = @bitCast(try payload.takeInt(u64, .little));
+    if (!validPercent(used_percent)) return error.InvalidReport;
+    return .{
+        .used_percent = used_percent,
+        .window_minutes = try readOptional(u32, payload),
+        .reset_seconds = try readOptional(u64, payload),
+    };
+}
+
+fn readOptional(comptime Int: type, payload: *std.Io.Reader) !?Int {
+    if (!try readPresence(payload)) return null;
+    return try payload.takeInt(Int, .little);
+}
+
+fn readPresence(payload: *std.Io.Reader) !bool {
+    return switch (try payload.takeByte()) {
+        0 => false,
+        1 => true,
+        else => error.InvalidReport,
+    };
+}
+
+fn writeQuota(
+    payload: *std.Io.Writer,
+    quota: *const core.Provider.Quota,
+) std.Io.Writer.Error!void {
+    for (windows(quota)) |maybe_window| {
+        const window = maybe_window orelse {
+            try payload.writeByte(0);
+            continue;
+        };
+        try payload.writeByte(1);
+        try payload.writeInt(u64, @bitCast(window.used_percent), .little);
+        try writeOptional(u32, payload, window.window_minutes);
+        try writeOptional(u64, payload, window.reset_seconds);
+    }
+}
+
+fn writeOptional(
+    comptime Int: type,
+    payload: *std.Io.Writer,
+    maybe_value: ?Int,
+) std.Io.Writer.Error!void {
+    const value = maybe_value orelse return payload.writeByte(0);
+    try payload.writeByte(1);
+    try payload.writeInt(Int, value, .little);
+}
+
+fn windows(quota: *const core.Provider.Quota) [2]?core.Provider.Quota.Window {
+    return .{ quota.primary, quota.secondary };
+}
 
 fn writePhase(
     payload: *std.Io.Writer,
@@ -272,6 +348,10 @@ fn valid(amount: f64) bool {
     return std.math.isFinite(amount) and amount >= 0 and amount <= core.Provider.amount_usd_max;
 }
 
+fn validPercent(percent: f64) bool {
+    return std.math.isFinite(percent) and percent >= 0 and percent <= 100;
+}
+
 fn nonblocking(handle: std.posix.fd_t) error{ SystemResources, Unexpected }!void {
     const flags: std.posix.O = .{ .NONBLOCK = true };
     try setFlags(handle, .{ .command = std.posix.F.SETFL, .flags = @bitCast(flags) });
@@ -292,13 +372,20 @@ fn setFlags(
     return error.SystemResources;
 }
 
-test "the report pipe carries costs and phases and decodes split records" {
+test "the report pipe carries costs, phases, quotas, and credits and decodes split records" {
     const io = std.testing.io;
     var pipe = try init();
     defer pipe.deinit(io);
     const writer = try testing.reportWriter(&pipe);
     const long_name = core.text.repeat("n", name_bytes_max + 8);
     const long_command = core.text.repeat("c", command_bytes_max + 8);
+    const quota: core.Provider.Quota = .{
+        .primary = .{ .used_percent = 12.5, .window_minutes = 300, .reset_seconds = 3_180 },
+        .secondary = .{ .used_percent = 100 },
+    };
+    const partial_quota: core.Provider.Quota = .{
+        .secondary = .{ .used_percent = 0, .window_minutes = 10_080 },
+    };
     try writer.send(&.{ .cost = 0.42 });
     try writer.send(&.{ .phase = .thinking });
     try writer.send(&.{ .phase = .{ .running = .{
@@ -307,6 +394,9 @@ test "the report pipe carries costs and phases and decodes split records" {
     } } });
     try writer.send(&.{ .phase = .{ .running = .{ .names = &.{"read"}, .command = null } } });
     try writer.send(&.{ .phase = .{ .calling = &.{ "grep", long_name, "c", "d", "e" } } });
+    try writer.send(&.{ .quota = quota });
+    try writer.send(&.{ .quota = partial_quota });
+    try writer.send(&.{ .credits = .{ .total = 10, .used = 2.864085024 } });
     pipe.closeWriter(io);
 
     var decoder: Decoder = .{};
@@ -347,13 +437,27 @@ test "the report pipe carries costs and phases and decodes split records" {
                     try std.testing.expectEqualStrings("grep", names[0]);
                     try std.testing.expectEqualStrings(long_name[0..name_bytes_max], names[1]);
                 },
+                5 => try std.testing.expectEqualDeep(quota, report.quota),
+                6 => try std.testing.expectEqualDeep(partial_quota, report.quota),
+                7 => try std.testing.expectEqual(
+                    core.Provider.Credits{ .total = 10, .used = 2.864085024 },
+                    report.credits,
+                ),
                 else => return error.TestUnexpectedResult,
             }
             seen += 1;
         }
     }
     try decoder.finish();
-    try std.testing.expectEqual(@as(usize, 5), seen);
+    try std.testing.expectEqual(@as(usize, 8), seen);
+}
+
+fn framed(buffer: *[atomic_bytes_max]u8, kind: Kind, payload: []const u8) []const u8 {
+    @memcpy(buffer[0..header.len], header);
+    buffer[header.len] = @backingInt(kind);
+    std.mem.writeInt(u16, buffer[header.len + 1 ..][0..2], @intCast(payload.len), .little);
+    @memcpy(buffer[prefix_bytes..][0..payload.len], payload);
+    return buffer[0 .. prefix_bytes + payload.len];
 }
 
 test "a full pipe drops a phase report and keeps a cost until the reader makes room" {
@@ -451,6 +555,37 @@ test "the report pipe rejects invalid charges, descriptors, records, and incompl
     var unknown: Decoder = .{};
     const unknown_phase = header ++ [_]u8{ @backingInt(Kind.phase), 1, 0, 9 };
     try std.testing.expectError(error.InvalidReport, unknown.decode(unknown_phase));
+}
+
+test "the report pipe rejects a quota share outside 0 to 100, a bad flag, and bad credits" {
+    const io = std.testing.io;
+    var pipe = try init();
+    defer pipe.deinit(io);
+    const writer = try testing.reportWriter(&pipe);
+    var record_buffer: [atomic_bytes_max]u8 = undefined;
+    var payload_buffer: [payload_bytes_max]u8 = undefined;
+    for ([_]f64{ -1, 100.5, std.math.nan(f64), std.math.inf(f64) }) |percent| {
+        const quota: core.Provider.Quota = .{ .secondary = .{ .used_percent = percent } };
+        try std.testing.expectError(error.InvalidReport, writer.send(&.{ .quota = quota }));
+        var payload: std.Io.Writer = .fixed(&payload_buffer);
+        try writeQuota(&payload, &quota);
+        var decoder: Decoder = .{};
+        const record = framed(&record_buffer, .quota, payload.buffered());
+        try std.testing.expectError(error.InvalidReport, decoder.decode(record));
+    }
+    var flagged: Decoder = .{};
+    const bad_flag = framed(&record_buffer, .quota, &.{ 2, 0 });
+    try std.testing.expectError(error.InvalidReport, flagged.decode(bad_flag));
+    for ([_]f64{ -1, std.math.nan(f64), core.Provider.amount_usd_max + 1 }) |amount| {
+        const credits: core.Provider.Credits = .{ .total = 10, .used = amount };
+        try std.testing.expectError(error.InvalidReport, writer.send(&.{ .credits = credits }));
+        var payload: std.Io.Writer = .fixed(&payload_buffer);
+        try payload.writeInt(u64, @bitCast(credits.total), .little);
+        try payload.writeInt(u64, @bitCast(credits.used), .little);
+        var decoder: Decoder = .{};
+        const record = framed(&record_buffer, .credits, payload.buffered());
+        try std.testing.expectError(error.InvalidReport, decoder.decode(record));
+    }
 }
 
 test "a rejected record leaves the decoder ready for the next record" {

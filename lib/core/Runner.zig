@@ -2,6 +2,7 @@ const std = @import("std");
 
 const actor = @import("actor.zig");
 const Conversation = @import("Conversation.zig");
+const Provider = @import("Provider.zig");
 const Tool = @import("Tool.zig");
 
 const Runner = @This();
@@ -32,18 +33,20 @@ pub const Sink = actor.Sink(Event);
 
 pub const Event = union(enum) {
     cost: f64,
+    quota: Provider.Quota,
+    credits: Provider.Credits,
     progress: Tool.Progress,
 
     pub fn dupe(self: *const Event, gpa: std.mem.Allocator) error{OutOfMemory}!Event {
         return switch (self.*) {
-            .cost => self.*,
+            .cost, .quota, .credits => self.*,
             .progress => |*progress| .{ .progress = try progress.dupe(gpa) },
         };
     }
 
     pub fn deinit(self: *const Event, gpa: std.mem.Allocator) void {
         switch (self.*) {
-            .cost => {},
+            .cost, .quota, .credits => {},
             .progress => |*progress| progress.deinit(gpa),
         }
     }

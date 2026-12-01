@@ -223,7 +223,7 @@ fn drainCosts(context: *const Context, reports: *ReportPipe, decoder: *ReportPip
             const report = decoded.report orelse continue;
             switch (report) {
                 .cost => |amount| context.sink.emit(context.host.io, &.{ .cost = amount }),
-                .phase => {},
+                .phase, .quota, .credits => {},
             }
         }
     }
@@ -299,15 +299,20 @@ fn capture(
 const Phases = struct {
     context: *const Context,
     current: core.Tool.Progress.Subagent,
+    same_account: bool,
 
     fn init(context: *const Context, agent: *const core.Tool.Agent) error{OutOfMemory}!Phases {
         const io = context.host.io;
-        return .{ .context = context, .current = .{
-            .agent = try agent.dupe(context.gpa),
-            .phase = .starting,
-            .phase_started_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds(),
-            .reports = 0,
-        } };
+        return .{
+            .context = context,
+            .current = .{
+                .agent = try agent.dupe(context.gpa),
+                .phase = .starting,
+                .phase_started_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds(),
+                .reports = 0,
+            },
+            .same_account = sameAccount(agent.model, context.variable(Context.model_variable)),
+        };
     }
 
     fn deinit(self: *Phases) void {
@@ -325,6 +330,12 @@ const Phases = struct {
         const io = self.context.host.io;
         switch (report.*) {
             .cost => |amount| self.context.sink.emit(io, &.{ .cost = amount }),
+            .quota => |quota| if (self.same_account) {
+                self.context.sink.emit(io, &.{ .quota = quota });
+            },
+            .credits => |credits| if (self.same_account) {
+                self.context.sink.emit(io, &.{ .credits = credits });
+            },
             .phase => |*phase| {
                 const previous = &self.current;
                 const changed = !phase.eql(&previous.phase);
@@ -345,6 +356,12 @@ const Phases = struct {
         }
     }
 };
+
+fn sameAccount(model: []const u8, maybe_session_model: ?[]const u8) bool {
+    const session_model = maybe_session_model orelse return false;
+    const slash = std.mem.findScalar(u8, model, '/') orelse return false;
+    return std.mem.startsWith(u8, session_model, model[0 .. slash + 1]);
+}
 
 const Finished = struct {
     term: std.process.Child.Term,
@@ -471,6 +488,18 @@ test "a reply keeps its head within the line and byte limits of a read and state
     try testing.expectConditions(&whole, &.{});
 }
 
+fn writeReadings(tmp: *std.testing.TmpDir, reports: []const ReportPipe.Report) !void {
+    const io = std.testing.io;
+    var pipe = try ReportPipe.init();
+    defer pipe.deinit(io);
+    const writer = try testing.reportWriter(&pipe);
+    for (reports) |*report| try writer.send(report);
+    var buffer: [1024]u8 = undefined;
+    const count = try pipe.readQueued(&buffer);
+    try std.testing.expectEqual(@as(usize, 0), try pipe.readQueued(buffer[count..]));
+    try tmp.dir.writeFile(io, .{ .sub_path = "readings", .data = buffer[0..count] });
+}
+
 test "a failed run keeps its partial reply and its failure, and a stop names the stop" {
     const gpa = std.testing.allocator;
     const cases = [_]struct {
@@ -561,9 +590,9 @@ test "the subagent starts the run with the session values and reports its phases
         \\cat > prompt
         \\printf '%s' "${DRINKY_BASH:-unset}" > marker
         \\report="/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\003\002\001\000\003' >"$report"
-        \\printf 'drinky\000\003\001\010\000\000\000\000\000\000\000\004\100' >"$report"
-        \\printf 'drinky\000\003\002\001\000\002' >"$report"
+        \\printf 'drinky\000\004\002\001\000\003' >"$report"
+        \\printf 'drinky\000\004\001\010\000\000\000\000\000\000\000\004\100' >"$report"
+        \\printf 'drinky\000\004\002\001\000\002' >"$report"
         \\printf 'All good.\n'
         \\
     ;
@@ -612,7 +641,7 @@ test "the subagent starts the run with the session values and reports its phases
             phases[count] = std.meta.activeTag(subagent.phase);
             count += 1;
         },
-        .cost => {},
+        .cost, .quota, .credits => {},
     };
     try std.testing.expectEqual(@as(usize, 3), count);
     try std.testing.expectEqualSlices(
@@ -629,6 +658,83 @@ fn expectFile(tmp: *std.testing.TmpDir, name: []const u8, expected: []const u8) 
     try std.testing.expectEqualStrings(expected, text);
 }
 
+test "the subagent forwards the quota and the credits of a run on the session account only" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\#!/bin/sh
+        \\cd "$(dirname "$0")"
+        \\cat > /dev/null
+        \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
+        \\printf 'Done.\n'
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "drinky",
+        .data = script,
+        .flags = .{ .permissions = .executable_file },
+    });
+    const quota: core.Provider.Quota = .{
+        .primary = .{ .used_percent = 42, .window_minutes = 300, .reset_seconds = 600 },
+    };
+    const credits: core.Provider.Credits = .{ .total = 10, .used = 4 };
+    try writeReadings(&tmp, &.{ .{ .quota = quota }, .{ .credits = credits }, .{ .cost = 0.5 } });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
+    defer gpa.free(executable);
+    const inherited = [_:null]?[*:0]const u8{"PATH=/bin:/usr/bin"};
+    const variables = Context.sessionVariables("openai-api-key/gpt-5.6-sol", .high);
+    const cases = [_]struct { input: []const u8, forwarded: bool }{
+        .{ .input = "{\"prompt\":\"Review.\"}", .forwarded = true },
+        .{
+            .input = "{\"prompt\":\"Review.\",\"model\":\"openai-api-key/gpt-5.6-luna\"}",
+            .forwarded = true,
+        },
+        .{
+            .input = "{\"prompt\":\"Review.\",\"model\":\"openai/gpt-5.6-sol\"}",
+            .forwarded = false,
+        },
+        .{
+            .input = "{\"prompt\":\"Review.\",\"model\":\"anthropic-api-key/claude-opus-5\"}",
+            .forwarded = false,
+        },
+    };
+    for (cases) |case| {
+        var events: testing.Events = .{};
+        defer events.deinit();
+        const context: Context = .{
+            .gpa = gpa,
+            .host = .{
+                .io = io,
+                .executable = executable,
+                .environ = .{ .block = .{ .slice = &inherited } },
+            },
+            .sink = events.sink(),
+            .variables = &variables,
+        };
+        const result = try run(&context, case.input);
+        defer result.deinit(gpa);
+        try std.testing.expectEqualStrings("Done.", result.content);
+        try events.expectCosts(&.{0.5});
+        var readings: usize = 0;
+        for (events.recorded()) |*event| switch (event.*) {
+            .quota => |*seen| {
+                try std.testing.expectEqualDeep(quota, seen.*);
+                readings += 1;
+            },
+            .credits => |seen| {
+                try std.testing.expectEqual(credits, seen);
+                readings += 1;
+            },
+            .cost, .progress => {},
+        };
+        try std.testing.expectEqual(@as(usize, if (case.forwarded) 2 else 0), readings);
+    }
+}
+
 test "a cancel stops the subagent process and keeps its costs" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -640,8 +746,8 @@ test "a cancel stops the subagent process and keeps its costs" {
         \\cat > /dev/null
         \\echo $$ > pid
         \\report="/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\003\001\010\000\000\000\000\000\000\000\004\100' >"$report"
-        \\printf 'drinky\000\003\002\001\000\002' >"$report"
+        \\printf 'drinky\000\004\001\010\000\000\000\000\000\000\000\004\100' >"$report"
+        \\printf 'drinky\000\004\002\001\000\002' >"$report"
         \\kill -STOP $$
         \\
     ;

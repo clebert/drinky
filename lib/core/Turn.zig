@@ -373,6 +373,8 @@ const CallSink = struct {
         const turn = self.turn;
         switch (event.*) {
             .cost => |amount| turn.emit(&.{ .cost = amount }),
+            .quota => |quota| turn.emit(&.{ .quota = quota }),
+            .credits => |credits| turn.emit(&.{ .credits = credits }),
             .progress => |*progress| {
                 const kept = progress.dupe(turn.gpa) catch fatal.outOfMemory();
                 if (self.pending.progress) |*previous| previous.deinit(turn.gpa);

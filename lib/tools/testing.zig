@@ -66,7 +66,7 @@ pub const Events = struct {
                 try std.testing.expectApproxEqAbs(expected[seen], amount, 1e-9);
                 seen += 1;
             },
-            .progress => {},
+            .quota, .credits, .progress => {},
         };
         try std.testing.expectEqual(expected.len, seen);
     }
@@ -84,7 +84,7 @@ pub const Events = struct {
                 },
                 .subagent => {},
             },
-            .cost => {},
+            .cost, .quota, .credits => {},
         };
         try std.testing.expectEqual(expected.len, seen);
     }

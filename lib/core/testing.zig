@@ -120,7 +120,7 @@ const FakeRunner = struct {
     timed_out: bool = false,
     canceled: u32 = 0,
     resets: u32 = 0,
-    charges: []const f64 = &.{},
+    reports: []const Runner.Event = &.{},
     progress: ?Tool.Progress = null,
     probe: ?*Session = null,
     probed: std.ArrayList([]u8) = .empty,
@@ -178,7 +178,7 @@ const FakeRunner = struct {
         sink: Runner.Sink,
     ) Runner.Error!Tool.Output {
         const self: *FakeRunner = @ptrCast(@alignCast(ptr));
-        for (self.charges) |amount| sink.emit(self.io, &.{ .cost = amount });
+        for (self.reports) |*report| sink.emit(self.io, report);
         if (self.progress) |progress| sink.emit(self.io, &.{ .progress = progress });
         if (self.probe) |session| try self.probeDurable(session);
         const recorded = try self.record(call, items.len, variables);
