@@ -28,9 +28,16 @@ when the user drops it.
   protection. Trigger: a Zig release that fixes the defect.
 - The start of Drinky reads the config file, the instruction files, and the sandbox file without a
   time limit. It also resolves the directories of the sandbox file and scans the skill directories
-  without a time limit. A file system call that does not return stops the start. A pending macOS
-  privacy prompt causes such a call. The tools and the skill file reads already stop such a call
-  after their time limit when the call accepts a cancel.
+  without a time limit. The other file system calls of `Controller.create` have no time limit
+  either. Examples are the account files, the saved state, the session files, and the Git files. A
+  file system call that does not return stops the start. A pending macOS privacy prompt causes such
+  a call. The tools and the skill file reads already stop such a call after their time limit when
+  the call accepts a cancel. A time limit cannot end a call that ignores the cancel. After the time
+  limit, `core.timeout` cancels the task and waits for its end. Zig 0.17.1 sends `SIGIO` to the
+  blocked thread until the call returns. No test shows that a call behind a pending privacy prompt
+  returns `EINTR`. In the terminal client, Ctrl+C has no effect during such a stop, because
+  `Tty.init` turns off `ISIG` before `App.init` creates the controller. A `SIGHUP` or a `SIGTERM`
+  ends such a stop only when the kernel interrupts the blocked call.
 - Drinky reads the config file, the sandbox file, the instruction files, and the skill list only at
   startup. A new skill, a config change, or a new writable directory takes effect only after a
   restart. A clear of the conversation can read them again. The clears are `/new`, a clear through
