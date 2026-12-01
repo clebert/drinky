@@ -26,15 +26,16 @@ when the user drops it.
   allocator, so it can lose a cancel too. The pull request
   [ziglang/zig#36010](https://codeberg.org/ziglang/zig/pulls/36010) adds the missing cancel
   protection. Trigger: a Zig release that fixes the defect.
-- The start of Drinky reads the config file and the instruction files and scans the skill
-  directories without a time limit. A file system call that does not return stops the start. A
-  pending macOS privacy prompt causes such a call. The tools and the skill file reads already stop
-  such a call after their time limit when the call accepts a cancel.
-- Drinky reads the config file, the instruction files, and the skill list only at startup. A new
-  skill or a config change takes effect only after a restart. A clear of the conversation can read
-  them again. The clears are `/new`, a clear through MCP, and the apply of a gist. A change of the
-  system prompt during a conversation invalidates the Anthropic prompt cache of the system prompt
-  and of all messages. Source:
+- The start of Drinky reads the config file, the instruction files, and the sandbox file without a
+  time limit. It also resolves the directories of the sandbox file and scans the skill directories
+  without a time limit. A file system call that does not return stops the start. A pending macOS
+  privacy prompt causes such a call. The tools and the skill file reads already stop such a call
+  after their time limit when the call accepts a cancel.
+- Drinky reads the config file, the sandbox file, the instruction files, and the skill list only at
+  startup. A new skill, a config change, or a new writable directory takes effect only after a
+  restart. A clear of the conversation can read them again. The clears are `/new`, a clear through
+  MCP, and the apply of a gist. A change of the system prompt during a conversation invalidates the
+  Anthropic prompt cache of the system prompt and of all messages. Source:
   <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>. The `interface` keys set
   the initial values of `/verbose` and `/mcp`. A reload must keep or reset these session values by
   an explicit rule. `Harness.init` builds the config, the discovery, and the system prompt once.
@@ -78,9 +79,6 @@ when the user drops it.
   instruction file from the idea above.
 - A `--readonly` flag can block every write of the tools. Drinky then also leaves out the `write`
   and `edit` tools.
-- The sandbox has a fixed list of writable caches: `~/.cache/zig` and `~/.npm`. A config key can add
-  more directories. The tools can write `~/.drinky/config.json`, so the key must live in a file that
-  the tools cannot write.
 - A restart ends a running subagent call as canceled, and the subagent loses its work. A run can
   save its own session file, and the `subagent` tool can continue that subagent when the parent
   repeats the call after a resume.

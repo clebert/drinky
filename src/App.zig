@@ -3808,6 +3808,25 @@ test "the start escapes a control character in an unknown config key" {
     try rig.waitFor(&.{.{ .text = "Drinky ignored the unknown config key \"\\x1b[2J\" in " }});
 }
 
+test "the start reports an unknown key and a skipped directory of the sandbox file" {
+    if (!tools.Sandbox.available) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .files = &.{.{
+            ".drinky/sandbox.json",
+            "{\"writable_directories\":[\"cargo\"],\"mystery\":1}",
+        }},
+        .window = .{ .columns = 400, .rows = 40 },
+    });
+    defer rig.deinit();
+    try rig.waitFor(&.{
+        .{ .text = "Drinky ignored the unknown key \"mystery\" in the sandbox file " },
+        .{ .text = "Drinky ignored the writable directory \"cargo\" in " },
+        .{ .text = "because the path must start with / or ~/." },
+    });
+}
+
 test "a start without an account opens the sign-in picker with a notice" {
     var rig: Rig = undefined;
     try rig.init(&.{});

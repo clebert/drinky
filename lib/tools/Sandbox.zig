@@ -5,6 +5,9 @@ const Sandbox = @This();
 
 directories: []const []const u8,
 files: []const []const u8,
+protected: []const []const u8,
+
+pub const Access = enum { writable, outside, protected };
 
 pub const available = switch (builtin.os.tag) {
     .macos => true,
@@ -39,14 +42,17 @@ pub fn inherited() bool {
     };
 }
 
-pub fn allows(self: *const Sandbox, path: []const u8) bool {
+pub fn access(self: *const Sandbox, path: []const u8) Access {
+    for (self.protected) |file| {
+        if (std.ascii.eqlIgnoreCase(file, path)) return .protected;
+    }
     for (self.directories) |directory| {
-        if (contains(&.{ .directory = directory, .path = path })) return true;
+        if (contains(&.{ .directory = directory, .path = path })) return .writable;
     }
     for (self.files) |file| {
-        if (std.mem.eql(u8, file, path)) return true;
+        if (std.mem.eql(u8, file, path)) return .writable;
     }
-    return false;
+    return .outside;
 }
 
 pub fn argv(
@@ -92,6 +98,18 @@ fn writeProfile(self: *const Sandbox, writer: *std.Io.Writer) std.Io.Writer.Erro
         try writer.writeAll("$\")\n");
     }
     try writer.writeAll(")\n");
+    if (self.protected.len == 0) return;
+    try writer.writeAll("(deny file-write*\n");
+    for (self.protected) |file| {
+        try writer.writeAll("  (regex \"^");
+        for (file) |byte| {
+            if (std.ascii.isAlphabetic(byte)) {
+                try writer.print("[{c}{c}]", .{ std.ascii.toLower(byte), std.ascii.toUpper(byte) });
+            } else try writeRegexQuoted(writer, &.{byte});
+        }
+        try writer.writeAll("$\")\n");
+    }
+    try writer.writeAll(")\n");
 }
 
 fn writeFilter(
@@ -118,21 +136,26 @@ fn writeRegexQuoted(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Erro
     }
 }
 
-test "a sandbox allows a path inside its directories and its exact files" {
+test "a sandbox allows its directories and its exact files, but no protected file in them" {
     const sandbox: Sandbox = .{
         .directories = &.{ "/work/repo", "/tmp/" },
         .files = &.{"/home/.drinky/auth.json"},
+        .protected = &.{ "/work/repo/sandbox.json", "/home/.drinky/sandbox.json" },
     };
-    const cases = [_]struct { path: []const u8, allowed: bool }{
-        .{ .path = "/work/repo", .allowed = true },
-        .{ .path = "/work/repo/src/a.zig", .allowed = true },
-        .{ .path = "/work/repository", .allowed = false },
-        .{ .path = "/work", .allowed = false },
-        .{ .path = "/tmp/a", .allowed = true },
-        .{ .path = "/tmpa", .allowed = false },
-        .{ .path = "/home/.drinky/auth.json", .allowed = true },
-        .{ .path = "/home/.drinky/auth.json.bak", .allowed = false },
-        .{ .path = "/home/.drinky", .allowed = false },
+    const cases = [_]struct { path: []const u8, access: Access }{
+        .{ .path = "/work/repo", .access = .writable },
+        .{ .path = "/work/repo/src/a.zig", .access = .writable },
+        .{ .path = "/work/repository", .access = .outside },
+        .{ .path = "/work", .access = .outside },
+        .{ .path = "/tmp/a", .access = .writable },
+        .{ .path = "/tmpa", .access = .outside },
+        .{ .path = "/home/.drinky/auth.json", .access = .writable },
+        .{ .path = "/home/.drinky/auth.json.bak", .access = .outside },
+        .{ .path = "/home/.drinky", .access = .outside },
+        .{ .path = "/work/repo/sandbox.json", .access = .protected },
+        .{ .path = "/work/repo/SANDBOX.json", .access = .protected },
+        .{ .path = "/work/repo/sandbox.json.bak", .access = .writable },
+        .{ .path = "/home/.drinky/sandbox.json", .access = .protected },
     };
-    for (cases) |case| try std.testing.expectEqual(case.allowed, sandbox.allows(case.path));
+    for (cases) |case| try std.testing.expectEqual(case.access, sandbox.access(case.path));
 }

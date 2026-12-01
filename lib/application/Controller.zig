@@ -878,6 +878,7 @@ fn reportStart(self: *Controller) !void {
     });
     defer config_reports.deinit(self.gpa);
     try self.recordReports(&config_reports);
+    try self.recordReports(&self.harness.sandbox_reports);
     try self.recordReports(&config.user_instructions.reports);
     try self.recordReports(&self.harness.project_instructions.reports);
     try self.recordReports(&self.harness.skill_registry.reports);

@@ -3,6 +3,7 @@ const accounts = @import("accounts");
 const core = @import("core");
 const tools = @import("tools");
 const Config = @import("Config.zig");
+const sandbox = @import("sandbox.zig");
 
 const Options = struct {
     config: *const Config,
@@ -41,7 +42,7 @@ const discovery =
     \\
 ;
 
-const sandbox =
+const sandbox_rules = std.fmt.comptimePrint(
     \\
     \\## Sandbox
     \\
@@ -56,6 +57,7 @@ const sandbox =
     \\- The cache directory of the user below `/var/folders/`. Clang and Swift keep their module
     \\  caches there.
     \\- `~/.cache/zig` and `~/.npm`.
+    \\- The directories in the sandbox file `~/.drinky/sandbox.json`.
     \\- `auth.json` and `models.json` in `~/.drinky/`, so that a subagent can save a refreshed
     \\  sign-in and drop the models of a rejected account.
     \\- `config.json` in `~/.drinky/`, so that the agent can change the config file for the user.
@@ -66,10 +68,27 @@ const sandbox =
     \\`swift build` needs `--disable-sandbox`. Drinky starts no second sandbox when it already runs
     \\in one, such as in a subagent. Its commands then stay in the outer sandbox. The
     \\sandbox guards against mistakes of the agent, not against a hostile agent. On other systems,
-    \\Drinky runs the tools without a sandbox. For protection against a hostile agent or an
-    \\untrusted repository, run Drinky in a container or a virtual machine.
+    \\Drinky runs the tools without a sandbox and does not read the sandbox file. For protection
+    \\against a hostile agent or an untrusted repository, run Drinky in a container or a virtual
+    \\machine.
     \\
-;
+    \\The `writable_directories` key of the sandbox file adds writable directories:
+    \\
+    \\```json
+    \\{{ "writable_directories": ["~/.cargo", "~/go", "~/Library/Caches/go-build"] }}
+    \\```
+    \\
+    \\- An entry is an absolute path or starts with `~/`.
+    \\- Drinky resolves symbolic links. An entry can name a directory that does not exist yet.
+    \\- Drinky reads at most {d} entries.
+    \\- Drinky skips an invalid entry and reports each problem of the file at startup. An
+    \\  unreadable file adds no directory.
+    \\- Drinky reads the file only at startup, so a change takes effect after a restart.
+    \\- Only the user can change the sandbox file. The tools cannot write it, also inside a
+    \\  writable directory.
+    \\- `config.json` holds no writable directories.
+    \\
+, .{sandbox.writable_directories_max});
 
 const repository =
     \\
@@ -100,7 +119,7 @@ fn write(
     try writer.writeAll(configuration);
     try writer.writeAll(discovery);
     try writeSkillRules(writer);
-    try writer.writeAll(sandbox);
+    try writer.writeAll(sandbox_rules);
     try writeSystemHeaders(writer);
     try writer.writeAll(repository);
 }

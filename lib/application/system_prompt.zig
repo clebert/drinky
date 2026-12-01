@@ -182,7 +182,10 @@ fn writeSandbox(
             "Programs with the setuid bit, such as ps and sudo, do not start.\n" ++
             "A program that starts its own sandbox fails, so run swift build with " ++
             "--disable-sandbox.\n" ++
-            "Ask the user to run a command that needs more access.\n\n" ++
+            "Ask the user to run a command that needs more access.\n" ++
+            "Ask the user to add a needed directory to ~/.drinky/sandbox.json, because only " ++
+            "the user can change it.\n" ++
+            "A change of that file takes effect after a restart of Drinky.\n\n" ++
             "<writable_directories>\n",
     );
     for (sandbox.directories) |directory| {
@@ -548,6 +551,7 @@ test "the sandbox section lists each writable directory after the environment" {
     const sandbox: tools.Sandbox = .{
         .directories = &.{ "/work", "/tmp/a&b" },
         .files = &.{"/home/.drinky/auth.json"},
+        .protected = &.{},
     };
     var options = emptyOptions();
     options.sandbox = &sandbox;
@@ -564,7 +568,10 @@ test "the sandbox section lists each writable directory after the environment" {
             "Programs with the setuid bit, such as ps and sudo, do not start.\n" ++
             "A program that starts its own sandbox fails, so run swift build with " ++
             "--disable-sandbox.\n" ++
-            "Ask the user to run a command that needs more access.\n\n" ++
+            "Ask the user to run a command that needs more access.\n" ++
+            "Ask the user to add a needed directory to ~/.drinky/sandbox.json, because only " ++
+            "the user can change it.\n" ++
+            "A change of that file takes effect after a restart of Drinky.\n\n" ++
             "<writable_directories>\n" ++
             "  <directory>/work</directory>\n" ++
             "  <directory>/tmp/a&amp;b</directory>\n" ++

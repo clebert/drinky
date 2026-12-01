@@ -312,23 +312,53 @@ test "a sandboxed write reaches only the real paths that the sandbox allows" {
     defer gpa.free(inside);
     const store_file = try std.Io.Dir.path.join(gpa, &.{ root, "store", "auth.json" });
     defer gpa.free(store_file);
-    const sandbox: Sandbox = .{ .directories = &.{inside}, .files = &.{store_file} };
+    const protected_file = try std.Io.Dir.path.join(gpa, &.{ inside, "sub", "sandbox.json" });
+    defer gpa.free(protected_file);
+    const sandbox: Sandbox = .{
+        .directories = &.{inside},
+        .files = &.{store_file},
+        .protected = &.{protected_file},
+    };
     const context: Context = .{
         .sink = testing.discard_sink,
         .gpa = gpa,
         .host = .{ .io = io, .sandbox = &sandbox },
     };
-    const cases = [_]struct { path: []const u8, written: []const u8, allowed: bool }{
-        .{ .path = "inside/sub/new.txt", .written = "inside/sub/new.txt", .allowed = true },
-        .{ .path = "store/auth.json", .written = "store/auth.json", .allowed = true },
-        .{ .path = "store/other.json", .written = "store/other.json", .allowed = false },
-        .{ .path = "outside/new.txt", .written = "outside/new.txt", .allowed = false },
-        .{ .path = "inside/link.txt", .written = "outside/linked.txt", .allowed = false },
-        .{ .path = "inside/folder/new.txt", .written = "outside/new.txt", .allowed = false },
+    const outside_refusal = "because the path is outside the sandbox.";
+    const protected_refusal = "because only the user can change this file.";
+    const cases = [_]struct { path: []const u8, written: []const u8, refusal: ?[]const u8 }{
+        .{ .path = "inside/sub/new.txt", .written = "inside/sub/new.txt", .refusal = null },
+        .{ .path = "store/auth.json", .written = "store/auth.json", .refusal = null },
+        .{
+            .path = "store/other.json",
+            .written = "store/other.json",
+            .refusal = outside_refusal,
+        },
+        .{ .path = "outside/new.txt", .written = "outside/new.txt", .refusal = outside_refusal },
+        .{
+            .path = "inside/link.txt",
+            .written = "outside/linked.txt",
+            .refusal = outside_refusal,
+        },
+        .{
+            .path = "inside/folder/new.txt",
+            .written = "outside/new.txt",
+            .refusal = outside_refusal,
+        },
         .{
             .path = "inside/sub/../../outside/up.txt",
             .written = "outside/up.txt",
-            .allowed = false,
+            .refusal = outside_refusal,
+        },
+        .{
+            .path = "inside/sub/sandbox.json",
+            .written = "inside/sub/sandbox.json",
+            .refusal = protected_refusal,
+        },
+        .{
+            .path = "inside/sub/SANDBOX.json",
+            .written = "inside/sub/SANDBOX.json",
+            .refusal = protected_refusal,
         },
     };
     for (cases) |case| {
@@ -345,12 +375,11 @@ test "a sandboxed write reaches only the real paths that the sandbox allows" {
         defer gpa.free(input);
         const result = try run(&context, input);
         defer result.deinit(gpa);
-        try std.testing.expectEqual(!case.allowed, result.hasFailure());
+        try std.testing.expectEqual(case.refusal != null, result.hasFailure());
         const exists = if (tmp.dir.access(io, case.written, .{})) true else |_| false;
-        try std.testing.expectEqual(case.allowed, exists);
-        if (!case.allowed) try std.testing.expect(
-            std.mem.endsWith(u8, result.content, "because the path is outside the sandbox."),
-        );
+        try std.testing.expectEqual(case.refusal == null, exists);
+        if (case.refusal) |refusal|
+            try std.testing.expect(std.mem.endsWith(u8, result.content, refusal));
     }
 }
 
@@ -365,7 +394,7 @@ test "a directory that becomes a link after the sandbox check keeps the write in
     defer gpa.free(root);
     const inside = try std.Io.Dir.path.join(gpa, &.{ root, "inside" });
     defer gpa.free(inside);
-    const sandbox: Sandbox = .{ .directories = &.{inside}, .files = &.{} };
+    const sandbox: Sandbox = .{ .directories = &.{inside}, .files = &.{}, .protected = &.{} };
     const swap: SwapIo = .init();
     const context: Context = .{
         .sink = testing.discard_sink,

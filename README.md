@@ -111,6 +111,14 @@ terminal keeps the file. A start without `--resume` deletes each file that is ol
 On macOS, a sandbox lets the tools write only to the project, the temporary and cache directories,
 and the account and config files of Drinky. Reads and the network stay open. Linux has no sandbox.
 
+A build tool that writes to another directory, such as Cargo to `~/.cargo`, fails with
+`Operation not permitted`. Add each such directory to `~/.drinky/sandbox.json`, and then restart
+Drinky. The tools cannot change this file.
+
+```json
+{ "writable_directories": ["~/.cargo", "~/go", "~/Library/Caches/go-build"] }
+```
+
 The sandbox guards against mistakes of the agent, not against a hostile agent. Run Drinky in a
 container or a virtual machine for an untrusted repository. MCP access starts off unless the config
 file turns it on. While it is on, any process of the same user can submit work to the instance.

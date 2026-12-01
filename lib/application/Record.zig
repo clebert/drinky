@@ -105,6 +105,7 @@ pub const Event = union(enum) {
     config_keys_omitted: []const u8,
     instruction_report: InstructionReport,
     skill_report: SkillReport,
+    sandbox_report: SandboxReport,
     reports_omitted: Subject,
     session_resumed,
     session_unread: PathCause,
@@ -250,7 +251,7 @@ pub const Event = union(enum) {
         max: f64,
     };
     pub const ConfigKey = struct { path: []const u8, key: []const u8 };
-    pub const Subject = enum { config, instructions, skills };
+    pub const Subject = enum { config, instructions, skills, sandbox };
     pub const InstructionReport = struct {
         scope: Scope,
         problem: Problem,
@@ -317,6 +318,15 @@ pub const Event = union(enum) {
             directory: []const u8,
         };
         pub const Shadowed = struct { path: []const u8, name: []const u8, winner: []const u8 };
+    };
+    pub const SandboxReport = union(enum) {
+        unread: PathCause,
+        key_unknown: ConfigKey,
+        entry_invalid: InvalidEntry,
+        entries_capped: PathLimit,
+
+        pub const InvalidEntry = struct { path: []const u8, entry: []const u8, reason: Reason };
+        pub const Reason = enum { relative, nul };
     };
 
     pub fn fromRefresh(account: usize, refresh: *const accounts.Registry.Refresh) ?Event {

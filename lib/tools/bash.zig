@@ -476,7 +476,11 @@ const libc = struct {
 test "a command inside an inherited sandbox starts no second sandbox" {
     if (!Sandbox.inherited()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    const sandbox: Sandbox = .{ .directories = &.{"/nonexistent/drinky"}, .files = &.{} };
+    const sandbox: Sandbox = .{
+        .directories = &.{"/nonexistent/drinky"},
+        .files = &.{},
+        .protected = &.{},
+    };
     const context: Context = .{
         .sink = testing.discard_sink,
         .gpa = gpa,
@@ -489,7 +493,7 @@ test "a command inside an inherited sandbox starts no second sandbox" {
     try std.testing.expectEqualStrings("started\n", result.content);
 }
 
-test "a sandboxed command writes only to its sandbox and opens a pty" {
+test "a sandboxed command writes only to its sandbox, never to a protected file, and opens a pty" {
     if (!Sandbox.available or Sandbox.inherited()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -507,26 +511,53 @@ test "a sandboxed command writes only to its sandbox and opens a pty" {
     var atomic = try tmp.dir.createFileAtomic(io, "store/auth.json", .{ .replace = true });
     defer atomic.deinit(io);
     const replacement_name = std.fmt.hex(atomic.file_basename_hex);
+    var protected_path_buffer: [2][std.Io.Dir.max_path_bytes]u8 = undefined;
+    const protected_paths = [_][]const u8{
+        try std.mem.print(&protected_path_buffer[0], "{s}/sandbox.json", .{inside}),
+        try std.mem.print(&protected_path_buffer[1], "{s}/absent.json", .{inside}),
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = inside_name ++ "/sandbox.json", .data = "kept" });
 
-    const sandbox: Sandbox = .{ .directories = &.{inside}, .files = &.{store_file} };
+    const sandbox: Sandbox = .{
+        .directories = &.{inside},
+        .files = &.{store_file},
+        .protected = &protected_paths,
+    };
     const context: Context = .{
         .gpa = gpa,
         .host = .{ .io = io, .sandbox = &sandbox },
         .sink = testing.discard_sink,
     };
     const command = try gpa.print(
-        "cd '{s}' && : > '{s}/new' && : > store/auth.json && : > store/{s} && echo allowed; " ++
+        "cd '{[root]s}' && : > '{[inside]s}/new' && : > store/auth.json && " ++
+            ": > store/{[replacement]s} && echo allowed; " ++
             "{{ : > outside; }} 2>/dev/null || echo outside denied; " ++
             "{{ : > store/other; }} 2>/dev/null || echo sibling denied; " ++
+            "{{ : > '{[inside]s}/sandbox.json'; }} 2>/dev/null || echo protected write denied; " ++
+            "{{ : > '{[inside]s}/staged' && mv '{[inside]s}/staged' '{[inside]s}/sandbox.json'; " ++
+            "}} 2>/dev/null || echo protected move denied; " ++
+            "{{ rm -f '{[inside]s}/sandbox.json'; }} 2>/dev/null || " ++
+            "echo protected remove denied; " ++
+            "{{ : > '{[inside]s}/absent.json'; }} 2>/dev/null || echo protected create denied; " ++
+            "{{ : > '{[inside]s}/ABSENT.json'; }} 2>/dev/null || echo protected case denied; " ++
             "{{ script -q /dev/null true; }} >/dev/null 2>&1 && echo pty opened",
-        .{ root, inside_name, &replacement_name },
+        .{ .root = root, .inside = inside_name, .replacement = &replacement_name },
     );
     defer gpa.free(command);
     const result = try runWithTimeout(&context, command, Context.Bash.timeout_ms_max);
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings(
-        "allowed\noutside denied\nsibling denied\npty opened\n",
+        "allowed\noutside denied\nsibling denied\nprotected write denied\n" ++
+            "protected move denied\nprotected remove denied\nprotected create denied\n" ++
+            "protected case denied\npty opened\n",
         result.content,
+    );
+    const kept = try tmp.dir.readFileAlloc(io, inside_name ++ "/sandbox.json", gpa, .limited(16));
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("kept", kept);
+    inline for (.{ "/absent.json", "/ABSENT.json" }) |name| try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(io, inside_name ++ name, .{}),
     );
 }
 

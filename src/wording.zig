@@ -215,6 +215,7 @@ fn startupReport(value: *const application.Record.Event) bool {
         .config_keys_omitted,
         .instruction_report,
         .skill_report,
+        .sandbox_report,
         .reports_omitted,
         .session_unread,
         .session_foreign,
@@ -307,6 +308,7 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .config_unread,
         .config_key_unknown,
         .config_keys_omitted,
+        .sandbox_report,
         .reports_omitted,
         => .failure,
         .sign_in_failed => |sign_in| if (sign_in.reason == .canceled) .information else .failure,
@@ -584,13 +586,43 @@ fn writeEvent(
         ),
         .instruction_report => |*report| try writeInstructionReport(writer, report),
         .skill_report => |*report| try writeSkillReport(gpa, writer, report),
+        .sandbox_report => |*report| try writeSandboxReport(writer, report),
         .reports_omitted => |subject| try writer.print(
             "Drinky omitted the remaining messages about the {s}.",
             .{switch (subject) {
                 .config => "config file",
                 .instructions => "instruction files",
                 .skills => "skill files",
+                .sandbox => "sandbox file",
             }},
+        ),
+    }
+}
+
+fn writeSandboxReport(
+    writer: *std.Io.Writer,
+    report: *const application.Record.Event.SandboxReport,
+) std.Io.Writer.Error!void {
+    switch (report.*) {
+        .unread => |unread| try writer.print(
+            "Drinky could not read the sandbox file {s} because of error {s}. The tools can " ++
+                "write to no directory from that file.",
+            .{ unread.path, unread.cause },
+        ),
+        .key_unknown => |unknown| try writer.print(
+            "Drinky ignored the unknown key \"{s}\" in the sandbox file {s}.",
+            .{ unknown.key, unknown.path },
+        ),
+        .entry_invalid => |invalid| try writer.print(
+            "Drinky ignored the writable directory \"{s}\" in {s} because {s}.",
+            .{ invalid.entry, invalid.path, switch (invalid.reason) {
+                .relative => "the path must start with / or ~/",
+                .nul => "the path contains a NUL character",
+            } },
+        ),
+        .entries_capped => |capped| try writer.print(
+            "Drinky used only the first {d} writable directories in {s}.",
+            .{ capped.limit, capped.path },
         ),
     }
 }
@@ -1283,6 +1315,41 @@ test "each report kind takes its severity" {
         defer message.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.severity, message.severity);
     }
+}
+
+test "a sandbox report names the file, and a skipped directory names its reason" {
+    const path = "/home/.drinky/sandbox.json";
+    const cases = [_]struct {
+        report: application.Record.Event.SandboxReport,
+        text: []const u8,
+    }{
+        .{
+            .report = .{ .unread = .{ .path = path, .cause = "SyntaxError" } },
+            .text = "Drinky could not read the sandbox file /home/.drinky/sandbox.json because " ++
+                "of error SyntaxError. The tools can write to no directory from that file.",
+        },
+        .{
+            .report = .{ .entry_invalid = .{
+                .path = path,
+                .entry = "cargo",
+                .reason = .relative,
+            } },
+            .text = "Drinky ignored the writable directory \"cargo\" in " ++
+                "/home/.drinky/sandbox.json because the path must start with / or ~/.",
+        },
+        .{
+            .report = .{ .entry_invalid = .{ .path = path, .entry = "/a", .reason = .nul } },
+            .text = "Drinky ignored the writable directory \"/a\" in /home/.drinky/sandbox.json " ++
+                "because the path contains a NUL character.",
+        },
+        .{
+            .report = .{ .entries_capped = .{ .path = path, .limit = 32 } },
+            .text = "Drinky used only the first 32 writable directories in " ++
+                "/home/.drinky/sandbox.json.",
+        },
+    };
+    for (&cases) |*case|
+        try expectEvent(&.{ .sandbox_report = case.report }, .failure, case.text);
 }
 
 test "a refusal names the action of its command, and a silent refusal holds no text" {

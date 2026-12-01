@@ -7,6 +7,7 @@ const tools = @import("tools");
 const Config = @import("Config.zig");
 const describe = @import("describe.zig");
 const discovery = @import("discovery/root.zig");
+const Reports = @import("Reports.zig");
 const sandbox = @import("sandbox.zig");
 const system_prompt = @import("system_prompt.zig");
 
@@ -20,6 +21,7 @@ required_missing: std.ArrayList(Config.RequiredSkill),
 required_capped: bool,
 sandbox_arena: std.heap.ArenaAllocator,
 sandbox_policy: ?tools.Sandbox,
+sandbox_reports: Reports,
 system: []const u8,
 document: []const u8,
 executable: ?[]const u8,
@@ -65,11 +67,13 @@ pub fn init(self: *Harness, gpa: std.mem.Allocator, io: std.Io, options: *const 
     self.required_capped = try self.resolveRequiredSkills(gpa);
     self.sandbox_arena = .init(gpa);
     errdefer self.sandbox_arena.deinit();
-    self.sandbox_policy = try sandbox.policy(self.sandbox_arena.allocator(), io, &.{
+    const setup = try sandbox.policy(self.sandbox_arena.allocator(), io, &.{
         .directories = directories,
         .root = self.project_instructions.projectRoot() orelse cwd,
         .environ = options.environ,
     });
+    self.sandbox_policy = setup.sandbox;
+    self.sandbox_reports = setup.reports;
     const tool_sandbox: ?*const tools.Sandbox =
         if (self.sandbox_policy) |*policy| policy else null;
 

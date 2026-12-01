@@ -24,7 +24,7 @@ const WriteError = WholeWriteError || Bound;
 const WholeWriteError = ResolveError ||
     std.Io.Dir.OpenError ||
     std.Io.Dir.RealPathError ||
-    error{OutsideSandbox} ||
+    error{ OutsideSandbox, ProtectedFile } ||
     std.Io.Dir.StatFileError ||
     std.Io.Dir.CreateFileAtomicError ||
     std.Io.File.Writer.Error ||
@@ -86,6 +86,12 @@ pub fn writeFailure(
         "Drinky cannot write {s} because the path is outside the sandbox.",
         .{path},
     );
+    if (err == error.ProtectedFile) return output.failure(
+        gpa,
+        .failed,
+        "Drinky cannot write {s} because only the user can change this file.",
+        .{path},
+    );
     return output.cannot(gpa, err, "write", path);
 }
 
@@ -138,12 +144,16 @@ fn checkSandbox(
     io: std.Io,
     sandbox: *const Sandbox,
     target: *const struct { parent: std.Io.Dir, name: []const u8 },
-) (std.Io.Dir.RealPathError || error{ OutOfMemory, OutsideSandbox })!void {
+) (std.Io.Dir.RealPathError || error{ OutOfMemory, OutsideSandbox, ProtectedFile })!void {
     var real_parent: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = try target.parent.realPath(io, &real_parent);
     const real_target = try std.Io.Dir.path.join(gpa, &.{ real_parent[0..length], target.name });
     defer gpa.free(real_target);
-    if (!sandbox.allows(real_target)) return error.OutsideSandbox;
+    switch (sandbox.access(real_target)) {
+        .writable => {},
+        .outside => return error.OutsideSandbox,
+        .protected => return error.ProtectedFile,
+    }
 }
 
 fn resolveLinks(

@@ -50,7 +50,7 @@ pub const Directories = struct {
     home: []const u8,
 };
 
-pub const Name = enum { auth, config, metadata, models, state };
+pub const Name = enum { auth, config, metadata, models, sandbox, state };
 
 pub fn locate(
     gpa: std.mem.Allocator,
@@ -62,6 +62,7 @@ pub fn locate(
         .config => "config.json",
         .metadata => "metadata.json",
         .models => "models.json",
+        .sandbox => "sandbox.json",
         .state => "state.json",
     };
     return std.Io.Dir.path.resolve(
