@@ -37,8 +37,8 @@ const Listener = struct {
     mail: std.Io.Queue(application.Mail),
     mail_buffer: [queue_capacity]application.Mail = undefined,
     activity: Activity = .{},
-    quota_sent: ?application.Statistics.QuotaReading = null,
-    credits_sent: ?application.Credits = null,
+    quota_sent: ?application.Statistics.Reading(application.Quota) = null,
+    credits_sent: ?application.Statistics.Reading(application.Credits) = null,
 
     const sink_vtable: application.Sink.VTable = .{ .emit = emit };
     const mailbox_vtable: application.Mailbox.VTable = .{ .post = post };
@@ -153,11 +153,12 @@ const Listener = struct {
         const reporter = self.reporter orelse return;
         if (!std.meta.eql(statistics.quota, self.quota_sent)) {
             self.quota_sent = statistics.quota;
-            if (statistics.quota) |reading| reporter.send(&.{ .quota = reading.windows }) catch {};
+            if (statistics.quota) |reading| reporter.send(&.{ .quota = reading.value }) catch {};
         }
         if (!std.meta.eql(statistics.credits, self.credits_sent)) {
             self.credits_sent = statistics.credits;
-            if (statistics.credits) |credits| reporter.send(&.{ .credits = credits }) catch {};
+            const reading = statistics.credits orelse return;
+            reporter.send(&.{ .credits = reading.value }) catch {};
         }
     }
 

@@ -54,6 +54,13 @@ pub const Clock = struct {
         return self.sleep_count;
     }
 
+    pub fn sleepDeadlineMs(self: *Clock) i64 {
+        const backend = self.threaded.io();
+        self.mutex.lockUncancelable(backend);
+        defer self.mutex.unlock(backend);
+        return self.sleep_deadline_ms;
+    }
+
     pub fn waitSleep(
         self: *Clock,
         seen: usize,

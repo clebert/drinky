@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const repeat_window_ms = 500;
+pub const reading_age_ms_max = 5 * std.time.ms_per_min;
 pub const key_hints = [_][]const u8{
     "Enter: Send",
     "Shift+Enter: New line",

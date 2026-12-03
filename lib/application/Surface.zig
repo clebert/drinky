@@ -30,20 +30,12 @@ pub const Time = struct { awake_ms: i64, boot_ms: i64 };
 pub const Statistics = struct {
     cost: f64 = 0,
     context_tokens: ?u64 = 0,
-    cache_usage: core.Provider.Usage = .{},
-    quota: ?QuotaReading = null,
-    credits: ?core.Provider.Credits = null,
+    cache: ?Reading(core.Provider.Usage) = null,
+    quota: ?Reading(core.Provider.Quota) = null,
+    credits: ?Reading(core.Provider.Credits) = null,
 
-    pub const QuotaReading = struct { windows: core.Provider.Quota, seen_ms: i64 };
-
-    fn forgetTurnEvidence(self: *Statistics) void {
-        self.cache_usage = .{};
-        self.forgetBilling();
-    }
-
-    fn forgetBilling(self: *Statistics) void {
-        self.quota = null;
-        self.credits = null;
+    pub fn Reading(comptime Value: type) type {
+        return struct { value: Value, seen_ms: i64 };
     }
 
     fn charge(
@@ -65,15 +57,16 @@ pub const Statistics = struct {
         boot_ms: i64,
         model: ?*const accounts.Model,
     }) void {
+        const seen_ms = options.boot_ms;
         switch (event.*) {
             .context => |tokens| self.context_tokens = tokens,
             .usage => |usage| {
-                if (options.turn_active) self.cache_usage = usage;
+                if (options.turn_active) self.cache = .{ .value = usage, .seen_ms = seen_ms };
                 self.charge(&usage, options.model);
             },
             .cost => |amount| self.addCost(amount),
-            .quota => |quota| self.quota = .{ .windows = quota, .seen_ms = options.boot_ms },
-            .credits => |credits| self.credits = credits,
+            .quota => |quota| self.quota = .{ .value = quota, .seen_ms = seen_ms },
+            .credits => |credits| self.credits = .{ .value = credits, .seen_ms = seen_ms },
             .setup_dropped,
             .text_started,
             .text,
@@ -316,7 +309,6 @@ fn hashProgress(hasher: *std.hash.Wyhash, progress: *const core.Tool.Progress) v
 pub fn beginTurn(self: *Surface) void {
     std.debug.assert(self.turn == null);
     self.transcript.endMessage();
-    self.statistics.forgetTurnEvidence();
     self.answer.clearRetainingCapacity();
     self.turn = .{ .committed = self.transcript.entries().len };
 }
@@ -397,11 +389,16 @@ pub fn activeTurn(self: *Surface) ?*Turn {
 
 pub fn clearConversation(self: *Surface) void {
     self.transcript.clear();
-    self.statistics = .{};
+    self.statistics = .{ .quota = self.statistics.quota, .credits = self.statistics.credits };
     self.emit(&.clear_conversation);
 }
 pub fn showChoice(self: *Surface, choice: *const Choice) void {
-    if (self.choice.account != choice.account) self.statistics.forgetBilling();
+    const statistics = &self.statistics;
+    if (!self.choice.eql(choice)) statistics.cache = null;
+    if (self.choice.account != choice.account) {
+        statistics.quota = null;
+        statistics.credits = null;
+    }
     self.choice = choice.*;
 }
 pub fn appendEvent(self: *Surface, event: *const Record.Event) !void {

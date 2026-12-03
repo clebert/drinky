@@ -15,7 +15,7 @@ pub const Info = struct {
     directory: []const u8,
     branch: ?[]const u8,
     context_tokens: ?u64,
-    cache_usage: application.Usage,
+    cache: ?application.Usage,
     cost: f64,
     context_window: ?u64,
     model: ?[]const u8,
@@ -23,7 +23,6 @@ pub const Info = struct {
     account: ?[]const u8,
     quota: ?Quota,
     credits: ?application.Credits,
-    turn_active: bool,
     mcp_access: bool = false,
     gauge: application.Settings.Gauge = .{},
     notice: ?Message = null,
@@ -296,7 +295,6 @@ fn writeLeft(line: *Line, info: *const Info, parts: *const Parts) !void {
     }
     try writeContext(line, info, parts.context);
     if (parts.cost) try writeCost(line, info);
-    if (!info.turn_active) return;
     if (info.quota) |*quota| {
         const windows = orderedWindows(&quota.windows);
         if (parts.quota_short) try writeQuotaPart(line, &windows[0], quota.age_ms, info, parts);
@@ -409,7 +407,7 @@ fn writeUsd(out: *std.Io.Writer, amount: f64) !void {
 }
 
 fn writeCache(line: *Line, info: *const Info) !void {
-    const usage = &info.cache_usage;
+    const usage = if (info.cache) |*usage| usage else return;
     const prompt = usage.prompt();
     if (prompt == 0) return;
     const hit = asFloat(usage.cache_read) / asFloat(prompt) * 100.0;
@@ -503,7 +501,7 @@ const test_info: Info = .{
     .directory = "~/github/clebert/drinky",
     .branch = "main",
     .context_tokens = 206_022,
-    .cache_usage = .{
+    .cache = .{
         .input = 22,
         .output = 23_000,
         .cache_read = 160_000,
@@ -519,7 +517,6 @@ const test_info: Info = .{
         .secondary = .{ .used_percent = 73.6, .window_minutes = 10080, .reset_seconds = 580_769 },
     }, .age_ms = 0 },
     .credits = null,
-    .turn_active = true,
 };
 
 test "a positive sub-cent cost never displays as zero" {
@@ -587,7 +584,7 @@ test "an unmeasured context reads as unknown, and an unmeasured rate hides" {
 
     var unknown = test_info;
     unknown.context_tokens = null;
-    unknown.cache_usage = .{};
+    unknown.cache = null;
     var unknown_rig: testing.Rig = undefined;
     unknown_rig.init(gpa);
     defer unknown_rig.deinit();
@@ -1082,7 +1079,7 @@ test "a signed-out status names the state in the model value and keeps the effor
     const gpa = std.testing.allocator;
     var info = test_info;
     info.account = null;
-    info.cache_usage = .{};
+    info.cache = null;
     var rig: testing.Rig = undefined;
     rig.init(gpa);
     defer rig.deinit();
@@ -1199,7 +1196,7 @@ test "a window without a length prints after a window with a length" {
     try expectPlainShows(&info, "· Week: 77% · Quota: 0% · Cache");
 }
 
-test "the credit pool shows the remaining amount while a turn runs" {
+test "the credit pool shows the remaining amount" {
     const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "openai/gpt-5.6-sol";
@@ -1214,14 +1211,6 @@ test "the credit pool shows the remaining amount while a turn runs" {
         try rig.painted(),
         &.{ "Cost: ~$0.39", "Credits: $7.14", "Cache: 87%" },
     );
-
-    var idle = info;
-    idle.turn_active = false;
-    var idle_rig: testing.Rig = undefined;
-    idle_rig.init(gpa);
-    defer idle_rig.deinit();
-    try renderForTest(&idle_rig, &idle, 200);
-    try testing.expectHides(try idle_rig.painted(), &.{"Credits:"});
 }
 
 test "a sub-cent credit pool never reads as an empty one" {
@@ -1314,27 +1303,10 @@ test "a quota countdown shows the time left in its largest unit and drops at its
     }
 }
 
-test "the quota and the cache rate show while a turn runs alone" {
-    const gpa = std.testing.allocator;
-    var idle = test_info;
-    idle.turn_active = false;
-    var rig: testing.Rig = undefined;
-    rig.init(gpa);
-    defer rig.deinit();
-    try renderForTest(&rig, &idle, 200);
-
-    const painted = try rig.painted();
-    try testing.expectShows(
-        painted,
-        &.{ "~/github/clebert/drinky (main)", "Context: 21%", "Cost: ~$0.39" },
-    );
-    try testing.expectHides(painted, &.{ "5h:", "Week:", "Cache:" });
-}
-
 test "the status line hides a cache rate, a quota, and credits that it does not hold" {
     const gpa = std.testing.allocator;
     var info = test_info;
-    info.cache_usage = .{};
+    info.cache = null;
     info.quota = null;
     info.credits = null;
     var rig: testing.Rig = undefined;

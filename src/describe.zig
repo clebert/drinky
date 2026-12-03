@@ -277,6 +277,10 @@ fn writeKeys(writer: *std.Io.Writer) !void {
     , .{ reference.repeat_window_ms, reference.repeat_window_ms, reference.repeat_window_ms });
 }
 
+const reading_minutes = std.fmt.comptimePrint("{d}", .{
+    @divExact(reference.reading_age_ms_max, std.time.ms_per_min),
+});
+
 fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll(
         "\n## Terminal preferences\n\n" ++
@@ -292,6 +296,12 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "The config keys `" ++ config_keys.gauge_percent_warning ++ "` and " ++
             "`" ++ config_keys.gauge_percent_error ++ "` set the warning and error colors. " ++
             "The context gauge and quota windows use those thresholds.\n\n" ++
+            "The status line shows the quota windows, the credits, and the cache rate of " ++
+            "the last reply of a turn until a reading is " ++ reading_minutes ++ " minutes old. " ++
+            "A new reading replaces the old one. " ++
+            "A change of the account drops the quota windows and the credits. " ++
+            "A change of the account, the model, or the effort drops the cache rate. " ++
+            "A clear of the conversation drops the cache rate too.\n\n" ++
             "The frame of the editor or a picker animates while Drinky works. " ++
             "The config key `" ++ config_keys.animation ++ "` selects the animation. " ++
             "`orbit` moves a segment around the frame. " ++

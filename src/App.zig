@@ -78,7 +78,9 @@ queue_buffer: [queue_capacity]UiEvent = undefined,
 queue_closing: std.atomic.Value(bool) = .init(false),
 input_future: ?std.Io.Future(void) = null,
 resize_future: ?std.Io.Future(void) = null,
-tick_future: ?std.Io.Future(void) = null,
+tick: ?Tick = null,
+ticks_started: u64 = 0,
+painted_boot_ms: i64 = 0,
 frame_grid: FrameGrid = .reset(0),
 herdr: Herdr,
 program_status: ?ProgramStatus = null,
@@ -133,7 +135,7 @@ const UiEvent = union(enum) {
     keys: []u8,
     mail: application.Mail,
     remote: *mcp.Endpoint.Request,
-    tick,
+    tick: u64,
     resize,
     fn deinit(self: *const UiEvent, gpa: std.mem.Allocator, io: std.Io) void {
         switch (self.*) {
@@ -144,6 +146,16 @@ const UiEvent = union(enum) {
         }
     }
 };
+const Tick = struct {
+    id: u64,
+    future: std.Io.Future(void),
+    purpose: Purpose,
+
+    const Purpose = enum { frame, wake };
+};
+
+const idle_wake_ms_max = std.time.ms_per_min;
+
 const FrameGrid = struct {
     deadline_ns: i96,
 
@@ -519,7 +531,7 @@ fn stopTasks(self: *App) void {
     self.stopQueue();
     self.cancelFuture(&self.input_future);
     self.cancelFuture(&self.resize_future);
-    self.cancelFuture(&self.tick_future);
+    self.cancelTick();
 }
 
 fn stopQueue(self: *App) void {
@@ -535,13 +547,6 @@ fn closeQueue(self: *App) void {
 fn cancelFuture(self: *App, maybe_future: *?std.Io.Future(void)) void {
     if (maybe_future.*) |*future| {
         future.cancel(self.io);
-        maybe_future.* = null;
-    }
-}
-
-fn awaitFuture(self: *App, maybe_future: *?std.Io.Future(void)) void {
-    if (maybe_future.*) |*future| {
-        future.await(self.io);
         maybe_future.* = null;
     }
 }
@@ -569,9 +574,9 @@ fn runLoop(self: *App) !void {
         try self.reportProgramStatus();
         try self.keepInterface(.{ .after_typing = self.nowMs() });
         if (ticked) {
-            self.awaitFuture(&self.tick_future);
+            const woke = self.awaitTick() == .wake;
             const activity_changed = self.screen.advanceFrame(self.nowMs());
-            if (self.dirty or activity_changed) {
+            if (self.dirty or woke or activity_changed) {
                 try self.refresh();
                 self.dirty = false;
             }
@@ -580,7 +585,10 @@ fn runLoop(self: *App) !void {
             self.screen.animating() or
             self.escape != null or
             self.draft_due != null;
-        if (waiting and self.tick_future == null) try self.armTick();
+        if (waiting) {
+            if (self.tick) |*tick| if (tick.purpose == .wake) self.cancelTick();
+            if (self.tick == null) try self.armTick();
+        } else if (self.tick == null) try self.armWake();
     }
 }
 
@@ -590,8 +598,22 @@ fn working(self: *const App) bool {
 
 fn armTick(self: *App) !void {
     self.frame_grid.advance(self.nowNs());
-    const deadline_ns = self.frame_grid.deadline_ns;
-    self.tick_future = self.io.concurrent(frameTimer, .{ self, deadline_ns }) catch |err| {
+    const deadline = std.Io.Timestamp.fromNanoseconds(self.frame_grid.deadline_ns);
+    try self.startTick(deadline.withClock(.awake), .frame);
+}
+
+fn armWake(self: *App) !void {
+    const expiry_ms = self.screen.readingExpiryMs(self.painted_boot_ms) orelse return;
+    const now = std.Io.Timestamp.now(self.io, .boot);
+    const wait_ms = std.math.clamp(expiry_ms - now.toMilliseconds(), 0, idle_wake_ms_max);
+    const deadline = now.addDuration(.fromMilliseconds(wait_ms));
+    try self.startTick(deadline.withClock(.boot), .wake);
+}
+
+fn startTick(self: *App, deadline: std.Io.Clock.Timestamp, purpose: Tick.Purpose) !void {
+    const id = self.ticks_started;
+    self.ticks_started += 1;
+    const future = self.io.concurrent(frameTimer, .{ self, deadline, id }) catch |err| {
         _ = self.controller.submit(&.{ .dismiss_notice = self.screen.notice_id });
         try self.reportNotice(
             .failure,
@@ -603,15 +625,25 @@ fn armTick(self: *App) !void {
         self.frame_grid = .reset(self.nowNs());
         return;
     };
+    self.tick = .{ .id = id, .future = future, .purpose = purpose };
 }
 
-fn frameTimer(self: *App, deadline_ns: i96) void {
-    const deadline: std.Io.Clock.Timestamp = .{
-        .raw = .fromNanoseconds(deadline_ns),
-        .clock = .awake,
-    };
+fn awaitTick(self: *App) Tick.Purpose {
+    const tick = &self.tick.?;
+    tick.future.await(self.io);
+    const purpose = tick.purpose;
+    self.tick = null;
+    return purpose;
+}
+
+fn cancelTick(self: *App) void {
+    if (self.tick) |*tick| tick.future.cancel(self.io);
+    self.tick = null;
+}
+
+fn frameTimer(self: *App, deadline: std.Io.Clock.Timestamp, id: u64) void {
     deadline.wait(self.io) catch return;
-    self.queue.putOne(self.io, .tick) catch {};
+    self.queue.putOne(self.io, .{ .tick = id }) catch {};
 }
 
 fn readResize(self: *App) void {
@@ -826,7 +858,9 @@ fn refresh(self: *App) !void {
         .{ .columns = self.screen.columns, .rows = self.screen.rows };
     try self.device.setAlternateScreen(self.mode() == .page);
     try self.device.setMouseReport(self.mode() == .picker);
-    try self.screen.paint(size, self.screenTime(), &self.caption());
+    const time = self.screenTime();
+    try self.screen.paint(size, time, &self.caption());
+    self.painted_boot_ms = time.boot_ms;
 }
 
 fn screenTime(self: *App) Screen.Time {
@@ -891,7 +925,9 @@ fn applyBatch(self: *App, events: []const UiEvent) !bool {
     for (events) |event| {
         applied_count += 1;
         switch (event) {
-            .tick => ticked = true,
+            .tick => |id| if (self.tick) |*tick| {
+                ticked = ticked or tick.id == id;
+            },
             .resize => self.dirty = true,
             .keys => |bytes| {
                 defer self.gpa.free(bytes);
@@ -2126,6 +2162,22 @@ const Rig = struct {
         self.clock.advance(@intCast(@max(0, deadline_ms - now_ms)));
     }
 
+    fn waitWake(self: *Rig) !i64 {
+        for (0..change_frames_max) |_| {
+            const slept = self.clock.sleepCount();
+            const deadline_ms = self.clock.sleepDeadlineMs();
+            const now_ms = std.Io.Timestamp.now(self.clock.io(), .awake).toMilliseconds();
+            if (deadline_ms - now_ms > frame_interval_ms) return deadline_ms;
+            self.advanceTo(deadline_ms);
+            _ = try self.clock.waitSleep(slept);
+        }
+        return error.TestExpectedWake;
+    }
+
+    fn advanceToWake(self: *Rig) !void {
+        self.advanceTo(try self.waitWake());
+    }
+
     fn waitFor(self: *Rig, sights: []const Sight) !void {
         const started = std.Io.Timestamp.now(std.testing.io, .awake);
         self.paintUntil(sights) catch |err| {
@@ -2747,6 +2799,83 @@ test "a slash command opens its picker, a pick applies, and Esc leaves with a no
     try rig.keys("hello\r");
     try rig.waitFor(&.{ .{ .rows = &.{ "hello", "done" } }, .{ .activity = false } });
     try expectRequested(&rig, "\"effort\":\"low\"");
+}
+
+test "an idle screen repaints each minute and hides the cache rate when its reading expires" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .model = "gpt-5.6-sol",
+    });
+    defer rig.deinit();
+    try rig.keys("hello\r");
+    try rig.waitFor(&.{
+        .{ .rows = &.{ "hello", "done" } },
+        .{ .activity = false },
+        .{ .status = "Cache: 0%" },
+    });
+    const wakes = @divExact(reference.reading_age_ms_max, idle_wake_ms_max);
+    for (1..wakes + 1) |wake| {
+        const painted = rig.device.frameCount();
+        try rig.advanceToWake();
+        try rig.device.waitFrame(painted);
+        const shown = try rig.seesAll(&.{.{ .status = "Cache: 0%" }});
+        try std.testing.expectEqual(wake < wakes, shown);
+    }
+    try rig.expectSees(&.{.{ .status = "Cost: ~$" }});
+}
+
+test "a reading that expires while a draft waits for its save leaves the idle screen" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .model = "gpt-5.6-sol",
+        .config = application.testing.config_resume,
+        .saving = .new,
+    });
+    defer rig.deinit();
+    try rig.keys("hello\r");
+    try rig.waitFor(&.{
+        .{ .rows = &.{ "hello", "done" } },
+        .{ .activity = false },
+        .{ .status = "Cache: 0%" },
+    });
+    for (1..@divExact(reference.reading_age_ms_max, idle_wake_ms_max)) |_| {
+        const painted = rig.device.frameCount();
+        try rig.advanceToWake();
+        try rig.device.waitFrame(painted);
+    }
+    const expiry_ms = try rig.waitWake();
+    rig.advanceTo(expiry_ms - @divExact(draft_delay_ms, 2));
+    try rig.keys("x");
+    try rig.waitFor(&.{ .{ .editor = "x" }, .{ .status = "Cache: 0%" } });
+    const painted = rig.device.frameCount();
+    rig.advanceTo(expiry_ms + draft_delay_ms);
+    try rig.device.waitFrame(painted);
+    try rig.expectSees(&.{ .{ .absent = "Cache:" }, .{ .editor = "x" } });
+}
+
+test "a tick of a timer that no longer runs does not hold back the next repaint" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .model = "gpt-5.6-sol",
+    });
+    defer rig.deinit();
+    try rig.keys("hello\r");
+    try rig.waitFor(&.{
+        .{ .rows = &.{ "hello", "done" } },
+        .{ .activity = false },
+        .{ .status = "Cache: 0%" },
+    });
+    _ = try rig.waitWake();
+    errdefer rig.clock.advance(reference.reading_age_ms_max);
+    try rig.app.queue.putOne(rig.clock.io(), .{ .tick = 0 });
+    try rig.keys("next");
+    try rig.waitFor(&.{.{ .editor = "next" }});
 }
 
 test "a picker turns on mouse reports, rotates on a wheel step, and ends the reports on Esc" {

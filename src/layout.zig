@@ -357,7 +357,7 @@ const test_status: ui.status.Info = .{
     .directory = "~/work",
     .branch = "main",
     .context_tokens = 0,
-    .cache_usage = .{},
+    .cache = null,
     .cost = 0,
     .context_window = 1000,
     .model = "footerqq",
@@ -365,7 +365,6 @@ const test_status: ui.status.Info = .{
     .account = "anthropic-plan",
     .quota = null,
     .credits = null,
-    .turn_active = false,
 };
 
 fn projected(gpa: std.mem.Allocator, size: terminal.View.Size, scene: *const Scene) ![]u8 {

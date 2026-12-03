@@ -8,6 +8,7 @@ const terminal = @import("terminal");
 
 const Flow = @import("Flow.zig");
 const layout = @import("layout.zig");
+const reference = @import("reference.zig");
 const testing = @import("testing.zig");
 const tool_line = @import("tool_line.zig");
 const Transcript = @import("Transcript.zig");
@@ -812,27 +813,54 @@ pub fn paint(
 }
 
 fn statusInfo(self: *const Screen, boot_ms: i64) ui.status.Info {
+    const statistics = &self.statistics;
     return .{
         .directory = self.directory_shown,
         .branch = self.branch(),
-        .context_tokens = self.statistics.context_tokens,
-        .cache_usage = self.statistics.cache_usage,
-        .cost = self.statistics.cost,
+        .context_tokens = statistics.context_tokens,
+        .cache = if (fresh(application.Usage, &statistics.cache, boot_ms)) |reading|
+            reading.value
+        else
+            null,
+        .cost = statistics.cost,
         .context_window = if (self.choice.model) |found| found.context_window else null,
         .model = if (self.choice.model) |*found| found.name() else null,
         .effort = @tagName(self.choice.effort),
         .account = self.choice.accountId(),
-        .quota = if (self.statistics.quota) |reading|
-            .{ .windows = reading.windows, .age_ms = boot_ms - reading.seen_ms }
+        .quota = if (fresh(application.Quota, &statistics.quota, boot_ms)) |reading|
+            .{ .windows = reading.value, .age_ms = boot_ms - reading.seen_ms }
         else
             null,
-        .credits = self.statistics.credits,
-        .turn_active = self.widget == .turn,
+        .credits = if (fresh(application.Credits, &statistics.credits, boot_ms)) |reading|
+            reading.value
+        else
+            null,
         .mcp_access = self.mcp_access,
         .gauge = self.gauge,
         .notice = self.notice,
         .confirmation = self.confirmation,
     };
+}
+
+fn fresh(
+    comptime Value: type,
+    maybe_reading: *const ?application.Statistics.Reading(Value),
+    boot_ms: i64,
+) ?*const application.Statistics.Reading(Value) {
+    const reading = if (maybe_reading.*) |*reading| reading else return null;
+    return if (boot_ms - reading.seen_ms < reference.reading_age_ms_max) reading else null;
+}
+
+pub fn readingExpiryMs(self: *const Screen, painted_ms: i64) ?i64 {
+    const statistics = &self.statistics;
+    var earliest_ms: ?i64 = null;
+    inline for (.{ &statistics.cache, &statistics.quota, &statistics.credits }) |maybe_reading| {
+        if (maybe_reading.*) |*reading| {
+            const expiry_ms = reading.seen_ms + reference.reading_age_ms_max;
+            if (expiry_ms > painted_ms) earliest_ms = @min(earliest_ms orelse expiry_ms, expiry_ms);
+        }
+    }
+    return earliest_ms;
 }
 
 pub fn parkCursor(self: *Screen) !void {
@@ -2797,7 +2825,7 @@ test "a reply under the served name of the chosen model records no warning" {
     try rig.end(&.{ .stopped = .complete });
 }
 
-test "the statistics forget the evidence of the last turn and report the new one" {
+test "a reading outlasts its turn until it is 5 minutes old, and a new choice drops it" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
@@ -2806,29 +2834,39 @@ test "the statistics forget the evidence of the last turn and report the new one
     try rig.apply(&.{ .quota = .{ .primary = .{ .used_percent = 25, .window_minutes = 300 } } });
     try rig.apply(&.{ .credits = .{ .total = 10, .used = 2.86 } });
     try rig.end(&.{ .stopped = .complete });
-    try std.testing.expect(rig.screen.statusInfo(0).credits != null);
     try rig.start("hi");
-    const info = rig.screen.statusInfo(0);
-    try std.testing.expect(info.turn_active);
-    try std.testing.expectEqual(core.Provider.Usage{}, info.cache_usage);
-    try std.testing.expect(info.quota == null);
-    try std.testing.expect(info.credits == null);
+    const kept = rig.screen.statusInfo(reference.reading_age_ms_max - 1);
+    try std.testing.expectEqual(@as(u64, 90), kept.cache.?.cache_read);
+    try std.testing.expectEqual(@as(f64, 25), kept.quota.?.windows.primary.?.used_percent);
+    try std.testing.expectEqual(@as(f64, 10), kept.credits.?.total);
+    try std.testing.expectEqual(
+        @as(?i64, reference.reading_age_ms_max),
+        rig.screen.readingExpiryMs(0),
+    );
+    const old = rig.screen.statusInfo(reference.reading_age_ms_max);
+    try std.testing.expect(old.cache == null);
+    try std.testing.expect(old.quota == null);
+    try std.testing.expect(old.credits == null);
+    try std.testing.expect(rig.screen.readingExpiryMs(reference.reading_age_ms_max) == null);
 
-    try rig.apply(&.{ .usage = .{ .input = 10, .cache_read = 90 } });
+    rig.time.boot_ms = reference.reading_age_ms_max;
     try rig.apply(&.{ .quota = .{ .primary = .{ .used_percent = 12, .window_minutes = 300 } } });
-    try rig.apply(&.{ .credits = .{ .total = 10, .used = 1 } });
-    const reported = rig.screen.statusInfo(0);
-    try std.testing.expectEqual(@as(u64, 90), reported.cache_usage.cache_read);
-    try std.testing.expectEqual(@as(f64, 12), reported.quota.?.windows.primary.?.used_percent);
-    try std.testing.expectEqual(@as(f64, 10), reported.credits.?.total);
+    try rig.apply(&.{ .usage = .{ .input = 10, .cache_read = 30 } });
     try rig.end(&.{ .stopped = .complete });
-    try std.testing.expectEqualStrings("anthropic-plan", rig.screen.statusInfo(0).account.?);
-    try std.testing.expectEqualStrings("claude-sonnet-4-6", rig.screen.statusInfo(0).model.?);
-    try std.testing.expect(rig.screen.statusInfo(0).quota != null);
+    const renewed = rig.screen.statusInfo(reference.reading_age_ms_max);
+    try std.testing.expectEqual(@as(f64, 12), renewed.quota.?.windows.primary.?.used_percent);
+    try std.testing.expectEqual(@as(u64, 30), renewed.cache.?.cache_read);
+    try std.testing.expect(renewed.credits == null);
 
-    try rig.choose(&.{ .account = accounts.testing.openai_api_key, .effort = .high });
-    try std.testing.expect(rig.screen.statusInfo(0).quota == null);
-    try std.testing.expect(rig.screen.statusInfo(0).credits == null);
+    var lower = rig.screen.choice;
+    lower.effort = .low;
+    try rig.choose(&lower);
+    const lowered = rig.screen.statusInfo(reference.reading_age_ms_max);
+    try std.testing.expect(lowered.cache == null);
+    try std.testing.expect(lowered.quota != null);
+
+    try rig.choose(&.{ .account = accounts.testing.openai_api_key, .effort = .low });
+    try std.testing.expect(rig.screen.statusInfo(reference.reading_age_ms_max).quota == null);
 }
 
 test "the cost takes a reported charge over the estimate, skips an unpriced model, and caps" {
@@ -2877,7 +2915,7 @@ test "a child charge changes only the session cost and adds no transcript block"
     const after = rig.screen.statusInfo(0);
     try std.testing.expectApproxEqAbs(before.cost + 2.5, after.cost, 1e-9);
     try std.testing.expectEqual(before.context_tokens, after.context_tokens);
-    try std.testing.expectEqualDeep(before.cache_usage, after.cache_usage);
+    try std.testing.expectEqualDeep(before.cache, after.cache);
     try std.testing.expectEqualStrings(before.model.?, after.model.?);
     try std.testing.expectEqual(count, rig.blocks().len);
     try rig.apply(&.committed);
@@ -2921,7 +2959,7 @@ test "a usage between turns adds its cost at once and keeps the cache figure of 
     try rig.apply(&.{ .usage = .{ .input = 1_000_000 } });
     const info = rig.screen.statusInfo(0);
     try std.testing.expectApproxEqAbs(cost + 3, info.cost, 1e-9);
-    try std.testing.expectEqual(@as(u64, 90), info.cache_usage.cache_read);
+    try std.testing.expectEqual(@as(u64, 90), info.cache.?.cache_read);
 }
 
 test "an account switch keeps every block and the scrollback" {
@@ -3009,7 +3047,7 @@ test "a notice replaces its predecessor, and a turn end drops it" {
     try std.testing.expect(rig.screen.notice == null);
 }
 
-test "a conversation clear drops every block and the statistics" {
+test "a conversation clear drops the blocks, the cost, and the cache and keeps quota and credits" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
@@ -3017,6 +3055,8 @@ test "a conversation clear drops every block and the statistics" {
     try rig.apply(&.text_started);
     try rig.apply(&.{ .text = "answer" });
     try rig.apply(&.{ .usage = .{ .input = 1_000_000 } });
+    try rig.apply(&.{ .quota = .{ .primary = .{ .used_percent = 25, .window_minutes = 300 } } });
+    try rig.apply(&.{ .credits = .{ .total = 10, .used = 2.86 } });
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
     try std.testing.expectApproxEqAbs(@as(f64, 3), rig.screen.statusInfo(0).cost, 1e-9);
@@ -3024,8 +3064,12 @@ test "a conversation clear drops every block and the statistics" {
     rig.reduction.surface.clearConversation();
     try rig.forward();
     try rig.expectKinds(&.{.intro});
-    try std.testing.expectEqual(@as(f64, 0), rig.screen.statusInfo(0).cost);
-    try std.testing.expectEqualStrings("claude-sonnet-4-6", rig.screen.statusInfo(0).model.?);
+    const cleared = rig.screen.statusInfo(0);
+    try std.testing.expectEqual(@as(f64, 0), cleared.cost);
+    try std.testing.expect(cleared.cache == null);
+    try std.testing.expect(cleared.quota != null);
+    try std.testing.expect(cleared.credits != null);
+    try std.testing.expectEqualStrings("claude-sonnet-4-6", cleared.model.?);
 }
 
 test "the work row names the main command of the running bash call alone" {
