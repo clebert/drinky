@@ -29,11 +29,13 @@ pub const Options = struct {
 pub const Switches = struct {
     plain_reasoning: bool = false,
     require_parameters: bool = false,
+    system_message: bool = false,
 };
 
 const IdentifyOptions = struct {
     token: []const u8,
     codex_account_id: []const u8 = "",
+    session_id: ?[]const u8 = null,
 };
 
 const Stored = struct {
@@ -61,6 +63,8 @@ const Part = struct {
 };
 
 const ItemStatus = enum { completed, incomplete };
+
+const Role = enum { developer, user, assistant };
 
 const vtable: Dialect.VTable = .{
     .prepare = prepare,
@@ -123,9 +127,11 @@ fn prepare(
         .headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
         .body = try self.body(arena, request),
     };
+    const session_id = request.cache_key;
     try identify(arena, &prepared, &.{
         .token = token,
         .codex_account_id = self.options.codex_account_id,
+        .session_id = if (Transport.validHeaderValue(session_id)) session_id else null,
     });
     return prepared;
 }
@@ -141,6 +147,10 @@ pub fn identify(
     request.headers = try std.mem.concat(arena, std.http.Header, &.{ request.headers, &.{
         .{ .name = "chatgpt-account-id", .value = options.codex_account_id },
         .{ .name = "originator", .value = Transport.client_name },
+    } });
+    const session_id = options.session_id orelse return;
+    request.headers = try std.mem.concat(arena, std.http.Header, &.{ request.headers, &.{
+        .{ .name = "session-id", .value = session_id },
     } });
 }
 
@@ -166,10 +176,13 @@ fn writeBody(
         .options = .{ .emit_null_optional_fields = false },
     };
     try stringify.beginObject();
+    const system_message = self.options.switches.system_message;
     try stringify.objectField("model");
     try stringify.write(request.model);
-    try stringify.objectField("instructions");
-    try stringify.write(request.system);
+    if (!system_message) {
+        try stringify.objectField("instructions");
+        try stringify.write(request.system);
+    }
     if (request.cache_key.len > 0) {
         try stringify.objectField("prompt_cache_key");
         try stringify.write(request.cache_key);
@@ -200,6 +213,7 @@ fn writeBody(
     }
     try stringify.objectField("input");
     try stringify.beginArray();
+    if (system_message) try writeMessage(&stringify, .developer, request.system);
     for (request.items) |*item| try self.writeItem(arena, &stringify, item);
     try stringify.endArray();
     try stringify.objectField("stream");
@@ -218,7 +232,10 @@ fn writeItem(
     item: *const core.Conversation.Item,
 ) !void {
     switch (item.*) {
-        .message => |*message| try writeMessage(stringify, message),
+        .message => |*message| try writeMessage(stringify, switch (message.role) {
+            .user => .user,
+            .assistant => .assistant,
+        }, message.text),
         .reasoning => |*proof| {
             const account = self.options.account;
             const stored = (try Dialect.decodeProof(Stored, arena, account, proof)) orelse return;
@@ -229,19 +246,22 @@ fn writeItem(
     }
 }
 
-fn writeMessage(stringify: *std.json.Stringify, message: *const core.Conversation.Message) !void {
+fn writeMessage(stringify: *std.json.Stringify, role: Role, text: []const u8) !void {
     try stringify.beginObject();
     try stringify.objectField("type");
     try stringify.write("message");
     try stringify.objectField("role");
-    try stringify.write(@tagName(message.role));
+    try stringify.write(@tagName(role));
     try stringify.objectField("content");
     try stringify.beginArray();
     try stringify.beginObject();
     try stringify.objectField("type");
-    try stringify.write(if (message.role == .user) "input_text" else "output_text");
+    try stringify.write(switch (role) {
+        .developer, .user => "input_text",
+        .assistant => "output_text",
+    });
     try stringify.objectField("text");
-    try stringify.write(message.text);
+    try stringify.write(text);
     try stringify.endObject();
     try stringify.endArray();
     try stringify.endObject();
@@ -971,8 +991,8 @@ test "the body names the model, the instructions, the effort, the tools, and the
 }
 
 const test_options: Options = .{
-    .account = "openai-api-key",
-    .endpoint = "https://api.openai.com/v1/responses",
+    .account = "xai-api-key",
+    .endpoint = "https://api.x.ai/v1/responses",
 };
 
 fn proofItem(account: []const u8, stored: *const Stored) !core.Conversation.Item {
@@ -1015,6 +1035,63 @@ test "the cache key goes out when the request holds one, and no effort sends no 
     const content = parsed.value.object.get("input").?.array.items[0].object
         .get("content").?.array.items[0].object;
     try std.testing.expectEqualStrings("input_text", content.get("type").?.string);
+}
+
+test "the system message switch sends the system prompt as the first developer message" {
+    const items = [_]core.Conversation.Item{.{ .message = .{ .role = .user, .text = "hi" } }};
+    const request = testRequest(&items, null);
+    const moved = try Rig.body(.{
+        .account = "openai-api-key",
+        .endpoint = "e",
+        .switches = .{ .system_message = true },
+    }, &request);
+    defer moved.deinit();
+    try std.testing.expect(moved.value.object.get("instructions") == null);
+    const input = moved.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), input.len);
+    try std.testing.expectEqualStrings("message", input[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("developer", input[0].object.get("role").?.string);
+    const content = input[0].object.get("content").?.array.items[0].object;
+    try std.testing.expectEqualStrings("input_text", content.get("type").?.string);
+    try std.testing.expectEqualStrings("be terse", content.get("text").?.string);
+    try std.testing.expectEqualStrings("user", input[1].object.get("role").?.string);
+
+    const kept = try Rig.body(test_options, &request);
+    defer kept.deinit();
+    try std.testing.expectEqualStrings("be terse", kept.value.object.get("instructions").?.string);
+    const first = kept.value.object.get("input").?.array.items[0].object;
+    try std.testing.expectEqualStrings("user", first.get("role").?.string);
+}
+
+test "a Codex request names a cache key that fits a header in the session header" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var codex: Responses = .init(std.testing.allocator, .{
+        .account = "openai-plan",
+        .endpoint = "https://chatgpt.com/backend-api/codex/responses",
+        .codex_account_id = "acct-1234",
+    });
+    var api: Responses = .init(std.testing.allocator, test_options);
+    const cases = [_]struct { responses: *Responses, cache_key: []const u8, sent: bool }{
+        .{ .responses = &codex, .cache_key = "conversation-1", .sent = true },
+        .{ .responses = &codex, .cache_key = "", .sent = false },
+        .{ .responses = &codex, .cache_key = "conversation\r\nx-injected: 1", .sent = false },
+        .{ .responses = &api, .cache_key = "conversation-1", .sent = false },
+    };
+    for (&cases) |*case| {
+        var request = testRequest(&.{}, null);
+        request.cache_key = case.cache_key;
+        const prepared = try case.responses.dialect().prepare(arena.allocator(), &request, "t");
+        var maybe_session_id: ?[]const u8 = null;
+        for (prepared.headers) |header| {
+            if (std.mem.eql(u8, header.name, "session-id")) maybe_session_id = header.value;
+        }
+        if (case.sent) {
+            try std.testing.expectEqualStrings(case.cache_key, maybe_session_id.?);
+        } else {
+            try std.testing.expect(maybe_session_id == null);
+        }
+    }
 }
 
 test "tool call arguments go out as a JSON string and a failed result takes the Error prefix" {
@@ -1088,14 +1165,14 @@ test "the body replays only the complete proof of its own account" {
 const golden_items = [_]core.Conversation.Item{
     .{ .message = .{ .role = .user, .text = "first" } },
     .{ .reasoning = .{
-        .account = "openai-api-key",
+        .account = "xai-api-key",
         .payload = "{\"id\":\"rs_1\",\"text\":\"think\",\"encrypted_content\":\"enc1\"}",
     } },
     .{ .tool_call = .{ .id = "call_1", .name = "read", .arguments = "{\"path\":\"a.zig\"}" } },
     .{ .message = .{ .role = .assistant, .text = "checking" } },
     .{ .tool_result = .{ .call_id = "call_1", .output = .{ .content = "contents" } } },
     .{ .reasoning = .{
-        .account = "openai-api-key",
+        .account = "xai-api-key",
         .payload = "{\"id\":\"rs_2\",\"encrypted_content\":\"enc2\"}",
     } },
     .{ .tool_call = .{ .id = "call_2", .name = "write", .arguments = "{\"path\":\"b\"}" } },
@@ -1434,7 +1511,7 @@ test "reasoning parts stream with a start each, and the done item carries the pr
         \\reasoning_started
         \\reasoning:b
         \\reasoning:c
-        \\proof:openai-api-key:{"id":"rs_1","text":"x\n\ny","encrypted_content":"enc","raw_text":""}
+        \\proof:xai-api-key:{"id":"rs_1","text":"x\n\ny","encrypted_content":"enc","raw_text":""}
         \\
     );
 }
@@ -1510,7 +1587,7 @@ test "a new reasoning item, a rising index, and answer text each start a new par
     try rig.frames.expect(
         \\reasoning_started
         \\reasoning:**a**
-        \\proof:openai-api-key:{"id":"rs_1","text":"**a**","encrypted_content":"enc","raw_text":""}
+        \\proof:xai-api-key:{"id":"rs_1","text":"**a**","encrypted_content":"enc","raw_text":""}
         \\reasoning_started
         \\reasoning:**b**
         \\reasoning_started

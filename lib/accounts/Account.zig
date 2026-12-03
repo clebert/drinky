@@ -109,6 +109,7 @@ pub const table = [_]Account{
         .dialect = .{ .responses = .{
             .base_url = "https://chatgpt.com/backend-api/codex",
             .codex = true,
+            .switches = .{ .system_message = true },
         } },
         .credential = .{ .login = .chatgpt },
         .model_source = .codex,
@@ -117,7 +118,10 @@ pub const table = [_]Account{
     .{
         .id = "openai-api-key",
         .vendor = .openai,
-        .dialect = .{ .responses = .{ .base_url = "https://api.openai.com/v1" } },
+        .dialect = .{ .responses = .{
+            .base_url = "https://api.openai.com/v1",
+            .switches = .{ .system_message = true },
+        } },
         .credential = .key,
         .model_source = .responses,
         .usage = .none,
@@ -281,7 +285,7 @@ test "only the key file account names a setting of the environment" {
     try std.testing.expect(table[index("anthropic-api").?].setting() == null);
 }
 
-test "only OpenRouter and DeepSeek replay plain reasoning" {
+test "each Responses row takes the switches of its vendor, and only openai-plan is Codex" {
     for (&table) |*account| {
         const options = switch (account.dialect) {
             .responses => |responses| responses,
@@ -291,9 +295,18 @@ test "only OpenRouter and DeepSeek replay plain reasoning" {
             .openrouter, .deepseek => true,
             .anthropic, .openai, .xai, .google, .thinkingmachines => false,
         };
+        const routed = switch (account.vendor) {
+            .openrouter => true,
+            .anthropic, .openai, .xai, .deepseek, .google, .thinkingmachines => false,
+        };
+        const system_message = switch (account.vendor) {
+            .openai => true,
+            .anthropic, .xai, .openrouter, .deepseek, .google, .thinkingmachines => false,
+        };
         const switches = options.switches;
         try std.testing.expectEqual(plain, switches.plain_reasoning);
-        try std.testing.expectEqual(account.vendor == .openrouter, switches.require_parameters);
+        try std.testing.expectEqual(routed, switches.require_parameters);
+        try std.testing.expectEqual(system_message, switches.system_message);
         try std.testing.expectEqual(std.mem.eql(u8, account.id, "openai-plan"), options.codex);
     }
 }

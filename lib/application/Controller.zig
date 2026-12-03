@@ -4233,9 +4233,10 @@ test "each save writes a new gist, and a listing names the directory and the tit
     const first = try rig.result();
     defer first.deinit(gpa);
     try testing.expectUsers(first.records, &.{"Original task."});
-    try expectRequest(&rig, 1, "\"instructions\":\"You write a gist for a fresh coding-agent");
     try expectRequest(&rig, 1, "\"effort\":\"high\"");
-    try expectRequest(&rig, 1, "\"input\":[{\"type\":\"message\",\"role\":\"user\"," ++
+    try expectRequest(&rig, 1, "\"input\":[{\"type\":\"message\",\"role\":\"developer\"," ++
+        "\"content\":[{\"type\":\"input_text\",\"text\":\"" ++ gist_system ++ "\"}]}," ++
+        "{\"type\":\"message\",\"role\":\"user\"," ++
         "\"content\":[{\"type\":\"input_text\",\"text\":\"Original task.\"}]}," ++
         "{\"type\":\"message\",\"role\":\"assistant\"," ++
         "\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}," ++
