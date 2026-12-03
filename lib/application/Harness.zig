@@ -13,18 +13,13 @@ const system_prompt = @import("system_prompt.zig");
 
 const Harness = @This();
 
-config: Config,
-project_instructions: discovery.instructions.Result,
-skill_registry: discovery.skills.Registry,
-skill_guard: tools.SkillGuard,
-required_missing: std.ArrayList(Config.RequiredSkill),
-required_capped: bool,
-sandbox_arena: std.heap.ArenaAllocator,
-sandbox_policy: ?tools.Sandbox,
-sandbox_reports: Reports,
-system: []const u8,
-document: []const u8,
+directories: accounts.json_store.Directories,
+environ: std.process.Environ,
+surface: discovery.skills.Skill.Surface,
+frontend: Frontend,
 executable: ?[]const u8,
+loaded: Loaded,
+skill_guard: tools.SkillGuard,
 tool_registry: tools.Registry,
 
 const reference = @import("reference.zig");
@@ -42,82 +37,68 @@ pub const Frontend = struct {
     reference: []const u8,
 };
 
+pub const Loaded = struct {
+    config: Config,
+    project_instructions: discovery.instructions.Result,
+    skill_registry: discovery.skills.Registry,
+    required_missing: std.ArrayList(Config.RequiredSkill),
+    required_capped: bool,
+    sandbox_arena: std.heap.ArenaAllocator,
+    sandbox_policy: ?tools.Sandbox,
+    sandbox_reports: Reports,
+    system: []const u8,
+    document: []const u8,
+
+    fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
+        gpa.free(self.document);
+        gpa.free(self.system);
+        self.sandbox_arena.deinit();
+        self.required_missing.deinit(gpa);
+        self.skill_registry.deinit();
+        self.project_instructions.deinit();
+        self.config.deinit(gpa);
+    }
+};
+
 pub fn init(self: *Harness, gpa: std.mem.Allocator, io: std.Io, options: *const Options) !void {
-    const directories = &options.directories;
-    const cwd = directories.working_directory;
-    self.config = try Config.load(gpa, io, directories);
-    errdefer self.config.deinit(gpa);
-    self.project_instructions = try discovery.instructions.discover(gpa, io, cwd);
-    errdefer self.project_instructions.deinit();
-
-    const user_skills = try std.Io.Dir.path.resolve(
-        gpa,
-        &.{ cwd, directories.home, ".agents", "skills" },
-    );
-    defer gpa.free(user_skills);
-    self.skill_registry = try discovery.skills.discover(gpa, io, &.{
-        .user_root = user_skills,
-        .project_start = cwd,
-        .project_root = self.project_instructions.projectRoot(),
-    });
-    errdefer self.skill_registry.deinit();
-    self.skill_guard = .{ .working_directory = cwd };
-    self.required_missing = .empty;
-    errdefer self.required_missing.deinit(gpa);
-    self.required_capped = try self.resolveRequiredSkills(gpa);
-    self.sandbox_arena = .init(gpa);
-    errdefer self.sandbox_arena.deinit();
-    const setup = try sandbox.policy(self.sandbox_arena.allocator(), io, &.{
-        .directories = directories,
-        .root = self.project_instructions.projectRoot() orelse cwd,
-        .environ = options.environ,
-    });
-    self.sandbox_policy = setup.sandbox;
-    self.sandbox_reports = setup.reports;
-    const tool_sandbox: ?*const tools.Sandbox =
-        if (self.sandbox_policy) |*policy| policy else null;
-
-    self.system = try system_prompt.compose(gpa, &.{
-        .current_time = std.Io.Clock.real.now(io),
-        .frontend_instructions = options.frontend.instructions,
-        .working_directory = cwd,
-        .user_instructions = self.config.user_instructions.files(),
-        .project_instructions = &self.project_instructions,
-        .skills = self.skill_registry.items(),
-        .required_skills = self.skill_guard.rules(),
-        .surface = options.surface,
-        .sandbox = tool_sandbox,
-    });
-    errdefer gpa.free(self.system);
-    self.document = try describe.compose(gpa, &.{
-        .config = &self.config,
-        .effort_default = reference.effort_default,
-        .frontend_reference = options.frontend.reference,
-    });
-    self.executable = if (options.executable) |path| try gpa.dupe(u8, path) else null;
-    errdefer if (self.executable) |path| gpa.free(path);
+    const instructions = try gpa.dupe(u8, options.frontend.instructions);
+    errdefer gpa.free(instructions);
+    const frontend_reference = try gpa.dupe(u8, options.frontend.reference);
+    errdefer gpa.free(frontend_reference);
+    const executable = if (options.executable) |path| try gpa.dupe(u8, path) else null;
+    errdefer if (executable) |path| gpa.free(path);
+    self.directories = options.directories;
+    self.environ = options.environ;
+    self.surface = options.surface;
+    self.frontend = .{ .instructions = instructions, .reference = frontend_reference };
+    self.executable = executable;
+    self.skill_guard = .{ .working_directory = options.directories.working_directory };
+    self.loaded = try self.load(gpa, io, &self.skill_guard);
     self.tool_registry = .{
-        .host = .{
-            .io = io,
-            .environ = options.environ,
-            .bash = self.config.bash,
-            .document = self.document,
-            .sandbox = tool_sandbox,
-            .executable = self.executable,
-        },
+        .host = .{ .io = io, .environ = options.environ, .executable = executable },
         .skill_guard = &self.skill_guard,
     };
+    self.link();
 }
 
 pub fn deinit(self: *Harness, gpa: std.mem.Allocator) void {
+    self.loaded.deinit(gpa);
     if (self.executable) |path| gpa.free(path);
-    gpa.free(self.document);
-    gpa.free(self.system);
-    self.sandbox_arena.deinit();
-    self.required_missing.deinit(gpa);
-    self.skill_registry.deinit();
-    self.project_instructions.deinit();
-    self.config.deinit(gpa);
+    gpa.free(self.frontend.reference);
+    gpa.free(self.frontend.instructions);
+}
+
+pub fn reload(
+    self: *Harness,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+) error{ OutOfMemory, Canceled }!void {
+    var guard: tools.SkillGuard = .{ .working_directory = self.directories.working_directory };
+    const loaded = try self.load(gpa, io, &guard);
+    self.skill_guard.replace(io, guard.rules());
+    self.loaded.deinit(gpa);
+    self.loaded = loaded;
+    self.link();
 }
 
 pub fn session(
@@ -130,17 +111,101 @@ pub fn session(
         .sink = sink,
         .runner = self.tool_registry.runner(),
         .tools = self.tool_registry.offered(),
-        .retry = self.config.retry,
     });
 }
 
-fn resolveRequiredSkills(self: *Harness, gpa: std.mem.Allocator) error{OutOfMemory}!bool {
-    for (self.config.required_skills) |required| {
-        const target = self.skill_registry.get(required.skill) orelse {
-            try self.required_missing.append(gpa, required);
+fn link(self: *Harness) void {
+    const host = &self.tool_registry.host;
+    host.bash = self.loaded.config.bash;
+    host.document = self.loaded.document;
+    host.sandbox = if (self.loaded.sandbox_policy) |*policy| policy else null;
+}
+
+fn load(
+    self: *const Harness,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    guard: *tools.SkillGuard,
+) error{ OutOfMemory, Canceled }!Loaded {
+    const directories = &self.directories;
+    const cwd = directories.working_directory;
+    var config = try Config.load(gpa, io, directories);
+    errdefer config.deinit(gpa);
+    var project_instructions = try discovery.instructions.discover(gpa, io, cwd);
+    errdefer project_instructions.deinit();
+
+    const user_skills = try std.Io.Dir.path.resolve(
+        gpa,
+        &.{ cwd, directories.home, ".agents", "skills" },
+    );
+    defer gpa.free(user_skills);
+    var skill_registry = try discovery.skills.discover(gpa, io, &.{
+        .user_root = user_skills,
+        .project_start = cwd,
+        .project_root = project_instructions.projectRoot(),
+    });
+    errdefer skill_registry.deinit();
+    var required_missing: std.ArrayList(Config.RequiredSkill) = .empty;
+    errdefer required_missing.deinit(gpa);
+    const required_capped = try resolveRequiredSkills(gpa, &.{
+        .config = &config,
+        .skill_registry = &skill_registry,
+        .guard = guard,
+        .missing = &required_missing,
+    });
+    var sandbox_arena: std.heap.ArenaAllocator = .init(gpa);
+    errdefer sandbox_arena.deinit();
+    const setup = try sandbox.policy(sandbox_arena.allocator(), io, &.{
+        .directories = directories,
+        .root = project_instructions.projectRoot() orelse cwd,
+        .environ = self.environ,
+    });
+    const system = try system_prompt.compose(gpa, &.{
+        .current_time = std.Io.Clock.real.now(io),
+        .frontend_instructions = self.frontend.instructions,
+        .working_directory = cwd,
+        .user_instructions = config.user_instructions.files(),
+        .project_instructions = &project_instructions,
+        .skills = skill_registry.items(),
+        .required_skills = guard.rules(),
+        .surface = self.surface,
+        .sandbox = if (setup.sandbox) |*policy| policy else null,
+    });
+    errdefer gpa.free(system);
+    const document = try describe.compose(gpa, &.{
+        .config = &config,
+        .effort_default = reference.effort_default,
+        .frontend_reference = self.frontend.reference,
+    });
+    return .{
+        .config = config,
+        .project_instructions = project_instructions,
+        .skill_registry = skill_registry,
+        .required_missing = required_missing,
+        .required_capped = required_capped,
+        .sandbox_arena = sandbox_arena,
+        .sandbox_policy = setup.sandbox,
+        .sandbox_reports = setup.reports,
+        .system = system,
+        .document = document,
+    };
+}
+
+fn resolveRequiredSkills(
+    gpa: std.mem.Allocator,
+    resolution: *const struct {
+        config: *const Config,
+        skill_registry: *const discovery.skills.Registry,
+        guard: *tools.SkillGuard,
+        missing: *std.ArrayList(Config.RequiredSkill),
+    },
+) error{OutOfMemory}!bool {
+    for (resolution.config.required_skills) |required| {
+        const target = resolution.skill_registry.get(required.skill) orelse {
+            try resolution.missing.append(gpa, required);
             continue;
         };
-        self.skill_guard.add(.{
+        resolution.guard.add(.{
             .glob = required.glob,
             .skill = target.name,
             .source = target.path,

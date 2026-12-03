@@ -248,7 +248,7 @@ const keys = [_]Key{
     .{
         .path = "interface.window_pages",
         .description = std.fmt.comptimePrint(
-            "The initial window page count of the frontend. The count must be from {d} to {d}. " ++
+            "The window page count of the frontend. The count must be from {d} to {d}. " ++
                 "Drinky reports a value it cannot use and keeps the default.",
             .{ Settings.window_pages_min, Settings.window_pages_max },
         ),
@@ -487,16 +487,20 @@ pub fn document(
     return gpa.print(
         \\## Config file
         \\
-        \\Drinky reads {s} once, at startup. A change to that file applies at
-        \\the next start of Drinky, and never to the session that runs now. Tell the user so.
+        \\Drinky reads {s} at startup and at each clear of the conversation. A
+        \\change to that file applies at the next clear or start, and never to the conversation
+        \\that runs now. Tell the user so. A clear keeps the current detail and MCP access
+        \\preferences of the frontend, so `interface.verbose` and `interface.mcp_access` apply only
+        \\at the next start. The `session` keys and `default_effort` also apply only at the next
+        \\start.
         \\
         \\The file is optional, so create it when it is absent. Any subset of the keys below is
         \\valid, and an absent key keeps its default. A dot shows a nested JSON object. Empty
         \\brackets show each array entry. Drinky ignores a key that it does not know, so a typo has
-        \\no effect. The next start still succeeds and records an event that names each ignored
-        \\key. A file that Drinky cannot parse also lets the start succeed. Drinky then uses the
-        \\default value of each key and records an event that names the error. The file holds no
-        \\secret.
+        \\no effect. The next start or clear still succeeds and records an event that names each
+        \\ignored key. A file that Drinky cannot parse also lets the start or the clear succeed.
+        \\Drinky then uses the default value of each key and records an event that names the
+        \\error. The file holds no secret.
         \\Only the key file account reads its setting from the environment:
         \\
         \\{s}{s}

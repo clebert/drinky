@@ -987,6 +987,7 @@ fn applyEvent(self: *App, event: *const application.Event) !void {
         .remove_records,
         .live,
         .statistics,
+        .display,
         .charge,
         .startup_refused,
         => {},

@@ -35,7 +35,6 @@ pub const Options = struct {
     sink: Sink,
     runner: Runner,
     tools: []const Tool,
-    retry: Retry = .{},
 };
 
 pub const Sink = actor.Sink(Event);
@@ -171,6 +170,7 @@ pub const Setup = struct {
     tokens_max: ?u32,
     system: []const u8,
     variables: []const Runner.Variable,
+    retry: Retry,
 
     fn dupe(self: *const Setup, gpa: std.mem.Allocator) error{OutOfMemory}!Setup {
         const account = try gpa.dupe(u8, self.account);
@@ -187,6 +187,7 @@ pub const Setup = struct {
             .tokens_max = self.tokens_max,
             .system = system,
             .variables = try Runner.Variable.dupeAll(gpa, self.variables),
+            .retry = self.retry,
         };
     }
 

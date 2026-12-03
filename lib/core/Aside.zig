@@ -60,7 +60,7 @@ pub fn run(self: *const Aside) Session.Outcome {
             .failed => |failure| failure,
         };
         if (shown) return .{ .failed = failure };
-        const delay_ms = self.options.retry.delay(attempt, &failure) orelse
+        const delay_ms = self.setup.retry.delay(attempt, &failure) orelse
             return .{ .failed = failure };
         self.emit(&.{ .aside_attempt_failed = .{
             .attempt = attempt,

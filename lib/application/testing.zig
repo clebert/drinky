@@ -20,6 +20,12 @@ pub const write_call_stream =
     "\"name\":\"write\",\"arguments\":\"{}\"}}\n\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
 
+pub const describe_call_stream =
+    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
+    "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
+    "\"name\":\"describe_drinky\",\"arguments\":\"{}\"}}\n\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+
 pub const expired_plan_store =
     "{\"openai-plan\":{\"access\":\"access-first\",\"refresh\":\"refresh-first\"," ++
     "\"expires_ms\":0,\"account_id\":\"account-1\"}}";

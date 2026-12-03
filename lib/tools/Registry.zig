@@ -197,7 +197,7 @@ fn takeSkill(
 
 fn reset(ptr: *anyopaque) void {
     const self: *Registry = @ptrCast(@alignCast(ptr));
-    if (self.skill_guard) |guard| guard.forget();
+    if (self.skill_guard) |guard| guard.forget(self.host.io);
 }
 
 pub fn describe(

@@ -20,7 +20,7 @@ pub fn event(
     var text: std.Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
     writeEvent(gpa, &text.writer, value) catch return error.OutOfMemory;
-    const content = if (startupReport(value))
+    const content = if (fileReport(value))
         try application.support.display(gpa, text.written())
     else
         try text.toOwnedSlice();
@@ -202,7 +202,7 @@ fn prerequisite(
     return try ui.Message.print(gpa, .failure, lead ++ " before you {s}.", .{action});
 }
 
-fn startupReport(value: *const application.Record.Event) bool {
+fn fileReport(value: *const application.Record.Event) bool {
     return switch (value.*) {
         .effort_unknown,
         .animation_unknown,
@@ -1449,7 +1449,7 @@ test "a refusal names the action of its command, and a silent refusal holds no t
     }
 }
 
-test "a startup report escapes control bytes, and an invalid skill path shows its bytes" {
+test "a file report escapes control bytes, and an invalid skill path shows its bytes" {
     try expectEvent(
         &.{ .skill_report = .{ .path_invalid = "user/\xff/SKILL.md" } },
         .failure,

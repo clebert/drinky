@@ -19,11 +19,11 @@ const discovery =
     \\
     \\## Discovery
     \\
-    \\Drinky discovers the files below at startup alone, and it watches no directory. A new file,
-    \\a changed skill name, and a changed skill description all wait for the next start of Drinky.
-    \\An instruction file goes into the system prompt at that start, so an edit to one reaches
-    \\the next start too. Drinky loads the body of a skill on demand, so an edit inside a
-    \\`SKILL.md` body reaches the session that runs now.
+    \\Drinky discovers the files below at startup and at each clear of the conversation. It
+    \\watches no directory. A new file, a changed skill name, and a changed skill description
+    \\all wait for the next clear or start. An instruction file goes into the system prompt
+    \\then, so an edit to one waits too. Drinky loads the body of a skill on demand, so an edit
+    \\inside a `SKILL.md` body reaches the conversation that runs now.
     \\
     \\- Instructions: each exact-case `AGENTS.md` file from the Git root down to the working
     \\  directory, in that order. Outside a repository Drinky reads that one directory.
@@ -38,7 +38,7 @@ const discovery =
     \\- A `drinky-run: hidden` entry in the `metadata` map of the front matter keeps a skill out
     \\  of the skill list in the system prompt of a run. A session still lists it.
     \\- Drinky reads `metadata` only as a block map, with one indented `key: value` line for each
-    \\  entry. Drinky ignores a value on the `metadata:` line itself and reports it at startup.
+    \\  entry. Drinky ignores a value on the `metadata:` line itself and reports it.
     \\
 ;
 
@@ -81,9 +81,10 @@ const sandbox_rules = std.fmt.comptimePrint(
     \\- An entry is an absolute path or starts with `~/`.
     \\- Drinky resolves symbolic links. An entry can name a directory that does not exist yet.
     \\- Drinky reads at most {d} entries.
-    \\- Drinky skips an invalid entry and reports each problem of the file at startup. An
-    \\  unreadable file adds no directory.
-    \\- Drinky reads the file only at startup, so a change takes effect after a restart.
+    \\- Drinky skips an invalid entry and reports each problem of the file. An unreadable file
+    \\  adds no directory.
+    \\- Drinky reads the file at startup and at each clear of the conversation, so a change takes
+    \\  effect at the next clear or start.
     \\- Only the user can change the sandbox file. The tools cannot write it, also inside a
     \\  writable directory.
     \\- `config.json` holds no writable directories.

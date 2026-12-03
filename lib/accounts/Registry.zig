@@ -509,6 +509,20 @@ pub fn send(self: *Registry, command: *const Command) error{OutOfMemory}!void {
     self.mailbox.send(self.io, mail) catch mail.deinit(self.gpa);
 }
 
+pub fn setTimeouts(self: *Registry, timeouts: *const Timeouts) void {
+    self.timeouts = timeouts.*;
+    for (&Account.table, &self.slots) |*row, *slot| {
+        const vendor_timeouts = timeouts.get(row.vendor);
+        switch (slot.*) {
+            .absent, .key => {},
+            .google => |*auth| auth.link.timeouts = vendor_timeouts,
+            .login => |*login| switch (login.*) {
+                inline else => |*store| store.link.timeouts = vendor_timeouts,
+            },
+        }
+    }
+}
+
 pub fn isAuthenticated(self: *Registry, index: usize) bool {
     return switch (self.slots[index]) {
         .absent => false,
@@ -1242,6 +1256,51 @@ test "a client opens for an authenticated account and not for a signed-out one" 
             testing.openai_api_key,
         ),
     );
+}
+
+test "new timeouts limit the token requests of a sign-in store and of the key file account" {
+    const gpa = std.testing.allocator;
+    var clock: core.testing.ClockIo = undefined;
+    clock.init(gpa);
+    defer clock.deinit();
+    const io = clock.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [128]u8 = undefined;
+    const home = try testing.tmpHome(&home_buffer, &tmp);
+    try testing.writeStore(io, &tmp, "{ \"openai-plan\": { \"access\": \"a\"," ++
+        " \"refresh\": \"r\", \"expires_ms\": 0, \"account_id\": \"account-1\" } }");
+    var key_buffer: [160]u8 = undefined;
+    const key_path = try std.mem.print(&key_buffer, "{s}/key.json", .{home});
+    const file = try std.json.Stringify.valueAlloc(gpa, .{
+        .type = "service_account",
+        .project_id = "my-project",
+        .private_key = testing.private_key_pem,
+        .client_email = "robot@example.iam.gserviceaccount.com",
+    }, .{});
+    defer gpa.free(file);
+    try tmp.dir.writeFile(io, .{ .sub_path = "key.json", .data = file });
+    var stall: providers.testing.FakeTransport.Stall = .{ .io = io };
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, io, &.{
+        .home = home,
+        .variables = &.{
+            .{ "GOOGLE_APPLICATION_CREDENTIALS", key_path },
+            .{ "GOOGLE_CLOUD_LOCATION", "global" },
+        },
+        .replies = &.{ .{ .stall = &stall }, .{ .stall = &stall } },
+    });
+    defer rig.deinit();
+
+    var timeouts = timeouts_default;
+    timeouts.set(.openai, .{ .connect_ms = 11 });
+    timeouts.set(.google, .{ .connect_ms = 22 });
+    rig.registry.setTimeouts(&timeouts);
+    for ([_]usize{ testing.openai_plan, testing.google_cloud_key }) |account| {
+        const held = rig.registry.credential(account).?;
+        try std.testing.expectError(error.Network, held.token(gpa));
+    }
+    try std.testing.expectEqualSlices(u64, &.{ 11, 22 }, clock.slept());
 }
 
 test "the key file account loads from the key file and records a failed load" {

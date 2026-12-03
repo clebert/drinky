@@ -237,12 +237,12 @@ pub const Handle = opaque {
                 accounts.Account.table[account].systemHeader()
             else
                 null,
-            .system_prompt = harness.system,
-            .user_instructions = harness.config.user_instructions.files(),
-            .project_instructions = harness.project_instructions.files(),
-            .skills = harness.skill_registry.items(),
+            .system_prompt = harness.loaded.system,
+            .user_instructions = harness.loaded.config.user_instructions.files(),
+            .project_instructions = harness.loaded.project_instructions.files(),
+            .skills = harness.loaded.skill_registry.items(),
             .required_skills = harness.skill_guard.rules(),
-            .required_missing = harness.required_missing.items,
+            .required_missing = harness.loaded.required_missing.items,
         };
     }
     pub fn destroy(handle: *Handle) void {
@@ -498,6 +498,7 @@ pub const Event = union(enum) {
     fetch_ended: FetchEnd,
     no_account,
     charge: f64,
+    display: Settings.Display,
     startup_refused: StartupRefusal,
 
     pub const RecordText = struct { id: u64, text: []const u8 };
@@ -539,6 +540,7 @@ pub const Event = union(enum) {
             .fetch_ended,
             .no_account,
             .charge,
+            .display,
             => self.*,
         };
     }
@@ -567,6 +569,7 @@ pub const Event = union(enum) {
             .fetch_ended,
             .no_account,
             .charge,
+            .display,
             => {},
         }
     }
@@ -677,14 +680,14 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
         },
     );
     errdefer self.harness.deinit(gpa);
-    try self.openRegistry(options, self.harness.config.timeouts);
+    try self.openRegistry(options, self.harness.loaded.config.timeouts);
     errdefer self.account_registry.deinit();
     self.home_directory = try homeDirectory(gpa, io, directories);
     errdefer gpa.free(self.home_directory);
     self.gists = try .init(gpa, self.home_directory, .{});
     errdefer self.gists.deinit();
     if (options.startup == .session) {
-        const maybe_root = self.harness.project_instructions.projectRoot();
+        const maybe_root = self.harness.loaded.project_instructions.projectRoot();
         const maybe_checkout = if (maybe_root) |root|
             try project.mainCheckout(gpa, io, root)
         else
@@ -703,7 +706,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     self.session = self.harness.session(gpa, io, .{ .ptr = self, .vtable = &session_sink_vtable });
     errdefer self.session.deinit();
     errdefer self.clients.deinit();
-    const config = &self.harness.config;
+    const config = &self.harness.loaded.config;
     if (options.startup == .session) {
         self.choice.effort = self.saved.start.effort orelse
             config.effort_default orelse reference.effort_default;
@@ -738,7 +741,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     self.ready = true;
     try self.sync();
     if (options.startup == .session) {
-        self.branch_root = self.harness.project_instructions.projectRoot();
+        self.branch_root = self.harness.loaded.project_instructions.projectRoot();
         try self.refreshBranch();
         try self.reportStart();
         self.persist_pending = true;
@@ -871,21 +874,41 @@ fn branch(self: *const Controller) ?[]const u8 {
 }
 
 fn reportStart(self: *Controller) !void {
-    const config = &self.harness.config;
-    var config_reports = try config.reports(self.gpa, .{
-        .effort = self.choice.effort,
-        .required_capped = self.harness.required_capped,
-    });
-    defer config_reports.deinit(self.gpa);
-    try self.recordReports(&config_reports);
-    try self.recordReports(&self.harness.sandbox_reports);
-    try self.recordReports(&config.user_instructions.reports);
-    try self.recordReports(&self.harness.project_instructions.reports);
-    try self.recordReports(&self.harness.skill_registry.reports);
+    try self.reportLoad();
     if (self.choice.account == null) {
         try self.setNotice(&.no_account);
         self.emit(&.no_account);
     }
+}
+
+fn reportLoad(self: *Controller) !void {
+    const loaded = &self.harness.loaded;
+    var config_reports = try loaded.config.reports(self.gpa, .{
+        .effort = self.choice.effort,
+        .required_capped = loaded.required_capped,
+    });
+    defer config_reports.deinit(self.gpa);
+    try self.recordReports(&config_reports);
+    try self.recordReports(&loaded.sandbox_reports);
+    try self.recordReports(&loaded.config.user_instructions.reports);
+    try self.recordReports(&loaded.project_instructions.reports);
+    try self.recordReports(&loaded.skill_registry.reports);
+}
+
+fn reload(self: *Controller) !void {
+    try self.harness.reload(self.gpa, self.io);
+    const config = &self.harness.loaded.config;
+    self.account_registry.setTimeouts(&config.timeouts);
+    self.clients.close();
+    self.branch_root = self.harness.loaded.project_instructions.projectRoot();
+    try self.refreshBranch();
+    const shown = self.settings.display();
+    self.settings.window_pages = config.window_pages;
+    self.settings.gauge = config.gauge;
+    self.settings.animation = config.animation;
+    const display = self.settings.display();
+    if (!std.meta.eql(shown, display)) self.emit(&.{ .display = display });
+    try self.reportLoad();
 }
 
 fn startAccount(self: *Controller) ?usize {
@@ -933,7 +956,7 @@ fn turnFacts(self: *Controller) error{OutOfMemory}![]const query.Turn {
 }
 
 fn skillFacts(self: *Controller) error{OutOfMemory}![]const query.Skill {
-    const items = self.harness.skill_registry.items();
+    const items = self.harness.loaded.skill_registry.items();
     self.skill_facts.clearRetainingCapacity();
     try self.skill_facts.ensureTotalCapacity(self.gpa, items.len);
     for (items) |*skill| self.skill_facts.appendAssumeCapacity(.{
@@ -1014,8 +1037,9 @@ fn configure(self: *Controller) !void {
         .model = model.name(),
         .effort = self.choice.fold(),
         .tokens_max = model.tokens_max,
-        .system = self.harness.system,
+        .system = self.harness.loaded.system,
         .variables = &variables,
+        .retry = self.harness.loaded.config.retry,
     } });
     self.clients.addSetup(&self.choice);
 }
@@ -1123,7 +1147,7 @@ fn returnWaiting(self: *Controller, turn: *Work.Turn) void {
 
 fn invokeSkill(self: *Controller, skill: *const Command.Skill) !void {
     if (self.refuseBusy()) return;
-    const target = self.harness.skill_registry.get(skill.name) orelse
+    const target = self.harness.loaded.skill_registry.get(skill.name) orelse
         return self.refuse(.unknown_target);
     const content = target.invoke(self.gpa, self.io, skill.arguments) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => |known| return known,
@@ -1141,6 +1165,7 @@ fn newConversation(self: *Controller) !void {
     if (self.refuseBusy()) return;
     try self.sendDurable(&.clear);
     self.clearConversation();
+    try self.reload();
     try self.sync();
 }
 
@@ -1905,11 +1930,14 @@ fn applyText(self: *Controller, text: []const u8, parsed: *const Gists.Parsed) !
     try self.sendDurable(&.clear);
     self.dropResult();
     self.clearConversation();
+    try self.reload();
+    try self.sync();
+    const start = self.surface.transcript.entries().len;
     try self.surface.appendGistNote(parsed.title);
     if (parsed.body.len > 0) try self.surface.appendUser(parsed.body);
     try self.runTurn(&.{
         .text = message,
-        .start = 0,
+        .start = start,
         .prompt = .{ .gist = .{ .title = parsed.title, .text = text } },
     });
 }
@@ -2187,13 +2215,13 @@ fn openSessionFile(self: *Controller, request: SessionFile.Request) !void {
         self.gpa,
         self.io,
         self.home_directory,
-        self.harness.config.session_retention_days,
+        self.harness.loaded.config.session_retention_days,
         now_ms,
     );
 }
 
 fn createSessionFile(self: *Controller) !void {
-    if (!self.harness.config.session_resume) return;
+    if (!self.harness.loaded.config.session_resume) return;
     self.session_file = SessionFile.create(self.gpa, self.io, self.home_directory) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -2479,34 +2507,34 @@ test "controllers own frontend text and compose it with shared instructions and 
             .reference = frontend_reference,
         },
         .replies = &.{
-            .{ .body = "data: {\"type\":\"response.output_item.done\"," ++
-                "\"item\":{\"id\":\"fc_1\"," ++
-                "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
-                "\"name\":\"describe_drinky\",\"arguments\":\"{}\"}}\n\n" ++
-                "data: {\"type\":\"response.completed\"," ++
-                "\"response\":{\"status\":\"completed\"}}\n\n" },
+            .{ .body = testing.describe_call_stream },
+            .{ .body = providers.testing.reply_stream },
+            .{ .body = testing.describe_call_stream },
             .{ .body = providers.testing.reply_stream },
         },
     });
     defer rig.deinit();
     @memset(frontend_instructions, 'x');
     @memset(frontend_reference, 'x');
-    const instructions = rig.controller.documents().system_prompt;
-    try testing.expectContains(instructions, "You are a coding assistant.");
-    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, instructions, "terminal"));
-    try testing.expectContains(instructions, "## Frontend\n\nUse the desktop window.");
-    _ = rig.send(&.{ .send_message = "Describe the harness." });
-    try rig.expectTurn(.stopped);
-    const snapshot = try rig.snapshot();
-    defer snapshot.deinit(gpa);
-    const document = for (snapshot.records) |*record| {
-        if (record.content == .tool_result) break record.content.tool_result.output.content;
-    } else return error.TestExpectedDocument;
-    try testing.expectContains(document, "## Config file");
-    try testing.expectContains(document, "## Discovery");
-    try testing.expectContains(document, "## Client controls\n\nUse the toolbar.");
-    for ([_][]const u8{ "/model", "/effort", "/verbose", "Ctrl+D", "purple" }) |text|
-        try std.testing.expect(std.mem.find(u8, document, text) == null);
+    for (0..2) |round| {
+        if (round > 0) try std.testing.expect(rig.send(&.new_conversation).accepted());
+        const instructions = rig.controller.documents().system_prompt;
+        try testing.expectContains(instructions, "You are a coding assistant.");
+        try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, instructions, "terminal"));
+        try testing.expectContains(instructions, "## Frontend\n\nUse the desktop window.");
+        _ = rig.send(&.{ .send_message = "Describe the harness." });
+        try rig.expectTurn(.stopped);
+        const snapshot = try rig.snapshot();
+        defer snapshot.deinit(gpa);
+        const document = for (snapshot.records) |*record| {
+            if (record.content == .tool_result) break record.content.tool_result.output.content;
+        } else return error.TestExpectedDocument;
+        try testing.expectContains(document, "## Config file");
+        try testing.expectContains(document, "## Discovery");
+        try testing.expectContains(document, "## Client controls\n\nUse the toolbar.");
+        for ([_][]const u8{ "/model", "/effort", "/verbose", "Ctrl+D", "purple" }) |text|
+            try std.testing.expect(std.mem.find(u8, document, text) == null);
+    }
 }
 
 test "session startup exposes validated settings and acknowledges unchanged project refreshes" {
@@ -2531,6 +2559,92 @@ test "session startup exposes validated settings and acknowledges unchanged proj
     const snapshot = try rig.snapshot();
     defer snapshot.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("changed", snapshot.state.branch.?);
+}
+
+test "a clear reads the files again, reports them, and keeps the verbose and MCP access values" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = "{\"interface\":{\"verbose\":true,\"mcp_access\":true}}",
+        .files = &.{.{ "AGENTS.md", "Old project rule." }},
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+    });
+    defer rig.deinit();
+    const initial = try rig.snapshot();
+    defer initial.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), rig.controller.listSkills().len);
+
+    try rig.tree.write("AGENTS.md", "New project rule.");
+    try rig.tree.write("rules.md", "New user rule.");
+    try rig.tree.skill(".agents/skills/fresh", &.{ .name = "fresh", .description = "Fresh." });
+    try rig.tree.write(
+        ".drinky/config.json",
+        "{\"user_instructions\":[{\"path\":\"../rules.md\"}]," ++
+            "\"required_skills\":[{\"glob\":\"**/*.zig\",\"skill\":\"fresh\"}]," ++
+            "\"interface\":{\"verbose\":false,\"mcp_access\":false,\"window_pages\":12," ++
+            "\"animation\":\"sweep\"},\"mystery\":1}",
+    );
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    const adopted = try rig.eventOf(.display);
+    defer adopted.deinit(gpa);
+    try std.testing.expectEqualDeep(Settings.Display{
+        .window_pages = 12,
+        .gauge = .{},
+        .animation = .sweep,
+    }, adopted.display);
+    const cleared = try rig.snapshot();
+    defer cleared.deinit(gpa);
+    try std.testing.expectEqualDeep(adopted.display, cleared.settings.display());
+    try std.testing.expect(cleared.settings.verbose and cleared.settings.mcp_access);
+    try std.testing.expectEqualStrings(
+        "mystery",
+        testing.eventOf(cleared.records, .config_key_unknown).?.key,
+    );
+    const system = rig.controller.documents().system_prompt;
+    for ([_][]const u8{ "New project rule.", "New user rule.", "<name>fresh</name>" }) |text|
+        try testing.expectContains(system, text);
+    try std.testing.expect(std.mem.find(u8, system, "Old project rule.") == null);
+    try std.testing.expectEqualStrings("fresh", rig.controller.listSkills()[0].name);
+    const required = rig.controller.documents().required_skills;
+    try std.testing.expectEqual(@as(usize, 1), required.len);
+    try std.testing.expectEqualStrings("fresh", required[0].skill);
+    _ = rig.send(&.{ .send_message = "Task." });
+    try rig.expectTurn(.stopped);
+    try testing.expectContains(rig.transport.requests.items[0], "New project rule.");
+}
+
+test "a gist apply applies the changed request config, and a rewind of its turn keeps the reports" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = "{\"request\":{\"attempts_max\":1,\"delay_ms_initial\":0,\"delay_ms_max\":0}}",
+        .files = &.{.{ ".drinky/gists/0123456789ab.md", "# Saved task\nKeep the tests." }},
+        .replies = &.{
+            .{ .status = .internal_server_error },
+            .{ .status = .internal_server_error },
+            .{ .body = providers.testing.reply_stream },
+        },
+    });
+    defer rig.deinit();
+    _ = rig.send(&.{ .send_message = "Task." });
+    try rig.expectTurn(.failed);
+    try rig.tree.write(".drinky/config.json", "{\"request\":{\"attempts_max\":2," ++
+        "\"delay_ms_initial\":0,\"delay_ms_max\":0,\"connect_timeout_ms\":4321},\"mystery\":1}");
+    try std.testing.expect(rig.send(&.{ .apply_gist = sample_gist }).accepted());
+    try rig.expectTurn(.stopped);
+    try std.testing.expectEqualSlices(
+        u64,
+        &.{ 30_000, 4321, 4321 },
+        rig.transport.timeouts_ms.items,
+    );
+    try std.testing.expect(rig.send(&.{ .rewind = rig.controller.listTurns()[0].id }).accepted());
+    const rewound = try rig.snapshot();
+    defer rewound.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), rewound.records.len);
+    try std.testing.expectEqualStrings(
+        "mystery",
+        testing.eventOf(rewound.records, .config_key_unknown).?.key,
+    );
 }
 
 test "a linked worktree starts with the saved effort of its main checkout" {

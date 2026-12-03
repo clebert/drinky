@@ -14,6 +14,7 @@ const SkillGuard = @This();
 working_directory: []const u8 = "",
 rule_items: [rules_max]Rule = undefined,
 rule_count: usize = 0,
+mutex: std.Io.Mutex = .init,
 
 pub const rules_max = 64;
 
@@ -48,11 +49,21 @@ pub fn rules(self: *const SkillGuard) []const Rule {
     return self.rule_items[0..self.rule_count];
 }
 
-pub fn forget(self: *SkillGuard) void {
+pub fn forget(self: *SkillGuard, io: std.Io) void {
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
     for (self.rule_items[0..self.rule_count]) |*rule| {
         rule.loaded.store(false, .monotonic);
         rule.queued.store(false, .monotonic);
     }
+}
+
+pub fn replace(self: *SkillGuard, io: std.Io, source: []const Rule) void {
+    std.debug.assert(source.len <= rules_max);
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+    @memcpy(self.rule_items[0..source.len], source);
+    self.rule_count = source.len;
 }
 
 pub fn queue(self: *SkillGuard, options: *const CheckOptions) core.Runner.Error!void {
@@ -215,7 +226,7 @@ test "a rule refuses a matching write until the history carries the whole skill 
 
     try std.testing.expect((try refusalOf(&fixture, gpa, &.{})) == null);
 
-    fixture.guard.forget();
+    fixture.guard.forget(std.testing.io);
     const again = (try refusalOf(&fixture, gpa, &.{})).?;
     defer again.deinit(gpa);
     try std.testing.expect(again.hasFailure());
@@ -262,7 +273,7 @@ test "a read of a matching path queues the skill file, and the delivery carries 
     };
     try std.testing.expect((try refusalOf(&fixture, gpa, &history)) == null);
 
-    fixture.guard.forget();
+    fixture.guard.forget(std.testing.io);
     try fixture.guard.queue(&.{
         .gpa = gpa,
         .io = std.testing.io,
@@ -285,7 +296,7 @@ test "a forget drops a queued skill, so a new conversation receives none" {
         .path = "src/App.zig",
         .history = &.{},
     });
-    fixture.guard.forget();
+    fixture.guard.forget(std.testing.io);
 
     const maybe_skill = try fixture.guard.takeQueued(gpa, std.testing.io, &.{});
     defer if (maybe_skill) |skill| skill.deinit(gpa);

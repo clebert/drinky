@@ -195,13 +195,12 @@ const Discovery = struct {
             self.io,
             options.directory,
             .{ .iterate = true },
-        ) catch |err| {
-            if (err == error.Canceled or err == error.OutOfMemory) return err;
-            try self.result.report(&.{ .directory_unscanned = .{
+        ) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return self.result.report(&.{ .directory_unscanned = .{
                 .path = options.directory,
                 .cause = @errorName(err),
-            } });
-            return;
+            } }),
         };
         defer dir.close(self.io);
 
@@ -211,13 +210,15 @@ const Discovery = struct {
         var agent_present = false;
         var scan_complete = false;
         for (0..directory_entries_max + 1) |attempt| {
-            const maybe_entry = iterator.next(self.io) catch |err| {
-                if (err == error.Canceled or err == error.OutOfMemory) return err;
-                try self.result.report(&.{ .scan_stopped = .{
-                    .path = options.directory,
-                    .cause = @errorName(err),
-                } });
-                break;
+            const maybe_entry = iterator.next(self.io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => {
+                    try self.result.report(&.{ .scan_stopped = .{
+                        .path = options.directory,
+                        .cause = @errorName(err),
+                    } });
+                    break;
+                },
             };
             const entry = maybe_entry orelse {
                 scan_complete = true;
@@ -265,9 +266,9 @@ const Discovery = struct {
     }
 
     fn isRegularFile(self: *Discovery, path: []const u8) !bool {
-        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| {
-            if (err == error.Canceled or err == error.OutOfMemory) return err;
-            return false;
+        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return false,
         };
         return stat.kind == .file;
     }
@@ -277,13 +278,12 @@ const Discovery = struct {
             self.io,
             options.source_path,
             .{ .follow_symlinks = false },
-        ) catch |err| {
-            if (err == error.Canceled or err == error.OutOfMemory) return err;
-            try self.result.report(&.{ .uninspected = .{
+        ) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return self.result.report(&.{ .uninspected = .{
                 .path = options.source_path,
                 .cause = @errorName(err),
-            } });
-            return;
+            } }),
         };
         switch (stat.kind) {
             .file => try self.openCandidate(&.{
@@ -297,15 +297,15 @@ const Discovery = struct {
                     self.io,
                     options.source_path,
                     .{},
-                ) catch |err| {
-                    if (err == error.Canceled or err == error.OutOfMemory) return err;
-                    if (err == error.FileNotFound) {
-                        try self.result.report(&.{ .link_target_missing = options.source_path });
-                    } else try self.result.report(&.{ .link_uninspected = .{
+                ) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    error.FileNotFound => return self.result.report(&.{
+                        .link_target_missing = options.source_path,
+                    }),
+                    else => return self.result.report(&.{ .link_uninspected = .{
                         .path = options.source_path,
                         .cause = @errorName(err),
-                    } });
-                    return;
+                    } }),
                 };
                 if (target_stat.kind != .file) {
                     try self.result.report(&.{ .link_target_irregular = options.source_path });
@@ -326,25 +326,26 @@ const Discovery = struct {
         const file = std.Io.Dir.cwd().openFile(self.io, options.source_path, .{
             .allow_directory = false,
             .follow_symlinks = options.follow_symlinks,
-        }) catch |err| {
-            if (err == error.Canceled or err == error.OutOfMemory) return err;
-            if (options.was_symlink and err == error.FileNotFound) {
-                try self.result.report(&.{ .link_target_missing = options.source_path });
-            } else try self.result.report(&.{ .unopened = .{
-                .path = options.source_path,
-                .cause = @errorName(err),
-            } });
-            return;
+        }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                if (options.was_symlink and err == error.FileNotFound) {
+                    try self.result.report(&.{ .link_target_missing = options.source_path });
+                } else try self.result.report(&.{ .unopened = .{
+                    .path = options.source_path,
+                    .cause = @errorName(err),
+                } });
+                return;
+            },
         };
         defer file.close(self.io);
 
-        const stat = file.stat(self.io) catch |err| {
-            if (err == error.Canceled or err == error.OutOfMemory) return err;
-            try self.result.report(&.{ .open_uninspected = .{
+        const stat = file.stat(self.io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return self.result.report(&.{ .open_uninspected = .{
                 .path = options.source_path,
                 .cause = @errorName(err),
-            } });
-            return;
+            } }),
         };
         if (stat.kind != .file) {
             try self.result.report(&.{ .irregular = options.source_path });
@@ -352,13 +353,12 @@ const Discovery = struct {
         }
 
         var target_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const target_length = file.realPath(self.io, &target_buffer) catch |err| {
-            if (err == error.Canceled or err == error.OutOfMemory) return err;
-            try self.result.report(&.{ .unresolved = .{
+        const target_length = file.realPath(self.io, &target_buffer) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return self.result.report(&.{ .unresolved = .{
                 .path = options.source_path,
                 .cause = @errorName(err),
-            } });
-            return;
+            } }),
         };
         const target = target_buffer[0..target_length];
         if (!tools.format.contains(&.{ .boundary = options.content_boundary, .target = target })) {
@@ -413,7 +413,7 @@ pub fn discover(
     gpa: std.mem.Allocator,
     io: std.Io,
     working_directory: []const u8,
-) !Result {
+) error{ OutOfMemory, Canceled }!Result {
     std.debug.assert(std.Io.Dir.path.isAbsolute(working_directory));
     std.debug.assert(std.unicode.utf8ValidateSlice(working_directory));
 
@@ -429,7 +429,11 @@ pub fn discover(
     return result;
 }
 
-pub fn load(gpa: std.mem.Allocator, io: std.Io, options: *const LoadOptions) !Result {
+pub fn load(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    options: *const LoadOptions,
+) error{ OutOfMemory, Canceled }!Result {
     std.debug.assert(std.Io.Dir.path.isAbsolute(options.directory));
 
     var result = Result.init(gpa, .user);
@@ -448,22 +452,27 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, options: *const LoadOptions) !Re
 
 fn loadPath(result: *Result, io: std.Io, path: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
-    const stat = cwd.statFile(io, path, .{}) catch |err| {
-        if (err == error.Canceled or err == error.OutOfMemory) return err;
-        if (err == error.FileNotFound)
-            return result.report(&.{ .missing = path });
-        return result.report(&.{ .uninspected = .{ .path = path, .cause = @errorName(err) } });
+    const stat = cwd.statFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.FileNotFound => return result.report(&.{ .missing = path }),
+        else => return result.report(&.{ .uninspected = .{
+            .path = path,
+            .cause = @errorName(err),
+        } }),
     };
     if (stat.kind != .file) return result.report(&.{ .irregular = path });
-    const file = cwd.openFile(io, path, .{ .allow_directory = false }) catch |err| {
-        if (err == error.Canceled or err == error.OutOfMemory) return err;
-        return result.report(&.{ .unopened = .{ .path = path, .cause = @errorName(err) } });
+    const file = cwd.openFile(io, path, .{ .allow_directory = false }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return result.report(&.{ .unopened = .{ .path = path, .cause = @errorName(err) } }),
     };
     defer file.close(io);
     var target_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const target_length = file.realPath(io, &target_buffer) catch |err| {
-        if (err == error.Canceled or err == error.OutOfMemory) return err;
-        return result.report(&.{ .unresolved = .{ .path = path, .cause = @errorName(err) } });
+    const target_length = file.realPath(io, &target_buffer) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return result.report(&.{ .unresolved = .{
+            .path = path,
+            .cause = @errorName(err),
+        } }),
     };
     try result.take(io, &.{
         .path = path,

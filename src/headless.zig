@@ -117,6 +117,7 @@ const Listener = struct {
             .sign_in_ended,
             .fetch_ended,
             .no_account,
+            .display,
             => {},
         }
     }

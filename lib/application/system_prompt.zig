@@ -185,7 +185,8 @@ fn writeSandbox(
             "Ask the user to run a command that needs more access.\n" ++
             "Ask the user to add a needed directory to ~/.drinky/sandbox.json, because only " ++
             "the user can change it.\n" ++
-            "A change of that file takes effect after a restart of Drinky.\n\n" ++
+            "A change of that file takes effect at the next clear of the conversation or start " ++
+            "of Drinky.\n\n" ++
             "<writable_directories>\n",
     );
     for (sandbox.directories) |directory| {
@@ -571,7 +572,8 @@ test "the sandbox section lists each writable directory after the environment" {
             "Ask the user to run a command that needs more access.\n" ++
             "Ask the user to add a needed directory to ~/.drinky/sandbox.json, because only " ++
             "the user can change it.\n" ++
-            "A change of that file takes effect after a restart of Drinky.\n\n" ++
+            "A change of that file takes effect at the next clear of the conversation or start " ++
+            "of Drinky.\n\n" ++
             "<writable_directories>\n" ++
             "  <directory>/work</directory>\n" ++
             "  <directory>/tmp/a&amp;b</directory>\n" ++

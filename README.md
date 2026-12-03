@@ -116,8 +116,8 @@ On macOS, a sandbox lets the tools write only to the project, the temporary and 
 and the account and config files of Drinky. Reads and the network stay open. Linux has no sandbox.
 
 A build tool that writes to another directory, such as Cargo to `~/.cargo`, fails with
-`Operation not permitted`. Add each such directory to `~/.drinky/sandbox.json`, and then restart
-Drinky. The tools cannot change this file.
+`Operation not permitted`. Add each such directory to `~/.drinky/sandbox.json`, and then clear the
+conversation with `/new`. The tools cannot change this file.
 
 ```json
 { "writable_directories": ["~/.cargo", "~/go", "~/Library/Caches/go-build"] }

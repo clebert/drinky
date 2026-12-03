@@ -28,26 +28,18 @@ when the user drops it.
   protection. Trigger: a Zig release that fixes the defect.
 - The start of Drinky reads the config file, the instruction files, and the sandbox file without a
   time limit. It also resolves the directories of the sandbox file and scans the skill directories
-  without a time limit. The other file system calls of `Controller.create` have no time limit
-  either. Examples are the account files, the saved state, the session files, and the Git files. A
-  file system call that does not return stops the start. A pending macOS privacy prompt causes such
-  a call. The tools and the skill file reads already stop such a call after their time limit when
-  the call accepts a cancel. A time limit cannot end a call that ignores the cancel. After the time
-  limit, `core.timeout` cancels the task and waits for its end. Zig 0.17.1 sends `SIGIO` to the
-  blocked thread until the call returns. No test shows that a call behind a pending privacy prompt
-  returns `EINTR`. In the terminal client, Ctrl+C has no effect during such a stop, because
-  `Tty.init` turns off `ISIG` before `App.init` creates the controller. A `SIGHUP` or a `SIGTERM`
-  ends such a stop only when the kernel interrupts the blocked call.
-- Drinky reads the config file, the sandbox file, the instruction files, and the skill list only at
-  startup. A new skill, a config change, or a new writable directory takes effect only after a
-  restart. A clear of the conversation can read them again. The clears are `/new`, a clear through
-  MCP, and the apply of a gist. A change of the system prompt during a conversation invalidates the
-  Anthropic prompt cache of the system prompt and of all messages. Source:
-  <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>. The `interface` keys set
-  the initial values of `/verbose` and `/mcp`. A reload must keep or reset these session values by
-  an explicit rule. `Harness.init` builds the config, the discovery, and the system prompt once.
-  Each part that copied an old value must take the new value. The missing time limit of the start
-  discovery applies to each reload too.
+  without a time limit. Each clear of the conversation reads these files again without a time limit.
+  The other file system calls of `Controller.create` have no time limit either. Examples are the
+  account files, the saved state, the session files, and the Git files. A file system call that does
+  not return stops the start or the clear. A pending macOS privacy prompt causes such a call. The
+  tools and the skill file reads already stop such a call after their time limit when the call
+  accepts a cancel. A time limit cannot end a call that ignores the cancel. After the time limit,
+  `core.timeout` cancels the task and waits for its end. Zig 0.17.1 sends `SIGIO` to the blocked
+  thread until the call returns. No test shows that a call behind a pending privacy prompt returns
+  `EINTR`. In the terminal client, Ctrl+C has no effect during such a stop. `Tty.init` turns off
+  `ISIG` before `App.init` creates the controller, and a clear blocks the terminal loop that reads
+  the keys. A `SIGHUP` or a `SIGTERM` ends such a stop only when the kernel interrupts the blocked
+  call.
 - A rewind keeps the file changes of the turns that it drops. The removal of a canceled turn keeps
   them too. Drinky can save a snapshot of the work tree before each turn. A rewind can then offer a
   restore as a separate choice. A temporary index through `GIT_INDEX_FILE`, `git add -A`, and

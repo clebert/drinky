@@ -27,7 +27,8 @@ fn write(
 ) (std.Io.Writer.Error || error{OutOfMemory})!void {
     const documents = options.documents;
     try writer.writeAll(
-        "Drinky reads these sources at startup alone. A new file waits for the next start.\n",
+        "Drinky reads these sources at startup and at each clear of the conversation. " ++
+            "A new file waits for the next clear or start.\n",
     );
     try writeFiles(gpa, writer, &options.roots, &.{
         .title = "User instructions",
@@ -151,7 +152,8 @@ test "the page names every file, skill, and required skill with its flags" {
     });
     defer gpa.free(page);
     try std.testing.expectEqualStrings(
-        "Drinky reads these sources at startup alone. A new file waits for the next start.\n" ++
+        "Drinky reads these sources at startup and at each clear of the conversation. " ++
+            "A new file waits for the next clear or start.\n" ++
             "\n## User instructions\n\n- `~/first.md`\n" ++
             "\n## Project instructions\n\n- `AGENTS.md`\n" ++
             "\n## Skills\n\n" ++
@@ -182,7 +184,8 @@ test "an empty source states its empty state" {
     });
     defer gpa.free(page);
     try std.testing.expectEqualStrings(
-        "Drinky reads these sources at startup alone. A new file waits for the next start.\n" ++
+        "Drinky reads these sources at startup and at each clear of the conversation. " ++
+            "A new file waits for the next clear or start.\n" ++
             "\n## User instructions\n\nDrinky loaded no user instruction file.\n" ++
             "\n## Project instructions\n\nDrinky found no project instruction file.\n" ++
             "\n## Skills\n\nDrinky found no skill.\n" ++

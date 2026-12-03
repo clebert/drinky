@@ -571,6 +571,7 @@ const Changes = struct {
             .fetch_ended,
             .no_account,
             .charge,
+            .display,
             .startup_refused,
             => unreachable,
         } catch unreachable;

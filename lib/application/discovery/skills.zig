@@ -279,7 +279,7 @@ pub fn discover(
     gpa: std.mem.Allocator,
     io: std.Io,
     options: *const DiscoverOptions,
-) !Registry {
+) error{ OutOfMemory, Canceled }!Registry {
     std.debug.assert(std.Io.Dir.path.isAbsolute(options.user_root));
     std.debug.assert(std.Io.Dir.path.isAbsolute(options.project_start));
     const boundary = options.project_root orelse options.project_start;
@@ -320,10 +320,10 @@ fn canonicalPath(
     gpa: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-) !?[:0]u8 {
-    return std.Io.Dir.realPathFileAbsoluteAlloc(io, path, gpa) catch |err| {
-        if (err == error.Canceled or err == error.OutOfMemory) return err;
-        return null;
+) error{ OutOfMemory, Canceled }!?[:0]u8 {
+    return std.Io.Dir.realPathFileAbsoluteAlloc(io, path, gpa) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => |known| return known,
+        else => null,
     };
 }
 

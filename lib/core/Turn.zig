@@ -459,7 +459,7 @@ fn step(self: *Turn, staging: *Staging) Step {
             .accepted => |reason| return .{ .reply = reason },
             .canceled => return self.endCanceled(staging),
             .failed => |failure| {
-                const delay_ms = self.options.retry.delay(attempt, &failure) orelse
+                const delay_ms = self.setup.retry.delay(attempt, &failure) orelse
                     return self.endFailed(staging, &failure);
                 if (staging.blocks > 0) self.emit(&.{ .tail_discarded = staging.blocks });
                 self.emit(&.{ .attempt_failed = .{

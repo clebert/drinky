@@ -86,6 +86,11 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\`/system` shows the system prompt. When the selected account sends a fixed system block
         \\first, the page shows that block above the system prompt.
         \\
+        \\`/new` clears the conversation. Each clear of the conversation also reads the config file,
+        \\the sandbox file, the instruction files, and the skills again. A gist apply and a clear
+        \\through MCP are clears too. The transcript of the new conversation shows each problem of
+        \\these files.
+        \\
         \\`/verbose` toggles the displayed detail for the current session, even during a turn.
         \\Verbose starts off by default. The config key `{[verbose]s}` can change that default.
         \\The command changes no config file, sends no model message, and does not change the model
@@ -285,10 +290,12 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll(
         "\n## Terminal preferences\n\n" ++
             "The config key `" ++ config_keys.verbose ++ "` sets the initial state of " ++
-            "`/verbose`. The /verbose command changes only the current session.\n\n" ++
+            "`/verbose`. The /verbose command changes only the current session. " ++
+            "A clear of the conversation keeps the current state.\n\n" ++
             "The config key `" ++ config_keys.mcp_access ++ "` sets the initial MCP access. " ++
             "The value true turns on access at startup. The value false keeps it off. " ++
-            "The /mcp command changes only the current session.\n\n" ++
+            "The /mcp command changes only the current session. " ++
+            "A clear of the conversation keeps the current access.\n\n" ++
             "The config key `" ++ config_keys.window_pages ++ "` sets the pages of the newest " ++
             "conversation that Drinky keeps on the screen. One page is one window height. " ++
             "A higher count keeps more of the conversation and costs more work per frame. " ++

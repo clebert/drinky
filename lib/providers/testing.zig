@@ -44,6 +44,7 @@ pub const FakeTransport = struct {
     index: usize = 0,
     reader: std.Io.Reader = undefined,
     requests: std.ArrayList([]u8) = .empty,
+    timeouts_ms: std.ArrayList(u64) = .empty,
     open_count: usize = 0,
 
     pub const Reply = struct {
@@ -72,6 +73,7 @@ pub const FakeTransport = struct {
     pub fn deinit(self: *FakeTransport) void {
         for (self.requests.items) |request| self.gpa.free(request);
         self.requests.deinit(self.gpa);
+        self.timeouts_ms.deinit(self.gpa);
     }
 
     pub fn transport(self: *FakeTransport) Transport {
@@ -81,6 +83,7 @@ pub const FakeTransport = struct {
     fn open(ptr: *anyopaque, request: *const Transport.Request) Transport.Error!Transport.Reply {
         const self: *FakeTransport = @ptrCast(@alignCast(ptr));
         try self.requests.append(self.gpa, try renderRequest(self.gpa, request));
+        try self.timeouts_ms.append(self.gpa, request.timeout_ms);
         const reply = if (self.index < self.replies.len) self.replies[self.index] else Reply{};
         self.index += 1;
         if (reply.hold) |hold| {

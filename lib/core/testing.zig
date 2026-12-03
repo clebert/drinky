@@ -371,12 +371,15 @@ pub const Harness = struct {
     recorder: Recorder(Session.Event, writeEvent),
     session: Session,
     log: std.ArrayList(u8),
+    retry: Retry,
+
+    const retry_once: Retry = .{
+        .attempts_max = 1,
+        .backoff = .{ .delay_ms_initial = 0, .delay_ms_max = 0 },
+    };
 
     const Options = struct {
-        retry: Retry = .{
-            .attempts_max = 1,
-            .backoff = .{ .delay_ms_initial = 0, .delay_ms_max = 0 },
-        },
+        retry: Retry = retry_once,
         restored: ?*const Session.Durable = null,
     };
 
@@ -387,11 +390,11 @@ pub const Harness = struct {
         self.runner = .{ .gpa = gpa, .io = io };
         self.recorder.init(gpa, io);
         self.log = .empty;
+        self.retry = options.retry;
         self.session = .init(gpa, io, &.{
             .sink = self.recorder.sink(),
             .runner = self.runner.runner(),
             .tools = &tools,
-            .retry = options.retry,
         });
         if (options.restored) |durable| try self.session.restore(durable);
         try self.session.start();
@@ -418,11 +421,14 @@ pub const Harness = struct {
             .tokens_max = 4096,
             .system = "You are Drinky.",
             .variables = &.{},
+            .retry = retry_once,
         };
     }
 
     pub fn configure(self: *Harness, provider: *FakeProvider, model: []const u8) !void {
-        try self.session.send(&.{ .configure = setup(provider, model) });
+        var value = setup(provider, model);
+        value.retry = self.retry;
+        try self.session.send(&.{ .configure = value });
     }
 
     pub fn prompt(self: *Harness, text: []const u8) !void {

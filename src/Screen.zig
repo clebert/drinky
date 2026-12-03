@@ -101,6 +101,7 @@ pub const Change = union(enum) {
     remove_records: []const u64,
     live: *const application.Live,
     statistics: application.Statistics,
+    display: application.Settings.Display,
     clear_conversation,
 };
 
@@ -286,6 +287,7 @@ pub fn changeOf(event: *const application.Event) ?Change {
         .remove_records => |ids| .{ .remove_records = ids },
         .live => |*live| .{ .live = live },
         .statistics => |statistics| .{ .statistics = statistics },
+        .display => |display| .{ .display = display },
         .clear_conversation => .clear_conversation,
         .snapshot,
         .state,
@@ -322,6 +324,7 @@ pub fn applyChange(self: *Screen, change: *const Change) !void {
         },
         .live => |live| try self.showLive(live),
         .statistics => |statistics| self.statistics = statistics,
+        .display => |*display| self.adoptDisplay(display),
         .clear_conversation => try self.clearConversation(),
     }
     if (self.activeTurn() != null) self.animation.markProgress();
@@ -681,6 +684,12 @@ pub fn branch(self: *const Screen) ?[]const u8 {
     return self.branch_buffer[0..length];
 }
 
+fn adoptDisplay(self: *Screen, display: *const application.Settings.Display) void {
+    self.window_pages = display.window_pages;
+    self.gauge = display.gauge;
+    self.animation.restyle(display.animation, self.seed);
+}
+
 pub fn restore(self: *Screen, snapshot: *const application.Snapshot) !void {
     const state = &snapshot.state;
     var restored = Screen.init(self.gpa, self.view.writer, state.choice.effort, self.seed);
@@ -691,10 +700,9 @@ pub fn restore(self: *Screen, snapshot: *const application.Snapshot) !void {
     restored.repaint_transcript = self.repaint_transcript or
         self.transcript.block_list.items.len > 0;
     restored.verbose = self.verbose;
-    restored.window_pages = snapshot.settings.window_pages;
-    restored.gauge = snapshot.settings.gauge;
     restored.animation = self.animation;
-    restored.animation.restyle(snapshot.settings.animation, self.seed);
+    const display = snapshot.settings.display();
+    restored.adoptDisplay(&display);
     restored.display_roots = .{
         .working_directory = snapshot.working_directory,
         .home_directory = snapshot.home_directory,
@@ -3951,6 +3959,21 @@ fn checkSnapshotRestore(gpa: std.mem.Allocator, snapshot: *const application.Sna
     try std.testing.expectEqualStrings("Kept draft.", screen.editor.visible());
     try std.testing.expect(screen.verbose);
     try std.testing.expectEqual(snapshot.settings.window_pages, screen.window_pages);
+}
+
+test "a display change adopts the window pages, the gauge, and the animation" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const screen = &rig.screen;
+    try screen.applyChange(&.{ .display = .{
+        .window_pages = 12,
+        .gauge = .{ .percent_warning = 10, .percent_error = 20 },
+        .animation = .chomp,
+    } });
+    try std.testing.expectEqual(@as(usize, 12), screen.window_pages);
+    try std.testing.expectEqual(@as(f64, 10), screen.gauge.percent_warning);
+    try std.testing.expect(screen.animation == .chomp);
 }
 
 test "a snapshot keeps a local picker with its position and its wait" {
