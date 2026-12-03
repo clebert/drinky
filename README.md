@@ -90,8 +90,8 @@ interface settings. [`.agents/SYSTEM.md`](.agents/SYSTEM.md) is an example of an
 
 ## Rex
 
-[Rex](https://www.superlogical.com/) is a terminal multiplexer. Drinky runs in any terminal, and Rex
-adds the functions below.
+[Rex](https://www.superlogical.com/) is a terminal with a built-in multiplexer. Drinky supports the
+Rex functions below.
 
 - **Status.** Rex shows when Drinky works, waits for you, or has a result. Drinky reports its state
   through the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)
