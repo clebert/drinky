@@ -360,18 +360,35 @@ fn authorizationBlock(
     gpa: std.mem.Allocator,
     authorization: *const application.Record.Authorization,
 ) !ui.Block {
-    const lead = "Open this URL to authorize the sign-in to {s}:\n\n{s}\n\n";
-    const account = application.query.accountId(authorization.account);
-    const text = if (authorization.code) |code| try gpa.print(
-        lead ++ "Enter this code if the page asks for one: {s}",
-        .{ account, authorization.url, code },
-    ) else try gpa.print(
-        lead ++ "If the browser shows an error, paste the callback URL from its address bar " ++
-            "and press Enter.",
-        .{ account, authorization.url },
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    const link = writeAuthorization(&text, authorization) catch return error.OutOfMemory;
+    return .init(gpa, &.{ .event = .{
+        .text = text.written(),
+        .severity = .information,
+        .link = link,
+    } });
+}
+
+fn writeAuthorization(
+    text: *std.Io.Writer.Allocating,
+    authorization: *const application.Record.Authorization,
+) std.Io.Writer.Error!ui.paint.Box.Range {
+    const writer = &text.writer;
+    try writer.print(
+        "Open this URL to authorize the sign-in to {s}:\n\n",
+        .{application.query.accountId(authorization.account)},
     );
-    defer gpa.free(text);
-    return .init(gpa, &.{ .event = .{ .text = text, .severity = .information } });
+    const start = text.written().len;
+    try writer.writeAll(authorization.url);
+    const link: ui.paint.Box.Range = .{ .start = start, .end = text.written().len };
+    if (authorization.code) |code| {
+        try writer.print("\n\nEnter this code if the page asks for one: {s}", .{code});
+    } else {
+        try writer.writeAll("\n\nIf the browser shows an error, paste the callback URL from " ++
+            "its address bar and press Enter.");
+    }
+    return link;
 }
 
 fn skillBlock(self: *Screen, skill: *const application.SkillLoaded) !ui.Block {
@@ -3023,6 +3040,28 @@ test "the authorization record renders its URL with a device code or a callback 
         try std.testing.expectEqual(.information, block.content.event.severity);
         try std.testing.expectEqualStrings(case.text, block.content.event.text.items);
     }
+}
+
+test "the authorization URL links its complete address on each wrapped row" {
+    const gpa = std.testing.allocator;
+    const url = "https://auth.example/auth?callback_url=http%3A%2F%2Flocalhost%3A53694" ++
+        "%2Fdeadbeef&code_challenge_method=S256";
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    try rig.screen.applyChange(&.{ .append_record = &.{
+        .id = 7,
+        .content = .{ .authorization = .{
+            .account = accounts.testing.openrouter_api,
+            .url = url,
+            .code = null,
+        } },
+    } });
+    const plain = try rig.paintPlain(40);
+    defer gpa.free(plain);
+    try testing.expectContains(plain, url[0..40] ++ "\r\n" ++ url[40..80] ++ "\r\n" ++ url[80..]);
+    const link = terminal.escape.link_set ++ url ++ terminal.escape.string_end;
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, rig.out.written(), link));
 }
 
 test "a notice replaces its predecessor, and a turn end drops it" {

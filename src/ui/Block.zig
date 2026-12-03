@@ -242,14 +242,20 @@ const ToolResult = struct {
 pub const Event = struct {
     text: std.ArrayList(u8),
     severity: Message.Severity,
+    link: ?paint.Box.Range,
 
     pub const Payload = struct {
         text: []const u8,
         severity: Message.Severity = .information,
+        link: ?paint.Box.Range = null,
     };
 
     fn init(gpa: std.mem.Allocator, payload: *const Payload) !Event {
-        return .{ .text = try copy(gpa, payload.text), .severity = payload.severity };
+        return .{
+            .text = try copy(gpa, payload.text),
+            .severity = payload.severity,
+            .link = payload.link,
+        };
     }
 };
 
@@ -381,6 +387,7 @@ pub fn sameContent(self: *const Block, other: *const Block) bool {
             other.content.user_note.text.items,
         ),
         .event => |*event| event.severity == other.content.event.severity and
+            std.meta.eql(event.link, other.content.event.link) and
             std.mem.eql(u8, event.text.items, other.content.event.text.items),
         inline else => |list, tag| std.mem.eql(
             u8,
@@ -461,10 +468,11 @@ fn look(self: *const Block) Look {
                 .input = result.input,
             },
         } },
-        .event => |*event| .{ .notice = .{
-            .style = .of(event.severity),
-            .text = event.text.items,
-        } },
+        .event => |*event| event: {
+            var style: paint.NoticeStyle = .of(event.severity);
+            style.fit = .{ .wrap = .{ .link = event.link } };
+            break :event .{ .notice = .{ .style = style, .text = event.text.items } };
+        },
     };
 }
 
@@ -1057,6 +1065,56 @@ test "each notice paints the symbol of its kind in its role" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, painted, warning_sequence));
     try testing.expectHides(painted, &.{"Event: "});
     try testing.expectHides(painted, &.{"Error: "});
+}
+
+test "an event link paints like a Markdown link on each of its rows" {
+    const gpa = std.testing.allocator;
+    const url = "https://example.com/a";
+    const text = "Open " ++ url ++ " now.";
+    var model = try Block.init(gpa, &.{ .model = text });
+    defer model.deinit(gpa);
+    try expectLinkedRows(gpa, &model, url);
+
+    const cases = [_]struct { severity: Message.Severity, role: role.Name, prefix: []const u8 }{
+        .{ .severity = .information, .role = .accent, .prefix = "ℹ " },
+        .{ .severity = .warning, .role = .warning, .prefix = "⚠ " },
+        .{ .severity = .failure, .role = .@"error", .prefix = "⚠ " },
+    };
+    inline for (cases) |case| {
+        var event = try Block.init(gpa, &.{ .event = .{
+            .text = text,
+            .severity = case.severity,
+            .link = .{ .start = "Open ".len, .end = "Open ".len + url.len },
+        } });
+        defer event.deinit(gpa);
+        try expectLinkedRows(gpa, &event, url);
+        const painted = try rendered(gpa, &event, 40, 0);
+        defer gpa.free(painted);
+        const shown = comptime role.sequence(case.role);
+        try testing.expectShows(painted, &.{shown ++ case.prefix ++ "Open "});
+        try testing.expectShows(painted, &.{link_close ++ shown ++ " now."});
+    }
+}
+
+const link_close = terminal.escape.link_reset ++ "\x1b[0m";
+
+fn expectLinkedRows(gpa: std.mem.Allocator, block: *Block, comptime url: []const u8) !void {
+    const open = comptime role.sequence(.link) ++ "\x1b[4m" ++ terminal.escape.link_set ++ url ++
+        terminal.escape.string_end;
+    for ([_]usize{ 40, 10 }) |columns| {
+        const painted = try rendered(gpa, block, columns, 0);
+        defer gpa.free(painted);
+        var linked: std.ArrayList(u8) = .empty;
+        defer linked.deinit(gpa);
+        var rest: []const u8 = painted;
+        while (std.mem.find(u8, rest, open)) |at| {
+            rest = rest[at + open.len ..];
+            const end = std.mem.find(u8, rest, link_close) orelse return error.TestUnclosedLink;
+            try linked.appendSlice(gpa, rest[0..end]);
+            rest = rest[end + link_close.len ..];
+        }
+        try std.testing.expectEqualStrings(url, linked.items);
+    }
 }
 
 test "a work summary reduces to one row and takes the color of its state" {

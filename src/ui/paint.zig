@@ -20,9 +20,11 @@ const segment_growth_interval_ticks: u64 = 6;
 pub const NoticeStyle = struct {
     role: role.Name,
     prefix: []const u8 = "",
-    fit: Fit = .wrap,
+    fit: Fit = .{ .wrap = .{} },
 
-    const Fit = union(enum) { wrap, head: ?Metadata };
+    const Fit = union(enum) { wrap: Wrapped, head: ?Metadata };
+
+    const Wrapped = struct { link: ?Box.Range = null };
 
     pub const note: NoticeStyle = .{
         .role = .user_note,
@@ -127,6 +129,17 @@ pub const Mark = struct {
     role: role.Name,
     underline: bool = false,
 };
+
+pub const Look = struct {
+    role: ?role.Name = null,
+    url: ?[]const u8 = null,
+    bold: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+};
+
+pub const link_look: Look = .{ .role = .link, .underline = true };
 
 pub const Placement = struct {
     sink: *terminal.View.Sink,
@@ -658,22 +671,31 @@ fn lineText(line: []const u8) []const u8 {
 }
 
 pub fn notice(placement: *const Placement, style: *const NoticeStyle, text: []const u8) !void {
-    switch (style.fit) {
-        .wrap => {},
+    const wrapped = switch (style.fit) {
+        .wrap => |wrapped| wrapped,
         .head => |*maybe_metadata| return noticeHead(placement, style, &.{
             .text = text,
             .metadata = maybe_metadata,
         }),
-    }
+    };
     const shown_prefix = terminal.width.truncate(style.prefix, placement.columns);
     var wrap = noticeWrap(style, text, placement.columns);
     var index: usize = 0;
-    while (wrap.next()) |row| : (index += 1) {
+    var start: usize = 0;
+    while (wrap.next()) |row| : ({
+        index += 1;
+        start = text.len - wrap.rest.len;
+    }) {
         const line = placement.base + index;
         if (line >= placement.skip +| placement.rows_max) break;
         if (!placement.begin(line)) continue;
         if (index == 0) try noticePrefix(placement.sink, style, shown_prefix);
-        try noticeBody(placement.sink, style, row.kept, index == 0 and shown_prefix.len > 0);
+        if (index > 0 or shown_prefix.len == 0) try role.apply(placement.sink, style.role);
+        try noticeBody(placement.sink, style, &.{
+            .text = text,
+            .row = .{ .start = start, .end = start + row.kept.len },
+            .link = wrapped.link,
+        });
         try row.writeEllipsis(placement.sink);
         try attribute.apply(placement.sink, .reset);
         placement.end(line);
@@ -686,14 +708,41 @@ fn noticePrefix(sink: *terminal.View.Sink, style: *const NoticeStyle, prefix: []
     try sink.text(prefix);
 }
 
-fn noticeBody(
-    sink: *terminal.View.Sink,
-    style: *const NoticeStyle,
+fn noticeBody(sink: *terminal.View.Sink, style: *const NoticeStyle, body: *const struct {
     text: []const u8,
-    role_active: bool,
-) !void {
-    if (!role_active) try role.apply(sink, style.role);
-    try sink.text(text);
+    row: Box.Range,
+    link: ?Box.Range,
+}) !void {
+    const text = body.text;
+    const row = body.row;
+    const link = body.link orelse return sink.text(text[row.start..row.end]);
+    const link_start = std.math.clamp(link.start, row.start, row.end);
+    const link_end = std.math.clamp(link.end, link_start, row.end);
+    try sink.text(text[row.start..link_start]);
+    if (link_start < link_end) {
+        var look = link_look;
+        look.url = text[link.start..link.end];
+        try styled(sink, &look, text[link_start..link_end]);
+        try role.apply(sink, style.role);
+    }
+    try sink.text(text[link_end..row.end]);
+}
+
+pub fn styled(sink: *terminal.View.Sink, look: *const Look, bytes: []const u8) !void {
+    const name = look.role orelse .text;
+    const emphasized = look.bold;
+    const emphasis_carries_underline = emphasized and name == .muted and look.underline;
+    try role.apply(sink, name);
+    if (emphasized) try attribute.emphasize(sink, name, look.underline);
+    if (look.italic) try attribute.apply(sink, .italic);
+    if (look.underline and !emphasis_carries_underline) try attribute.apply(sink, .underline);
+    if (look.strike) try attribute.apply(sink, .strikethrough);
+    if (look.url) |url| try sink.linkSet(url);
+    try sink.text(bytes);
+    try sink.linkReset();
+    if (role.paints(name) or emphasized or look.italic or look.underline or look.strike) {
+        try attribute.apply(sink, .reset);
+    }
 }
 
 pub fn headCut(text: []const u8, columns_max: usize) Cut {

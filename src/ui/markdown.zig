@@ -5,7 +5,6 @@ const core = @import("core");
 const markdown = @import("markdown");
 const terminal = @import("terminal");
 
-const attribute = @import("attribute.zig");
 const paint = @import("paint.zig");
 const role = @import("role.zig");
 const testing = @import("testing.zig");
@@ -18,22 +17,12 @@ const rule_columns = 80;
 
 const rule_cells = application.support.repeat(rule_cell, rule_columns);
 
-const Look = struct {
-    role: ?role.Name = null,
-    url: []const u8 = "",
-    bold: bool = false,
-    italic: bool = false,
-    underline: bool = false,
-    strike: bool = false,
-};
-
-const accent_look: Look = .{ .role = .accent };
-const inline_code_look: Look = .{ .role = .accent };
-const code_look: Look = .{ .role = .code };
-const heading_look: Look = .{ .role = .heading };
-const muted_look: Look = .{ .role = .muted };
-const quote_look: Look = .{ .role = .muted, .italic = true };
-const link_look: Look = .{ .role = .link, .underline = true };
+const accent_look: paint.Look = .{ .role = .accent };
+const inline_code_look: paint.Look = .{ .role = .accent };
+const code_look: paint.Look = .{ .role = .code };
+const heading_look: paint.Look = .{ .role = .heading };
+const muted_look: paint.Look = .{ .role = .muted };
+const quote_look: paint.Look = .{ .role = .muted, .italic = true };
 
 const RowOptions = struct {
     columns: usize,
@@ -50,7 +39,7 @@ const Counter = struct {
 
     fn source(_: *Counter, _: usize) void {}
     fn begin(_: *Counter) void {}
-    fn span(_: *Counter, _: *const Look, _: []const u8) !void {}
+    fn span(_: *Counter, _: *const paint.Look, _: []const u8) !void {}
     fn end(self: *Counter) void {
         self.count += 1;
     }
@@ -67,7 +56,7 @@ const SourceAtRow = struct {
     }
 
     fn begin(_: *SourceAtRow) void {}
-    fn span(_: *SourceAtRow, _: *const Look, _: []const u8) !void {}
+    fn span(_: *SourceAtRow, _: *const paint.Look, _: []const u8) !void {}
     fn end(self: *SourceAtRow) void {
         if (self.row <= self.target) self.result = self.source_offset;
         self.row += 1;
@@ -84,7 +73,7 @@ const RowAtSource = struct {
     }
 
     fn begin(_: *RowAtSource) void {}
-    fn span(_: *RowAtSource, _: *const Look, _: []const u8) !void {}
+    fn span(_: *RowAtSource, _: *const paint.Look, _: []const u8) !void {}
     fn end(self: *RowAtSource) void {
         self.row += 1;
     }
@@ -102,26 +91,14 @@ const Painter = struct {
         self.hidden = !self.placement.begin(self.line);
     }
 
-    fn span(self: *Painter, look: *const Look, bytes: []const u8) !void {
+    fn span(self: *Painter, look: *const paint.Look, bytes: []const u8) !void {
         if (self.hidden or bytes.len == 0) return;
-        const sink = self.placement.sink;
-        const name = self.tint orelse look.role orelse .text;
-        const emphasized = look.bold;
-        const emphasis_carries_underline = emphasized and name == .muted and look.underline;
-        const italic = look.italic or self.tint != null;
-        try role.apply(sink, name);
-        if (emphasized) try attribute.emphasize(sink, name, look.underline);
-        if (italic) try attribute.apply(sink, .italic);
-        if (look.underline and !emphasis_carries_underline) {
-            try attribute.apply(sink, .underline);
+        var shown = look.*;
+        if (self.tint) |tint| {
+            shown.role = tint;
+            shown.italic = true;
         }
-        if (look.strike) try attribute.apply(sink, .strikethrough);
-        try sink.linkSet(look.url);
-        try sink.text(bytes);
-        try sink.linkReset();
-        if (role.paints(name) or emphasized or italic or look.underline or look.strike) {
-            try attribute.apply(sink, .reset);
-        }
+        try paint.styled(self.placement.sink, &shown, bytes);
     }
 
     fn end(self: *Painter) void {
@@ -146,7 +123,7 @@ const Table = struct {
             row: RowWriter(Emitter),
             scanner: InlineScanner,
             rest: []const u8 = "",
-            look: Look = .{},
+            look: paint.Look = .{},
             done: bool = false,
 
             fn paintLine(self: *@This()) !void {
@@ -295,7 +272,7 @@ const Table = struct {
         comptime Emitter: type,
         emitter: *Emitter,
         row: []const u8,
-        look: *const Look,
+        look: *const paint.Look,
     ) !void {
         var flows: [markdown.Blocks.table_columns_max]CellFlow(Emitter) = undefined;
         var cells = markdown.Cells.init(row);
@@ -327,7 +304,7 @@ const Table = struct {
 const Prefix = struct {
     indent: []const u8 = "",
     marker: []const u8 = "",
-    look: Look = .{},
+    look: paint.Look = .{},
     continuation: []const u8 = "",
 };
 
@@ -335,13 +312,13 @@ const code_prefix: Prefix = .{ .marker = "  ", .continuation = paint.continuatio
 
 const PlainRow = struct {
     columns: usize,
-    look: *const Look,
+    look: *const paint.Look,
     bytes: []const u8,
 };
 
 const InlineScanner = struct {
     parser: markdown.Inlines,
-    base: Look,
+    base: paint.Look,
     maybe_link: ?Link = null,
     url_buffer: [terminal.View.Sink.url_bytes_max]u8 = undefined,
     url_used: usize = 0,
@@ -349,10 +326,14 @@ const InlineScanner = struct {
     queue_len: usize = 0,
     queue_head: usize = 0,
 
-    const Span = struct { look: Look, bytes: []const u8 };
-    const Link = struct { look: Look, trailer: []const u8 };
+    const Span = struct { look: paint.Look, bytes: []const u8 };
+    const Link = struct { look: paint.Look, trailer: []const u8 };
 
-    fn init(base: *const Look, text: []const u8, context: markdown.Inlines.Context) InlineScanner {
+    fn init(
+        base: *const paint.Look,
+        text: []const u8,
+        context: markdown.Inlines.Context,
+    ) InlineScanner {
         return .{ .parser = .init(text, context), .base = base.* };
     }
 
@@ -381,7 +362,7 @@ const InlineScanner = struct {
     fn openLink(self: *InlineScanner, link: *const markdown.Inlines.Link) void {
         const url = self.unescaped(link.url);
         const shown = linkLook(url);
-        const plain = link.label.len == 0 or shown.url.len > 0 or
+        const plain = link.label.len == 0 or shown.url != null or
             markdown.Inlines.sameUnescaped(link.label, link.url);
         self.maybe_link = .{ .look = shown, .trailer = if (plain) "" else url };
         if (link.label.len == 0) self.enqueue(&self.lookFor(link.style), url);
@@ -405,7 +386,7 @@ const InlineScanner = struct {
         return shown;
     }
 
-    fn lookFor(self: *const InlineScanner, style: markdown.Inlines.Style) Look {
+    fn lookFor(self: *const InlineScanner, style: markdown.Inlines.Style) paint.Look {
         var look = self.base;
         look.italic = look.italic or style.italic;
         look.bold = look.bold or style.bold;
@@ -415,7 +396,7 @@ const InlineScanner = struct {
         return look;
     }
 
-    fn enqueue(self: *InlineScanner, look: *const Look, bytes: []const u8) void {
+    fn enqueue(self: *InlineScanner, look: *const paint.Look, bytes: []const u8) void {
         self.queue[self.queue_len] = .{ .look = look.*, .bytes = bytes };
         self.queue_len += 1;
     }
@@ -532,7 +513,7 @@ fn RowWriter(comptime Emitter: type) type {
         used: usize = 0,
         painted: usize = 0,
         pending: usize = 0,
-        pending_look: Look = .{},
+        pending_look: paint.Look = .{},
 
         fn reset(self: *@This()) void {
             self.used = 0;
@@ -544,7 +525,7 @@ fn RowWriter(comptime Emitter: type) type {
             return self.width -| self.used;
         }
 
-        fn place(self: *@This(), look: *const Look, shown: []const u8) !void {
+        fn place(self: *@This(), look: *const paint.Look, shown: []const u8) !void {
             const body = terminal.width.rowText(shown);
             if (body.len > 0) {
                 try self.paintPending();
@@ -581,7 +562,12 @@ fn RowWriter(comptime Emitter: type) type {
     };
 }
 
-fn writeBlanks(comptime Emitter: type, emitter: *Emitter, look: *const Look, count: usize) !void {
+fn writeBlanks(
+    comptime Emitter: type,
+    emitter: *Emitter,
+    look: *const paint.Look,
+    count: usize,
+) !void {
     var left = count;
     while (left > 0) {
         const chunk = @min(left, blanks.len);
@@ -600,7 +586,7 @@ fn Flow(comptime Emitter: type) type {
 
         const Form = enum { whole, alone };
 
-        const Lead = struct { marker: []const u8, look: Look };
+        const Lead = struct { marker: []const u8, look: paint.Look };
 
         fn init(emitter: *Emitter, columns: usize, prefix: *const Prefix) @This() {
             var shown = prefix.*;
@@ -617,7 +603,7 @@ fn Flow(comptime Emitter: type) type {
             };
         }
 
-        fn write(self: *@This(), look: *const Look, bytes: []const u8) !void {
+        fn write(self: *@This(), look: *const paint.Look, bytes: []const u8) !void {
             var rest = bytes;
             while (rest.len > 0) {
                 try self.openRow();
@@ -645,7 +631,7 @@ fn Flow(comptime Emitter: type) type {
             }
         }
 
-        fn place(self: *@This(), look: *const Look, shown: []const u8) !void {
+        fn place(self: *@This(), look: *const paint.Look, shown: []const u8) !void {
             if (terminal.width.rowText(shown).len > 0) try self.payPrefix(.whole);
             try self.row.place(look, shown);
         }
@@ -710,21 +696,21 @@ fn plainRow(comptime Emitter: type, emitter: *Emitter, row: *const PlainRow) !vo
     emitter.end();
 }
 
-fn inlines(comptime Sink: type, sink: *Sink, base: *const Look, text: []const u8) !void {
+fn inlines(comptime Sink: type, sink: *Sink, base: *const paint.Look, text: []const u8) !void {
     var scanner = InlineScanner.init(base, text, .block);
     while (scanner.next()) |span| try sink.write(&span.look, span.bytes);
 }
 
-fn linkLook(url: []const u8) Look {
-    var look = link_look;
+fn linkLook(url: []const u8) paint.Look {
+    var look = paint.link_look;
     if (terminal.View.Sink.linkable(url)) look.url = url;
     return look;
 }
 
-fn merged(base: *const Look, over: *const Look) Look {
+fn merged(base: *const paint.Look, over: *const paint.Look) paint.Look {
     return .{
         .role = over.role orelse base.role,
-        .url = if (over.url.len > 0) over.url else base.url,
+        .url = over.url orelse base.url,
         .bold = base.bold or over.bold,
         .italic = base.italic or over.italic,
         .underline = base.underline or over.underline,
