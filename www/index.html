@@ -275,48 +275,6 @@
         }
       }
 
-      @container (width < 111ch) {
-        .context-tokens {
-          display: none;
-        }
-      }
-
-      @container (width < 100ch) {
-        .quota-wait {
-          display: none;
-        }
-      }
-
-      @container (width < 95ch) {
-        .cache {
-          display: none;
-        }
-      }
-
-      @container (width < 82ch) {
-        .quota {
-          display: none;
-        }
-      }
-
-      @container (width < 73ch) {
-        .cost {
-          display: none;
-        }
-      }
-
-      @container (width < 58ch) {
-        .account {
-          display: none;
-        }
-      }
-
-      @container (width < 46ch) {
-        .effort {
-          display: none;
-        }
-      }
-
       @container (width < 46ch) {
         .tool-calls {
           display: none;
@@ -390,7 +348,8 @@
             <p class="user">Get a review from Opus 5.5 before I commit.</p>
             <p class="row">
               <span class="dim accent"
-                ><span class="activity">Work: agent thinks</span><span class="command"></span></span
+                ><span class="activity">Work: agent waits for the model</span
+                ><span class="command"></span></span
               ><span class="dim time"> · Time: <span class="elapsed">0s</span></span>
             </p>
             <div class="edge top"></div>
@@ -398,12 +357,12 @@
             <div class="edge bottom"></div>
             <div class="status">
               <span class="dim"
-                >Context: 7%<span class="context-tokens"> (34k/500k)</span
-                ><span class="cost"> · Cost: ~$0.42</span
-                ><span class="quota"> · 5h: 8%<span class="quota-wait"> (4h)</span></span
-                ><span class="cache"> · Cache: 96%</span></span
+                ><span class="context">Context: 7%</span
+                ><span class="context-tokens"> (34k/500k)</span
+                ><span class="cost"> · Cost: ~$0.42</span><span class="quota"> · 5h: 8%</span
+                ><span class="quota-wait"> (4h)</span><span class="cache"> · Cache: 96%</span></span
               >
-              <span
+              <span class="model"
                 ><span class="dim">Model: </span
                 ><span class="account">openai-plan/</span>gpt-6.2-sol<span class="effort"
                   ><span class="dim"> · Effort: </span>xhigh</span
@@ -431,29 +390,80 @@ zig build -Doptimize=safe
       const growthIntervalTicks = 6;
 
       const phases = [
+        {
+          text: "Work: agent waits for the model",
+          ms: 1500,
+          quiet: true,
+          readings: [{ at: 1000, quota: 9 }],
+        },
         { text: "Work: agent thinks", ms: 2500 },
-        { text: "Work: agent calls subagent", ms: 3000 },
+        {
+          text: "Work: agent calls subagent",
+          ms: 2000,
+          readings: [{ contextTokens: 36000, cache: 97, charge: 0.03 }],
+        },
         { text: "Work: subagent starts", ms: 1000, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
-        { text: "Work: subagent thinks", ms: 2500 },
-        { text: "Work: subagent calls bash", ms: 500 },
+        { text: "Work: subagent thinks", ms: 3000 },
+        { text: "Work: subagent calls bash", ms: 500, readings: [{ charge: 0.06 }] },
         { text: "Work: subagent runs bash", command: "git diff", ms: 600, quiet: true },
-        { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
-        { text: "Work: subagent thinks", ms: 5000 },
-        { text: "Work: subagent calls read, grep", ms: 800 },
+        { text: "Work: subagent waits for the model", ms: 1200, quiet: true },
+        { text: "Work: subagent thinks", ms: 4000 },
+        { text: "Work: subagent calls read, grep", ms: 800, readings: [{ charge: 0.04 }] },
         { text: "Work: subagent runs read, grep", ms: 600, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1200, quiet: true },
         { text: "Work: subagent thinks", ms: 3000 },
-        { text: "Work: subagent calls bash", ms: 500 },
-        { text: "Work: subagent runs bash", command: "zig build", ms: 6000, quiet: true },
+        { text: "Work: subagent calls bash", ms: 500, readings: [{ charge: 0.04 }] },
+        { text: "Work: subagent runs bash", command: "zig build test", ms: 8000, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
         { text: "Work: subagent thinks", ms: 4000 },
-        { text: "Work: subagent writes text", ms: 5000 },
-        { text: "Work: subagent calls bash", ms: 500 },
+        { text: "Work: subagent writes text", ms: 5000, readings: [{ charge: 0.09 }] },
+        { text: "Work: agent waits for the model", ms: 1500, quiet: true },
+        { text: "Work: agent thinks", ms: 6000 },
+        {
+          text: "Work: agent calls read",
+          ms: 500,
+          readings: [{ contextTokens: 41000, cache: 88, charge: 0.05 }],
+        },
+        { text: "Work: agent runs read", ms: 400, quiet: true },
+        { text: "Work: agent waits for the model", ms: 1200, quiet: true },
+        { text: "Work: agent thinks", ms: 5000 },
       ];
-      const loopStart = 6;
-      const openingMs = phases.slice(0, loopStart).reduce((sum, phase) => sum + phase.ms, 0);
-      const loopMs = phases.slice(loopStart).reduce((sum, phase) => sum + phase.ms, 0);
+      const loopMs = phases.reduce((sum, phase) => sum + phase.ms, 0);
+      const readings = [];
+      phases.reduce((startedMs, phase) => {
+        for (const reading of phase.readings ?? []) {
+          readings.push({ ...reading, ms: startedMs + (reading.at ?? phase.ms) });
+        }
+        return startedMs + phase.ms;
+      }, 0);
+
+      const contextWindow = 500000;
+      const quotaWait = "4h";
+      const opening = { contextTokens: 34000, cost: 0.42, quota: 8, cache: 96 };
+      const reductions = [
+        "contextTokens",
+        "quotaWait",
+        "cache",
+        "quota",
+        "cost",
+        "account",
+        "effort",
+      ];
+      const status = {
+        context: document.querySelector(".context"),
+        contextTokens: document.querySelector(".context-tokens"),
+        cost: document.querySelector(".cost"),
+        quota: document.querySelector(".quota"),
+        quotaWait: document.querySelector(".quota-wait"),
+        cache: document.querySelector(".cache"),
+        account: document.querySelector(".account"),
+        effort: document.querySelector(".effort"),
+      };
+      const modelColumns =
+        document.querySelector(".model").textContent.length -
+        status.account.textContent.length -
+        status.effort.textContent.length;
 
       const activity = document.querySelector(".activity");
       const command = document.querySelector(".command");
@@ -471,15 +481,69 @@ zig build -Doptimize=safe
       function phaseAt(ms) {
         let index = 0;
         let startedMs = 0;
-        if (ms >= openingMs) {
-          index = loopStart;
-          startedMs = ms - ((ms - openingMs) % loopMs);
-        }
         while (ms - startedMs >= phases[index].ms) {
           startedMs += phases[index].ms;
           index += 1;
         }
         return { phase: phases[index], startedMs };
+      }
+
+      function statusAt(ms) {
+        const state = { ...opening };
+        for (const reading of readings) {
+          if (reading.ms > ms) break;
+          state.contextTokens = reading.contextTokens ?? state.contextTokens;
+          state.quota = reading.quota ?? state.quota;
+          state.cache = reading.cache ?? state.cache;
+          state.cost += reading.charge ?? 0;
+        }
+        return state;
+      }
+
+      function tokens(count) {
+        return `${Math.floor((count + 500) / 1000)}k`;
+      }
+
+      function statusTexts(state) {
+        const percent = Math.round((state.contextTokens / contextWindow) * 100);
+        return {
+          context: `Context: ${percent}%`,
+          contextTokens: ` (${tokens(state.contextTokens)}/${tokens(contextWindow)})`,
+          cost: ` · Cost: ~$${state.cost.toFixed(2)}`,
+          quota: ` · 5h: ${state.quota}%`,
+          quotaWait: ` (${quotaWait})`,
+          cache: ` · Cache: ${state.cache}%`,
+        };
+      }
+
+      function statusColumns(texts, shown) {
+        const width = (name) => (shown.has(name) ? texts[name].length : 0);
+        const quota = width("quota") + width("quotaWait");
+        const left = texts.context.length + width("contextTokens") + width("cost") + quota;
+        const account = shown.has("account") ? status.account.textContent.length : 0;
+        const effort = shown.has("effort") ? status.effort.textContent.length : 0;
+        return left + width("cache") + modelColumns + account + effort;
+      }
+
+      function fitStatus(texts, columns) {
+        const shown = new Set(reductions);
+        for (const reduction of reductions) {
+          if (statusColumns(texts, shown) + 1 <= columns) break;
+          shown.delete(reduction);
+        }
+        return shown;
+      }
+
+      function drawStatus(state, columns) {
+        const texts = statusTexts(state);
+        const shown = fitStatus(texts, columns);
+        for (const [name, text] of Object.entries(texts)) {
+          if (status[name].textContent !== text) status[name].textContent = text;
+        }
+        for (const name of reductions) {
+          const hidden = !shown.has(name);
+          if (status[name].hidden !== hidden) status[name].hidden = hidden;
+        }
       }
 
       function duration(ms) {
@@ -536,7 +600,8 @@ zig build -Doptimize=safe
       }
 
       function frame() {
-        const ms = performance.now() - startMs;
+        const runMs = performance.now() - startMs;
+        const ms = runMs % loopMs;
         const { phase, startedMs } = phaseAt(ms);
         const shownTime = duration(ms);
         const glyphWidth = probe.getBoundingClientRect().width / 10;
@@ -546,9 +611,10 @@ zig build -Doptimize=safe
         if (command.textContent !== fit.detail) command.textContent = fit.detail;
         if (elapsed.textContent !== shownTime) elapsed.textContent = shownTime;
         time.hidden = !fit.timeShown;
-        const tick = still.matches ? 0 : Math.floor(ms / frameMs);
-        const quietTicks =
-          phase.quiet && !still.matches ? tick - Math.floor(startedMs / frameMs) : 0;
+        drawStatus(statusAt(ms), columns);
+        const tick = still.matches ? 0 : Math.floor(runMs / frameMs);
+        const phaseStartTick = Math.floor((runMs - (ms - startedMs)) / frameMs);
+        const quietTicks = phase.quiet && !still.matches ? tick - phaseStartTick : 0;
         drawSegment(columns, tick, quietTicks);
         requestAnimationFrame(frame);
       }
