@@ -18,6 +18,8 @@ const refresh_row = "Refresh the model list";
 const output_limit_extra = "The output limit is unknown.";
 const fold_extra = "The model folds this level to {s}.";
 const drop_extra = "The model drops this level.";
+const signed_in_tag = "Signed in";
+const not_loaded_tag = "Not loaded";
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -26,6 +28,7 @@ title: std.ArrayList(u8) = .empty,
 options: std.ArrayList(ui.Picker.Option) = .empty,
 targets: std.ArrayList(Target) = .empty,
 author: std.ArrayList(u8) = .empty,
+server: std.ArrayList(u8) = .empty,
 trail: [trail_max]Entry = undefined,
 depth: usize = 0,
 fetch: ?Fetch = null,
@@ -36,6 +39,8 @@ pub const Step = union(enum) {
     account: usize,
     author: usize,
     author_models: usize,
+    servers: Servers,
+    server_models: usize,
     models: usize,
     effort,
     login,
@@ -46,19 +51,26 @@ pub const Step = union(enum) {
 
     fn reopens(self: Step) bool {
         return switch (self) {
-            .help, .vendor, .account, .author, .models => true,
-            .author_models, .effort, .login, .logout, .skill, .rewind, .gists => false,
+            .help, .vendor, .account, .author, .servers, .models, .login, .logout => true,
+            .author_models, .server_models, .effort, .skill, .rewind, .gists => false,
         };
     }
 
     pub fn cancellation(self: Step) []const u8 {
+        const model = "You canceled the model selection.";
+        const sign_in = "You canceled the sign-in selection.";
+        const sign_out = "You canceled the sign-out selection.";
         return switch (self) {
             .help => "You canceled the command selection.",
-            .vendor, .account, .author, .author_models, .models => "You canceled the model " ++
-                "selection.",
+            .vendor, .account, .author, .author_models, .server_models, .models => model,
+            .servers => |servers| switch (servers.purpose) {
+                .models => model,
+                .sign_in => sign_in,
+                .sign_out => sign_out,
+            },
             .effort => "You canceled the effort selection.",
-            .login => "You canceled the sign-in selection.",
-            .logout => "You canceled the sign-out selection.",
+            .login => sign_in,
+            .logout => sign_out,
             .skill => "You canceled the skill selection.",
             .rewind => "You canceled the prompt selection.",
             .gists => "You canceled the gist selection. The gists stay.",
@@ -66,12 +78,17 @@ pub const Step = union(enum) {
     }
 };
 
+pub const Servers = struct { account: usize, purpose: Purpose };
+
+pub const Purpose = enum { models, sign_in, sign_out };
+
 const Target = union(enum) {
     command: reference.Command,
     vendor: usize,
     account: usize,
-    fetch: usize,
+    fetch: ModelFetch,
     author: Named,
+    server: ServerPick,
     model: Named,
     effort: application.Effort,
     sign_in: usize,
@@ -81,13 +98,17 @@ const Target = union(enum) {
     gist: application.GistId,
 
     const Named = struct { account: usize, name: []const u8 };
+    const ModelFetch = struct { account: usize, server: ?[]const u8 };
+    const ServerPick = struct { account: usize, name: []const u8, purpose: Purpose };
     const Turn = struct { id: u64, mutated: bool };
 
     fn deinit(self: *const Target, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .author, .model => |named| gpa.free(named.name),
+            .server => |pick| gpa.free(pick.name),
+            .fetch => |fetch| if (fetch.server) |server| gpa.free(server),
             .skill => |skill_name| gpa.free(skill_name),
-            .command, .vendor, .account, .fetch, .effort, .sign_in, .sign_out, .turn, .gist => {},
+            .command, .vendor, .account, .effort, .sign_in, .sign_out, .turn, .gist => {},
         }
     }
 };
@@ -115,6 +136,19 @@ const AuthorRow = struct {
     }
 };
 
+const ServerRow = struct {
+    name: []u8,
+    authenticated: bool,
+    load_failed: bool,
+    count: usize = 0,
+};
+
+const SignInState = struct {
+    active: bool,
+    signed_in: ?[]const u8,
+    load_failed: bool,
+};
+
 pub fn init(gpa: std.mem.Allocator, io: std.Io) Flow {
     return .{ .gpa = gpa, .io = io };
 }
@@ -125,6 +159,7 @@ pub fn deinit(self: *Flow) void {
     self.options.deinit(self.gpa);
     self.targets.deinit(self.gpa);
     self.author.deinit(self.gpa);
+    self.server.deinit(self.gpa);
 }
 
 pub fn target(self: *const Flow, row: usize) Target {
@@ -146,6 +181,11 @@ pub fn back(self: *Flow) ?Entry {
 pub fn setAuthor(self: *Flow, name: []const u8) error{OutOfMemory}!void {
     self.author.clearRetainingCapacity();
     try self.author.appendSlice(self.gpa, name);
+}
+
+pub fn setServer(self: *Flow, name: []const u8) error{OutOfMemory}!void {
+    self.server.clearRetainingCapacity();
+    try self.server.appendSlice(self.gpa, name);
 }
 
 pub fn resolve(controller: *application.Controller, step: Step) Step {
@@ -186,6 +226,7 @@ pub fn signsOut(fact: *const application.query.Account) bool {
 }
 
 pub fn forAccount(facts: []const application.query.Account, account: usize) Step {
+    if (facts[account].servers) return .{ .servers = .{ .account = account, .purpose = .models } };
     return if (facts[account].authors) .{ .author = account } else .{ .models = account };
 }
 
@@ -239,7 +280,7 @@ pub fn show(
             );
             defer application.Record.freeData(self.gpa, &remembered);
             const models = controller.listModels(account);
-            try self.addFetchRow(account, models.len);
+            try self.addFetchRow(account, null, models.len);
             for (models) |*model| {
                 if (choice.usesModel(account, model.name)) shown.current = self.targets.items.len;
                 if (same(remembered, model.name)) shown.preselected = self.targets.items.len;
@@ -247,6 +288,27 @@ pub fn show(
             }
         },
         .author => |account| try self.showAuthors(controller, choice, &facts, account, &shown),
+        .servers => |servers| try self.showServers(controller, choice, &facts, servers, &shown),
+        .server_models => |account| {
+            try self.setTitle("Model: {s}/{s}", .{ facts[account].id, self.server.items });
+            const remembered = try application.Record.dupeData(
+                self.gpa,
+                if (facts[account].remembered) |saved| saved.model else null,
+            );
+            defer application.Record.freeData(self.gpa, &remembered);
+            const models = controller.listModels(account);
+            var count: usize = 0;
+            for (models) |*model| {
+                if (same(model.server, self.server.items)) count += 1;
+            }
+            try self.addFetchRow(account, self.server.items, count);
+            for (models) |*model| {
+                if (!same(model.server, self.server.items)) continue;
+                if (choice.usesModel(account, model.name)) shown.current = self.targets.items.len;
+                if (same(remembered, model.name)) shown.preselected = self.targets.items.len;
+                try self.addModelRow(account, model);
+            }
+        },
         .author_models => |account| {
             try self.setTitle("Model: {s}", .{facts[account].id});
             const remembered = try application.Record.dupeData(
@@ -274,19 +336,13 @@ pub fn show(
             for (&facts, 0..) |*fact, index| {
                 const active = choice.isActive(index);
                 if (active) shown.current = index;
-                const tag: ?[]const u8 = if (active)
-                    null
-                else if (fact.authenticated) switch (fact.credential) {
-                    .login, .key => "Signed in",
-                    .key_file => "Set",
-                } else if (fact.load_failed)
-                    "Not loaded"
-                else
-                    null;
-                try self.addRow(.{ .sign_in = index }, &.{
-                    .name = fact.id,
-                    .tag = tag,
-                    .tag_pressure = !active and !fact.authenticated and fact.load_failed,
+                try self.addSignInRow(.{ .sign_in = index }, fact.id, &.{
+                    .active = active,
+                    .signed_in = if (fact.authenticated) switch (fact.credential) {
+                        .login, .key => signed_in_tag,
+                        .key_file => "Set",
+                    } else null,
+                    .load_failed = fact.load_failed,
                 });
             }
         },
@@ -372,7 +428,7 @@ fn showAuthors(
     );
     defer application.Record.freeData(self.gpa, &remembered);
     const models = controller.listModels(account);
-    try self.addFetchRow(account, models.len);
+    try self.addFetchRow(account, null, models.len);
     var current_author: ?[]const u8 = null;
     for (models) |*model| {
         if (choice.usesModel(account, model.name)) current_author = model.author;
@@ -404,6 +460,89 @@ fn showAuthors(
     }
 }
 
+fn showServers(
+    self: *Flow,
+    controller: *application.Controller,
+    choice: *const application.Choice,
+    facts: []const application.query.Account,
+    servers: Servers,
+    shown: *Shown,
+) error{OutOfMemory}!void {
+    const account = servers.account;
+    try self.setTitle("Server: {s}", .{facts[account].id});
+    const remembered = try application.Record.dupeData(
+        self.gpa,
+        if (facts[account].remembered) |saved| saved.server else null,
+    );
+    defer application.Record.freeData(self.gpa, &remembered);
+    var rows: std.ArrayList(ServerRow) = .empty;
+    defer {
+        for (rows.items) |row| self.gpa.free(row.name);
+        rows.deinit(self.gpa);
+    }
+    for (controller.listServers()) |*server| {
+        const listed = switch (servers.purpose) {
+            .models, .sign_out => server.authenticated,
+            .sign_in => true,
+        };
+        if (!listed) continue;
+        try rows.ensureUnusedCapacity(self.gpa, 1);
+        rows.appendAssumeCapacity(.{
+            .name = try self.gpa.dupe(u8, server.name),
+            .authenticated = server.authenticated,
+            .load_failed = server.load_failed,
+        });
+    }
+    var active: ?usize = null;
+    for (controller.listModels(account)) |*model| {
+        for (rows.items, 0..) |*row, index| {
+            if (!same(model.server, row.name)) continue;
+            row.count += 1;
+            if (choice.usesModel(account, model.name)) active = index;
+        }
+    }
+    for (rows.items, 0..) |*row, index| {
+        const item: Target = .{ .server = .{
+            .account = account,
+            .name = row.name,
+            .purpose = servers.purpose,
+        } };
+        switch (servers.purpose) {
+            .models => {
+                if (same(remembered, row.name)) shown.preselected = index;
+                const extra = try self.gpa.print(
+                    "{d} model{s}",
+                    .{ row.count, application.support.pluralSuffix(row.count) },
+                );
+                defer self.gpa.free(extra);
+                try self.addRow(item, &.{ .name = row.name, .extra = extra });
+            },
+            .sign_in => try self.addSignInRow(item, row.name, &.{
+                .active = active == index,
+                .signed_in = if (row.authenticated) signed_in_tag else null,
+                .load_failed = row.load_failed,
+            }),
+            .sign_out => try self.addRow(item, &.{ .name = row.name }),
+        }
+    }
+    if (servers.purpose != .sign_out) shown.current = active;
+}
+
+fn addSignInRow(
+    self: *Flow,
+    item: Target,
+    name: []const u8,
+    state: *const SignInState,
+) error{OutOfMemory}!void {
+    const fallback: ?[]const u8 = if (state.load_failed) not_loaded_tag else null;
+    const tag: ?[]const u8 = if (state.active) null else state.signed_in orelse fallback;
+    try self.addRow(item, &.{
+        .name = name,
+        .tag = tag,
+        .tag_pressure = !state.active and state.signed_in == null and state.load_failed,
+    });
+}
+
 fn same(maybe_name: ?[]const u8, name: []const u8) bool {
     const value = maybe_name orelse return false;
     return std.mem.eql(u8, value, name);
@@ -432,12 +571,21 @@ fn addRow(self: *Flow, item: Target, row: *const ui.Picker.Option) error{OutOfMe
             .account = named.account,
             .name = try self.gpa.dupe(u8, named.name),
         } },
+        .server => |pick| .{ .server = .{
+            .account = pick.account,
+            .name = try self.gpa.dupe(u8, pick.name),
+            .purpose = pick.purpose,
+        } },
+        .fetch => |fetch| .{ .fetch = .{
+            .account = fetch.account,
+            .server = if (fetch.server) |server| try self.gpa.dupe(u8, server) else null,
+        } },
         .model => |named| .{ .model = .{
             .account = named.account,
             .name = try self.gpa.dupe(u8, named.name),
         } },
         .skill => |name| .{ .skill = try self.gpa.dupe(u8, name) },
-        .command, .vendor, .account, .fetch, .effort, .sign_in, .sign_out, .turn, .gist => item,
+        .command, .vendor, .account, .effort, .sign_in, .sign_out, .turn, .gist => item,
     };
     self.options.appendAssumeCapacity(option);
     self.targets.appendAssumeCapacity(owned);
@@ -454,9 +602,14 @@ fn addGistRow(self: *Flow, gist: *const application.GistEntry, now_ms: i64) !voi
     });
 }
 
-fn addFetchRow(self: *Flow, account: usize, count: usize) error{OutOfMemory}!void {
+fn addFetchRow(
+    self: *Flow,
+    account: usize,
+    server: ?[]const u8,
+    count: usize,
+) error{OutOfMemory}!void {
     const text = if (count == 0) fetch_row else refresh_row;
-    try self.addRow(.{ .fetch = account }, &.{ .name = text });
+    try self.addRow(.{ .fetch = .{ .account = account, .server = server } }, &.{ .name = text });
 }
 
 fn addModelRow(
@@ -563,10 +716,8 @@ test "the model flow resolves single choices and lists vendors, accounts, and mo
     try std.testing.expect(models.options[1].extra_pressure);
     try std.testing.expectEqual(@as(?usize, 1), models.preselected);
     try std.testing.expect(models.current == null);
-    try std.testing.expectEqual(
-        accounts.testing.anthropic_api_key,
-        flow.target(0).fetch,
-    );
+    try std.testing.expectEqual(accounts.testing.anthropic_api_key, flow.target(0).fetch.account);
+    try std.testing.expect(flow.target(0).fetch.server == null);
     try std.testing.expectEqualStrings("claude-sonnet-4-6", flow.target(2).model.name);
 
     const empty = try flow.show(rig.controller, &choice, .{
@@ -921,6 +1072,48 @@ fn checkRows(
     for (steps) |step| _ = try flow.show(controller, choice, step);
     try flow.setAuthor("gpt-5.6-sol");
     _ = try flow.show(controller, choice, .{ .author_models = account });
+}
+
+test "the server account lists its servers before their models, each purpose with its servers" {
+    var rig: application.testing.Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{ .{ "server-key/llama", "none" }, .{ "server-key/mlx", "sk-mlx" } },
+        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
+            "\"mlx\":{\"base_url\":\"http://b/v1\"},\"vllm\":{\"base_url\":\"http://c/v1\"}}}",
+        .files = &.{.{
+            ".drinky/models.json",
+            "{\"server-key/llama\":{\"base_url\":\"http://a/v1\",\"models\":" ++
+                "[{\"name\":\"llama/qwen4\"},{\"name\":\"llama/gemma\"}]}}",
+        }},
+    });
+    defer rig.deinit();
+    const choice = try currentChoice(&rig);
+    var flow: Flow = .init(std.testing.allocator, std.testing.io);
+    defer flow.deinit();
+    const account = accounts.testing.server_key;
+
+    const step = forAccount(&rig.controller.listAccounts(), account);
+    const servers = try flow.show(rig.controller, &choice, step);
+    try expectRows(&servers, "Server: server-key", &.{ "llama", "mlx" });
+    try std.testing.expectEqualStrings("2 models", servers.options[0].extra.?);
+    try std.testing.expectEqualStrings("0 models", servers.options[1].extra.?);
+
+    try flow.setServer(flow.target(0).server.name);
+    const models = try flow.show(rig.controller, &choice, .{ .server_models = account });
+    try expectRows(&models, "Model: server-key/llama", &.{
+        "Refresh the model list",
+        "llama/qwen4",
+        "llama/gemma",
+    });
+    try std.testing.expectEqualStrings("llama", flow.target(0).fetch.server.?);
+
+    const sign_in = try flow.show(rig.controller, &choice, .{ .servers = .{
+        .account = account,
+        .purpose = .sign_in,
+    } });
+    try expectRows(&sign_in, "Server: server-key", &.{ "llama", "mlx", "vllm" });
+    try std.testing.expectEqualStrings("Signed in", sign_in.options[0].tag.?);
+    try std.testing.expect(sign_in.options[2].tag == null);
 }
 
 fn currentChoice(rig: *application.testing.Rig) !application.Choice {

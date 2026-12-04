@@ -1,5 +1,6 @@
 const std = @import("std");
 const application = @import("application");
+const format = @import("format.zig");
 const reference = @import("reference.zig");
 
 const accounts = @import("accounts");
@@ -10,6 +11,7 @@ const ui = @import("ui/root.zig");
 const WriteError = std.Io.Writer.Error || error{OutOfMemory};
 
 const metadata_unsaved = " Drinky could not save the public metadata because of error {s}.";
+const servers_key = application.support.config.keyPath("servers");
 const credential_reloaded = "Drinky reloaded the credential that another Drinky instance " ++
     "saved. ";
 
@@ -104,6 +106,13 @@ pub fn refusal(
                 application.query.accountSetting(account).?,
                 application.query.accountId(account),
             },
+        ),
+        .servers_missing => |account| try ui.Message.print(
+            gpa,
+            .information,
+            "Set {s} in ~/.drinky/config.json. Then run " ++ reference.line(.new) ++
+                " to use {s}.",
+            .{ servers_key, application.query.accountId(account) },
         ),
         .key_malformed => try ui.Message.print(
             gpa,
@@ -415,19 +424,27 @@ fn writeEvent(
             "Drinky stopped saving the choices of this project to {s} because of error {s}.",
             .{ unsaved.path, unsaved.cause },
         ),
-        .signed_in => |signed_in| if (signed_in.model) |model| try writer.print(
-            "Drinky signed in and now uses {s}/{s}.",
-            .{ application.query.accountId(signed_in.account), model },
-        ) else try writer.print(
-            "Drinky signed in to {s}.",
-            .{application.query.accountId(signed_in.account)},
-        ),
+        .signed_in => |signed_in| {
+            const target: format.Target = .{
+                .account = signed_in.account,
+                .server = signed_in.server,
+            };
+            const model = signed_in.model orelse
+                return writer.print("Drinky signed in to {f}.", .{target});
+            if (signed_in.server == null) try writer.print(
+                "Drinky signed in and now uses {s}/{s}.",
+                .{ application.query.accountId(signed_in.account), model },
+            ) else try writer.print(
+                "Drinky signed in to {f} and now uses {s}/{s}.",
+                .{ target, application.query.accountId(signed_in.account), model },
+            );
+        },
         .sign_in_failed => |*sign_in| try writeSignInFailure(writer, sign_in),
         .credentials_unsaved => |unsaved| try writer.print(
-            "Drinky could not save the credentials for {s}{s}{s} because of error {s}. " ++
+            "Drinky could not save the credentials for {f}{s}{s} because of error {s}. " ++
                 "The sign-in stays active until Drinky exits.",
             .{
-                application.query.accountId(unsaved.account),
+                format.Target{ .account = unsaved.account, .server = unsaved.server },
                 if (unsaved.path == null) "" else " to ",
                 unsaved.path orelse "",
                 unsaved.cause,
@@ -462,8 +479,11 @@ fn writeEvent(
         ),
         .signed_out => |*signed_out| try writeSignedOut(writer, signed_out),
         .credential_unremoved => |unremoved| try writer.print(
-            "Drinky could not remove the rejected credential for {s} because of error {s}.",
-            .{ application.query.accountId(unremoved.account), unremoved.cause },
+            "Drinky could not remove the rejected credential for {f} because of error {s}.",
+            .{
+                format.Target{ .account = unremoved.account, .server = unremoved.server },
+                unremoved.cause,
+            },
         ),
         .credential_reloaded => |reload| {
             try writer.writeAll(credential_reloaded);
@@ -478,14 +498,20 @@ fn writeEvent(
         }),
         .key_check_canceled => try writer.writeAll("You canceled the key check."),
         .key_unchecked => |unchecked| try writer.print(
-            "Drinky could not check the key of {s} because of error {s}.",
-            .{ application.query.accountId(unchecked.account), unchecked.cause },
+            "Drinky could not check the key of {f} because of error {s}.",
+            .{
+                format.Target{ .account = unchecked.account, .server = unchecked.server },
+                unchecked.cause,
+            },
         ),
         .models_fetched => |*fetched| try writeFetched(writer, fetched),
         .models_unfetched => |unfetched| {
             try writer.print(
-                "Drinky could not fetch the model list of {s} because of error {s}.",
-                .{ application.query.accountId(unfetched.account), unfetched.cause },
+                "Drinky could not fetch the model list of {f} because of error {s}.",
+                .{
+                    format.Target{ .account = unfetched.account, .server = unfetched.server },
+                    unfetched.cause,
+                },
             );
             const cause = unfetched.metadata_save_error orelse return;
             try writer.print(metadata_unsaved ++ " The metadata serves this session.", .{cause});
@@ -677,8 +703,8 @@ fn writeSignedOut(
     signed_out: *const application.Record.Event.SignedOut,
 ) std.Io.Writer.Error!void {
     try writer.print(
-        "Drinky signed out of {s}.",
-        .{application.query.accountId(signed_out.account)},
+        "Drinky signed out of {f}.",
+        .{format.Target{ .account = signed_out.account, .server = signed_out.server }},
     );
     switch (signed_out.next) {
         .unchanged => if (signed_out.rejected) try writer.writeAll(
@@ -698,8 +724,8 @@ fn writeSignInFailure(
 ) std.Io.Writer.Error!void {
     try writer.writeAll(switch (sign_in.reason) {
         .canceled => return writer.print(
-            "You canceled the sign-in to {s}.",
-            .{application.query.accountId(sign_in.account)},
+            "You canceled the sign-in to {f}.",
+            .{format.Target{ .account = sign_in.account, .server = sign_in.server }},
         ),
         .callback_timeout => "Drinky stopped the sign-in because the browser did not " ++
             "respond in time.",
@@ -726,8 +752,8 @@ fn writeFetched(
     fetched: *const application.Record.Event.Fetch,
 ) std.Io.Writer.Error!void {
     try writer.print(
-        "Drinky fetched the model list of {s}.",
-        .{application.query.accountId(fetched.account)},
+        "Drinky fetched the model list of {f}.",
+        .{format.Target{ .account = fetched.account, .server = fetched.server }},
     );
     if (fetched.metadata_error) |cause| try writer.print(
         " Drinky could not fetch the public metadata because of error {s}.",
@@ -1174,6 +1200,35 @@ test "an account change names the model, the model selection, or the model fetch
     for (&cases) |*case| try expectEvent(&case.event, .information, case.text);
 }
 
+test "a server event names the server after its account" {
+    const account = accounts.testing.server_key;
+    try expectEvent(
+        &.{ .signed_in = .{ .account = account, .server = "llama", .model = null } },
+        .information,
+        "Drinky signed in to server-key/llama.",
+    );
+    try expectEvent(
+        &.{ .signed_in = .{ .account = account, .server = "llama", .model = "mlx/qwen4" } },
+        .information,
+        "Drinky signed in to server-key/llama and now uses server-key/mlx/qwen4.",
+    );
+    try expectEvent(
+        &.{ .signed_out = .{
+            .account = account,
+            .server = "mlx",
+            .rejected = false,
+            .next = .unchanged,
+        } },
+        .information,
+        "Drinky signed out of server-key/mlx.",
+    );
+    try expectEvent(
+        &.{ .key_unchecked = .{ .account = account, .server = "llama", .cause = "Timeout" } },
+        .failure,
+        "Drinky could not check the key of server-key/llama because of error Timeout.",
+    );
+}
+
 test "a rejected or unchecked new key is a failure" {
     const key = accounts.testing.xai_api_key;
     try expectEvent(
@@ -1414,6 +1469,11 @@ test "a refusal names the action of its command, and a silent refusal holds no t
                 "environment. Restart Drinky to use google-cloud-key.",
         },
         .{
+            .command = .{ .select_account = accounts.testing.server_key },
+            .refusal = .{ .servers_missing = accounts.testing.server_key },
+            .text = "Set servers in ~/.drinky/config.json. Then run /new to use server-key.",
+        },
+        .{
             .command = .{ .submit_key = .{
                 .account = accounts.testing.xai_api_key,
                 .value = "a b",
@@ -1431,7 +1491,7 @@ test "a refusal names the action of its command, and a silent refusal holds no t
                 "FileNotFound. Fix it and restart Drinky.",
         },
         .{
-            .command = .{ .fetch_models = accounts.testing.openai_plan },
+            .command = .{ .fetch_models = .{ .account = accounts.testing.openai_plan } },
             .refusal = .signed_out,
             .text = null,
         },

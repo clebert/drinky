@@ -10,6 +10,7 @@ const command = @import("command.zig");
 const describe = @import("describe.zig");
 const command_line = @import("command_line.zig");
 const Flow = @import("Flow.zig");
+const format = @import("format.zig");
 const Herdr = @import("Herdr.zig");
 const mcp = @import("mcp/root.zig");
 const program_resume = @import("program_resume.zig");
@@ -51,7 +52,21 @@ const intro_text = blk: {
     break :blk line ++ reference.line(.help) ++ ": Commands";
 };
 const escape_wait_ms = 50;
-const work_title_bytes_max = 64;
+const sign_in_prefix = "Sign in: ";
+const fetch_prefix = "Model fetch: ";
+const waiting_prefix = "Waiting messages: ";
+const work_title_bytes_max = @max(
+    sign_in_prefix.len + target_bytes_max,
+    fetch_prefix.len + target_bytes_max,
+    waiting_prefix.len + std.fmt.count("{d}", .{std.math.maxInt(usize)}),
+);
+const target_bytes_max = bytes: {
+    var longest: usize = 0;
+    for (0..application.query.account_count) |account| {
+        longest = @max(longest, application.query.accountId(account).len);
+    }
+    break :bytes longest + "/".len + application.support.config.server_name_bytes_max;
+};
 const queue_capacity = 256;
 const pending_max = 4;
 const draft_delay_ms = 1000;
@@ -182,7 +197,7 @@ const Mode = union(enum) {
     key: usize,
 };
 
-const KeyStep = struct { account: usize, draft: ui.Editor };
+const KeyStep = struct { account: usize, server: ?application.ServerName, draft: ui.Editor };
 
 const Origin = enum { line, help };
 
@@ -1005,9 +1020,13 @@ fn settle(self: *App) !void {
     var index: usize = 0;
     while (index < self.pending_count) : (index += 1) {
         switch (self.pending[index]) {
-            .sign_in => |ended| if (ended.signed_in) {
+            .sign_in => |*ended| if (ended.signed_in) {
                 self.closeKeyStep();
                 try self.startFlow(Flow.forAccount(&self.controller.listAccounts(), ended.account));
+                const server = serverText(&ended.server) orelse continue;
+                const flow = if (self.flow) |*flow| flow else continue;
+                try flow.setServer(server);
+                try self.openStep(.{ .server_models = ended.account });
             },
             .fetch => |ended| try self.finishFetch(&ended),
             .no_account => {
@@ -1040,8 +1059,8 @@ fn reportFetch(self: *App, ended: *const application.Event.FetchEnd) !void {
     switch (ended.outcome) {
         .listed => try self.reportNotice(
             .information,
-            "Drinky fetched the model list of {s}.",
-            .{application.query.accountId(ended.account)},
+            "Drinky fetched the model list of {f}.",
+            .{format.Target{ .account = ended.account, .server = serverText(&ended.server) }},
         ),
         .canceled, .failed => {},
     }
@@ -1099,12 +1118,12 @@ fn adopt(self: *App, value: *const application.State) void {
     self.work = value.work;
     self.offer = value.offer;
     switch (value.work) {
-        .sign_in => |sign_in| self.setSignInTitle(sign_in.account),
-        .fetch => |fetch| {
+        .sign_in => |*sign_in| self.setSignInTitle(sign_in.account, serverText(&sign_in.server)),
+        .fetch => |*fetch| {
             const title = std.fmt.bufPrint(
                 &self.work_title,
-                "Model fetch: {s}",
-                .{application.query.accountId(fetch.account)},
+                fetch_prefix ++ "{f}",
+                .{format.Target{ .account = fetch.account, .server = serverText(&fetch.server) }},
             ) catch unreachable;
             self.work_title_length = title.len;
         },
@@ -1112,17 +1131,17 @@ fn adopt(self: *App, value: *const application.State) void {
             const title = if (turn.waiting == 1)
                 std.fmt.bufPrint(&self.work_title, "Waiting message", .{})
             else
-                std.fmt.bufPrint(&self.work_title, "Waiting messages: {d}", .{turn.waiting});
+                std.fmt.bufPrint(&self.work_title, waiting_prefix ++ "{d}", .{turn.waiting});
             self.work_title_length = (title catch unreachable).len;
         },
         .idle, .aside => {},
     }
 }
-fn setSignInTitle(self: *App, account: usize) void {
+fn setSignInTitle(self: *App, account: usize, server: ?[]const u8) void {
     const title = std.fmt.bufPrint(
         &self.work_title,
-        "Sign in: {s}",
-        .{application.query.accountId(account)},
+        sign_in_prefix ++ "{f}",
+        .{format.Target{ .account = account, .server = server }},
     ) catch unreachable;
     self.work_title_length = title.len;
 }
@@ -1165,24 +1184,46 @@ fn submit(self: *App) !void {
 fn submitKey(self: *App, account: usize) !void {
     const confirmed = self.armed(.{ .remove_key = account });
     self.confirmation = null;
+    const server = serverText(&self.key_step.?.server);
     if (self.screen.editor.blank()) {
-        if (!self.controller.listAccounts()[account].authenticated) return;
+        if (!self.keySaved(account, server)) return;
         if (!confirmed) return self.confirmTurn(.{ .remove_key = account });
-        if ((try self.send(&.{ .sign_out = account })).accepted()) self.closeKeyStep();
+        const removal: application.Command = .{
+            .sign_out = .{ .account = account, .server = server },
+        };
+        if ((try self.send(&removal)).accepted()) self.closeKeyStep();
         return;
     }
     const text = try self.screen.editor.expanded();
     defer self.gpa.free(text);
-    const response = try self.send(&.{ .submit_key = .{ .account = account, .value = text } });
+    const response = try self.send(&.{ .submit_key = .{
+        .account = account,
+        .server = server,
+        .value = text,
+    } });
     if (response.accepted() and response.operation == null) self.closeKeyStep();
 }
-fn openKeyStep(self: *App, account: usize) !void {
+fn keySaved(self: *App, account: usize, server: ?[]const u8) bool {
+    const name = server orelse return self.controller.listAccounts()[account].authenticated;
+    for (self.controller.listServers()) |*listed| {
+        if (std.mem.eql(u8, listed.name, name)) return listed.authenticated;
+    }
+    return false;
+}
+fn openKeyStep(self: *App, account: usize, server: ?application.ServerName) !void {
     var editor = ui.Editor.init(self.gpa);
     errdefer editor.deinit();
-    try editor.insert(self.controller.readKey(account) orelse "");
-    self.key_step = .{ .account = account, .draft = self.screen.editor };
+    const target: application.Command.Target = .{
+        .account = account,
+        .server = serverText(&server),
+    };
+    try editor.insert(self.controller.readKey(&target) orelse "");
+    self.key_step = .{ .account = account, .server = server, .draft = self.screen.editor };
     self.screen.editor = editor;
-    self.setSignInTitle(account);
+    self.setSignInTitle(account, serverText(&self.key_step.?.server));
+}
+fn serverText(server: *const ?application.ServerName) ?[]const u8 {
+    return if (server.*) |*name| name.text() else null;
 }
 fn closeKeyStep(self: *App) void {
     const step = self.key_step orelse return;
@@ -1191,10 +1232,11 @@ fn closeKeyStep(self: *App) void {
     self.screen.editor = step.draft;
 }
 fn cancelKeyStep(self: *App, account: usize) !void {
+    const server = self.key_step.?.server;
     self.closeKeyStep();
-    const message = try wording.event(self.gpa, &.{
-        .sign_in_failed = .from(account, error.Canceled),
-    });
+    var failure: application.Record.Event.SignInFailure = .from(account, error.Canceled);
+    failure.server = serverText(&server);
+    const message = try wording.event(self.gpa, &.{ .sign_in_failed = failure });
     defer message.deinit(self.gpa);
     try self.showMessage(&message);
 }
@@ -1472,8 +1514,11 @@ fn selectRow(self: *App) !void {
         .account => |account| {
             try self.openStep(Flow.forAccount(&self.controller.listAccounts(), account));
         },
-        .fetch => |account| {
-            const response = try self.send(&.{ .fetch_models = account });
+        .fetch => |fetch| {
+            const response = try self.send(&.{ .fetch_models = .{
+                .account = fetch.account,
+                .server = fetch.server,
+            } });
             const operation = response.operation orelse return;
             flow.fetch = .{ .operation = operation };
             try self.screen.beginPickerWait(Flow.fetch_wait_text);
@@ -1481,6 +1526,25 @@ fn selectRow(self: *App) !void {
         .author => |named| {
             try flow.setAuthor(named.name);
             try self.openStep(.{ .author_models = named.account });
+        },
+        .server => |pick| switch (pick.purpose) {
+            .models => {
+                try flow.setServer(pick.name);
+                try self.openStep(.{ .server_models = pick.account });
+            },
+            .sign_in => {
+                const server = application.ServerName.init(pick.name).?;
+                self.closeFlow();
+                try self.openKeyStep(pick.account, server);
+            },
+            .sign_out => {
+                const server = application.ServerName.init(pick.name).?;
+                self.closeFlow();
+                _ = try self.send(&.{ .sign_out = .{
+                    .account = pick.account,
+                    .server = server.text(),
+                } });
+            },
         },
         .model => |named| {
             const name = try self.gpa.dupe(u8, named.name);
@@ -1493,15 +1557,22 @@ fn selectRow(self: *App) !void {
             _ = try self.send(&.{ .set_effort = level });
         },
         .sign_in => |account| {
+            const fact = self.controller.listAccounts()[account];
+            if (fact.servers and !fact.servers_missing)
+                return self.openStep(.{ .servers = .{ .account = account, .purpose = .sign_in } });
             self.closeFlow();
-            switch (self.controller.listAccounts()[account].credential) {
-                .key => try self.openKeyStep(account),
+            switch (fact.credential) {
+                .key => if (fact.servers_missing) {
+                    _ = try self.send(&.{ .select_account = account });
+                } else try self.openKeyStep(account, null),
                 .login, .key_file => _ = try self.send(&.{ .select_account = account }),
             }
         },
         .sign_out => |account| {
+            if (self.controller.listAccounts()[account].servers)
+                return self.openStep(.{ .servers = .{ .account = account, .purpose = .sign_out } });
             self.closeFlow();
-            _ = try self.send(&.{ .sign_out = account });
+            _ = try self.send(&.{ .sign_out = .{ .account = account } });
         },
         .skill => |name| {
             const line = try self.gpa.print(
@@ -1567,6 +1638,7 @@ fn deleteRow(self: *App) !void {
         .account,
         .fetch,
         .author,
+        .server,
         .model,
         .effort,
         .sign_in,
@@ -1805,10 +1877,10 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
 fn reportNotice(
     self: *App,
     severity: ui.Message.Severity,
-    comptime format: []const u8,
+    comptime template: []const u8,
     args: anytype,
 ) !void {
-    const notice = try ui.Message.print(self.gpa, severity, format, args);
+    const notice = try ui.Message.print(self.gpa, severity, template, args);
     if (self.armed(.message)) self.confirmation = null;
     self.screen.setNotice(notice);
 }
@@ -3764,6 +3836,77 @@ test "the login picker opens the key step with the saved key, and an unchanged k
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
+test "a sign-in to a server opens the model list of that server" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}}}",
+        .model = "gpt-5.6-sol",
+        .replies = &.{.{ .body = "{\"data\":[{\"id\":\"qwen4\"}]}" }},
+    });
+    defer rig.deinit();
+    try rig.keys("/login\r");
+    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai-api-key" } });
+    const steps = accounts.testing.server_key - accounts.testing.openai_api_key;
+    try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
+    try rig.waitFor(&.{.{ .text = "Server: server-key · ↑/↓" }});
+    try rig.keys("\r");
+    try rig.waitFor(&.{.{ .text = "Sign in: server-key/llama" }});
+    try rig.keys("none\r");
+    try rig.waitFor(&.{
+        .{ .text = "Model: server-key/llama · ↑/↓" },
+        .{ .text = "llama/qwen4" },
+    });
+    try rig.keys("\x1b");
+    try rig.waitFor(&.{.{ .text = "Server: server-key · ↑/↓" }});
+}
+
+test "a pick of the server account without servers names the key and opens no step" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{ .{ "openai-api-key", "sk-openai" }, .{ "server-key/llama", "none" } },
+        .model = "gpt-5.6-sol",
+    });
+    defer rig.deinit();
+    try rig.keys("/login\r");
+    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai-api-key" } });
+    const steps = accounts.testing.server_key - accounts.testing.openai_api_key;
+    try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
+    try rig.waitFor(&.{
+        .{ .absent = "Sign in · ↑/↓" },
+        .{ .absent = "Sign in: server-key" },
+        .{ .text = "Set servers in ~/.drinky/config.json. Then run /new to use server-key." },
+    });
+}
+
+test "a pick of the server account lists its servers and opens the key step of the picked one" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{ .{ "openai-api-key", "sk-openai" }, .{ "server-key/llama", "none" } },
+        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
+            "\"mlx\":{\"base_url\":\"http://b/v1\"}}}",
+        .model = "gpt-5.6-sol",
+    });
+    defer rig.deinit();
+    try rig.keys("/login\r");
+    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai-api-key" } });
+    const steps = accounts.testing.server_key - accounts.testing.openai_api_key;
+    try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
+    try rig.waitFor(&.{
+        .{ .text = "Server: server-key · ↑/↓" },
+        .{ .text = " > llama" },
+        .{ .text = "Signed in" },
+        .{ .text = "mlx" },
+    });
+    try rig.keys("\x1b[B\r");
+    try rig.waitFor(&.{ .{ .text = "Sign in: server-key/mlx" }, .{ .editor = "" } });
+    try rig.keys("\x1b");
+    try rig.waitFor(&.{
+        .{ .absent = "Sign in: server-key/mlx" },
+        .{ .status = "You canceled the sign-in to server-key/mlx." },
+    });
+}
+
 test "the key step keeps the draft aside and returns it when the step ends" {
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var rig: Rig = undefined;
@@ -5502,6 +5645,27 @@ test "remote changes fail while the terminal shows a picker, and remote reads st
     try std.testing.expectEqualStrings("xhigh", try read.text("effort"));
     try rig.waitFor(&.{.{ .text = "Command · ↑/↓" }});
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
+}
+
+test "a remote fetch of a server names the server in its notice" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{ .{ "openai-api-key", "sk-openai" }, .{ "server-key/llama", "none" } },
+        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}}}",
+        .model = "gpt-5.6-sol",
+        .replies = &.{.{ .body = "{\"data\":[{\"id\":\"qwen4\"}]}" }},
+    });
+    defer rig.deinit();
+    try rig.keys("/mcp\r");
+    try rig.waitFor(&.{.{ .status = access_on }});
+    var remote: mcp.testing.Client = undefined;
+    remote.init(rig.mcp_directory);
+    defer remote.deinit();
+    const instance = try remote.instance(rig.directory);
+    const target = ",\"account\":\"server-key\",\"server\":\"llama\"";
+    const listed = try remote.target("fetch_models", &instance, target);
+    defer listed.deinit();
+    try rig.waitFor(&.{.{ .status = "Drinky fetched the model list of server-key/llama." }});
 }
 
 test "a remote model fetch shows its caption, refuses messages, and reports its end" {

@@ -19,6 +19,7 @@ pub const Vendor = enum {
     deepseek,
     google,
     thinkingmachines,
+    server,
 
     pub fn label(self: Vendor) []const u8 {
         return switch (self) {
@@ -29,6 +30,7 @@ pub const Vendor = enum {
             .deepseek => "DeepSeek",
             .google => "Google",
             .thinkingmachines => "Thinking Machines",
+            .server => "server",
         };
     }
 };
@@ -39,7 +41,7 @@ const Dialect = union(enum) {
     gemini,
 
     const Responses = struct {
-        base_url: []const u8,
+        base_url: BaseUrl,
         codex: bool = false,
         switches: providers.Responses.Switches = .{},
     };
@@ -51,6 +53,11 @@ const Dialect = union(enum) {
     };
 };
 
+const BaseUrl = union(enum) {
+    fixed: []const u8,
+    configured,
+};
+
 pub const Credential = union(enum) {
     login: Login,
     key,
@@ -59,7 +66,7 @@ pub const Credential = union(enum) {
 
 pub const Login = enum { claude, console, chatgpt, grok, openrouter };
 
-const ModelSource = enum { messages, codex, responses, gemini, tinker, public };
+const ModelSource = enum { messages, codex, responses, gemini, tinker, public, server };
 
 const Usage = union(enum) {
     none,
@@ -107,7 +114,7 @@ pub const table = [_]Account{
         .id = "openai-plan",
         .vendor = .openai,
         .dialect = .{ .responses = .{
-            .base_url = "https://chatgpt.com/backend-api/codex",
+            .base_url = .{ .fixed = "https://chatgpt.com/backend-api/codex" },
             .codex = true,
             .switches = .{ .system_message = true },
         } },
@@ -119,7 +126,7 @@ pub const table = [_]Account{
         .id = "openai-api-key",
         .vendor = .openai,
         .dialect = .{ .responses = .{
-            .base_url = "https://api.openai.com/v1",
+            .base_url = .{ .fixed = "https://api.openai.com/v1" },
             .switches = .{ .system_message = true },
         } },
         .credential = .key,
@@ -129,7 +136,7 @@ pub const table = [_]Account{
     .{
         .id = "xai-plan",
         .vendor = .xai,
-        .dialect = .{ .responses = .{ .base_url = "https://api.x.ai/v1" } },
+        .dialect = .{ .responses = .{ .base_url = .{ .fixed = "https://api.x.ai/v1" } } },
         .credential = .{ .login = .grok },
         .model_source = .responses,
         .usage = .{ .xai_billing = xai_billing_url },
@@ -137,7 +144,7 @@ pub const table = [_]Account{
     .{
         .id = "xai-api-key",
         .vendor = .xai,
-        .dialect = .{ .responses = .{ .base_url = "https://api.x.ai/v1" } },
+        .dialect = .{ .responses = .{ .base_url = .{ .fixed = "https://api.x.ai/v1" } } },
         .credential = .key,
         .model_source = .responses,
         .usage = .none,
@@ -146,7 +153,7 @@ pub const table = [_]Account{
         .id = "openrouter-api",
         .vendor = .openrouter,
         .dialect = .{ .responses = .{
-            .base_url = "https://openrouter.ai/api/v1",
+            .base_url = .{ .fixed = "https://openrouter.ai/api/v1" },
             .switches = .{ .plain_reasoning = true, .require_parameters = true },
         } },
         .credential = .{ .login = .openrouter },
@@ -157,7 +164,7 @@ pub const table = [_]Account{
         .id = "openrouter-api-key",
         .vendor = .openrouter,
         .dialect = .{ .responses = .{
-            .base_url = "https://openrouter.ai/api/v1",
+            .base_url = .{ .fixed = "https://openrouter.ai/api/v1" },
             .switches = .{ .plain_reasoning = true, .require_parameters = true },
         } },
         .credential = .key,
@@ -168,7 +175,7 @@ pub const table = [_]Account{
         .id = "deepseek-api-key",
         .vendor = .deepseek,
         .dialect = .{ .responses = .{
-            .base_url = "https://api.deepseek.com/v1",
+            .base_url = .{ .fixed = "https://api.deepseek.com/v1" },
             .switches = .{ .plain_reasoning = true },
         } },
         .credential = .key,
@@ -195,6 +202,17 @@ pub const table = [_]Account{
         .model_source = .tinker,
         .usage = .none,
     },
+    .{
+        .id = "server-key",
+        .vendor = .server,
+        .dialect = .{ .responses = .{
+            .base_url = .configured,
+            .switches = .{ .plain_reasoning = true, .empty_message = true },
+        } },
+        .credential = .key,
+        .model_source = .server,
+        .usage = .none,
+    },
 };
 
 comptime {
@@ -211,12 +229,13 @@ comptime {
             .gemini => row.credential == .key_file,
             .tinker => row.dialect == .messages and row.credential == .key,
             .public => true,
+            .server => row.credential == .key,
         };
         if (!fetchable) {
             @compileError("The model source of a row must match its dialect and its credential.");
         }
         const checkable = switch (row.model_source) {
-            .messages, .responses, .tinker, .public => true,
+            .messages, .responses, .tinker, .public, .server => true,
             .codex, .gemini => false,
         };
         if (row.credential == .key and !checkable) {
@@ -225,14 +244,32 @@ comptime {
         if (row.model_source == .public and row.vendor != .openrouter) {
             @compileError("Only an OpenRouter row can take the public model list.");
         }
+        const configured = switch (row.dialect) {
+            .responses => |responses| responses.base_url == .configured,
+            .messages, .gemini => false,
+        };
+        if (configured != (row.hostsServers() and row.vendor == .server)) {
+            @compileError("Only the server row takes a configured base URL and the server lists.");
+        }
     }
 }
+
+pub const server_row: usize = for (&table, 0..) |*row, position| {
+    if (row.hostsServers()) break position;
+} else unreachable;
 
 pub fn index(id: []const u8) ?usize {
     for (&table, 0..) |*account, position| {
         if (std.mem.eql(u8, account.id, id)) return position;
     }
     return null;
+}
+
+pub fn hostsServers(self: *const Account) bool {
+    return switch (self.model_source) {
+        .server => true,
+        .messages, .codex, .responses, .gemini, .tinker, .public => false,
+    };
 }
 
 pub fn hasLogin(self: *const Account) bool {
@@ -270,7 +307,7 @@ test "an account identifier starts with its vendor and ends in -key without a lo
         try std.testing.expectEqual(account.id[prefix.len], '-');
         try std.testing.expectEqual(!account.hasLogin(), std.mem.endsWith(u8, account.id, "-key"));
     }
-    try std.testing.expectEqual(@as(usize, 12), table.len);
+    try std.testing.expectEqual(@as(usize, 13), table.len);
     try std.testing.expect(index("anthropic_plan") == null);
     try std.testing.expect(index("anthropic-plan/claude-fable-5-1") == null);
     try std.testing.expect(index("") == null);
@@ -292,21 +329,26 @@ test "each Responses row takes the switches of its vendor, and only openai-plan 
             .messages, .gemini => continue,
         };
         const plain = switch (account.vendor) {
-            .openrouter, .deepseek => true,
+            .openrouter, .deepseek, .server => true,
             .anthropic, .openai, .xai, .google, .thinkingmachines => false,
         };
         const routed = switch (account.vendor) {
             .openrouter => true,
-            .anthropic, .openai, .xai, .deepseek, .google, .thinkingmachines => false,
+            .anthropic, .openai, .xai, .deepseek, .google, .thinkingmachines, .server => false,
         };
         const system_message = switch (account.vendor) {
             .openai => true,
-            .anthropic, .xai, .openrouter, .deepseek, .google, .thinkingmachines => false,
+            .anthropic, .xai, .openrouter, .deepseek, .google, .thinkingmachines, .server => false,
+        };
+        const empty_message = switch (account.vendor) {
+            .server => true,
+            .anthropic, .openai, .xai, .openrouter, .deepseek, .google, .thinkingmachines => false,
         };
         const switches = options.switches;
         try std.testing.expectEqual(plain, switches.plain_reasoning);
         try std.testing.expectEqual(routed, switches.require_parameters);
         try std.testing.expectEqual(system_message, switches.system_message);
+        try std.testing.expectEqual(empty_message, switches.empty_message);
         try std.testing.expectEqual(std.mem.eql(u8, account.id, "openai-plan"), options.codex);
     }
 }

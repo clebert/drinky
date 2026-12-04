@@ -10,6 +10,7 @@ const Metadata = @import("Metadata.zig");
 const Model = @import("Model.zig");
 const oauth = @import("oauth/root.zig");
 const Registry = @import("Registry.zig");
+const Servers = @import("Servers.zig");
 
 const tmp_root = ".zig-cache/tmp/";
 
@@ -25,6 +26,7 @@ pub const openrouter_api_key = Account.index("openrouter-api-key").?;
 pub const deepseek_api_key = Account.index("deepseek-api-key").?;
 pub const google_cloud_key = Account.index("google-cloud-key").?;
 pub const thinkingmachines_api_key = Account.index("thinkingmachines-api-key").?;
+pub const server_key = Account.index("server-key").?;
 
 const Recorder = core.testing.Recorder(Registry.Event, render);
 
@@ -150,6 +152,7 @@ pub const Rig = struct {
         variables: []const [2][]const u8 = &.{},
         replies: []const providers.testing.FakeTransport.Reply = &.{},
         timeouts: Registry.Timeouts = Registry.timeouts_default,
+        servers: []const Servers.Server = &.{},
     };
 
     pub fn init(self: *Rig, gpa: std.mem.Allocator, io: std.Io, options: *const Options) !void {
@@ -177,6 +180,7 @@ pub const Rig = struct {
             .environment = &self.environment,
             .sink = self.recorder.sink(),
             .timeouts = options.timeouts,
+            .servers = options.servers,
             .transport = self.transport.transport(),
             .browser = self.browser.browser(),
             .loopback = self.loopback.loopback(),
@@ -207,11 +211,11 @@ pub const Rig = struct {
 
 fn render(writer: *std.Io.Writer, event: *const Registry.Event) std.Io.Writer.Error!void {
     switch (event.*) {
-        .refused => |refusal| try writer.print("refused:{s}:{t}:{t}", .{
-            Account.table[refusal.account].id,
-            refusal.command,
-            refusal.reason,
-        }),
+        .refused => |refusal| {
+            try writer.writeAll("refused:");
+            try writeTarget(writer, refusal.account, &refusal.server);
+            try writer.print(":{t}:{t}", .{ refusal.command, refusal.reason });
+        },
         .authorization => |authorization| try writer.print("authorization:{s}:{s}", .{
             Account.table[authorization.account].id,
             authorization.url,
@@ -236,17 +240,28 @@ fn render(writer: *std.Io.Writer, event: *const Registry.Event) std.Io.Writer.Er
             } else |err| try writer.print("login_ended:{s}:failed:{t}", .{ id, err });
         },
         .fetch_ended => |ended| {
-            try writer.print("fetch_ended:{s}", .{Account.table[ended.account].id});
+            try writer.writeAll("fetch_ended:");
+            try writeTarget(writer, ended.account, &ended.server);
             try renderRefresh(writer, &ended.refresh);
         },
         .key_checked => |ended| {
-            const id = Account.table[ended.account].id;
+            try writer.writeAll("key_checked:");
+            try writeTarget(writer, ended.account, &ended.server);
             const checked = ended.outcome catch |err|
-                return writer.print("key_checked:{s}:failed:{t}", .{ id, err });
-            try writer.print("key_checked:{s}:{t}", .{ id, checked.commit });
+                return writer.print(":failed:{t}", .{err});
+            try writer.print(":{t}", .{checked.commit});
             try renderRefresh(writer, &checked.refresh);
         },
     }
+}
+
+fn writeTarget(
+    writer: *std.Io.Writer,
+    account: usize,
+    server: *const ?Servers.Name,
+) std.Io.Writer.Error!void {
+    try writer.writeAll(Account.table[account].id);
+    if (server.*) |*name| try writer.print("/{s}", .{name.text()});
 }
 
 fn renderRefresh(
@@ -270,7 +285,8 @@ pub fn saveKeys(
     const path = try json_store.locate(gpa, &.{ .working_directory = ".", .home = home }, .auth);
     defer gpa.free(path);
     for (keys) |entry| {
-        std.debug.assert(Account.index(entry[0]) != null);
+        const account = entry[0][0 .. std.mem.findScalar(u8, entry[0], '/') orelse entry[0].len];
+        std.debug.assert(Account.index(account) != null);
         try json_store.save(gpa, io, &.{ .path = path, .key = entry[0] }, .{
             .api_key = entry[1],
         }, .{});

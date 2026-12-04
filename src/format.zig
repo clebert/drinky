@@ -7,6 +7,16 @@ pub const Roots = struct {
     home_directory: []const u8 = "",
 };
 
+pub const Target = struct {
+    account: usize,
+    server: ?[]const u8 = null,
+
+    pub fn format(self: Target, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll(application.query.accountId(self.account));
+        if (self.server) |server| try writer.print("/{s}", .{server});
+    }
+};
+
 pub fn path(
     gpa: std.mem.Allocator,
     target: []const u8,

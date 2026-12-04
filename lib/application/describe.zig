@@ -42,6 +42,45 @@ const discovery =
     \\
 ;
 
+const servers = std.fmt.comptimePrint(
+    \\
+    \\## Servers
+    \\
+    \\The `{[account]s}` account reaches the servers that the user runs, such as llama.cpp or
+    \\oMLX, on localhost or at any other address. Each entry of `{[servers]s}` names one server.
+    \\
+    \\- Each server must serve the OpenAI Responses API at the path `responses` below its base
+    \\  URL. It must list its models in the OpenAI format at the path `models`. Drinky supports
+    \\  no other API for a server.
+    \\- Without an entry in `{[servers]s}`, Drinky refuses the account.
+    \\- Each server takes its own key. A server without authentication takes any text as its
+    \\  key. The account is signed in while one server has a key.
+    \\- A model of a server reads `{[account]s}/<server>/<model>`. A request names the model
+    \\  without the server name.
+    \\- The model list of a server holds each model that the server lists, and each alias in the
+    \\  `alias` or `aliases` field of its row. A request names the alias. When the server answers
+    \\  with the model of the row, Drinky reports no model substitution.
+    \\- Drinky skips a model name with a character other than a letter, a digit, or one of
+    \\  `-._~:/`. It also skips a name that is longer than {[name_max]d} bytes together with the
+    \\  server name. llama.cpp names a model by its file path unless `--alias` names it.
+    \\- Drinky reads the context window from `max_model_len`, `context_length`, or `meta.n_ctx`
+    \\  in the model list.
+    \\- A server offers only the saved model list of its current base URL. After a change of
+    \\  `{[base_url]s}`, the user fetches the list of that server again.
+    \\- A server model has a price of zero.
+    \\- Each request names the effort. The `servers.<name>.efforts` keys map a level to the word
+    \\  of the server. A chat template can refuse a word. For example, a llama.cpp template can
+    \\  take only low, high, and xhigh.
+    \\- The key check and the model fetch contact only the server, and never the public
+    \\  metadata.
+    \\
+, .{
+    .account = Config.server_account,
+    .servers = Config.keyPath("servers"),
+    .base_url = Config.keyPath("servers.<name>.base_url"),
+    .name_max = accounts.Model.name_bytes_max,
+});
+
 const sandbox_rules = std.fmt.comptimePrint(
     \\
     \\## Sandbox
@@ -118,6 +157,7 @@ fn write(
     try writer.writeAll(std.mem.trimEnd(u8, options.frontend_reference, "\r\n"));
     try writer.writeAll("\n\n");
     try writer.writeAll(configuration);
+    try writer.writeAll(servers);
     try writer.writeAll(discovery);
     try writeSkillRules(writer);
     try writer.writeAll(sandbox_rules);

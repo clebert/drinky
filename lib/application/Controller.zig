@@ -6,6 +6,7 @@ const tools = @import("tools");
 const billing = @import("billing.zig");
 const Choice = @import("Choice.zig");
 const Clients = @import("Clients.zig");
+const Config = @import("Config.zig");
 const Gists = @import("Gists.zig");
 const Harness = @import("Harness.zig");
 const Live = @import("Live.zig");
@@ -95,6 +96,7 @@ gist_read: ?[]u8 = null,
 key_read: ?[]u8 = null,
 found_models: std.ArrayList(accounts.Model) = .empty,
 model_facts: std.ArrayList(query.Model) = .empty,
+server_facts: std.ArrayList(query.Server) = .empty,
 turn_facts: std.ArrayList(query.Turn) = .empty,
 skill_facts: std.ArrayList(query.Skill) = .empty,
 published: ?Mark = null,
@@ -184,6 +186,12 @@ pub const Handle = opaque {
             self.account_registry.reloadCredentials() catch core.fatal.outOfMemory();
         return query.accountsOf(&self.account_registry, self.rememberedNames());
     }
+    pub fn listServers(handle: *Handle) []const query.Server {
+        const self = controllerOf(handle);
+        if (self.work == .idle)
+            self.account_registry.reloadCredentials() catch core.fatal.outOfMemory();
+        return self.serverFacts() catch core.fatal.outOfMemory();
+    }
     pub fn listModels(handle: *Handle, account: usize) []const query.Model {
         const self = controllerOf(handle);
         if (self.work == .idle)
@@ -209,9 +217,9 @@ pub const Handle = opaque {
         const self = controllerOf(handle);
         return self.gistText(id) catch core.fatal.outOfMemory();
     }
-    pub fn readKey(handle: *Handle, account: usize) ?[]const u8 {
+    pub fn readKey(handle: *Handle, target: *const Command.Target) ?[]const u8 {
         const self = controllerOf(handle);
-        return self.keyText(account) catch core.fatal.outOfMemory();
+        return self.keyText(target) catch core.fatal.outOfMemory();
     }
     pub fn state(handle: *Handle) State {
         return controllerOf(handle).currentState();
@@ -279,10 +287,10 @@ pub const Command = union(enum) {
     invoke_skill: Skill,
     new_conversation,
     select_account: usize,
-    sign_out: usize,
+    sign_out: Target,
     submit_callback: Callback,
     submit_key: Key,
-    fetch_models: usize,
+    fetch_models: Target,
     select_model: ModelChoice,
     set_effort: core.Provider.Effort,
     retry,
@@ -306,7 +314,8 @@ pub const Command = union(enum) {
     pub const Interface = struct { draft: []const u8, verbose: bool, mcp_access: bool };
     pub const Skill = struct { name: []const u8, arguments: []const u8, line: []const u8 };
     pub const Callback = struct { operation: u64, line: []const u8 };
-    pub const Key = struct { account: usize, value: []const u8 };
+    pub const Target = struct { account: usize, server: ?[]const u8 = null };
+    pub const Key = struct { account: usize, server: ?[]const u8 = null, value: []const u8 };
     pub const ModelChoice = struct { account: usize, model: []const u8 };
 };
 pub const Response = struct {
@@ -330,6 +339,7 @@ pub const Refusal = union(enum) {
     skill_unreadable: SkillUnreadable,
     account_unloaded: Unloaded,
     credential_missing: usize,
+    servers_missing: usize,
     key_malformed,
     gist_failed: Gists.Failure,
     gist_invalid: []const u8,
@@ -346,6 +356,7 @@ pub const StartupRefusal = union(enum) {
     account_unloaded: Refusal.Unloaded,
     signed_out: usize,
     credential_missing: usize,
+    servers_missing: usize,
 
     pub fn dupe(
         self: *const StartupRefusal,
@@ -360,6 +371,7 @@ pub const StartupRefusal = union(enum) {
             .account_unloaded,
             .signed_out,
             .credential_missing,
+            .servers_missing,
             => self.*,
         };
     }
@@ -374,6 +386,7 @@ pub const StartupRefusal = union(enum) {
             .account_unloaded,
             .signed_out,
             .credential_missing,
+            .servers_missing,
             => {},
         }
     }
@@ -420,11 +433,17 @@ const Work = union(enum) {
     const SignIn = struct {
         id: u64,
         account: usize,
+        server: ?accounts.Servers.Name = null,
         callback: bool,
         record_index: ?usize = null,
         canceled: bool = false,
     };
-    const Fetch = struct { id: u64, account: usize, canceled: bool = false };
+    const Fetch = struct {
+        id: u64,
+        account: usize,
+        server: ?accounts.Servers.Name = null,
+        canceled: bool = false,
+    };
 
     fn view(self: *const Work) State.Work {
         return switch (self.*) {
@@ -434,9 +453,14 @@ const Work = union(enum) {
             .sign_in => |sign_in| .{ .sign_in = .{
                 .operation = sign_in.id,
                 .account = sign_in.account,
+                .server = sign_in.server,
                 .callback = sign_in.callback,
             } },
-            .fetch => |fetch| .{ .fetch = .{ .operation = fetch.id, .account = fetch.account } },
+            .fetch => |fetch| .{ .fetch = .{
+                .operation = fetch.id,
+                .account = fetch.account,
+                .server = fetch.server,
+            } },
         };
     }
 };
@@ -503,10 +527,16 @@ pub const Event = union(enum) {
 
     pub const RecordText = struct { id: u64, text: []const u8 };
     pub const TurnEnd = struct { outcome: core.Session.Outcome, answer: []const u8 };
-    pub const SignInEnd = struct { operation: u64, account: usize, signed_in: bool };
+    pub const SignInEnd = struct {
+        operation: u64,
+        account: usize,
+        server: ?accounts.Servers.Name = null,
+        signed_in: bool,
+    };
     pub const FetchEnd = struct {
         operation: u64,
         account: usize,
+        server: ?accounts.Servers.Name = null,
         outcome: query.FetchOutcome,
     };
 
@@ -680,7 +710,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
         },
     );
     errdefer self.harness.deinit(gpa);
-    try self.openRegistry(options, self.harness.loaded.config.timeouts);
+    try self.openRegistry(options, &self.harness.loaded.config);
     errdefer self.account_registry.deinit();
     self.home_directory = try homeDirectory(gpa, io, directories);
     errdefer gpa.free(self.home_directory);
@@ -764,16 +794,13 @@ fn startRun(self: *Controller, prompt: []const u8) !void {
     try self.startUserTurn(prompt);
     self.publish();
 }
-fn openRegistry(
-    self: *Controller,
-    options: *const Options,
-    timeouts: accounts.Registry.Timeouts,
-) !void {
+fn openRegistry(self: *Controller, options: *const Options, config: *const Config) !void {
     try self.account_registry.init(self.gpa, self.io, &.{
         .directories = options.directories,
         .environment = options.environment,
         .sink = .{ .ptr = self, .vtable = &accounts_sink_vtable },
-        .timeouts = timeouts,
+        .timeouts = config.timeouts,
+        .servers = config.servers,
         .transport = options.transport,
         .browser = options.browser,
         .loopback = options.loopback,
@@ -784,6 +811,7 @@ fn deinit(self: *Controller) void {
     self.releaseResponse();
     self.found_models.deinit(self.gpa);
     self.model_facts.deinit(self.gpa);
+    self.server_facts.deinit(self.gpa);
     self.turn_facts.deinit(self.gpa);
     self.skill_facts.deinit(self.gpa);
     if (self.gist_read) |owned| self.gpa.free(owned);
@@ -813,6 +841,8 @@ fn selectRun(self: *Controller, value: []const u8, effort: core.Provider.Effort)
     if (!self.account_registry.isAuthenticated(account)) {
         self.startup_refusal = if (self.account_registry.loadError(account)) |err|
             .{ .account_unloaded = .{ .account = account, .cause = err } }
+        else if (self.account_registry.lacksServers(account))
+            .{ .servers_missing = account }
         else switch (accounts.Account.table[account].credential) {
             .login, .key => .{ .signed_out = account },
             .key_file => .{ .credential_missing = account },
@@ -899,6 +929,12 @@ fn reload(self: *Controller) !void {
     try self.harness.reload(self.gpa, self.io);
     const config = &self.harness.loaded.config;
     self.account_registry.setTimeouts(&config.timeouts);
+    try self.account_registry.setServers(config.servers);
+    if (self.choice.account) |account| {
+        if (self.choice.model) |*model| {
+            self.choice.model = self.account_registry.findModel(account, model.name());
+        }
+    }
     self.clients.close();
     self.branch_root = self.harness.loaded.project_instructions.projectRoot();
     try self.refreshBranch();
@@ -976,12 +1012,58 @@ fn gistFacts(self: *Controller) error{OutOfMemory}!query.GistList {
     return .{ .directory = self.gists.directory, .listing = listing };
 }
 
-fn keyText(self: *Controller, account: usize) error{OutOfMemory}!?[]const u8 {
+fn keyText(self: *Controller, requested: *const Command.Target) error{OutOfMemory}!?[]const u8 {
     if (self.key_read) |owned| self.gpa.free(owned);
     self.key_read = null;
-    if (account >= query.account_count) return null;
-    self.key_read = try self.account_registry.storedKey(account, self.gpa);
+    if (requested.account >= query.account_count) return null;
+    const target = self.registryTarget(requested.account, requested.server) orelse return null;
+    self.key_read = try self.account_registry.storedKey(&target, self.gpa);
     return self.key_read;
+}
+
+fn serverFacts(self: *Controller) error{OutOfMemory}![]const query.Server {
+    const entries = self.account_registry.serverEntries();
+    self.server_facts.clearRetainingCapacity();
+    try self.server_facts.ensureTotalCapacity(self.gpa, entries.len);
+    for (entries) |*entry| self.server_facts.appendAssumeCapacity(query.serverOf(entry));
+    return self.server_facts.items;
+}
+
+fn registryTarget(
+    self: *Controller,
+    account: usize,
+    server: ?[]const u8,
+) ?accounts.Registry.Target {
+    const hosts = self.account_registry.hostsServers(account);
+    const text = server orelse return if (hosts) null else .{ .account = account };
+    if (!hosts) return null;
+    const name = accounts.Servers.Name.init(text) orelse return null;
+    for (self.account_registry.serverEntries()) |*entry| {
+        if (!std.mem.eql(u8, entry.server.name, text)) continue;
+        return .{ .account = account, .server = name };
+    }
+    return null;
+}
+
+fn nameText(name: *const ?accounts.Servers.Name) ?[]const u8 {
+    return if (name.*) |*value| value.text() else null;
+}
+
+fn sameServer(left: *const ?accounts.Servers.Name, right: *const ?accounts.Servers.Name) bool {
+    const held = nameText(left) orelse return right.* == null;
+    const other = nameText(right) orelse return false;
+    return std.mem.eql(u8, held, other);
+}
+
+fn activeServerIs(self: *const Controller, account: usize, name: []const u8) bool {
+    const active = self.activeServer(account) orelse return false;
+    return std.mem.eql(u8, active, name);
+}
+
+fn activeServer(self: *const Controller, account: usize) ?[]const u8 {
+    if (!self.account_registry.hostsServers(account)) return null;
+    const model = if (self.choice.model) |*model| model else return null;
+    return accounts.Servers.serverOf(model.name());
 }
 
 fn gistText(self: *Controller, id: *const Gists.Id) error{OutOfMemory}!query.GistText {
@@ -1190,6 +1272,8 @@ fn selectAccount(self: *Controller, account: usize) !void {
     if (row.hasLogin()) return self.startLogin(account);
     if (self.account_registry.loadError(account)) |err|
         return self.refuse(.{ .account_unloaded = .{ .account = account, .cause = err } });
+    if (self.account_registry.lacksServers(account))
+        return self.refuse(.{ .servers_missing = account });
     self.refuse(switch (row.credential) {
         .login, .key => .signed_out,
         .key_file => .{ .credential_missing = account },
@@ -1207,16 +1291,19 @@ fn stepOf(self: *Controller, account: usize) Record.Event.Step {
     return if (self.account_registry.offersModel(account)) .select_model else .fetch_models;
 }
 
-fn signOut(self: *Controller, account: usize) !void {
+fn signOut(self: *Controller, target: *const Command.Target) !void {
     if (self.refuseBusy()) return;
+    const account = target.account;
     if (account >= query.account_count) return self.refuse(.unknown_target);
     const signs_out = switch (accounts.Account.table[account].credential) {
         .login, .key => true,
         .key_file => false,
     };
-    if (!signs_out or !self.account_registry.isAuthenticated(account))
+    const resolved = self.registryTarget(account, target.server) orelse
         return self.refuse(.unknown_target);
-    try self.logoutAccount(account);
+    if (!signs_out or !self.account_registry.signedIn(&resolved))
+        return self.refuse(.unknown_target);
+    try self.logoutAccount(&resolved);
     try self.sync();
 }
 
@@ -1227,14 +1314,26 @@ fn submitKey(self: *Controller, entry: *const Command.Key) !void {
         .key => {},
         .login, .key_file => return self.refuse(.unknown_target),
     }
+    if (self.account_registry.lacksServers(entry.account))
+        return self.refuse(.{ .servers_missing = entry.account });
+    const target = self.registryTarget(entry.account, entry.server) orelse
+        return self.refuse(.unknown_target);
     const value = std.mem.trim(u8, entry.value, &std.ascii.whitespace);
     if (value.len == 0 or std.mem.findAny(u8, value, &std.ascii.whitespace) != null)
         return self.refuse(.key_malformed);
-    if (self.account_registry.holdsKey(entry.account, value))
-        return self.selectAccount(entry.account);
-    try self.account_registry.send(&.{ .check_key = .{ .account = entry.account, .key = value } });
+    if (self.account_registry.holdsKey(&target, value)) return self.selectAccount(entry.account);
+    try self.account_registry.send(&.{ .check_key = .{
+        .account = entry.account,
+        .server = target.server,
+        .key = value,
+    } });
     const id = self.nextOperation();
-    self.work = .{ .sign_in = .{ .id = id, .account = entry.account, .callback = false } };
+    self.work = .{ .sign_in = .{
+        .id = id,
+        .account = entry.account,
+        .server = target.server,
+        .callback = false,
+    } };
     self.response.operation = id;
 }
 
@@ -1247,13 +1346,16 @@ fn submitCallback(self: *Controller, callback: *const Command.Callback) !void {
     try self.account_registry.send(&.{ .paste = callback.line });
 }
 
-fn fetchModels(self: *Controller, account: usize) !void {
+fn fetchModels(self: *Controller, requested: *const Command.Target) !void {
     if (self.refuseBusy()) return;
+    const account = requested.account;
     if (account >= query.account_count) return self.refuse(.unknown_target);
-    if (!self.account_registry.isAuthenticated(account)) return self.refuse(.signed_out);
-    try self.account_registry.send(&.{ .fetch = account });
+    const target = self.registryTarget(account, requested.server) orelse
+        return self.refuse(.unknown_target);
+    if (!self.account_registry.signedIn(&target)) return self.refuse(.signed_out);
+    try self.account_registry.send(&.{ .fetch = target });
     const id = self.nextOperation();
-    self.work = .{ .fetch = .{ .id = id, .account = account } };
+    self.work = .{ .fetch = .{ .id = id, .account = account, .server = target.server } };
     self.response.operation = id;
 }
 
@@ -1558,7 +1660,9 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome) !void {
             try self.offerRetry(failure);
             if (failure.reason == .unauthorized) {
                 const account = self.choice.account orelse return;
-                if (try self.rejectCredential(account)) try self.recordEvent(&.{
+                const target = self.registryTarget(account, self.activeServer(account)) orelse
+                    return;
+                if (try self.rejectCredential(&target)) try self.recordEvent(&.{
                     .credential_reloaded = .{
                         .account = account,
                         .next = if (self.choice.model != null)
@@ -1583,10 +1687,11 @@ fn offerRetry(self: *Controller, failure: *const core.Provider.Failure) !void {
     self.offer = .{ .retry = request };
 }
 
-fn rejectCredential(self: *Controller, account: usize) !bool {
+fn rejectCredential(self: *Controller, target: *const accounts.Registry.Target) !bool {
+    const account = target.account;
     switch (accounts.Account.table[account].credential) {
         .login => {},
-        .key => return self.rejectKey(account),
+        .key => return self.rejectKey(target),
         .key_file => return false,
     }
     var maybe_removal_error: ?accounts.oauth.store.Error = null;
@@ -1617,8 +1722,9 @@ fn rejectCredential(self: *Controller, account: usize) !bool {
     return recovered;
 }
 
-fn rejectKey(self: *Controller, account: usize) !bool {
-    if (!try self.account_registry.reloadKey(account)) {
+fn rejectKey(self: *Controller, target: *const accounts.Registry.Target) !bool {
+    const account = target.account;
+    if (!try self.account_registry.reloadKey(target)) {
         try self.recordEvent(&.{ .key_rejected = .{ .account = account, .key = .saved } });
         return false;
     }
@@ -1629,8 +1735,13 @@ fn rejectKey(self: *Controller, account: usize) !bool {
     return true;
 }
 
-fn handOff(self: *Controller, account: usize, options: struct { rejected: bool }) !void {
-    self.adopt(self.account_registry.firstAuthenticated());
+fn handOff(
+    self: *Controller,
+    account: usize,
+    options: struct { rejected: bool, server: ?[]const u8 = null },
+) !void {
+    const kept = self.account_registry.isAuthenticated(account);
+    self.adopt(if (kept) account else self.account_registry.firstAuthenticated());
     try self.sync();
     const next: Record.Event.SignedOut.Next = if (self.choice.account == null)
         .none
@@ -1638,6 +1749,7 @@ fn handOff(self: *Controller, account: usize, options: struct { rejected: bool }
         .{ .use = self.currentUse() };
     try self.recordEvent(&.{ .signed_out = .{
         .account = account,
+        .server = options.server,
         .rejected = options.rejected,
         .next = next,
     } });
@@ -1749,11 +1861,13 @@ fn completeSignIn(
     committed: *const accounts.oauth.store.Commit,
 ) !void {
     const account = sign_in.account;
+    const server = nameText(&sign_in.server);
     self.adopt(account);
     self.resumed_choice = false;
     try self.sync();
     const signed_in: Record.Event = .{ .signed_in = .{
         .account = account,
+        .server = server,
         .model = self.choice.modelName(),
     } };
     if (sign_in.record_index) |index| {
@@ -1762,52 +1876,65 @@ fn completeSignIn(
     switch (committed.*) {
         .saved => {},
         .memory_only => |*failure| try self.recordEvent(&.{
-            .credentials_unsaved = .from(account, failure),
+            .credentials_unsaved = .from(account, server, failure),
         }),
     }
     self.emit(&.{ .sign_in_ended = .{
         .operation = sign_in.id,
         .account = account,
+        .server = sign_in.server,
         .signed_in = true,
     } });
 }
 
 fn finishCheck(self: *Controller, ended: *const accounts.Registry.Event.KeyEnd) !void {
     const sign_in = (self.activeSignIn() orelse return).*;
-    if (sign_in.account != ended.account) return;
+    if (sign_in.account != ended.account or !sameServer(&sign_in.server, &ended.server)) return;
     self.work = .idle;
     self.clearNotice();
     const account = sign_in.account;
+    const server = nameText(&sign_in.server);
     const checked = ended.outcome catch |err| {
         const failure: Record.Event = switch (err) {
             error.Canceled => .{ .key_check_canceled = account },
             error.ModelListUnauthorized, error.KeyUnauthorized => .{
                 .key_rejected = .{ .account = account, .key = .new },
             },
-            else => .{ .key_unchecked = .{ .account = account, .cause = @errorName(err) } },
+            else => .{ .key_unchecked = .{
+                .account = account,
+                .server = server,
+                .cause = @errorName(err),
+            } },
         };
         try self.setNotice(&failure);
         return self.emit(&.{ .sign_in_ended = .{
             .operation = sign_in.id,
             .account = account,
+            .server = sign_in.server,
             .signed_in = false,
         } });
     };
     if (!sign_in.canceled) {
-        if (Record.Event.fromRefresh(account, &checked.refresh)) |report|
+        if (Record.Event.fromRefresh(account, server, &checked.refresh)) |report|
             try self.recordEvent(&report);
     }
     try self.completeSignIn(&sign_in, &checked.commit);
 }
 
 fn endFetch(self: *Controller, fetch: *const Work.Fetch, outcome: query.FetchOutcome) void {
-    self.fetch_end = .{ .operation = fetch.id, .account = fetch.account, .outcome = outcome };
+    self.fetch_end = .{
+        .operation = fetch.id,
+        .account = fetch.account,
+        .server = fetch.server,
+        .outcome = outcome,
+    };
     self.emit(&.{ .fetch_ended = self.fetch_end.? });
 }
 
 fn finishFetch(self: *Controller, ended: *const accounts.Registry.Event.FetchEnd) !void {
     const fetch = (self.activeFetch() orelse return).*;
-    if (fetch.account != ended.account) return;
+    if (fetch.account != ended.account or !sameServer(&fetch.server, &ended.server)) return;
+    const server = nameText(&fetch.server);
     self.work = .idle;
     if (self.choice.isActive(fetch.account)) {
         self.clients.close();
@@ -1816,29 +1943,37 @@ fn finishFetch(self: *Controller, ended: *const accounts.Registry.Event.FetchEnd
     if (fetch.canceled) return self.endFetch(&fetch, .canceled);
     const refresh = &ended.refresh;
     if (refresh.models_error) |err| std.debug.assert(err != error.Canceled);
-    if (Record.Event.fromRefresh(fetch.account, refresh)) |report| try self.recordEvent(&report);
+    if (Record.Event.fromRefresh(fetch.account, server, refresh)) |report|
+        try self.recordEvent(&report);
     self.endFetch(&fetch, if (refresh.models_error) |err| .{ .failed = err } else .listed);
     const err = refresh.models_error orelse return;
     if (err != error.TokenGrantRejected and err != error.ModelListUnauthorized) return;
-    if (try self.rejectCredential(fetch.account)) try self.recordEvent(&.{ .credential_reloaded = .{
+    const target: accounts.Registry.Target = .{ .account = fetch.account, .server = fetch.server };
+    if (try self.rejectCredential(&target)) try self.recordEvent(&.{ .credential_reloaded = .{
         .account = fetch.account,
         .next = .{ .step = self.stepOf(fetch.account) },
     } });
 }
 
-fn logoutAccount(self: *Controller, account: usize) !void {
-    const was_active = self.choice.isActive(account);
-    if (was_active) self.clients.close();
-    self.account_registry.logout(account) catch |err| {
+fn logoutAccount(self: *Controller, target: *const accounts.Registry.Target) !void {
+    const account = target.account;
+    const server = nameText(&target.server);
+    const active = self.choice.isActive(account);
+    const serves_choice = if (server) |name| self.activeServerIs(account, name) else true;
+    if (active and serves_choice) self.clients.close();
+    self.account_registry.logout(target) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return self.setNotice(&.{ .sign_out_failed = @errorName(err) });
     };
+    const was_active = active and
+        (serves_choice or !self.account_registry.isAuthenticated(account));
     if (!was_active) return self.recordEvent(&.{ .signed_out = .{
         .account = account,
+        .server = server,
         .rejected = false,
         .next = .unchanged,
     } });
-    try self.handOff(account, .{ .rejected = false });
+    try self.handOff(account, .{ .rejected = false, .server = server });
 }
 
 fn prepareGist(self: *Controller, instruction: []const u8) !void {
@@ -2132,10 +2267,10 @@ fn execute(self: *Controller, value: *const Command) !void {
         .invoke_skill => |*skill| try self.invokeSkill(skill),
         .new_conversation => try self.newConversation(),
         .select_account => |account| try self.selectAccount(account),
-        .sign_out => |account| try self.signOut(account),
+        .sign_out => |*target| try self.signOut(target),
         .submit_callback => |*callback| try self.submitCallback(callback),
         .submit_key => |*entry| try self.submitKey(entry),
-        .fetch_models => |account| try self.fetchModels(account),
+        .fetch_models => |*target| try self.fetchModels(target),
         .select_model => |*choice| try self.selectModel(choice),
         .set_effort => |level| try self.setEffort(level),
         .retry => try self.retry(),
@@ -2802,7 +2937,7 @@ test "state-dependent refusals name their reason and change nothing" {
     try expectRefusal(rig.send(&.{ .discard_result = 1 }), .stale);
     try expectRefusal(rig.send(&.{ .cancel = 1 }), .stale);
     try expectRefusal(
-        rig.send(&.{ .sign_out = accounts.testing.google_cloud_key }),
+        rig.send(&.{ .sign_out = .{ .account = accounts.testing.google_cloud_key } }),
         .unknown_target,
     );
     try expectRefusal(rig.send(&.{ .submit_key = .{
@@ -2822,7 +2957,7 @@ test "state-dependent refusals name their reason and change nothing" {
         .model = "gpt-5.6-sol",
     } }), .signed_out);
     try expectRefusal(
-        rig.send(&.{ .fetch_models = accounts.testing.openai_plan }),
+        rig.send(&.{ .fetch_models = .{ .account = accounts.testing.openai_plan } }),
         .signed_out,
     );
     try expectRefusal(rig.send(&.{ .select_account = accounts.testing.xai_api_key }), .signed_out);
@@ -2834,6 +2969,207 @@ test "state-dependent refusals name their reason and change nothing" {
     defer unchanged.deinit(std.testing.allocator);
     try std.testing.expect(initial.state.choice.eql(&unchanged.state.choice));
     try std.testing.expectEqual(@as(usize, 0), unchanged.records.len);
+    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
+}
+
+test "the server account refuses its selection without servers and opens after a clear names one" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .keys = &.{.{ "server-key/llama", "none" }} });
+    defer rig.deinit();
+    const account = accounts.testing.server_key;
+    try std.testing.expect(rig.controller.listAccounts()[account].servers_missing);
+    try expectRefusal(
+        rig.send(&.{ .select_account = account }),
+        .{ .servers_missing = account },
+    );
+    try expectRefusal(
+        rig.send(&.{ .submit_key = .{ .account = account, .server = "llama", .value = "other" } }),
+        .{ .servers_missing = account },
+    );
+    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
+
+    try rig.tree.write(
+        ".drinky/config.json",
+        "{\"servers\":{\"llama\":{\"base_url\":\"http://127.0.0.1:8080/v1\"}}}",
+    );
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    const facts = rig.controller.listAccounts();
+    try std.testing.expect(!facts[account].servers_missing);
+    try std.testing.expect(facts[account].servers);
+    try std.testing.expect(facts[account].authenticated);
+    try std.testing.expect(rig.send(&.{ .select_account = account }).accepted());
+}
+
+test "a key of one server signs in that server, and its sign-out keeps the model of another" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "server-key/mlx", "sk-mlx" }},
+        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
+            "\"mlx\":{\"base_url\":\"http://b/v1\"}}}",
+        .replies = &.{.{ .body = "{\"data\":[{\"id\":\"qwen4\"}]}" }},
+    });
+    defer rig.deinit();
+    const account = accounts.testing.server_key;
+    try expectRefusal(
+        rig.send(&.{ .submit_key = .{ .account = account, .value = "none" } }),
+        .unknown_target,
+    );
+    try expectRefusal(
+        rig.send(&.{ .submit_key = .{ .account = account, .server = "gone", .value = "none" } }),
+        .unknown_target,
+    );
+    try expectRefusal(rig.send(&.{ .fetch_models = .{ .account = account } }), .unknown_target);
+    try expectRefusal(
+        rig.send(&.{ .fetch_models = .{ .account = account, .server = "llama" } }),
+        .signed_out,
+    );
+
+    const started = rig.send(&.{ .submit_key = .{
+        .account = account,
+        .server = "llama",
+        .value = "none",
+    } });
+    try std.testing.expect(started.operation != null);
+    const ended = try rig.eventOf(.sign_in_ended);
+    defer ended.deinit(std.testing.allocator);
+    try std.testing.expect(ended.sign_in_ended.signed_in);
+    try std.testing.expectEqualStrings("llama", ended.sign_in_ended.server.?.text());
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        rig.transport.requests.items[0],
+        "GET http://a/v1/models\nauthorization: Bearer none\n",
+    ));
+    const servers = rig.controller.listServers();
+    try std.testing.expectEqual(@as(usize, 2), servers.len);
+    try std.testing.expect(servers[0].authenticated and servers[1].authenticated);
+    try std.testing.expect(rig.send(&.{ .select_model = .{
+        .account = account,
+        .model = "llama/qwen4",
+    } }).accepted());
+
+    try std.testing.expect(rig.send(&.{ .sign_out = .{
+        .account = account,
+        .server = "mlx",
+    } }).accepted());
+    try std.testing.expect(rig.controller.state().choice.usesModel(account, "llama/qwen4"));
+    try std.testing.expect(!rig.controller.listServers()[1].authenticated);
+    const snapshot = try rig.snapshot();
+    defer snapshot.deinit(std.testing.allocator);
+    const signed_out = testing.eventOf(snapshot.records, .signed_out).?;
+    try std.testing.expectEqualStrings("mlx", signed_out.server.?);
+    try std.testing.expect(signed_out.next == .unchanged);
+}
+
+test "a clear looks up the active server model again and drops one that the new base URL lacks" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "server-key/llama", "none" }},
+        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}}}",
+    });
+    defer rig.deinit();
+    try rig.tree.write(
+        ".drinky/models.json",
+        "{\"server-key/llama\":{\"base_url\":\"http://a/v1\"," ++
+            "\"models\":[{\"name\":\"llama/qwen4\"}]}}",
+    );
+    const account = accounts.testing.server_key;
+    try std.testing.expectEqual(@as(usize, 1), rig.controller.listModels(account).len);
+    try std.testing.expect(rig.send(&.{ .select_model = .{
+        .account = account,
+        .model = "llama/qwen4",
+    } }).accepted());
+    const medium: usize = @backingInt(core.Provider.Effort.medium);
+    try std.testing.expectEqual(.medium, rig.controller.effort().folds.?[medium].?);
+
+    try rig.tree.write(
+        ".drinky/config.json",
+        "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"," ++
+            "\"efforts\":{\"low\":\"low\",\"high\":\"high\"}}}}",
+    );
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    try std.testing.expectEqual(.low, rig.controller.effort().folds.?[medium].?);
+
+    try rig.tree.write(
+        ".drinky/config.json",
+        "{\"servers\":{\"llama\":{\"base_url\":\"http://b/v1\"}}}",
+    );
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    try std.testing.expect(rig.controller.effort().folds == null);
+}
+
+test "a sign-out of the last server hands the choice to another account" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "server-key/llama", "none" }},
+        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}}}",
+    });
+    defer rig.deinit();
+    const account = accounts.testing.server_key;
+    try std.testing.expect(rig.send(&.{ .select_account = account }).accepted());
+    try std.testing.expect(rig.controller.state().choice.isActive(account));
+
+    try std.testing.expect(rig.send(&.{ .sign_out = .{
+        .account = account,
+        .server = "llama",
+    } }).accepted());
+    const choice = rig.controller.state().choice;
+    try std.testing.expect(choice.isActive(accounts.testing.openai_api_key));
+    const snapshot = try rig.snapshot();
+    defer snapshot.deinit(std.testing.allocator);
+    const signed_out = testing.eventOf(snapshot.records, .signed_out).?;
+    try std.testing.expect(signed_out.next == .use);
+}
+
+test "a sign-out of the active server keeps the account while another server has a key" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{ .{ "server-key/llama", "none" }, .{ "server-key/mlx", "sk-mlx" } },
+        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
+            "\"mlx\":{\"base_url\":\"http://b/v1\"}}}",
+        .files = &.{.{
+            ".drinky/models.json",
+            "{\"server-key/llama\":{\"base_url\":\"http://a/v1\"," ++
+                "\"models\":[{\"name\":\"llama/qwen4\"}]}}",
+        }},
+    });
+    defer rig.deinit();
+    const account = accounts.testing.server_key;
+    try std.testing.expect(rig.send(&.{ .select_model = .{
+        .account = account,
+        .model = "llama/qwen4",
+    } }).accepted());
+
+    try std.testing.expect(rig.send(&.{ .sign_out = .{
+        .account = account,
+        .server = "llama",
+    } }).accepted());
+    const choice = rig.controller.state().choice;
+    try std.testing.expect(choice.isActive(account));
+    try std.testing.expect(choice.modelName() == null);
+    const snapshot = try rig.snapshot();
+    defer snapshot.deinit(std.testing.allocator);
+    const signed_out = testing.eventOf(snapshot.records, .signed_out).?;
+    try std.testing.expectEqualStrings("llama", signed_out.server.?);
+    try std.testing.expect(signed_out.next == .use);
+}
+
+test "a run on the server account without servers refuses its start" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "server-key/llama", "none" }},
+        .startup = .{ .run = .{
+            .model = "server-key/llama/qwen4",
+            .effort = .high,
+            .prompt = "Task.",
+        } },
+    });
+    defer rig.deinit();
+    const refused = try rig.next();
+    defer refused.deinit(std.testing.allocator);
+    try std.testing.expectEqualDeep(
+        StartupRefusal{ .servers_missing = accounts.testing.server_key },
+        refused.startup_refused,
+    );
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
@@ -3769,7 +4105,7 @@ fn planRefreshBody(gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
 }
 
 fn startPlanFetch(rig: *testing.Rig) !u64 {
-    const response = rig.send(&.{ .fetch_models = accounts.testing.openai_plan });
+    const response = rig.send(&.{ .fetch_models = .{ .account = accounts.testing.openai_plan } });
     try std.testing.expect(response.accepted());
     return response.operation.?;
 }
@@ -4141,7 +4477,7 @@ test "a rejected key keeps its account and yields to the key that another instan
         .account = key,
         .key = .saved,
     }, testing.eventOf(snapshot.records, .key_rejected).?);
-    try std.testing.expectEqualStrings("key", rig.controller.readKey(key).?);
+    try std.testing.expectEqualStrings("key", rig.controller.readKey(&.{ .account = key }).?);
 
     try accounts.testing.saveKeys(
         std.testing.allocator,
@@ -4171,7 +4507,7 @@ test "a new key signs in after its check, and an unchanged key switches without 
         .{ .body = "{\"data\":[{\"id\":\"x-ai/grok-4.6\",\"context_length\":1}]}" },
     } });
     defer rig.deinit();
-    try std.testing.expect(rig.controller.readKey(key) == null);
+    try std.testing.expect(rig.controller.readKey(&.{ .account = key }) == null);
     const started = rig.send(&.{ .submit_key = .{ .account = key, .value = " xai-new\n" } });
     const operation = started.operation.?;
     const checking = try rig.snapshot();
@@ -4188,7 +4524,7 @@ test "a new key signs in after its check, and an unchanged key switches without 
     defer signed_in.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?usize, key), signed_in.state.choice.account);
     try std.testing.expectEqual(key, testing.eventOf(signed_in.records, .signed_in).?.account);
-    try std.testing.expectEqualStrings("xai-new", rig.controller.readKey(key).?);
+    try std.testing.expectEqualStrings("xai-new", rig.controller.readKey(&.{ .account = key }).?);
     try expectRequest(&rig, 0, "authorization: Bearer xai-new\n");
 
     const other = accounts.testing.openai_api_key;
@@ -4198,8 +4534,8 @@ test "a new key signs in after its check, and an unchanged key switches without 
     try std.testing.expectEqual(@as(?usize, key), rig.controller.state().choice.account);
     try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
 
-    try std.testing.expect(rig.send(&.{ .sign_out = key }).accepted());
-    try std.testing.expect(rig.controller.readKey(key) == null);
+    try std.testing.expect(rig.send(&.{ .sign_out = .{ .account = key } }).accepted());
+    try std.testing.expect(rig.controller.readKey(&.{ .account = key }) == null);
     try std.testing.expect(!rig.controller.listAccounts()[key].authenticated);
 }
 
@@ -4232,7 +4568,7 @@ test "a failed key check keeps the account signed out and names the rejection or
         try std.testing.expect(!rig.controller.listAccounts()[key].authenticated);
     }
     try std.testing.expect(stall.canceled);
-    try std.testing.expect(rig.controller.readKey(key) == null);
+    try std.testing.expect(rig.controller.readKey(&.{ .account = key }) == null);
 }
 
 const choice_call_stream =

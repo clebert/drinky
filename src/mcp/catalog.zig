@@ -23,7 +23,7 @@ pub const Call = union(enum) {
     new_conversation,
     list_accounts,
     list_models: Account,
-    fetch_models: Account,
+    fetch_models: Fetch,
     select_model: Model,
     set_effort: Effort,
 
@@ -31,6 +31,7 @@ pub const Call = union(enum) {
     pub const Message = struct { text: []const u8 };
     pub const Skill = struct { name: []const u8, arguments: []const u8 = "" };
     pub const Account = struct { account: []const u8 };
+    pub const Fetch = struct { account: []const u8, server: ?[]const u8 = null };
     pub const Model = struct { account: []const u8, model: []const u8 };
     pub const Effort = struct { effort: application.Effort };
 };
@@ -231,9 +232,19 @@ pub const definitions = [_]Definition{
     },
     .{
         .name = "fetch_models",
-        .description = "Fetch a new model list of a signed-in account. Acceptance returns " ++
-            "the operation id. Poll get_operation for the outcome, then call list_models.",
-        .properties = &.{.{ .name = "account", .schema = account_schema }},
+        .description = "Fetch a new model list of a signed-in account. The account " ++
+            application.support.config.server_account ++ " fetches the list of one " ++
+            "server, and needs the server. Acceptance returns the operation id. Poll " ++
+            "get_operation for the outcome, then call list_models.",
+        .properties = &.{
+            .{ .name = "account", .schema = account_schema },
+            .{
+                .name = "server",
+                .schema = "{\"type\":\"string\",\"description\":\"A server of the " ++
+                    "account from list_accounts.\"}",
+                .required = false,
+            },
+        },
         .hints = .{ .read_only = false, .idempotent = true, .open_world = true },
     },
     .{
@@ -481,6 +492,7 @@ fn execute(
                 try protocol.field(json, "vendor", account.vendor);
                 try protocol.field(json, "signed_in", account.authenticated);
                 try protocol.field(json, "selected", state.choice.isActive(index));
+                if (account.servers) try writeServers(json, controller.listServers());
                 try json.endObject();
             }
             try json.endArray();
@@ -497,6 +509,7 @@ fn execute(
                 try json.beginObject();
                 try protocol.field(json, "model", model.name);
                 try protocol.field(json, "author", model.author);
+                if (model.server) |server| try protocol.field(json, "server", server);
                 try protocol.field(json, "selected", choice.usesModel(account, model.name));
                 try json.endObject();
             }
@@ -506,7 +519,10 @@ fn execute(
         .fetch_models => |target| {
             const account = accountIndex(controller, target.account) orelse
                 return unknownAccount(json);
-            return submit(arena, json, controller, &.{ .fetch_models = account });
+            return submit(arena, json, controller, &.{ .fetch_models = .{
+                .account = account,
+                .server = target.server,
+            } });
         },
         .select_model => |target| {
             const account = accountIndex(controller, target.account) orelse
@@ -521,6 +537,21 @@ fn execute(
         }),
     }
     return .complete;
+}
+
+fn writeServers(
+    json: *std.json.Stringify,
+    servers: []const application.query.Server,
+) std.json.Stringify.Error!void {
+    try json.objectField("servers");
+    try json.beginArray();
+    for (servers) |*server| {
+        try json.beginObject();
+        try protocol.field(json, "server", server.name);
+        try protocol.field(json, "signed_in", server.authenticated);
+        try json.endObject();
+    }
+    try json.endArray();
 }
 
 fn writeFacts(
@@ -698,6 +729,14 @@ fn writeRefusal(
                 .{ application.query.accountSetting(account).?, id },
             );
         },
+        .servers_missing => |account| missing: {
+            const id = application.query.accountId(account);
+            try protocol.field(json, "account", id);
+            break :missing try arena.print(
+                "The instance needs {s} in ~/.drinky/config.json to use {s}.",
+                .{ application.support.config.keyPath("servers"), id },
+            );
+        },
         .key_malformed, .gist_failed, .gist_invalid => unreachable,
     };
     try protocol.field(json, "message", message);
@@ -858,6 +897,57 @@ test "a turn that applied a gist lists the gist title as its prompt" {
     const prompt = try mcp_testing.member(turns[0], "prompt");
     try std.testing.expectEqualStrings("Resume the task.", prompt.string);
     try std.testing.expect((try mcp_testing.member(turns[0], "gist")).bool);
+}
+
+test "the server account lists its servers, fetches one server, and names the server of a model" {
+    var rig: application.testing.Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "server-key/llama", "none" }},
+        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
+            "\"mlx\":{\"base_url\":\"http://b/v1\"}}}",
+        .replies = &.{.{ .body = "{\"data\":[{\"id\":\"unsloth/qwen4\"}]}" }},
+    });
+    defer rig.deinit();
+    const facts: Facts = .{
+        .controller = rig.controller,
+        .instance = "0123456789ab".*,
+        .working_directory = "/work",
+        .interaction = false,
+    };
+    const listed = try Reply.of(&facts, request("list_accounts", "{}"));
+    defer listed.deinit();
+    for ((try mcp_testing.member(listed.content, "accounts")).array.items) |account| {
+        const id = (try mcp_testing.member(account, "account")).string;
+        if (!std.mem.eql(u8, id, "server-key")) {
+            try std.testing.expect(account.object.get("servers") == null);
+            continue;
+        }
+        const servers = (try mcp_testing.member(account, "servers")).array.items;
+        try std.testing.expectEqual(@as(usize, 2), servers.len);
+        const name = try mcp_testing.member(servers[0], "server");
+        try std.testing.expectEqualStrings("llama", name.string);
+        try std.testing.expect((try mcp_testing.member(servers[0], "signed_in")).bool);
+        try std.testing.expect(!(try mcp_testing.member(servers[1], "signed_in")).bool);
+    }
+
+    const target = "{\"account\":\"server-key\"}";
+    try expectRefusal(&facts, request("fetch_models", target), "unknown_target");
+    const fetch = "{\"account\":\"server-key\",\"server\":\"llama\"}";
+    const started = try Reply.of(&facts, request("fetch_models", fetch));
+    defer started.deinit();
+    const ended = try rig.eventOf(.fetch_ended);
+    defer ended.deinit(std.testing.allocator);
+    try expectOutcome(&facts, try started.text("operation"), "listed");
+    const models = try Reply.of(&facts, request("list_models", target));
+    defer models.deinit();
+    const rows = (try mcp_testing.member(models.content, "models")).array.items;
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const model = try mcp_testing.member(rows[0], "model");
+    try std.testing.expectEqualStrings("llama/unsloth/qwen4", model.string);
+    const author = try mcp_testing.member(rows[0], "author");
+    try std.testing.expectEqualStrings("unsloth", author.string);
+    const server = try mcp_testing.member(rows[0], "server");
+    try std.testing.expectEqualStrings("llama", server.string);
 }
 
 test "a clip keeps whole UTF-8 sequences" {

@@ -14,6 +14,7 @@ const Config = @This();
 
 path: []const u8,
 timeouts: accounts.Registry.Timeouts = accounts.Registry.timeouts_default,
+servers: []const accounts.Servers.Server = &.{},
 retry: core.Retry = .{},
 bash: tools.Context.Bash = .{},
 window_pages: usize = Settings.window_pages_default,
@@ -57,6 +58,7 @@ const File = struct {
     bash: Bash = .{},
     interface: Interface = .{},
     session: Session = .{},
+    servers: Servers = .{},
     default_effort: ?JsonString = null,
 
     const JsonString = struct {
@@ -105,6 +107,42 @@ const File = struct {
         @"resume": bool = false,
         retention_days: usize = session_retention_days_default,
     };
+
+    const Servers = struct {
+        entries: []const Named = &.{},
+
+        const Entry = struct {
+            base_url: JsonString,
+            efforts: Efforts = .{},
+        };
+
+        const Named = struct { name: []const u8, entry: Entry };
+
+        pub fn jsonParseFromValue(
+            allocator: std.mem.Allocator,
+            source: std.json.Value,
+            options: std.json.ParseOptions,
+        ) !Servers {
+            const object = switch (source) {
+                .object => |object| object,
+                else => return error.UnexpectedToken,
+            };
+            var named: std.ArrayList(Named) = .empty;
+            for (object.keys(), object.values()) |name, value| {
+                if (!accounts.Servers.validName(name)) continue;
+                const entry = try std.json.innerParseFromValue(Entry, allocator, value, options);
+                if (std.mem.trimEnd(u8, entry.base_url.value, "/").len == 0)
+                    return error.MissingField;
+                try named.append(allocator, .{
+                    .name = try allocator.dupe(u8, name),
+                    .entry = entry,
+                });
+            }
+            return .{ .entries = try named.toOwnedSlice(allocator) };
+        }
+    };
+
+    const Efforts = Section(effort_fields);
 };
 
 const DataOptions = struct {
@@ -130,6 +168,17 @@ const session_retention_days_max: usize = 365;
 const unknown_keys_max = 16;
 
 const vendors = std.enums.values(accounts.Account.Vendor);
+const efforts = std.enums.values(core.Provider.Effort);
+
+const effort_fields: []const SectionField = fields: {
+    var list: []const SectionField = &.{};
+    for (efforts) |level| {
+        list = list ++ [_]SectionField{sectionField(?File.JsonString, @tagName(level), null)};
+    }
+    break :fields list;
+};
+
+pub const server_account = accounts.Account.table[accounts.Account.server_row].id;
 
 const request_fields: []const SectionField = fields: {
     var list: []const SectionField = &.{
@@ -158,6 +207,20 @@ const vendor_keys: []const Key = keys: {
             .path = "request." ++ idleName(vendor),
             .description = "The time that Drinky waits between two streamed " ++
                 vendor.label() ++ " events. " ++ accounts.Registry.waits.get(vendor).idle_note,
+        }};
+    }
+    break :keys list;
+};
+
+const effort_keys: []const Key = keys: {
+    var list: []const Key = &.{};
+    for (efforts) |level| {
+        list = list ++ [_]Key{.{
+            .path = "servers.<name>.efforts." ++ @tagName(level),
+            .description = "The word that Drinky sends to the server for the effort level " ++
+                @tagName(level) ++ ". Once one level has a word, the models of the server " ++
+                "offer only the levels with a word. Drinky then folds every other level onto " ++
+                "the nearest one.",
         }};
     }
     break :keys list;
@@ -294,12 +357,29 @@ const keys = [_]Key{
         ),
     },
     .{
+        .path = "servers",
+        .description = std.fmt.comptimePrint(
+            "The servers that the `" ++ server_account ++ "` account reaches, one entry for " ++
+                "each name. A name takes from 1 to {d} letters, digits, or the characters " ++
+                "`-._~:`. Drinky ignores an entry with another name and reports its key as " ++
+                "unknown. A model of a server reads `" ++ server_account ++ "/<name>/<model>`.",
+            .{accounts.Servers.name_bytes_max},
+        ),
+    },
+    .{
+        .path = "servers.<name>.base_url",
+        .description = "The base URL of the server, such as `http://127.0.0.1:8080/v1`. Below " ++
+            "it, the server must serve the OpenAI Responses API at the path `responses` and " ++
+            "the OpenAI model list at the path `models`. Drinky drops a trailing slash. A " ++
+            "server offers only the saved model list of its current base URL.",
+    },
+    .{
         .path = "default_effort",
         .description = "The reasoning effort that a session starts on. Drinky folds a level " ++
             "that the model does not support onto the nearest one it does. Only a new " ++
             "project reads it.",
     },
-} ++ vendor_keys;
+} ++ vendor_keys ++ effort_keys;
 
 const Leaf = struct {
     path: []const u8,
@@ -328,7 +408,7 @@ fn Section(comptime fields: []const SectionField) type {
 }
 
 fn isSection(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and T != File.JsonString;
+    return @typeInfo(T) == .@"struct" and T != File.JsonString and T != File.Servers;
 }
 
 fn isObjectSlice(comptime T: type) bool {
@@ -349,7 +429,12 @@ fn jsonTypeName(comptime T: type) []const u8 {
         .int => "integer",
         .float => "number",
         .pointer => "array",
-        .@"struct" => if (inner == File.JsonString) "string" else @compileError(unsupported),
+        .@"struct" => if (inner == File.JsonString)
+            "string"
+        else if (inner == File.Servers)
+            "object"
+        else
+            @compileError(unsupported),
         else => @compileError(unsupported),
     };
 }
@@ -363,6 +448,8 @@ fn maybeDefaultText(comptime T: type, comptime index: usize) ?[]const u8 {
         .int, .float => std.fmt.comptimePrint("{d}", .{value}),
         .@"struct" => if (field_type == File.JsonString)
             value.value
+        else if (field_type == File.Servers)
+            if (value.entries.len == 0) "empty" else @compileError("expected an empty default")
         else
             @compileError("expected a JSON string default"),
         .optional => if (value == null) "unset" else @compileError("expected a null default"),
@@ -384,9 +471,48 @@ const leaves: []const Leaf = blk: {
     var list: []const Leaf = &.{};
     const file = @typeInfo(File).@"struct";
     for (file.field_names, file.field_types, 0..) |name, field_type, index| {
+        if (field_type == File.Servers) {
+            list = list ++ [_]Leaf{.{
+                .path = name,
+                .type_name = jsonTypeName(field_type),
+                .default_text = defaultText(File, index),
+            }};
+            const entry = @typeInfo(File.Servers.Entry).@"struct";
+            for (entry.field_names, entry.field_types, 0..) |leaf, leaf_type, leaf_index| {
+                const path = name ++ ".<name>." ++ leaf;
+                if (isSection(leaf_type)) {
+                    const nested = @typeInfo(leaf_type).@"struct";
+                    for (nested.field_names, nested.field_types, 0..) |inner, inner_type, at| {
+                        list = list ++ [_]Leaf{.{
+                            .path = path ++ "." ++ inner,
+                            .type_name = jsonTypeName(inner_type),
+                            .default_text = defaultText(leaf_type, at),
+                        }};
+                    }
+                    continue;
+                }
+                list = list ++ [_]Leaf{.{
+                    .path = path,
+                    .type_name = jsonTypeName(leaf_type),
+                    .default_text = maybeDefaultText(File.Servers.Entry, leaf_index),
+                }};
+            }
+            continue;
+        }
         if (isSection(field_type)) {
             const section = @typeInfo(field_type).@"struct";
             for (section.field_names, section.field_types, 0..) |leaf, leaf_type, leaf_index| {
+                if (isSection(leaf_type)) {
+                    const nested = @typeInfo(leaf_type).@"struct";
+                    for (nested.field_names, nested.field_types, 0..) |inner, inner_type, at| {
+                        list = list ++ [_]Leaf{.{
+                            .path = name ++ "." ++ leaf ++ "." ++ inner,
+                            .type_name = jsonTypeName(inner_type),
+                            .default_text = defaultText(leaf_type, at),
+                        }};
+                    }
+                    continue;
+                }
                 list = list ++ [_]Leaf{.{
                     .path = name ++ "." ++ leaf,
                     .type_name = jsonTypeName(leaf_type),
@@ -541,6 +667,7 @@ pub fn keyPath(comptime path: []const u8) []const u8 {
 
 pub fn deinit(self: *Config, gpa: std.mem.Allocator) void {
     gpa.free(self.path);
+    freeServers(gpa, self.servers);
     self.user_instructions.deinit();
     for (self.required_skills) |required| {
         gpa.free(required.glob);
@@ -658,6 +785,8 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
     const bash = parsed.value.bash;
     const interface = parsed.value.interface;
     const session = parsed.value.session;
+    const servers = try serversOf(gpa, &parsed.value.servers);
+    errdefer freeServers(gpa, servers);
 
     var path_buffer: [discovery.instructions.files_max + 1][]const u8 = undefined;
     const path_count = @min(parsed.value.user_instructions.len, path_buffer.len);
@@ -731,6 +860,7 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
     return .{
         .path = owned_path,
         .timeouts = timeoutsOf(&request),
+        .servers = servers,
         .retry = .{
             .attempts_max = request.attempts_max,
             .backoff = .{
@@ -764,6 +894,52 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
     };
 }
 
+fn serversOf(
+    gpa: std.mem.Allocator,
+    configured: *const File.Servers,
+) error{OutOfMemory}![]const accounts.Servers.Server {
+    const servers = try gpa.alloc(accounts.Servers.Server, configured.entries.len);
+    var ready: usize = 0;
+    errdefer {
+        for (servers[0..ready]) |*server| freeServer(gpa, server);
+        gpa.free(servers);
+    }
+    for (servers, configured.entries) |*server, *named| {
+        server.* = try serverOf(gpa, named);
+        ready += 1;
+    }
+    return servers;
+}
+
+fn serverOf(
+    gpa: std.mem.Allocator,
+    named: *const File.Servers.Named,
+) error{OutOfMemory}!accounts.Servers.Server {
+    var server: accounts.Servers.Server = .{ .name = "", .base_url = "" };
+    errdefer freeServer(gpa, &server);
+    server.name = try gpa.dupe(u8, named.name);
+    server.base_url = try gpa.dupe(u8, std.mem.trimEnd(u8, named.entry.base_url.value, "/"));
+    inline for (efforts) |level| {
+        if (@field(named.entry.efforts, @tagName(level))) |word| {
+            if (word.value.len > 0) server.efforts.set(level, try gpa.dupe(u8, word.value));
+        }
+    }
+    return server;
+}
+
+fn freeServers(gpa: std.mem.Allocator, servers: []const accounts.Servers.Server) void {
+    for (servers) |*server| freeServer(gpa, server);
+    gpa.free(servers);
+}
+
+fn freeServer(gpa: std.mem.Allocator, server: *const accounts.Servers.Server) void {
+    gpa.free(server.name);
+    gpa.free(server.base_url);
+    for (efforts) |level| {
+        if (server.efforts.get(level)) |word| gpa.free(word);
+    }
+}
+
 fn timeoutsOf(request: *const File.Request) accounts.Registry.Timeouts {
     var timeouts: accounts.Registry.Timeouts = undefined;
     inline for (vendors) |vendor| {
@@ -792,6 +968,8 @@ fn collectUnknownKeys(
                 } else if (comptime isObjectSlice(field_type)) {
                     const child = @typeInfo(field_type).pointer.child;
                     if (try collectUnknownEntries(child, gpa, value, name, out)) return true;
+                } else if (comptime field_type == File.Servers) {
+                    if (try collectUnknownServers(gpa, value, name, out)) return true;
                 }
             }
         }
@@ -801,6 +979,52 @@ fn collectUnknownKeys(
 }
 
 fn collectUnknownSection(
+    comptime T: type,
+    gpa: std.mem.Allocator,
+    source: *const std.json.Value,
+    name: []const u8,
+    out: *std.ArrayList([]const u8),
+) !bool {
+    std.debug.assert(source.* == .object);
+    for (source.object.keys(), source.object.values()) |field, *value| {
+        if (!hasField(T, field)) {
+            if (try appendUnknownKey(gpa, out, "{s}.{s}", .{ name, field })) return true;
+            continue;
+        }
+        const section = @typeInfo(T).@"struct";
+        inline for (section.field_names, section.field_types) |field_name, field_type| {
+            if (comptime isSection(field_type)) {
+                if (std.mem.eql(u8, field_name, field)) {
+                    const path = try gpa.print("{s}.{s}", .{ name, field });
+                    defer gpa.free(path);
+                    if (try collectUnknownLeaves(field_type, gpa, value, path, out)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn collectUnknownServers(
+    gpa: std.mem.Allocator,
+    source: *const std.json.Value,
+    name: []const u8,
+    out: *std.ArrayList([]const u8),
+) !bool {
+    std.debug.assert(source.* == .object);
+    for (source.object.keys(), source.object.values()) |server, *value| {
+        if (!accounts.Servers.validName(server)) {
+            if (try appendUnknownKey(gpa, out, "{s}.{s}", .{ name, server })) return true;
+            continue;
+        }
+        const path = try gpa.print("{s}.{s}", .{ name, server });
+        defer gpa.free(path);
+        if (try collectUnknownSection(File.Servers.Entry, gpa, value, path, out)) return true;
+    }
+    return false;
+}
+
+fn collectUnknownLeaves(
     comptime T: type,
     gpa: std.mem.Allocator,
     source: *const std.json.Value,
@@ -1337,6 +1561,41 @@ test "load applies the known keys and reports the unknown ones" {
     try std.testing.expect(!config.unknown_keys_omitted);
 }
 
+test "load reads the servers in order, drops a trailing slash, and reports unknown keys" {
+    var config = try loadDataForTest(
+        \\{ "servers": {
+        \\    "llama": { "base_url": "http://studio.tailnet.ts.net:8080/v1/",
+        \\      "efforts": { "low": "low", "high": "", "max": "xhigh", "medum": "medium" } },
+        \\    "ll/ama": { "base_url": "http://a/v1" },
+        \\    "mlx": { "base_url": "http://studio.tailnet.ts.net:8000/v1", "api": "messages" } },
+        \\  "local": { "base_url": "http://studio.tailnet.ts.net:8080/v1" } }
+    );
+    defer config.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), config.servers.len);
+    const llama = &config.servers[0];
+    try std.testing.expectEqualStrings("llama", llama.name);
+    try std.testing.expectEqualStrings("http://studio.tailnet.ts.net:8080/v1", llama.base_url);
+    try std.testing.expectEqualStrings("low", llama.efforts.get(.low).?);
+    try std.testing.expectEqualStrings("xhigh", llama.efforts.get(.max).?);
+    try std.testing.expect(llama.efforts.get(.high) == null);
+    try std.testing.expect(llama.efforts.get(.medium) == null);
+    try std.testing.expectEqualStrings("mlx", config.servers[1].name);
+    try std.testing.expect(config.servers[1].levels().eql(.full));
+    try std.testing.expectEqual(@as(usize, 4), config.unknown_keys.len);
+    try std.testing.expectEqualStrings("servers.llama.efforts.medum", config.unknown_keys[0]);
+    try std.testing.expectEqualStrings("servers.ll/ama", config.unknown_keys[1]);
+    try std.testing.expectEqualStrings("servers.mlx.api", config.unknown_keys[2]);
+    try std.testing.expectEqualStrings("local", config.unknown_keys[3]);
+}
+
+test "a server without a base URL leaves the whole file unread" {
+    try expectLoadError(error.MissingField, "{ \"servers\": { \"llama\": {} } }");
+    try expectLoadError(
+        error.MissingField,
+        "{ \"servers\": { \"llama\": { \"base_url\": \"/\" } } }",
+    );
+}
+
 test "the unknown-key report is bounded" {
     var data: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer data.deinit();
@@ -1550,7 +1809,8 @@ fn checkLoadAllocationFailure(gpa: std.mem.Allocator, io: std.Io, home: []const 
     try std.testing.expectEqual(@as(usize, 1), config.user_instructions.reports.events().len);
     try std.testing.expect(config.effort_dropped != null);
     try std.testing.expect(config.animation_dropped != null);
-    try std.testing.expectEqual(@as(usize, 3), config.unknown_keys.len);
+    try std.testing.expectEqual(@as(usize, 4), config.unknown_keys.len);
+    try std.testing.expectEqualStrings("xhigh", config.servers[0].efforts.get(.high).?);
     var reports_result = try config.reports(gpa, .{ .effort = .xhigh, .required_capped = false });
     defer reports_result.deinit(gpa);
     const text = try config.document(gpa, .xhigh);
@@ -1570,7 +1830,9 @@ test "the config load frees every partial allocation" {
         .data =
         \\{ "user_instructions": [{ "path": "first.md" }, { "path": "missing.md" }],
         \\  "future": { "openai-api-key": "nope" }, "default_effort": "nope",
-        \\  "unknown": 1, "interface": { "transcript_mode": "unknown", "animation": "nope" } }
+        \\  "unknown": 1, "interface": { "transcript_mode": "unknown", "animation": "nope" },
+        \\  "servers": { "llama": { "base_url": "http://studio:8080/v1/",
+        \\    "efforts": { "low": "low", "high": "xhigh", "medum": "x" } } } }
         ,
     });
     const home = tree.root;

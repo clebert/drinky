@@ -7,6 +7,7 @@ pub const Metadata = @import("Metadata.zig");
 pub const Model = @import("Model.zig");
 pub const oauth = @import("oauth/root.zig");
 pub const Registry = @import("Registry.zig");
+pub const Servers = @import("Servers.zig");
 pub const State = @import("State.zig");
 pub const testing = @import("testing.zig");
 

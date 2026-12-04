@@ -42,6 +42,7 @@ pub const ToolOutput = core.Tool.Output;
 pub const ToolCondition = core.Tool.Condition;
 pub const ToolDescription = tools.Registry.Description;
 pub const Directories = accounts.json_store.Directories;
+pub const ServerName = accounts.Servers.Name;
 pub const Transport = providers.Transport;
 pub const Browser = accounts.oauth.login.Browser;
 pub const Loopback = accounts.oauth.callback.Loopback;
@@ -73,6 +74,8 @@ pub const support = struct {
     };
     pub const config = struct {
         pub const keyPath = @import("Config.zig").keyPath;
+        pub const server_account = @import("Config.zig").server_account;
+        pub const server_name_bytes_max = accounts.Servers.name_bytes_max;
     };
     pub const outOfMemory = core.fatal.outOfMemory;
     pub const stopCommands = tools.process.stopCommands;

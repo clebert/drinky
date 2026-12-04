@@ -18,18 +18,20 @@ description:
 
 ## Accounts
 
-An account identifier reads `vendor-product`, as in `anthropic-plan`. A `-key` suffix marks a key
-that the user enters, as in `anthropic-api-key`, or a key file that an environment variable names,
-as in `google-cloud-key`. An identifier without it signs in through an OAuth login. The `id` field
-of a table row is the only spelling of an identifier. A model under an account reads
-`account/model`.
+An account identifier reads `vendor-product`, as in `anthropic-plan`. The `server-key` account has
+no product part, because the user names each server in the config. A `-key` suffix marks a key that
+the user enters, as in `anthropic-api-key`, or a key file that an environment variable names, as in
+`google-cloud-key`. An identifier without it signs in through an OAuth login. The `id` field of a
+table row is the only spelling of an identifier. A model under an account reads `account/model`.
 
 - **vendor**: The `Account.Vendor` tag: `anthropic`, `openai`, `xai`, `openrouter`, `deepseek`,
-  `google`, or `thinkingmachines`.
+  `google`, `thinkingmachines`, or `server`.
 - **plan**: A consumer subscription, as in Claude Pro or Max, ChatGPT, and SuperGrok.
 - **api**: The developer API of the vendor, billed per token.
 - **cloud**: The cloud platform of the vendor, as in a Google Cloud project on Gemini Enterprise
   Agent Platform (Vertex AI).
+- **server**: A server that the user names in the `servers` map of the config. A model of a server
+  reads `server-key/<server>/<model>`.
 - **Agent Platform**: The short form of Gemini Enterprise Agent Platform. This Google Cloud platform
   was Vertex AI. Use the full name with `(Vertex AI)` on the first mention in a document. Never
   write **Gemini Enterprise** alone. That name identifies another Google product.

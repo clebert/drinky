@@ -8,12 +8,15 @@ const json = @import("json.zig");
 const json_store = @import("json_store.zig");
 const Metadata = @import("Metadata.zig");
 const Model = @import("Model.zig");
+const Servers = @import("Servers.zig");
 const testing = @import("testing.zig");
 
 const Catalog = @This();
 
 const efforts_bytes_max = 64;
 const models_key = "models";
+const base_url_key = "base_url";
+const zero_price: Model.Price = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0 };
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -23,7 +26,22 @@ lists: [Account.table.len][]Model,
 lists_unsaved: std.StaticBitSet(Account.table.len),
 metadata: Metadata,
 metadata_unsaved: bool,
+servers: std.ArrayList(ServerList),
 mutex: std.Io.Mutex,
+
+const ServerList = struct {
+    name: []u8,
+    base_url: []u8,
+    levels: std.EnumSet(core.Provider.Effort),
+    models: []Model,
+    unsaved: bool,
+
+    fn deinit(self: *const ServerList, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.base_url);
+        gpa.free(self.models);
+    }
+};
 
 const Encoded = struct {
     name: []const u8,
@@ -44,26 +62,46 @@ const Stored = struct {
 const Offered = struct {
     catalog: *const Catalog,
     index: usize,
+    server: usize,
     position: usize,
 
     fn next(self: *Offered) ?Model {
         const catalog = self.catalog;
-        if (Account.table[self.index].model_source == .public) {
-            const entries = catalog.metadata.entries;
-            while (self.position < entries.len) {
-                const entry = &entries[self.position];
-                self.position += 1;
-                if (entry.vendor == .openrouter) return entry.model;
-            }
-            return null;
+        switch (Account.table[self.index].model_source) {
+            .public => {
+                const entries = catalog.metadata.entries;
+                while (self.position < entries.len) {
+                    const entry = &entries[self.position];
+                    self.position += 1;
+                    if (entry.vendor == .openrouter) return entry.model;
+                }
+                return null;
+            },
+            .server => {
+                while (self.server < catalog.servers.items.len) {
+                    const hosted = &catalog.servers.items[self.server];
+                    if (self.position < hosted.models.len) {
+                        var model = hosted.models[self.position];
+                        self.position += 1;
+                        model.price = zero_price;
+                        model.efforts = hosted.levels;
+                        return model;
+                    }
+                    self.server += 1;
+                    self.position = 0;
+                }
+                return null;
+            },
+            .messages, .codex, .responses, .gemini, .tinker => {
+                const listed = catalog.lists[self.index];
+                while (self.position < listed.len) {
+                    const merged = catalog.merge(self.index, &listed[self.position]);
+                    self.position += 1;
+                    if (merged) |model| return model;
+                }
+                return null;
+            },
         }
-        const listed = catalog.lists[self.index];
-        while (self.position < listed.len) {
-            const merged = catalog.merge(self.index, &listed[self.position]);
-            self.position += 1;
-            if (merged) |model| return model;
-        }
-        return null;
     }
 };
 
@@ -86,6 +124,7 @@ pub fn init(
         .lists_unsaved = .empty,
         .metadata = .{ .gpa = gpa, .entries = &.{} },
         .metadata_unsaved = false,
+        .servers = .empty,
         .mutex = .init,
     };
     errdefer catalog.freeLists();
@@ -96,6 +135,8 @@ pub fn init(
 
 pub fn deinit(self: *Catalog) void {
     self.freeLists();
+    for (self.servers.items) |*hosted| hosted.deinit(self.gpa);
+    self.servers.deinit(self.gpa);
     self.metadata.deinit();
     self.gpa.free(self.models_path);
     self.gpa.free(self.metadata_path);
@@ -105,7 +146,60 @@ pub fn reload(self: *Catalog) error{OutOfMemory}!void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     try self.loadAccounts();
+    try self.loadServers();
     try self.loadMetadata();
+}
+
+pub fn configure(self: *Catalog, servers: []const Servers.Server) error{OutOfMemory}!void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    var next: std.ArrayList(ServerList) = try .initCapacity(self.gpa, servers.len);
+    defer next.deinit(self.gpa);
+    errdefer for (next.items) |*hosted| hosted.deinit(self.gpa);
+    for (servers) |*server| {
+        const name = try self.gpa.dupe(u8, server.name);
+        errdefer self.gpa.free(name);
+        const base_url = try self.gpa.dupe(u8, server.base_url);
+        next.appendAssumeCapacity(.{
+            .name = name,
+            .base_url = base_url,
+            .levels = server.levels(),
+            .models = &.{},
+            .unsaved = false,
+        });
+    }
+    try self.servers.ensureTotalCapacity(self.gpa, next.items.len);
+    for (next.items) |*hosted| {
+        const kept = self.findServer(hosted.name) orelse continue;
+        if (!std.mem.eql(u8, kept.base_url, hosted.base_url)) continue;
+        hosted.models = kept.models;
+        hosted.unsaved = kept.unsaved;
+        kept.models = &.{};
+    }
+    for (self.servers.items) |*hosted| hosted.deinit(self.gpa);
+    self.servers.clearRetainingCapacity();
+    self.servers.appendSliceAssumeCapacity(next.items);
+    next.clearRetainingCapacity();
+    try self.loadServers();
+}
+
+pub fn listsServer(self: *Catalog, name: []const u8) bool {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const hosted = self.findServer(name) orelse return false;
+    return hosted.models.len > 0;
+}
+
+fn findServer(self: *const Catalog, name: []const u8) ?*ServerList {
+    for (self.servers.items) |*hosted| {
+        if (std.mem.eql(u8, hosted.name, name)) return hosted;
+    }
+    return null;
+}
+
+fn sameUrl(held: []const u8, maybe_url: ?[]const u8) bool {
+    const url = maybe_url orelse return false;
+    return std.mem.eql(u8, held, url);
 }
 
 pub fn isEmpty(self: *Catalog, index: usize) bool {
@@ -138,7 +232,7 @@ pub fn find(self: *Catalog, index: usize, name: []const u8) ?Model {
 }
 
 fn offered(self: *const Catalog, index: usize) Offered {
-    return .{ .catalog = self, .index = index, .position = 0 };
+    return .{ .catalog = self, .index = index, .server = 0, .position = 0 };
 }
 
 fn merge(self: *const Catalog, index: usize, listed: *const Model) ?Model {
@@ -166,6 +260,7 @@ pub fn setAccount(
     fetched: []const Model,
 ) json_store.SaveError!void {
     std.debug.assert(Account.table[index].model_source != .public);
+    std.debug.assert(!Account.table[index].hostsServers());
     const models = try self.gpa.dupe(Model, fetched);
 
     self.mutex.lockUncancelable(self.io);
@@ -192,6 +287,43 @@ pub fn dropAccount(self: *Catalog, index: usize) void {
     };
 }
 
+pub fn setServer(
+    self: *Catalog,
+    name: []const u8,
+    fetched: []const Model,
+) json_store.SaveError!void {
+    var named: std.ArrayList(Model) = try .initCapacity(self.gpa, fetched.len);
+    errdefer named.deinit(self.gpa);
+    for (fetched) |*model| named.appendAssumeCapacity(model.prefixed(name) catch continue);
+    const models = try named.toOwnedSlice(self.gpa);
+
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const hosted = self.findServer(name).?;
+    self.gpa.free(hosted.models);
+    hosted.models = models;
+    hosted.unsaved = true;
+    try self.saveServer(hosted);
+    hosted.unsaved = false;
+}
+
+pub fn dropServer(self: *Catalog, name: []const u8) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const hosted = self.findServer(name).?;
+    self.gpa.free(hosted.models);
+    hosted.models = &.{};
+    hosted.unsaved = false;
+    var id_buffer: [Servers.id_bytes_max]u8 = undefined;
+    json_store.remove(self.gpa, self.io, &.{
+        .path = self.models_path,
+        .key = Servers.entryId(&id_buffer, hosted.name),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => core.fatal.outOfMemory(),
+        else => hosted.unsaved = true,
+    };
+}
+
 pub fn setMetadata(self: *Catalog, metadata: Metadata) json_store.SaveError!void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
@@ -210,12 +342,28 @@ fn loadAccounts(self: *Catalog) error{OutOfMemory}!void {
     var file = try json_store.openReadable(self.gpa, self.io, self.models_path) orelse return;
     defer file.deinit();
     for (&Account.table, 0..) |*row, index| {
-        if (self.lists_unsaved.isSet(index)) continue;
+        if (self.lists_unsaved.isSet(index) or row.hostsServers()) continue;
         const entry = file.entry(row.id) orelse continue;
         const listed = providers.json.array(entry.getPtr(models_key)) orelse continue;
         const models = try json.models(self.gpa, listed.items, decodeModel);
         self.gpa.free(self.lists[index]);
         self.lists[index] = models;
+    }
+}
+
+fn loadServers(self: *Catalog) error{OutOfMemory}!void {
+    var file = try json_store.openReadable(self.gpa, self.io, self.models_path) orelse return;
+    defer file.deinit();
+    for (self.servers.items) |*hosted| {
+        if (hosted.unsaved) continue;
+        var id_buffer: [Servers.id_bytes_max]u8 = undefined;
+        const id = Servers.entryId(&id_buffer, hosted.name);
+        const entry = file.entry(id) orelse continue;
+        if (!sameUrl(hosted.base_url, providers.json.string(entry.getPtr(base_url_key)))) continue;
+        const listed = providers.json.array(entry.getPtr(models_key)) orelse continue;
+        const models = try json.models(self.gpa, listed.items, decodeModel);
+        self.gpa.free(hosted.models);
+        hosted.models = models;
     }
 }
 
@@ -243,10 +391,28 @@ fn saveAccount(self: *Catalog, index: usize) !void {
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
     const encoded = try encodeList(arena.allocator(), self.lists[index]);
-    try json_store.save(self.gpa, self.io, &.{
-        .path = self.models_path,
-        .key = Account.table[index].id,
-    }, .{ .models = encoded }, .{});
+    try json_store.save(
+        self.gpa,
+        self.io,
+        &.{ .path = self.models_path, .key = Account.table[index].id },
+        .{ .models = encoded },
+        .{},
+    );
+}
+
+fn saveServer(self: *Catalog, hosted: *const ServerList) !void {
+    var arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena.deinit();
+    const encoded = try encodeList(arena.allocator(), hosted.models);
+    var id_buffer: [Servers.id_bytes_max]u8 = undefined;
+    const id = Servers.entryId(&id_buffer, hosted.name);
+    try json_store.save(
+        self.gpa,
+        self.io,
+        &.{ .path = self.models_path, .key = id },
+        .{ .models = encoded, .base_url = hosted.base_url },
+        .{},
+    );
 }
 
 fn saveMetadata(self: *Catalog) !void {
@@ -894,4 +1060,48 @@ test "a stored model without a tools field is offered with unknown tool support"
     );
     const model = rig.catalog.find(testing.anthropic_api_key, "legacy").?;
     try std.testing.expectEqual(Model.Tools.unknown, model.tools);
+}
+
+test "a server list carries its server name, holds with its base URL, and takes its levels" {
+    var rig: TestCatalog = undefined;
+    try rig.init(std.testing.allocator);
+    defer rig.deinit();
+    const catalog = &rig.catalog;
+    const account = testing.server_key;
+    var words: Servers.Server.Efforts = .initFill(null);
+    words.set(.low, "low");
+    words.set(.high, "high");
+    words.set(.xhigh, "xhigh");
+    const llama: Servers.Server = .{
+        .name = "llama",
+        .base_url = "http://studio:8080/v1",
+        .efforts = words,
+    };
+    const mlx: Servers.Server = .{ .name = "mlx", .base_url = "http://studio:8000/v1" };
+
+    try catalog.configure(&.{ llama, mlx });
+    try catalog.setServer("llama", &.{try Model.init("qwen4")});
+    try catalog.setServer("mlx", &.{try Model.init("mlx-community/gemma")});
+    const listed = catalog.find(account, "llama/qwen4").?;
+    try std.testing.expectEqual(@as(f64, 0), listed.price.?.output);
+    try std.testing.expectEqual(core.Provider.Effort.low, listed.fold(.medium).?);
+    try std.testing.expectEqual(core.Provider.Effort.xhigh, listed.fold(.max).?);
+    const other = catalog.find(account, "mlx/mlx-community/gemma").?;
+    try std.testing.expectEqual(core.Provider.Effort.max, other.fold(.max).?);
+    try std.testing.expect(catalog.find(account, "qwen4") == null);
+
+    const moved: Servers.Server = .{ .name = "llama", .base_url = "http://studio:9000/v1" };
+    try catalog.configure(&.{ moved, mlx });
+    try std.testing.expect(catalog.find(account, "llama/qwen4") == null);
+    try std.testing.expect(catalog.find(account, "mlx/mlx-community/gemma") != null);
+    try catalog.reload();
+    try std.testing.expect(catalog.find(account, "llama/qwen4") == null);
+
+    try catalog.configure(&.{llama});
+    try std.testing.expect(catalog.find(account, "llama/qwen4") != null);
+    try std.testing.expect(catalog.find(account, "mlx/mlx-community/gemma") == null);
+
+    catalog.dropServer("llama");
+    try catalog.reload();
+    try std.testing.expect(catalog.isEmpty(account));
 }

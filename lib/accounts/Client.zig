@@ -7,6 +7,7 @@ const Account = @import("Account.zig");
 const deepseek = @import("deepseek/root.zig");
 const net = @import("net.zig");
 const openrouter = @import("openrouter/root.zig");
+const Servers = @import("Servers.zig");
 const testing = @import("testing.zig");
 const xai = @import("xai/root.zig");
 
@@ -15,23 +16,41 @@ const Client = @This();
 gpa: std.mem.Allocator,
 io: std.Io,
 account: *const Account,
-credential: providers.Credential,
-endpoint: []const u8,
-codex_account_id: []const u8,
-dialect: Dialect,
+words: std.heap.ArenaAllocator,
+routes: []Route,
+active: ?*Route,
 transport: ?providers.Transport,
-http: providers.Http,
-inner: providers.Provider,
 held: ?core.Provider.Event,
+served: std.ArrayList(u8),
 
 pub const Options = struct {
     account: *const Account,
-    credential: providers.Credential,
+    access: Access,
     timeouts: providers.Transport.Timeouts = .{},
     codex_account_id: []const u8 = "",
     project: []const u8 = "",
     location: providers.Gemini.Location = .global,
     transport: ?providers.Transport = null,
+};
+
+pub const Access = union(enum) {
+    credential: providers.Credential,
+    servers: []const Server,
+};
+
+pub const Server = struct {
+    name: []const u8,
+    base_url: []const u8,
+    efforts: providers.Responses.Efforts,
+    credential: providers.Credential,
+};
+
+const Route = struct {
+    server: ?[]const u8,
+    credential: providers.Credential,
+    dialect: Dialect,
+    http: providers.Http,
+    inner: providers.Provider,
 };
 
 const Dialect = union(enum) {
@@ -52,6 +71,8 @@ const Dialect = union(enum) {
     }
 };
 
+const unknown_server_message = "The config names no server for the model.";
+
 const vtable: core.Provider.VTable = .{ .open = open, .next = next, .close = close };
 
 pub fn init(
@@ -60,62 +81,113 @@ pub fn init(
     io: std.Io,
     options: *const Options,
 ) error{OutOfMemory}!void {
-    const account = options.account;
-    self.gpa = gpa;
-    self.io = io;
-    self.account = account;
-    self.credential = options.credential;
-    self.endpoint = "";
-    self.codex_account_id = "";
-    self.held = null;
-    self.transport = options.transport;
-    errdefer gpa.free(self.endpoint);
-    errdefer gpa.free(self.codex_account_id);
-    switch (account.dialect) {
-        .responses => |responses| {
-            self.endpoint = try gpa.print("{s}/responses", .{responses.base_url});
-            if (responses.codex) {
-                self.codex_account_id = try gpa.dupe(u8, options.codex_account_id);
+    self.* = .{
+        .gpa = gpa,
+        .io = io,
+        .account = options.account,
+        .words = .init(gpa),
+        .routes = &.{},
+        .active = null,
+        .transport = options.transport,
+        .held = null,
+        .served = .empty,
+    };
+    errdefer self.words.deinit();
+    const arena = self.words.allocator();
+    switch (options.access) {
+        .credential => |credential| {
+            const routes = try arena.alloc(Route, 1);
+            try self.initRoute(&routes[0], options, &.{ .credential = credential });
+            self.routes = routes;
+        },
+        .servers => |servers| {
+            const routes = try arena.alloc(Route, servers.len);
+            var ready: usize = 0;
+            errdefer for (routes[0..ready]) |*route| deinitRoute(route);
+            for (routes, servers) |*route, *server| {
+                try self.initRoute(route, options, &.{
+                    .credential = server.credential,
+                    .server = server,
+                });
+                ready += 1;
             }
-            self.dialect = .{ .responses = .init(gpa, .{
-                .account = account.id,
-                .endpoint = self.endpoint,
-                .codex_account_id = self.codex_account_id,
-                .switches = responses.switches,
-            }) };
-        },
-        .messages => |messages| {
-            self.endpoint = try gpa.print("{s}/messages", .{messages.base_url});
-            self.dialect = .{ .messages = .init(gpa, .{
-                .account = account.id,
-                .endpoint = self.endpoint,
-                .identity = messages.identity,
-                .switches = messages.switches,
-            }) };
-        },
-        .gemini => {
-            self.dialect = .{ .gemini = .init(gpa, .{
-                .account = account.id,
-                .project = options.project,
-                .location = options.location,
-            }) };
+            self.routes = routes;
         },
     }
-    self.http = .init(gpa, io);
-    self.inner = .init(gpa, io, &.{
-        .dialect = self.dialect.dialect(),
-        .transport = options.transport orelse self.http.transport(),
-        .credential = options.credential,
+}
+
+fn initRoute(
+    self: *Client,
+    route: *Route,
+    options: *const Options,
+    source: *const struct { credential: providers.Credential, server: ?*const Server = null },
+) error{OutOfMemory}!void {
+    const account = self.account;
+    const arena = self.words.allocator();
+    const name = if (source.server) |server| try arena.dupe(u8, server.name) else null;
+    const dialect: Dialect = switch (account.dialect) {
+        .responses => |responses| responses: {
+            var efforts = providers.Responses.effort_names;
+            const base_url = switch (responses.base_url) {
+                .fixed => |url| url,
+                .configured => configured: {
+                    const server = source.server.?;
+                    for (std.enums.values(core.Provider.Effort)) |level| {
+                        efforts.set(level, try arena.dupe(u8, server.efforts.get(level)));
+                    }
+                    break :configured server.base_url;
+                },
+            };
+            const endpoint = try arena.print("{s}/responses", .{base_url});
+            const codex_account_id = if (responses.codex)
+                try arena.dupe(u8, options.codex_account_id)
+            else
+                "";
+            break :responses .{ .responses = .init(self.gpa, .{
+                .account = account.id,
+                .endpoint = endpoint,
+                .codex_account_id = codex_account_id,
+                .switches = responses.switches,
+                .efforts = efforts,
+            }) };
+        },
+        .messages => |messages| .{ .messages = .init(self.gpa, .{
+            .account = account.id,
+            .endpoint = try arena.print("{s}/messages", .{messages.base_url}),
+            .identity = messages.identity,
+            .switches = messages.switches,
+        }) },
+        .gemini => .{ .gemini = .init(self.gpa, .{
+            .account = account.id,
+            .project = options.project,
+            .location = options.location,
+        }) },
+    };
+    route.* = .{
+        .server = name,
+        .credential = source.credential,
+        .dialect = dialect,
+        .http = .init(self.gpa, self.io),
+        .inner = undefined,
+    };
+    route.inner = .init(self.gpa, self.io, &.{
+        .dialect = route.dialect.dialect(),
+        .transport = self.transport orelse route.http.transport(),
+        .credential = source.credential,
         .timeouts = options.timeouts,
     });
 }
 
+fn deinitRoute(route: *Route) void {
+    route.inner.deinit();
+    route.http.deinit();
+    route.dialect.deinit();
+}
+
 pub fn deinit(self: *Client) void {
-    self.inner.deinit();
-    self.http.deinit();
-    self.dialect.deinit();
-    self.gpa.free(self.endpoint);
-    self.gpa.free(self.codex_account_id);
+    for (self.routes) |*route| deinitRoute(route);
+    self.served.deinit(self.gpa);
+    self.words.deinit();
 }
 
 pub fn provider(self: *Client) core.Provider {
@@ -125,7 +197,24 @@ pub fn provider(self: *Client) core.Provider {
 fn open(ptr: *anyopaque, request: *const core.Provider.Request) core.Provider.Error!void {
     const self: *Client = @ptrCast(@alignCast(ptr));
     self.held = null;
-    return self.inner.provider().open(request);
+    self.active = null;
+    if (self.routes.len == 1 and self.routes[0].server == null) {
+        self.active = &self.routes[0];
+        return self.routes[0].inner.provider().open(request);
+    }
+    const server = Servers.serverOf(request.model) orelse return self.refuseRoute();
+    for (self.routes) |*route| {
+        if (!std.mem.eql(u8, route.server.?, server)) continue;
+        self.active = route;
+        var routed = request.*;
+        routed.model = request.model[server.len + 1 ..];
+        return route.inner.provider().open(&routed);
+    }
+    self.refuseRoute();
+}
+
+fn refuseRoute(self: *Client) void {
+    self.held = .{ .failed = .{ .reason = .invalid_request, .message = unknown_server_message } };
 }
 
 fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
@@ -134,25 +223,41 @@ fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
         self.held = null;
         return event;
     }
-    const event = (try self.inner.provider().next()) orelse return null;
+    const route = self.active orelse return null;
+    const event = (try route.inner.provider().next()) orelse return null;
     if (event != .stopped) return event;
-    const report = (try self.usage()) orelse return event;
-    self.held = event;
+    const stopped: core.Provider.Event = .{ .stopped = try self.serve(route, &event.stopped) };
+    const report = (try self.usage(route)) orelse return stopped;
+    self.held = stopped;
     return report;
 }
 
 fn close(ptr: *anyopaque) void {
     const self: *Client = @ptrCast(@alignCast(ptr));
     self.held = null;
-    self.inner.provider().close();
+    const route = self.active orelse return;
+    self.active = null;
+    route.inner.provider().close();
 }
 
-fn usage(self: *Client) core.Provider.Error!?core.Provider.Event {
+fn serve(
+    self: *Client,
+    route: *const Route,
+    stop: *const core.Provider.Stop,
+) error{OutOfMemory}!core.Provider.Stop {
+    const server = route.server orelse return stop.*;
+    if (stop.model.len == 0) return stop.*;
+    self.served.clearRetainingCapacity();
+    try self.served.print(self.gpa, "{s}/{s}", .{ server, stop.model });
+    return .{ .reason = stop.reason, .model = self.served.items };
+}
+
+fn usage(self: *Client, route: *const Route) core.Provider.Error!?core.Provider.Event {
     const url = switch (self.account.usage) {
         .none, .head => return null,
         .xai_billing, .openrouter_credits, .deepseek_balance => |url| url,
     };
-    const token = (try settle(self.credential.token(self.gpa))) orelse return null;
+    const token = (try settle(route.credential.token(self.gpa))) orelse return null;
     defer self.gpa.free(token);
     const body = (try settle(net.getJson(self.gpa, self.io, self.transport, &.{
         .url = url,
@@ -210,7 +315,7 @@ test "a client of a usage source reports the pool before the stop, and a failed 
     var client: Client = undefined;
     try client.init(gpa, std.testing.io, &.{
         .account = account,
-        .credential = credential.credential(),
+        .access = .{ .credential = credential.credential() },
         .transport = transport.transport(),
     });
     defer client.deinit();
@@ -294,7 +399,7 @@ test "a cancel during the usage read ends the reply without its stop" {
     var client: Client = undefined;
     try client.init(gpa, io, &.{
         .account = &Account.table[testing.deepseek_api_key],
-        .credential = credential.credential(),
+        .access = .{ .credential = credential.credential() },
         .transport = transport.transport(),
     });
     defer client.deinit();
@@ -322,7 +427,7 @@ test "a client without a usage source passes the stream through" {
     var client: Client = undefined;
     try client.init(gpa, std.testing.io, &.{
         .account = &Account.table[testing.openai_api_key],
-        .credential = credential.credential(),
+        .access = .{ .credential = credential.credential() },
         .transport = transport.transport(),
     });
     defer client.deinit();
@@ -359,7 +464,7 @@ test "a Thinking Machines client posts its key to Tinker and keeps unsigned thin
     var client: Client = undefined;
     try client.init(gpa, std.testing.io, &.{
         .account = &Account.table[testing.thinkingmachines_api_key],
-        .credential = credential.credential(),
+        .access = .{ .credential = credential.credential() },
         .transport = transport.transport(),
     });
     defer client.deinit();
@@ -384,6 +489,122 @@ test "a Thinking Machines client posts its key to Tinker and keeps unsigned thin
             "messages\ncontent-type: application/json\nx-api-key: tml-key\n",
     ));
 }
+
+test "a server client routes by the server of the model and names the served model with it" {
+    const gpa = std.testing.allocator;
+    var transport: providers.testing.FakeTransport = .{
+        .gpa = gpa,
+        .replies = &.{ .{ .body = llama_stream }, .{ .body = providers.testing.reply_stream } },
+    };
+    defer transport.deinit();
+    var llama_key: providers.testing.FakeCredential = .{ .tokens = &.{"none"} };
+    var mlx_key: providers.testing.FakeCredential = .{ .tokens = &.{"sk-mlx"} };
+    var words = providers.Responses.effort_names;
+    words.set(.max, "xhigh");
+    var client: Client = undefined;
+    try client.init(gpa, std.testing.io, &.{
+        .account = &Account.table[testing.server_key],
+        .access = .{ .servers = &.{
+            .{
+                .name = "llama",
+                .base_url = "http://studio.tailnet.ts.net:8080/v1",
+                .efforts = words,
+                .credential = llama_key.credential(),
+            },
+            .{
+                .name = "mlx",
+                .base_url = "http://studio.tailnet.ts.net:8000/v1",
+                .efforts = providers.Responses.effort_names,
+                .credential = mlx_key.credential(),
+            },
+        } },
+        .transport = transport.transport(),
+    });
+    defer client.deinit();
+
+    var request = providers.testing.empty_request;
+    request.model = "llama/qwen4";
+    request.effort = .max;
+    const actual = try providers.testing.trace(gpa, client.provider(), &request);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(
+        \\reasoning_started
+        \\reasoning:Go.
+        \\tool_call_started:read
+        \\tool_call_arguments:{"path":"notes.txt"}
+        \\proof:server-key:{"id":"rs_1","text":"","encrypted_content":"","raw_text":"Go."}
+        \\tool_call:call_1|read|{"path":"notes.txt"}
+        \\usage:4/47/219/0
+        \\stopped:complete|llama/qwen4
+        \\
+    , actual);
+    const sent = transport.requests.items[0];
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        sent,
+        "POST http://studio.tailnet.ts.net:8080/v1/responses\n",
+    ));
+    try std.testing.expect(std.mem.find(u8, sent, "authorization: Bearer none\n") != null);
+    try std.testing.expect(std.mem.find(u8, sent, "\"model\":\"qwen4\"") != null);
+    try std.testing.expect(std.mem.find(u8, sent, "\"effort\":\"xhigh\"") != null);
+    try std.testing.expect(std.mem.find(u8, sent, "\"include\"") == null);
+
+    request.model = "mlx/mlx-community/gemma";
+    request.effort = .max;
+    const second = try providers.testing.trace(gpa, client.provider(), &request);
+    defer gpa.free(second);
+    const routed = transport.requests.items[1];
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        routed,
+        "POST http://studio.tailnet.ts.net:8000/v1/responses\n",
+    ));
+    try std.testing.expect(std.mem.find(u8, routed, "authorization: Bearer sk-mlx\n") != null);
+    try std.testing.expect(std.mem.find(u8, routed, "\"model\":\"mlx-community/gemma\"") != null);
+    try std.testing.expect(std.mem.find(u8, routed, "\"effort\":\"max\"") != null);
+
+    request.model = "gone/qwen4";
+    const refused = try providers.testing.trace(gpa, client.provider(), &request);
+    defer gpa.free(refused);
+    try std.testing.expect(std.mem.startsWith(u8, refused, "failed:invalid_request"));
+    try std.testing.expectEqual(@as(usize, 2), transport.requests.items.len);
+}
+
+const llama_stream = stream: {
+    @setEvalBranchQuota(4096);
+    break :stream frame(
+        \\{"type":"response.created","response":{"id":"resp_1","object":"response",
+        \\"status":"in_progress"}}
+    ) ++ frame(
+        \\{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","summary":[],
+        \\"type":"reasoning","content":[],"encrypted_content":"","status":"in_progress"}}
+    ) ++ frame(
+        \\{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,
+        \\"delta":"Go.","item_id":"rs_1"}
+    ) ++ frame(
+        \\{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","arguments":"",
+        \\"call_id":"call_1","name":"read","type":"function_call","status":"in_progress"}}
+    ) ++ frame(
+        \\{"type":"response.function_call_arguments.delta","delta":"{\"path\":\"notes.txt\"}",
+        \\"item_id":"fc_1","output_index":1}
+    ) ++ frame(
+        \\{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","summary":[],
+        \\"type":"reasoning","content":[{"text":"Go.","type":"reasoning_text"}],
+        \\"encrypted_content":""}}
+    ) ++ frame(
+        \\{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_1",
+        \\"type":"function_call","status":"completed","arguments":"{\"path\":\"notes.txt\"}",
+        \\"call_id":"call_1","name":"read"}}
+    ) ++ frame(
+        \\{"type":"response.completed","response":{"id":"resp_1","object":"response",
+        \\"status":"completed","model":"qwen4","output":[{"id":"rs_1","summary":[],
+        \\"type":"reasoning","content":[{"text":"Go.","type":"reasoning_text"}],
+        \\"encrypted_content":""},{"id":"fc_1","type":"function_call","status":"completed",
+        \\"arguments":"{\"path\":\"notes.txt\"}","call_id":"call_1","name":"read"}],
+        \\"usage":{"input_tokens":223,"output_tokens":47,"total_tokens":270,
+        \\"input_tokens_details":{"cached_tokens":219}}}}
+    );
+};
 
 const tinker_stream = frame(
     \\{"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":0}}}
@@ -424,7 +645,7 @@ test "a Codex client names the account in its header and a Gemini client its pro
     var codex: Client = undefined;
     try codex.init(gpa, std.testing.io, &.{
         .account = &Account.table[testing.openai_plan],
-        .credential = credential.credential(),
+        .access = .{ .credential = credential.credential() },
         .codex_account_id = "account-1",
         .transport = transport.transport(),
     });
@@ -445,7 +666,7 @@ test "a Codex client names the account in its header and a Gemini client its pro
     var gemini: Client = undefined;
     try gemini.init(gpa, std.testing.io, &.{
         .account = &Account.table[testing.google_cloud_key],
-        .credential = credential.credential(),
+        .access = .{ .credential = credential.credential() },
         .project = "my-project",
         .location = .eu,
         .transport = transport.transport(),

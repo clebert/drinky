@@ -23,6 +23,7 @@ const config_keys = struct {
     const animation = application.support.config.keyPath("interface.animation");
     const session_resume = application.support.config.keyPath("session.resume");
     const session_retention_days = application.support.config.keyPath("session.retention_days");
+    const servers = application.support.config.keyPath("servers");
 };
 
 const head =
@@ -193,11 +194,12 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\
         \\- Enter sends the line. A refused line stays in the editor. After Drinky refuses a
         \\  command line, a second Enter sends that line as a message.
-        \\- Ctrl+C clears the editor. A second press within {d} milliseconds quits Drinky.
+        \\- Ctrl+C clears the editor. A second press within {[repeat]d} milliseconds quits
+        \\  Drinky.
         \\- Ctrl+D quits at an empty editor. Ctrl+D with a draft warns first and quits on the
         \\  second press.
-        \\- Within {d} milliseconds after a Ctrl+D that ended a step, a page, a sign-in, a model
-        \\  fetch, or a turn, Ctrl+D warns first.
+        \\- Within {[repeat]d} milliseconds after a Ctrl+D that ended a step, a page, a sign-in, a
+        \\  model fetch, or a turn, Ctrl+D warns first.
         \\- Ctrl+N acts on the offer that the caption above the editor names. Under `Failed turn`,
         \\  Ctrl+N sends the conversation again. When the conversation ends with model text, Ctrl+N
         \\  also asks the model to continue from the committed work. The draft stays. Under
@@ -206,9 +208,9 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\  as editable text. An applied gist returns to the page of `/gist` instead of a line.
         \\  Tool changes stay. After a turn that ran `write`, `edit`, or `bash`, Ctrl+N warns first
         \\  and removes the turn on the second press.
-        \\- Within {d} milliseconds after the caption `Waiting message` closes, Ctrl+N warns first
-        \\  and acts on the offer on the second press. In that time, Ctrl+C with a draft warns first
-        \\  and clears the editor on the second press.
+        \\- Within {[repeat]d} milliseconds after the caption `Waiting message` closes, Ctrl+N warns
+        \\  first and acts on the offer on the second press. In that time, Ctrl+C with a draft warns
+        \\  first and clears the editor on the second press.
         \\- Esc dismisses a waiting offer. A dismissed canceled turn stays in the conversation. A
         \\  new turn, `/new`, and a rewind with `/rewind` dismiss the offer too.
         \\
@@ -236,8 +238,16 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\nothing then. Ctrl+C clears the editor, and it stops the check at an empty editor. A saved
         \\key that the provider later rejects stays saved until a replacement or `/logout`.
         \\
+        \\A pick of `{[account]s}` in `/login` lists the servers of `{[servers]s}` first. A pick
+        \\of a server opens the key step of that server. The caption then shows `Sign in:` with
+        \\`{[account]s}/<server>`. Without an entry in `{[servers]s}`, a pick of `{[account]s}`
+        \\opens no step, and Drinky names the missing config key instead. `/logout` and `/model`
+        \\also list the servers of `{[account]s}` first, but only the servers with a key. After a
+        \\sign-in to a server, the model step lists the models of that server.
+        \\
         \\A model fetch outside the model picker shows the caption `Model fetch:` and its account
-        \\above the editor. An MCP client can start such a fetch. The fetch takes these keys:
+        \\above the editor. For a server, the caption shows `{[account]s}/<server>`. An MCP
+        \\client can start such a fetch. The fetch takes these keys:
         \\
         \\- Enter runs `/mcp` or `/verbose` and clears its command line. Enter on `/` or `/help`
         \\  lists the commands that work during the fetch. Enter refuses other lines and keeps
@@ -279,7 +289,11 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\and a picker. A full-window page states its own keys in its header, and the editor
         \\carries the movement keys of a text field.
         \\
-    , .{ reference.repeat_window_ms, reference.repeat_window_ms, reference.repeat_window_ms });
+    , .{
+        .repeat = reference.repeat_window_ms,
+        .servers = config_keys.servers,
+        .account = application.support.config.server_account,
+    });
 }
 
 const reading_minutes = std.fmt.comptimePrint("{d}", .{

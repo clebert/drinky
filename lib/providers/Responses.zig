@@ -24,12 +24,22 @@ pub const Options = struct {
     endpoint: []const u8,
     codex_account_id: []const u8 = "",
     switches: Switches = .{},
+    efforts: Efforts = effort_names,
 };
 
 pub const Switches = struct {
     plain_reasoning: bool = false,
     require_parameters: bool = false,
     system_message: bool = false,
+    empty_message: bool = false,
+};
+
+pub const Efforts = std.EnumArray(core.Provider.Effort, []const u8);
+
+pub const effort_names: Efforts = names: {
+    var names: Efforts = undefined;
+    for (std.enums.values(core.Provider.Effort)) |level| names.set(level, @tagName(level));
+    break :names names;
 };
 
 const IdentifyOptions = struct {
@@ -189,7 +199,7 @@ fn writeBody(
     }
     if (request.effort) |effort| {
         try stringify.objectField("reasoning");
-        try stringify.write(.{ .effort = @tagName(effort), .summary = "auto" });
+        try stringify.write(.{ .effort = self.options.efforts.get(effort), .summary = "auto" });
     }
     if (request.tools.len > 0) {
         try stringify.objectField("tools");
@@ -613,7 +623,10 @@ fn outputItem(
             const part_text = json.string(part.getPtr("text")) orelse return reply.reject(.invalid);
             try text.appendSlice(arena, part_text);
         }
-        if (text.items.len == 0) return reply.reject(.invalid);
+        if (text.items.len == 0) {
+            if (!self.options.switches.empty_message) reply.reject(.invalid);
+            return;
+        }
         if (status == .incomplete) self.incomplete_message = true;
         try events.append(arena, .{ .output = .{ .message = text.items } });
         return;
@@ -1035,6 +1048,59 @@ test "the cache key goes out when the request holds one, and no effort sends no 
     const content = parsed.value.object.get("input").?.array.items[0].object
         .get("content").?.array.items[0].object;
     try std.testing.expectEqualStrings("input_text", content.get("type").?.string);
+}
+
+test "the effort goes out as the word that the options name for its level" {
+    const items = [_]core.Conversation.Item{.{ .message = .{ .role = .user, .text = "hi" } }};
+    var options = test_options;
+    options.efforts.set(.max, "think-max");
+    for ([_]struct { level: core.Provider.Effort, word: []const u8 }{
+        .{ .level = .max, .word = "think-max" },
+        .{ .level = .xhigh, .word = "xhigh" },
+    }) |case| {
+        const request = testRequest(&items, case.level);
+        const parsed = try Rig.body(options, &request);
+        defer parsed.deinit();
+        const reasoning = parsed.value.object.get("reasoning").?.object;
+        try std.testing.expectEqualStrings(case.word, reasoning.get("effort").?.string);
+    }
+}
+
+test "an empty message item fails the reply unless the empty message switch skips it" {
+    const frames = [_][]const u8{
+        \\{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1",
+        \\"status":"completed","call_id":"call_1","name":"read","arguments":"{}"}}
+        ,
+        \\{"type":"response.output_item.done","item":{"type":"message","id":"msg_1",
+        \\"role":"assistant","status":"completed","content":[{"type":"output_text","text":""}]}}
+        ,
+        \\{"type":"response.completed","response":{"status":"completed","output":[
+        \\{"type":"function_call","id":"fc_1","status":"completed","call_id":"call_1",
+        \\"name":"read","arguments":"{}"},{"type":"message","id":"msg_1","role":"assistant",
+        \\"status":"completed","content":[{"type":"output_text","text":""}]}]}}
+        ,
+    };
+    var strict: Rig = undefined;
+    strict.init(test_options);
+    defer strict.deinit();
+    try strict.frames.feed(&frames);
+    try strict.frames.expect(
+        \\tool_call:call_1|read|{}
+        \\failed:invalid_reply|-|
+        \\
+    );
+
+    var options = test_options;
+    options.switches.empty_message = true;
+    var tolerant: Rig = undefined;
+    tolerant.init(options);
+    defer tolerant.deinit();
+    try tolerant.frames.feed(&frames);
+    try tolerant.frames.expect(
+        \\tool_call:call_1|read|{}
+        \\stopped:complete|
+        \\
+    );
 }
 
 test "the system message switch sends the system prompt as the first developer message" {

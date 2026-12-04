@@ -19,17 +19,28 @@ pub const Account = struct {
     authenticated: bool,
     credential: std.meta.Tag(accounts.Account.Credential),
     load_failed: bool,
+    servers: bool,
+    servers_missing: bool,
     authors: bool,
     remembered: ?Remembered,
 
-    pub const Remembered = struct { model: []const u8, author: []const u8 };
+    pub const Remembered = struct { model: []const u8, author: []const u8, server: ?[]const u8 };
+};
+
+pub const Server = struct {
+    name: []const u8,
+    authenticated: bool,
+    load_failed: bool,
 };
 
 pub const Model = struct {
     name: []const u8,
     author: []const u8,
+    server: ?[]const u8,
     output_limit_unknown: bool,
 };
+
+const Origin = struct { author: []const u8, server: ?[]const u8 };
 
 pub const Effort = struct {
     requested: core.Provider.Effort,
@@ -112,14 +123,28 @@ pub fn accountsOf(
             .authenticated = registry.isAuthenticated(index),
             .credential = row.credential,
             .load_failed = registry.loadError(index) != null,
+            .servers = registry.hostsServers(index),
+            .servers_missing = registry.lacksServers(index),
             .authors = row.model_source == .public,
-            .remembered = if (remembered) |name|
-                .{ .model = name, .author = accounts.Metadata.authorOf(name) }
-            else
-                null,
+            .remembered = if (remembered) |name| remembered: {
+                const origin = originOf(index, name);
+                break :remembered .{
+                    .model = name,
+                    .author = origin.author,
+                    .server = origin.server,
+                };
+            } else null,
         };
     }
     return result;
+}
+
+pub fn serverOf(entry: *const accounts.Servers.Entry) Server {
+    return .{
+        .name = entry.server.name,
+        .authenticated = entry.key().signedIn(),
+        .load_failed = entry.load_error != null,
+    };
 }
 
 pub fn modelWithoutAuthor(name: []const u8) []const u8 {
@@ -127,11 +152,22 @@ pub fn modelWithoutAuthor(name: []const u8) []const u8 {
 }
 
 pub fn modelOf(account: usize, model: *const accounts.Model) Model {
+    const origin = originOf(account, model.name());
     return .{
         .name = model.name(),
-        .author = accounts.Metadata.authorOf(model.name()),
+        .author = origin.author,
+        .server = origin.server,
         .output_limit_unknown = model.outputLimitUnknown(&accounts.Account.table[account]),
     };
+}
+
+fn originOf(account: usize, name: []const u8) Origin {
+    const server = switch (accounts.Account.table[account].model_source) {
+        .server => accounts.Servers.serverOf(name),
+        .messages, .codex, .responses, .gemini, .tinker, .public => null,
+    };
+    const listed = if (server) |prefix| name[prefix.len + 1 ..] else name;
+    return .{ .author = accounts.Metadata.authorOf(listed), .server = server };
 }
 
 pub fn effortOf(choice: *const Choice) Effort {

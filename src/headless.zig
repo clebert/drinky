@@ -372,6 +372,13 @@ fn refuseStartup(
                 application.query.accountId(account),
             },
         ),
+        .servers_missing => |account| try writer.print(
+            "Set {s} in ~/.drinky/config.json to use the account {s}.",
+            .{
+                application.support.config.keyPath("servers"),
+                application.query.accountId(account),
+            },
+        ),
     }
     try writer.writeByte('\n');
     return false;
@@ -943,6 +950,10 @@ test "a run refuses an unknown model and names why it cannot use an account" {
             .model = "google-cloud-key/gemini-3.5-pro",
             .refusal = "Drinky could not load the google-cloud-key account because of error " ++
                 "FileNotFound.\n",
+        },
+        .{
+            .model = "server-key/llama/qwen4",
+            .refusal = "Set servers in ~/.drinky/config.json to use the account server-key.\n",
         },
     };
     for (cases) |case| {

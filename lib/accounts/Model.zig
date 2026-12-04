@@ -9,7 +9,7 @@ const Model = @This();
 
 pub const tokens_per_million = 1_000_000.0;
 
-pub const name_bytes_max = 64;
+pub const name_bytes_max = 128;
 
 name_buffer: [name_bytes_max]u8,
 name_length: u8,
@@ -88,6 +88,21 @@ pub fn serveAs(self: *Model, id: []const u8) error{BadModelName}!void {
     if (!validName(id)) return error.BadModelName;
     @memcpy(self.served_buffer[0..id.len], id);
     self.served_length = @intCast(id.len);
+}
+
+pub fn prefixed(self: *const Model, prefix: []const u8) error{BadModelName}!Model {
+    var buffer: [name_bytes_max]u8 = undefined;
+    var result = self.*;
+    const full = std.mem.print(&buffer, "{s}/{s}", .{ prefix, self.name() }) catch
+        return error.BadModelName;
+    if (!validName(full)) return error.BadModelName;
+    @memcpy(result.name_buffer[0..full.len], full);
+    result.name_length = @intCast(full.len);
+    const served = self.servedName() orelse return result;
+    const alias = std.mem.print(&buffer, "{s}/{s}", .{ prefix, served }) catch
+        return error.BadModelName;
+    try result.serveAs(alias);
+    return result;
 }
 
 pub fn servedName(self: *const Model) ?[]const u8 {
@@ -286,6 +301,20 @@ test "a model serves its name and its stated alias and no other name" {
     try std.testing.expect(model.serves("grok-4.20"));
     try std.testing.expect(model.serves("grok-4.20-0309-reasoning"));
     try std.testing.expect(!model.serves("grok-4.20-0309"));
+}
+
+test "a prefix names the model and its alias, and a name past the limit refuses it" {
+    var model = try init("qwen");
+    model.context_window = 131_072;
+    try model.serveAs("unsloth/Qwen3-GGUF");
+    const named = try model.prefixed("llama");
+    try std.testing.expectEqualStrings("llama/qwen", named.name());
+    try std.testing.expectEqualStrings("llama/unsloth/Qwen3-GGUF", named.servedName().?);
+    try std.testing.expectEqual(@as(?u64, 131_072), named.context_window);
+
+    const long = try init(core.text.repeat("x", name_bytes_max - 2));
+    try std.testing.expectError(error.BadModelName, long.prefixed("ab"));
+    try std.testing.expectEqual(name_bytes_max, (try long.prefixed("a")).name().len);
 }
 
 test "serveAs refuses an invalid alias and keeps the stated alias" {

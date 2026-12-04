@@ -55,6 +55,12 @@ The Google account reads `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_LOCA
 Gemini on Gemini Enterprise Agent Platform (Vertex AI). `/model` fetches the model list from the
 provider, so a new model needs no Drinky update.
 
+The `server-key` account reaches the servers that you run, such as llama.cpp or oMLX, on any host.
+Name each server in the `servers` map of `~/.drinky/config.json`, and give its entry a `base_url`,
+such as `{ "servers": { "llama": { "base_url": "http://127.0.0.1:8080/v1" } } }`. Each server needs
+the OpenAI Responses API and its own key. A server without authentication takes any text as its key.
+A model of a server reads `server-key/<server>/<model>`.
+
 Drinky is not affiliated with the providers. You use each account at your own risk. Make sure that
 the terms of your provider allow this use.
 

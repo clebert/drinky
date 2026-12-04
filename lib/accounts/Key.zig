@@ -15,7 +15,7 @@ value: ?[]const u8,
 mutex: std.Io.Mutex,
 
 pub const Options = struct {
-    directories: json_store.Directories,
+    path: []const u8,
     account: []const u8,
 };
 
@@ -27,7 +27,7 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, options: *const Options) error{O
     return .{
         .gpa = gpa,
         .io = io,
-        .path = try json_store.locate(gpa, &options.directories, .auth),
+        .path = try gpa.dupe(u8, options.path),
         .account = options.account,
         .value = null,
         .mutex = .init,

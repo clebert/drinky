@@ -1,4 +1,5 @@
 const std = @import("std");
+const accounts = @import("accounts");
 const Choice = @import("Choice.zig");
 const Record = @import("Record.zig");
 const Turns = @import("Turns.zig");
@@ -31,8 +32,13 @@ pub const Work = union(enum) {
     }
 };
 pub const Turn = struct { operation: u64, waiting: usize };
-pub const SignIn = struct { operation: u64, account: usize, callback: bool };
-pub const Fetch = struct { operation: u64, account: usize };
+pub const SignIn = struct {
+    operation: u64,
+    account: usize,
+    server: ?accounts.Servers.Name = null,
+    callback: bool,
+};
+pub const Fetch = struct { operation: u64, account: usize, server: ?accounts.Servers.Name = null };
 pub const Offer = union(enum) {
     none,
     retry,

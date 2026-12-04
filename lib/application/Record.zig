@@ -119,11 +119,16 @@ pub const Event = union(enum) {
     pub const AccountStep = struct { account: usize, step: Step };
     pub const Use = union(enum) { model: ModelChoice, account: AccountStep };
     pub const PathCause = struct { path: []const u8, cause: []const u8 };
-    pub const AccountCause = struct { account: usize, cause: []const u8 };
+    pub const AccountCause = struct {
+        account: usize,
+        server: ?[]const u8 = null,
+        cause: []const u8,
+    };
     pub const PathLimit = struct { path: []const u8, limit: usize };
-    pub const SignedIn = struct { account: usize, model: ?[]const u8 };
+    pub const SignedIn = struct { account: usize, server: ?[]const u8 = null, model: ?[]const u8 };
     pub const SignInFailure = struct {
         account: usize,
+        server: ?[]const u8 = null,
         reason: Reason,
         cause: []const u8,
 
@@ -175,15 +180,18 @@ pub const Event = union(enum) {
     };
     pub const CredentialsUnsaved = struct {
         account: usize,
+        server: ?[]const u8 = null,
         path: ?[]const u8,
         cause: []const u8,
 
         pub fn from(
             account: usize,
+            server: ?[]const u8,
             failure: *const @FieldType(accounts.oauth.store.Commit, "memory_only"),
         ) CredentialsUnsaved {
             return .{
                 .account = account,
+                .server = server,
                 .path = nonEmpty(failure.path),
                 .cause = @errorName(failure.save_error),
             };
@@ -191,6 +199,7 @@ pub const Event = union(enum) {
     };
     pub const SignedOut = struct {
         account: usize,
+        server: ?[]const u8 = null,
         rejected: bool,
         next: Next,
 
@@ -208,6 +217,7 @@ pub const Event = union(enum) {
     };
     pub const Fetch = struct {
         account: usize,
+        server: ?[]const u8 = null,
         count: usize,
         metadata_error: ?[]const u8 = null,
         models_save_error: ?[]const u8 = null,
@@ -215,6 +225,7 @@ pub const Event = union(enum) {
     };
     pub const FetchFailure = struct {
         account: usize,
+        server: ?[]const u8 = null,
         cause: []const u8,
         metadata_save_error: ?[]const u8 = null,
     };
@@ -330,9 +341,14 @@ pub const Event = union(enum) {
         pub const Reason = enum { relative, nul };
     };
 
-    pub fn fromRefresh(account: usize, refresh: *const accounts.Registry.Refresh) ?Event {
+    pub fn fromRefresh(
+        account: usize,
+        server: ?[]const u8,
+        refresh: *const accounts.Registry.Refresh,
+    ) ?Event {
         if (refresh.models_error) |err| return .{ .models_unfetched = .{
             .account = account,
+            .server = server,
             .cause = @errorName(err),
             .metadata_save_error = errorName(refresh.metadata_save_error),
         } };
@@ -341,6 +357,7 @@ pub const Event = union(enum) {
         if (!failed and refresh.count > 0) return null;
         return .{ .models_fetched = .{
             .account = account,
+            .server = server,
             .count = refresh.count,
             .metadata_error = errorName(refresh.metadata_error),
             .models_save_error = errorName(refresh.models_save_error),
@@ -625,10 +642,10 @@ test "a sign-in error maps to the reason of its words and keeps its error name" 
 
 test "a model fetch reports a failed fetch, a failed write, and an empty list, and nothing else" {
     const account = accounts.testing.anthropic_api_key;
-    try std.testing.expect(Event.fromRefresh(account, &.{ .count = 2 }) == null);
+    try std.testing.expect(Event.fromRefresh(account, null, &.{ .count = 2 }) == null);
     try std.testing.expectEqualDeep(
         Event{ .models_fetched = .{ .account = account, .count = 0 } },
-        Event.fromRefresh(account, &.{ .count = 0 }).?,
+        Event.fromRefresh(account, null, &.{ .count = 0 }).?,
     );
     try std.testing.expectEqualDeep(
         Event{ .models_fetched = .{
@@ -637,7 +654,7 @@ test "a model fetch reports a failed fetch, a failed write, and an empty list, a
             .metadata_error = "Timeout",
             .metadata_save_error = "StoreBusy",
         } },
-        Event.fromRefresh(account, &.{
+        Event.fromRefresh(account, null, &.{
             .count = 2,
             .metadata_error = error.Timeout,
             .metadata_save_error = error.StoreBusy,
@@ -649,7 +666,7 @@ test "a model fetch reports a failed fetch, a failed write, and an empty list, a
             .cause = "ConnectionRefused",
             .metadata_save_error = "StoreBusy",
         } },
-        Event.fromRefresh(account, &.{
+        Event.fromRefresh(account, null, &.{
             .count = 2,
             .models_error = error.ConnectionRefused,
             .metadata_save_error = error.StoreBusy,
@@ -673,14 +690,14 @@ test "a failure, an attempt, and an unsaved credential hold no empty text" {
     };
     try std.testing.expectEqual(@as(?[]const u8, null), Event.Attempt.from(&attempt).details);
     const account = accounts.testing.anthropic_plan;
-    const unknown = Event.CredentialsUnsaved.from(account, &.{
+    const unknown = Event.CredentialsUnsaved.from(account, null, &.{
         .path = "",
         .save_error = error.StoreBusy,
     });
     try std.testing.expectEqual(@as(?[]const u8, null), unknown.path);
     try std.testing.expectEqualStrings(
         "/auth.json",
-        Event.CredentialsUnsaved.from(account, &.{
+        Event.CredentialsUnsaved.from(account, null, &.{
             .path = "/auth.json",
             .save_error = error.StoreBusy,
         }).path.?,
