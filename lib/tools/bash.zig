@@ -1173,7 +1173,7 @@ test "a cancel during the spill write ends the call as canceled" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cancel: testing.CancelIo = .init(.file_write);
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
@@ -1202,7 +1202,7 @@ test "bash saves a spill in /tmp when TMPDIR is relative" {
 test "a cancel during spill cleanup ends the call and removes the file" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
@@ -1219,7 +1219,7 @@ test "a cancel during spill cleanup ends the call and removes the file" {
 test "a stalled spill returns the output tail without a path" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
@@ -1238,7 +1238,7 @@ test "a stalled spill returns the output tail without a path" {
 
 test "spill creation releases allocations when an allocation fails" {
     const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
     defer gpa.free(root);
