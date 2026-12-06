@@ -29,7 +29,8 @@ Start a review only at the request of the user. Do not start one automatically a
 Read the environment first:
 
 ```sh
-printf 'run=%s model=%s effort=%s\n' "$DRINKY_RUN" "$DRINKY_MODEL" "$DRINKY_EFFORT"
+printf 'DRINKY_RUN=%s\nDRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' \
+  "$DRINKY_RUN" "$DRINKY_MODEL" "$DRINKY_EFFORT"
 ```
 
 When `DRINKY_RUN` is set, you are the reviewer. A run has no `subagent` tool. Do the review
