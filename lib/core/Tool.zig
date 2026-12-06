@@ -213,6 +213,7 @@ pub const Progress = union(enum) {
         phase: Phase,
         phase_started_ms: i64,
         reports: u64,
+        context: ?Context = null,
 
         pub fn writeNote(
             self: *const Subagent,
@@ -249,6 +250,11 @@ pub const Progress = union(enum) {
                 },
             }
         }
+    };
+
+    pub const Context = struct {
+        tokens: ?u64,
+        window: ?u64,
     };
 
     pub const Phase = union(enum) {
@@ -340,6 +346,7 @@ pub const Progress = union(enum) {
                     .phase = try subagent.phase.dupe(gpa),
                     .phase_started_ms = subagent.phase_started_ms,
                     .reports = subagent.reports,
+                    .context = subagent.context,
                 } };
             },
         };

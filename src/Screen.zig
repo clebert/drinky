@@ -120,7 +120,12 @@ pub const Turn = struct {
     work_hash: ?u64,
     work_track: layout.Track,
 
-    const WorkOptions = struct { now_ms: i64, open: ?Transcript.Run, verbose: bool };
+    const WorkOptions = struct {
+        now_ms: i64,
+        open: ?Transcript.Run,
+        verbose: bool,
+        thresholds: application.Settings.Gauge,
+    };
 
     const empty: Turn = .{
         .calls = .empty,
@@ -169,7 +174,10 @@ pub const Turn = struct {
             .thinking = self.thinking and !options.verbose,
         };
         const open: ui.Block.Work.Summary.Open = if (self.runningSubagent()) |subagent| .{
-            .actor = .subagent,
+            .actor = .{ .subagent = .{
+                .context = subagent.context,
+                .thresholds = options.thresholds,
+            } },
             .phase = subagent.phase,
         } else .{
             .actor = .agent,
@@ -806,6 +814,7 @@ pub fn paint(
                 .now_ms = time.awake_ms,
                 .open = self.transcript.openWork(),
                 .verbose = self.verbose,
+                .thresholds = self.gauge,
             });
             break :turn .{
                 .turn = .{
@@ -3335,7 +3344,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 }
 
-test "a subagent work row shows its phase and drops the command, then the time as it narrows" {
+test "a subagent work row drops the command, then the context, then the time as it narrows" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3371,14 +3380,17 @@ test "a subagent work row shows its phase and drops the command, then the time a
         } },
         .phase_started_ms = 184_000,
         .reports = 2,
+        .context = .{ .tokens = 58_000, .window = 128_000 },
     } } } });
     rig.time.awake_ms = 904_000;
-    const identity = "Work: subagent runs bash $ zig build test · Time: 15m 4s";
+    const identity = "Work: subagent runs bash $ zig build test · Time: 15m 4s · Context: 45%";
     const reduced = "Work: subagent runs bash";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
         .{ .columns = 80, .expected = identity },
-        .{ .columns = 56, .expected = identity },
-        .{ .columns = 55, .expected = reduced ++ " · Time: 15m 4s" },
+        .{ .columns = 71, .expected = identity },
+        .{ .columns = 70, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
+        .{ .columns = 54, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
+        .{ .columns = 53, .expected = reduced ++ " · Time: 15m 4s" },
         .{ .columns = 39, .expected = reduced ++ " · Time: 15m 4s" },
         .{ .columns = 38, .expected = reduced },
         .{ .columns = 24, .expected = reduced },
@@ -3388,6 +3400,53 @@ test "a subagent work row shows its phase and drops the command, then the time a
         const painted = try rig.paintPlain(case.columns);
         defer gpa.free(painted);
         try expectSummary(painted, case.expected);
+    }
+}
+
+test "the context gauge of a subagent work row takes the words and roles of the status gauge" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { tokens: u64, shown: []const u8, role: []const u8 }{
+        .{ .tokens = 500_000, .shown = "50%", .role = "" },
+        .{ .tokens = 750_000, .shown = "75%", .role = "\x1b[33m" },
+        .{ .tokens = 900_000, .shown = "90%", .role = "\x1b[31m" },
+    };
+    for (cases) |case| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        rig.screen.setVerbose(!rig.screen.verbose);
+        try rig.start("prompt");
+        try rig.apply(&.{ .context = case.tokens });
+        const call: core.Tool.Call = .{ .id = "s1", .name = "subagent", .arguments = "{}" };
+        try rig.apply(&.{ .tool_call_started = call.name });
+        try rig.apply(&.{ .tool_started = call });
+        try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
+            .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+            .phase = .thinking,
+            .phase_started_ms = 0,
+            .reports = 1,
+            .context = .{ .tokens = case.tokens, .window = testModel().context_window },
+        } } } });
+        const plain = try rig.paintPlain(120);
+        defer gpa.free(plain);
+        const row = try gpa.print("Work: subagent thinks · Time: 0s · Context: {s}", .{case.shown});
+        defer gpa.free(row);
+        try expectSummary(plain, row);
+        const status = try gpa.print("Context: {s} (", .{case.shown});
+        defer gpa.free(status);
+        try testing.expectContains(plain, status);
+        if (case.role.len == 0) {
+            const muted = try gpa.print(" · Context: {s}", .{case.shown});
+            defer gpa.free(muted);
+            try testing.expectContains(rig.out.written(), muted);
+            continue;
+        }
+        const accented = try gpa.print("Context: {s}\x1b[2m{s}", .{ case.role, case.shown });
+        defer gpa.free(accented);
+        try testing.expectContains(rig.out.written(), accented);
+        const status_accented = try gpa.print("Context: \x1b[0m{s}{s}", .{ case.role, case.shown });
+        defer gpa.free(status_accented);
+        try testing.expectContains(rig.out.written(), status_accented);
     }
 }
 

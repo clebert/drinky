@@ -5,6 +5,7 @@ const format = @import("../format.zig");
 const core = @import("core");
 const terminal = @import("terminal");
 const Caption = @import("Caption.zig");
+const gauge = @import("gauge.zig");
 const markdown = @import("markdown.zig");
 const Message = @import("Message.zig");
 const paint = @import("paint.zig");
@@ -46,7 +47,15 @@ pub const Work = struct {
             actor: Actor,
             phase: application.ToolProgress.Phase,
 
-            pub const Actor = enum { agent, subagent };
+            pub const Actor = union(enum) {
+                agent,
+                subagent: Subagent,
+            };
+
+            pub const Subagent = struct {
+                context: ?application.ToolProgress.Context,
+                thresholds: application.Settings.Gauge,
+            };
         };
 
         pub const Closed = struct {
@@ -73,15 +82,27 @@ pub const Work = struct {
             var time_buffer: [24]u8 = undefined;
             const time = format.durationSeconds(&time_buffer, self.elapsed_ms);
             try writer.print("{s}Time: {s}", .{ paint.separator, time });
-            layout.appendField(writer.buffered().len);
+            layout.appendField(.{ .end = writer.buffered().len });
             switch (self.state) {
-                .open => {},
+                .open => |*open| switch (open.actor) {
+                    .agent => {},
+                    .subagent => |*subagent| {
+                        const context = subagent.context orelse return;
+                        try writer.writeAll(paint.separator);
+                        const accent = try gauge.writeContext(writer, &.{
+                            .context = context,
+                            .form = .short,
+                            .thresholds = subagent.thresholds,
+                        });
+                        layout.appendField(.{ .end = writer.buffered().len, .accent = accent });
+                    },
+                },
                 .closed => |*closed| {
                     try writer.print(
                         "{s}Tool calls: {d}",
                         .{ paint.separator, closed.tool_call_count },
                     );
-                    layout.appendField(writer.buffered().len);
+                    layout.appendField(.{ .end = writer.buffered().len });
                 },
             }
         }
@@ -145,8 +166,8 @@ pub const Work = struct {
         field_buffer: [2]paint.Metadata.Field = @splat(.{ .end = 0 }),
         field_count: usize = 0,
 
-        fn appendField(self: *Layout, end: usize) void {
-            self.field_buffer[self.field_count] = .{ .end = end };
+        fn appendField(self: *Layout, field: paint.Metadata.Field) void {
+            self.field_buffer[self.field_count] = field;
             self.field_count += 1;
         }
 
@@ -1193,7 +1214,7 @@ test "an open work summary words each phase with a verb and keeps the main comma
     };
     for (cases) |case| {
         const summary: Work.Summary = .{ .elapsed_ms = 0, .state = .{ .open = .{
-            .actor = .subagent,
+            .actor = .{ .subagent = .{ .context = null, .thresholds = .{} } },
             .phase = case.phase,
         } } };
         const row = summary.row();

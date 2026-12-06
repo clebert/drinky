@@ -350,7 +350,8 @@
               <span class="dim accent"
                 ><span class="activity">Work: agent waits for the model</span
                 ><span class="command"></span></span
-              ><span class="dim time"> · Time: <span class="elapsed">0s</span></span>
+              ><span class="dim time"> · Time: <span class="elapsed">0s</span></span
+              ><span class="dim work-context" hidden></span>
             </p>
             <div class="edge top"></div>
             <div class="editor"><span class="cursor"></span></div>
@@ -405,15 +406,27 @@ zig build -Doptimize=safe
         { text: "Work: subagent starts", ms: 1000, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
         { text: "Work: subagent thinks", ms: 3000 },
-        { text: "Work: subagent calls bash", ms: 500, readings: [{ charge: 0.06 }] },
+        {
+          text: "Work: subagent calls bash",
+          ms: 500,
+          readings: [{ charge: 0.06, subagentTokens: 24000 }],
+        },
         { text: "Work: subagent runs bash", command: "git diff", ms: 600, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1200, quiet: true },
         { text: "Work: subagent thinks", ms: 4000 },
-        { text: "Work: subagent calls read, grep", ms: 800, readings: [{ charge: 0.04 }] },
+        {
+          text: "Work: subagent calls read, grep",
+          ms: 800,
+          readings: [{ charge: 0.04, subagentTokens: 41000 }],
+        },
         { text: "Work: subagent runs read, grep", ms: 600, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1200, quiet: true },
         { text: "Work: subagent thinks", ms: 3000 },
-        { text: "Work: subagent calls bash", ms: 500, readings: [{ charge: 0.04 }] },
+        {
+          text: "Work: subagent calls bash",
+          ms: 500,
+          readings: [{ charge: 0.04, subagentTokens: 63000 }],
+        },
         { text: "Work: subagent runs bash", command: "zig build test", ms: 8000, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
         { text: "Work: subagent thinks", ms: 4000 },
@@ -439,6 +452,7 @@ zig build -Doptimize=safe
       }, 0);
 
       const contextWindow = 500000;
+      const subagentContextWindow = 200000;
       const quotaWait = "4h";
       const opening = { contextTokens: 34000, cost: 0.42, quota: 8, cache: 96 };
       const reductions = [
@@ -469,6 +483,7 @@ zig build -Doptimize=safe
       const command = document.querySelector(".command");
       const elapsed = document.querySelector(".elapsed");
       const time = document.querySelector(".time");
+      const workContext = document.querySelector(".work-context");
       const topEdge = document.querySelector(".top");
       const bottomEdge = document.querySelector(".bottom");
       const probe = document.createElement("span");
@@ -493,6 +508,7 @@ zig build -Doptimize=safe
         for (const reading of readings) {
           if (reading.ms > ms) break;
           state.contextTokens = reading.contextTokens ?? state.contextTokens;
+          state.subagentTokens = reading.subagentTokens ?? state.subagentTokens;
           state.quota = reading.quota ?? state.quota;
           state.cache = reading.cache ?? state.cache;
           state.cost += reading.charge ?? 0;
@@ -578,13 +594,24 @@ zig build -Doptimize=safe
         edge.style.setProperty("--segment-length", `${covered * columnWidth}px`);
       }
 
-      function fitWork(phase, shownTime, columns) {
-        const detail = phase.command ? ` $ ${phase.command}` : "";
-        const fieldColumns = " · Time: ".length + shownTime.length;
-        if (phase.text.length + detail.length + fieldColumns <= columns) {
-          return { detail, timeShown: true };
+      function workFields(phase, shownTime, subagentTokens) {
+        const fields = [` · Time: ${shownTime}`];
+        if (phase.text.startsWith("Work: subagent") && subagentTokens !== undefined) {
+          const percent = Math.round((subagentTokens / subagentContextWindow) * 100);
+          fields.push(` · Context: ${percent}%`);
         }
-        return { detail: "", timeShown: phase.text.length + fieldColumns <= columns };
+        return fields;
+      }
+
+      function fitWork(phase, fields, columns) {
+        const detail = phase.command ? ` $ ${phase.command}` : "";
+        const width = (count) => fields.slice(0, count).reduce((sum, text) => sum + text.length, 0);
+        if (phase.text.length + detail.length + width(fields.length) <= columns) {
+          return { detail, kept: fields.length };
+        }
+        let kept = fields.length;
+        while (kept > 0 && phase.text.length + width(kept) > columns) kept -= 1;
+        return { detail: "", kept };
       }
 
       function drawSegment(columns, tick, quietTicks) {
@@ -606,12 +633,17 @@ zig build -Doptimize=safe
         const shownTime = duration(ms);
         const glyphWidth = probe.getBoundingClientRect().width / 10;
         const columns = Math.max(1, Math.floor(topEdge.clientWidth / glyphWidth));
-        const fit = fitWork(phase, shownTime, columns);
+        const state = statusAt(ms);
+        const fields = workFields(phase, shownTime, state.subagentTokens);
+        const fit = fitWork(phase, fields, columns);
         if (activity.textContent !== phase.text) activity.textContent = phase.text;
         if (command.textContent !== fit.detail) command.textContent = fit.detail;
         if (elapsed.textContent !== shownTime) elapsed.textContent = shownTime;
-        time.hidden = !fit.timeShown;
-        drawStatus(statusAt(ms), columns);
+        time.hidden = fit.kept < 1;
+        const contextText = fields[1] ?? "";
+        if (workContext.textContent !== contextText) workContext.textContent = contextText;
+        workContext.hidden = fit.kept < 2;
+        drawStatus(state, columns);
         const tick = still.matches ? 0 : Math.floor(runMs / frameMs);
         const phaseStartTick = Math.floor((runMs - (ms - startedMs)) / frameMs);
         const quietTicks = phase.quiet && !still.matches ? tick - phaseStartTick : 0;

@@ -6,6 +6,7 @@ const core = @import("core");
 const terminal = @import("terminal");
 
 const attribute = @import("attribute.zig");
+const gauge = @import("gauge.zig");
 const Message = @import("Message.zig");
 const paint = @import("paint.zig");
 const role = @import("role.zig");
@@ -43,8 +44,6 @@ const Directory = struct {
 
 const directory_bytes_max = 96;
 
-const context_label = "Context: ";
-
 const signed_out_value = "signed out";
 const no_model_value = "none";
 
@@ -55,7 +54,7 @@ const branch_prefix_columns_max = 16;
 const Parts = struct {
     place: Form,
     branch: Form,
-    context: Context,
+    context: gauge.Form,
     quota_wait: bool,
     cost: bool,
     quota_short: bool,
@@ -68,8 +67,6 @@ const Parts = struct {
     access: bool,
 
     const Form = enum { full, short, hidden };
-
-    const Context = enum { full, short };
 
     const all: Parts = .{
         .place = .full,
@@ -128,7 +125,7 @@ const Line = struct {
     }
 
     fn mark(self: *Line, start: usize, name: role.Name) void {
-        if (name == .muted or self.count == self.runs.len) return;
+        if (self.count == self.runs.len) return;
         self.runs[self.count] = .{ .start = start, .end = self.offset(), .name = name };
         self.count += 1;
     }
@@ -159,12 +156,6 @@ fn reduce(parts: *Parts, reduction: Reduction) void {
 }
 
 const runs_max = 3;
-
-fn pressureRole(gauge: application.Settings.Gauge, used_percent: f64) role.Name {
-    if (used_percent >= gauge.percent_error) return .@"error";
-    if (used_percent >= gauge.percent_warning) return .warning;
-    return .muted;
-}
 
 fn paintRuns(sink: *terminal.View.Sink, line: *const Line, kept: []const u8) !void {
     var cursor: usize = 0;
@@ -371,29 +362,13 @@ fn writeBranch(out: *std.Io.Writer, branch: []const u8, form: Parts.Form) !void 
     try out.writeAll(paint.ellipsis);
 }
 
-fn writeContext(line: *Line, info: *const Info, form: Parts.Context) !void {
-    const context = info.context_tokens orelse
-        return line.out.writeAll(context_label ++ "unknown");
-    const window = info.context_window orelse {
-        try line.out.writeAll(context_label);
-        return writeTokens(&line.out, context);
-    };
-    const percent = if (window > 0)
-        asFloat(context) / asFloat(window) * 100.0
-    else
-        0.0;
-    const shown = @round(percent);
-    try line.out.writeAll(context_label);
-    const value_start = line.offset();
-    try line.out.print("{d:.0}%", .{shown});
-    if (form == .full) {
-        try line.out.writeAll(" (");
-        try writeTokens(&line.out, context);
-        try line.out.writeByte('/');
-        try writeTokens(&line.out, window);
-        try line.out.writeByte(')');
-    }
-    line.mark(value_start, pressureRole(info.gauge, shown));
+fn writeContext(line: *Line, info: *const Info, form: gauge.Form) !void {
+    const maybe_accent = try gauge.writeContext(&line.out, &.{
+        .context = .{ .tokens = info.context_tokens, .window = info.context_window },
+        .form = form,
+        .thresholds = info.gauge,
+    });
+    if (maybe_accent) |accent| line.mark(accent.start, accent.role);
 }
 
 fn writeCost(line: *Line, info: *const Info) !void {
@@ -417,7 +392,7 @@ fn writeCache(line: *Line, info: *const Info) !void {
 fn writeQuotaWindow(
     line: *Line,
     window: *const application.Quota.Window,
-    gauge: application.Settings.Gauge,
+    thresholds: application.Settings.Gauge,
     wait_seconds: ?u64,
 ) !void {
     const used = @round(@max(0.0, @min(100.0, window.used_percent)));
@@ -431,7 +406,7 @@ fn writeQuotaWindow(
         try writeWait(&line.out, seconds);
         try line.out.writeByte(')');
     }
-    line.mark(value_start, pressureRole(gauge, used));
+    if (gauge.pressure(thresholds, used)) |name| line.mark(value_start, name);
 }
 
 fn waitSeconds(reset_seconds: ?u64, age_ms: i64) ?u64 {
@@ -461,16 +436,6 @@ fn writeQuotaLabel(out: *std.Io.Writer, maybe_minutes: ?u32) !void {
 fn roundedCount(duration: *const struct { seconds: u64, unit_seconds: u64 }) u64 {
     const unit_seconds = duration.unit_seconds;
     return @divFloor(duration.seconds + @divFloor(unit_seconds, 2), unit_seconds);
-}
-
-fn writeTokens(out: *std.Io.Writer, count: u64) !void {
-    const thousand = 1000;
-    const million = 1000 * thousand;
-    if (count < thousand) return out.print("{d}", .{count});
-    if (count < 10 * thousand) return out.print("{d:.1}k", .{asFloat(count) / 1000.0});
-    if (count < million) return out.print("{d}k", .{@divFloor(count +| 500, thousand)});
-    if (count < 10 * million) return out.print("{d:.1}M", .{asFloat(count) / 1_000_000.0});
-    return out.print("{d}M", .{@divFloor(count +| 500 * thousand, million)});
 }
 
 fn asFloat(count: u64) f64 {
@@ -879,7 +844,7 @@ test "a cut keeps the color it lands in and drops the color it takes away" {
     const gpa = std.testing.allocator;
     var info = test_info;
     info.context_tokens = 950_000;
-    const label_columns = terminal.width.ofText(context_label);
+    const label_columns = terminal.width.ofText(gauge.context_label);
     var rig: testing.Rig = undefined;
     rig.init(gpa);
     defer rig.deinit();
@@ -887,7 +852,7 @@ test "a cut keeps the color it lands in and drops the color it takes away" {
 
     const painted = try rig.painted();
     try testing.expectShows(painted, &.{
-        comptime role.sequence(.muted) ++ context_label ++ attribute.sequence(.reset) ++
+        comptime role.sequence(.muted) ++ gauge.context_label ++ attribute.sequence(.reset) ++
             role.sequence(.@"error") ++ "9",
         comptime role.sequence(.muted) ++ paint.ellipsis,
     });
@@ -896,7 +861,7 @@ test "a cut keeps the color it lands in and drops the color it takes away" {
     label_rig.init(gpa);
     defer label_rig.deinit();
     try renderForTest(&label_rig, &info, label_columns + 1);
-    try testing.expectShows(try label_rig.painted(), &.{context_label});
+    try testing.expectShows(try label_rig.painted(), &.{gauge.context_label});
     try expectNoColor(try label_rig.painted());
 }
 

@@ -45,10 +45,11 @@ const Parts = struct {
 
     fn field(self: *Parts, comptime template: []const u8, args: anytype, warning: bool) !void {
         try self.writer.writeAll(ui.paint.separator);
+        const value_start = self.writer.buffered().len;
         try self.writer.print(template, args);
         try self.fields.append(self.gpa, .{
             .end = self.writer.buffered().len,
-            .warning = warning,
+            .accent = if (warning) .{ .start = value_start, .role = .warning } else null,
         });
     }
 };

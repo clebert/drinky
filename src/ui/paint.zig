@@ -190,7 +190,9 @@ pub const Metadata = struct {
 
     pub const Field = struct {
         end: usize,
-        warning: bool = false,
+        accent: ?Accent = null,
+
+        pub const Accent = struct { start: usize, role: role.Name };
     };
 
     fn fieldStart(self: *const Metadata, index: usize) usize {
@@ -538,16 +540,13 @@ const identity_bytes_max = 1024;
 const Fitted = struct { whole: bool, kept: ?usize };
 
 fn fitMetadata(text: []const u8, metadata: *const Metadata, columns: usize) Fitted {
-    if (metadata.identity.detail == null) return .{
-        .whole = true,
-        .kept = keptFields(text, metadata, .{ .columns = columns, .whole = true }),
+    const whole = keptFields(text, metadata, .{ .columns = columns, .whole = true });
+    if (metadata.identity.detail == null) return .{ .whole = true, .kept = whole };
+    if (whole) |kept| if (kept == metadata.fields.len) return .{ .whole = true, .kept = kept };
+    return .{
+        .whole = false,
+        .kept = keptFields(text, metadata, .{ .columns = columns, .whole = false }),
     };
-    if (keptFields(text, metadata, .{ .columns = columns, .whole = true })) |kept| {
-        if (metadata.fields.len == 0 or kept > 0) return .{ .whole = true, .kept = kept };
-    }
-    const reduced = keptFields(text, metadata, .{ .columns = columns, .whole = false }) orelse
-        return .{ .whole = false, .kept = null };
-    return .{ .whole = false, .kept = @min(reduced, 1) };
 }
 
 fn keptFields(text: []const u8, metadata: *const Metadata, options: struct {
@@ -626,15 +625,15 @@ fn metadataCells(sink: *terminal.View.Sink, metadata: *const Metadata, options: 
     const whole: Cut = .{ .kept = identity.text, .shortened = false };
     try dimCut(sink, &whole, &.{ .role = identity.identity.role, .base = options.role });
     for (metadata.fields[0..kept], 0..) |field, index| {
-        const field_text = text[metadata.fieldStart(index)..field.end];
-        if (!field.warning) {
-            try sink.text(field_text);
+        const start = metadata.fieldStart(index);
+        const accent = field.accent orelse {
+            try sink.text(text[start..field.end]);
             continue;
-        }
-        std.debug.assert(std.mem.startsWith(u8, field_text, separator));
-        try sink.text(separator);
-        const warning: Cut = .{ .kept = field_text[separator.len..], .shortened = false };
-        try dimCut(sink, &warning, &.{ .role = .warning, .base = options.role });
+        };
+        std.debug.assert(start <= accent.start and accent.start <= field.end);
+        try sink.text(text[start..accent.start]);
+        const accented: Cut = .{ .kept = text[accent.start..field.end], .shortened = false };
+        try dimCut(sink, &accented, &.{ .role = accent.role, .base = options.role });
     }
 }
 

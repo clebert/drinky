@@ -300,6 +300,7 @@ fn hashProgress(hasher: *std.hash.Wyhash, progress: *const core.Tool.Progress) v
                 subagent.agent.effort,
                 subagent.phase_started_ms,
                 subagent.reports,
+                subagent.context,
             });
             hasher.update(subagent.agent.model);
             subagent.phase.hash(hasher);

@@ -13,7 +13,7 @@ writer: ?std.Io.File,
 pub const environment = "DRINKY_REPORT_FD";
 pub const names_max = 4;
 
-const header = "drinky\x00\x04";
+const header = "drinky\x00\x05";
 const prefix_bytes = header.len + 1 + 2;
 const atomic_bytes_max = 512;
 const payload_bytes_max = atomic_bytes_max - prefix_bytes;
@@ -33,9 +33,10 @@ pub const Report = union(enum) {
     phase: core.Tool.Progress.Phase,
     quota: core.Provider.Quota,
     credits: core.Provider.Credits,
+    context: core.Tool.Progress.Context,
 };
 
-const Kind = enum(u8) { cost = 1, phase = 2, quota = 3, credits = 4 };
+const Kind = enum(u8) { cost = 1, phase = 2, quota = 3, credits = 4, context = 5 };
 
 const PhaseTag = std.meta.Tag(core.Tool.Progress.Phase);
 
@@ -82,6 +83,11 @@ pub const Writer = struct {
                 payload.writeInt(u64, @bitCast(credits.used), .little) catch unreachable;
                 break :credits .credits;
             },
+            .context => |context| context: {
+                writeOptional(u64, &payload, context.tokens) catch unreachable;
+                writeOptional(u64, &payload, context.window) catch unreachable;
+                break :context .context;
+            },
         };
         @memcpy(record[0..header.len], header);
         record[header.len] = @backingInt(kind);
@@ -90,7 +96,7 @@ pub const Writer = struct {
         const bytes = record[0 .. prefix_bytes + length];
         const room: Room = switch (report.*) {
             .cost => .wait,
-            .phase, .quota, .credits => .drop,
+            .phase, .quota, .credits, .context => .drop,
         };
         for (0..system_attempts_max) |_| {
             const result = std.posix.system.write(self.file.handle, bytes.ptr, bytes.len);
@@ -200,6 +206,11 @@ pub const Decoder = struct {
                 const used: f64 = @bitCast(try payload.takeInt(u64, .little));
                 if (!valid(total) or !valid(used)) return error.InvalidReport;
                 return .{ .credits = .{ .total = total, .used = used } };
+            },
+            .context => {
+                const tokens = try readOptional(u64, payload);
+                const window = try readOptional(u64, payload);
+                return .{ .context = .{ .tokens = tokens, .window = window } };
             },
         }
     }
@@ -372,7 +383,7 @@ fn setFlags(
     return error.SystemResources;
 }
 
-test "the report pipe carries costs, phases, quotas, and credits and decodes split records" {
+test "the report pipe carries costs, phases, quotas, credits, and contexts in split records" {
     const io = std.testing.io;
     var pipe = try init();
     defer pipe.deinit(io);
@@ -397,6 +408,8 @@ test "the report pipe carries costs, phases, quotas, and credits and decodes spl
     try writer.send(&.{ .quota = quota });
     try writer.send(&.{ .quota = partial_quota });
     try writer.send(&.{ .credits = .{ .total = 10, .used = 2.864085024 } });
+    try writer.send(&.{ .context = .{ .tokens = 45_000, .window = 128_000 } });
+    try writer.send(&.{ .context = .{ .tokens = null, .window = null } });
     pipe.closeWriter(io);
 
     var decoder: Decoder = .{};
@@ -443,13 +456,21 @@ test "the report pipe carries costs, phases, quotas, and credits and decodes spl
                     core.Provider.Credits{ .total = 10, .used = 2.864085024 },
                     report.credits,
                 ),
+                8 => try std.testing.expectEqual(
+                    core.Tool.Progress.Context{ .tokens = 45_000, .window = 128_000 },
+                    report.context,
+                ),
+                9 => try std.testing.expectEqual(
+                    core.Tool.Progress.Context{ .tokens = null, .window = null },
+                    report.context,
+                ),
                 else => return error.TestUnexpectedResult,
             }
             seen += 1;
         }
     }
     try decoder.finish();
-    try std.testing.expectEqual(@as(usize, 8), seen);
+    try std.testing.expectEqual(@as(usize, 10), seen);
 }
 
 fn framed(buffer: *[atomic_bytes_max]u8, kind: Kind, payload: []const u8) []const u8 {

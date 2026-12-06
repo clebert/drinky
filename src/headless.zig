@@ -39,6 +39,8 @@ const Listener = struct {
     activity: Activity = .{},
     quota_sent: ?application.Statistics.Reading(application.Quota) = null,
     credits_sent: ?application.Statistics.Reading(application.Credits) = null,
+    context_tokens_sent: ?u64 = (application.Statistics{}).context_tokens,
+    context_window: ?u64 = null,
 
     const sink_vtable: application.Sink.VTable = .{ .emit = emit };
     const mailbox_vtable: application.Mailbox.VTable = .{ .post = post };
@@ -106,7 +108,10 @@ const Listener = struct {
                 self.activity.observeText(text.id);
                 self.reportPhase();
             },
-            .state => self.reportPhase(),
+            .state => |*state| {
+                if (state.choice.model) |*model| self.context_window = model.context_window;
+                self.reportPhase();
+            },
             .statistics => |*statistics| self.reportReadings(statistics),
             .snapshot,
             .replace_record,
@@ -158,9 +163,16 @@ const Listener = struct {
         }
         if (!std.meta.eql(statistics.credits, self.credits_sent)) {
             self.credits_sent = statistics.credits;
-            const reading = statistics.credits orelse return;
-            reporter.send(&.{ .credits = reading.value }) catch {};
+            if (statistics.credits) |reading| {
+                reporter.send(&.{ .credits = reading.value }) catch {};
+            }
         }
+        if (std.meta.eql(statistics.context_tokens, self.context_tokens_sent)) return;
+        self.context_tokens_sent = statistics.context_tokens;
+        reporter.send(&.{ .context = .{
+            .tokens = statistics.context_tokens,
+            .window = self.context_window,
+        } }) catch {};
     }
 
     fn report(self: *Listener, options: *const Options) !bool {
@@ -580,6 +592,31 @@ test "a run reports each new quota and credit reading once for the subagent tool
     }
 }
 
+test "a run reports its context with the window of its model for the subagent tool" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
+    defer rig.deinit();
+    var catalog: accounts.testing.Rig = undefined;
+    try catalog.init(gpa, std.testing.io, &.{ .home = rig.directory });
+    defer catalog.deinit();
+    var model = try accounts.Model.init("windowed-child");
+    model.context_window = 128_000;
+    try catalog.registry.catalog.setAccount(accounts.testing.openai_api_key, &.{model});
+    var reports: Reports = undefined;
+    try reports.init();
+    defer reports.deinit();
+    try rig.reportTo(&reports.pipe);
+
+    try std.testing.expect(try rig.ask(.high, "openai-api-key/windowed-child", "check"));
+    try reports.collect();
+    try std.testing.expectEqualSlices(
+        application.ToolProgress.Context,
+        &.{.{ .tokens = 12, .window = 128_000 }},
+        reports.contexts.items,
+    );
+}
+
 test "an invalid report channel refuses the run before it sends a request" {
     var rig: Rig = undefined;
     try rig.init(&.{});
@@ -597,6 +634,7 @@ const Reports = struct {
     phases: std.ArrayList(Tag) = .empty,
     quotas: std.ArrayList(application.Quota) = .empty,
     credits: std.ArrayList(application.Credits) = .empty,
+    contexts: std.ArrayList(application.ToolProgress.Context) = .empty,
     tool_name: std.ArrayList(u8) = .empty,
     command: std.ArrayList(u8) = .empty,
 
@@ -613,6 +651,7 @@ const Reports = struct {
         self.phases.deinit(gpa);
         self.quotas.deinit(gpa);
         self.credits.deinit(gpa);
+        self.contexts.deinit(gpa);
         self.tool_name.deinit(gpa);
         self.command.deinit(gpa);
     }
@@ -663,6 +702,7 @@ const Reports = struct {
                 .cost => |amount| try self.costs.append(gpa, amount),
                 .quota => |quota| try self.quotas.append(gpa, quota),
                 .credits => |credits| try self.credits.append(gpa, credits),
+                .context => |context| try self.contexts.append(gpa, context),
                 .phase => |phase| {
                     try self.phases.append(gpa, std.meta.activeTag(phase));
                     switch (phase) {

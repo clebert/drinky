@@ -316,7 +316,7 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "A verbosity toggle or terminal reset repaints the complete transcript.\n\n" ++
             "The config keys `" ++ config_keys.gauge_percent_warning ++ "` and " ++
             "`" ++ config_keys.gauge_percent_error ++ "` set the warning and error colors. " ++
-            "The context gauge and quota windows use those thresholds.\n\n" ++
+            "The context gauges and the quota windows use those thresholds.\n\n" ++
             "The status line shows the quota windows, the credits, and the cache rate of " ++
             "the last reply of a turn until a reading is " ++ reading_minutes ++ " minutes old. " ++
             "A new reading replaces the old one. " ++
@@ -367,6 +367,8 @@ fn writeSubagents(writer: *std.Io.Writer) !void {
         \\  `Work: subagent runs bash $ zig build test`.
         \\  The phase is `starts`, `waits for the model`, `thinks`, `writes text`,
         \\  `retries the request`, `calls`, or `runs`.
+        \\- After each model reply of the subagent, the work row also shows the context gauge of
+        \\  the subagent, for example `Context: 45%`.
         \\- The result holds the head of the final reply, within 2000 lines and 50 KiB. A cut reply
         \\  states the cut. When the subagent fails or stops at a limit, the result adds the
         \\  failure after the reply text.

@@ -70,6 +70,20 @@ when the user drops it.
 - Drinky has no account for the [Hetzner Inference API](https://www.hetzner.com/ai/inference-api/).
   The API serves open-weight models through OpenAI- and Anthropic-compatible endpoints. Source:
   <https://docs.hetzner.com/ai/inference-api/overview>.
+- A failed subagent run leaves only its failure to the parent. On a request failure, `drinky run`
+  writes no reply text. The result then holds the error and `[The subagent failed.]`. The parent
+  loses the texts, the findings, and the list of changed files of the subagent. A cancel keeps only
+  the last phase. A restart keeps no phase. Two designs can keep the work. In the first design, a
+  run writes a digest of its text messages and its tool calls to stderr when it fails. The result
+  then shows that work, and no file holds the conversation. The digest does not cover a restart of
+  the parent. In the second design, a run saves its conversation in a session file after each reply
+  and each tool call. The run deletes the file when it succeeds. After a failure, the result names
+  the file, and a `continue` parameter of the `subagent` tool resumes the run. With the resume, a
+  continue also works after a restart of the parent. The parent must delete each kept file at a
+  quit, a clear of the conversation, and a gist apply. A file that a signal leaves stays until the
+  retention sweep. A kept file conflicts with the rule that Drinky keeps no history, unless its
+  lifetime ends with the parent conversation. A continue after a context overflow fails again, so
+  only the digest helps there.
 
 ## Ideas
 
@@ -81,6 +95,3 @@ when the user drops it.
   instruction file from the idea above.
 - A `--readonly` flag can block every write of the tools. Drinky then also leaves out the `write`
   and `edit` tools.
-- A restart ends a running subagent call as canceled, and the subagent loses its work. A run can
-  save its own session file, and the `subagent` tool can continue that subagent when the parent
-  repeats the call after a resume.

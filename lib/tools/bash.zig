@@ -365,7 +365,7 @@ const escape_script =
     \\echo $PPID > group
     \\echo armed
     \\exec 3> fifo
-    \\kill -STOP $$
+    \\exec sleep 600
     \\
 ;
 

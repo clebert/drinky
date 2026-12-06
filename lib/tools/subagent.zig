@@ -223,7 +223,7 @@ fn drainCosts(context: *const Context, reports: *ReportPipe, decoder: *ReportPip
             const report = decoded.report orelse continue;
             switch (report) {
                 .cost => |amount| context.sink.emit(context.host.io, &.{ .cost = amount }),
-                .phase, .quota, .credits => {},
+                .phase, .quota, .credits, .context => {},
             }
         }
     }
@@ -336,6 +336,10 @@ const Phases = struct {
             .credits => |credits| if (self.same_account) {
                 self.context.sink.emit(io, &.{ .credits = credits });
             },
+            .context => |context| {
+                self.current.context = context;
+                self.publish();
+            },
             .phase => |*phase| {
                 const previous = &self.current;
                 const changed = !phase.eql(&previous.phase);
@@ -347,6 +351,7 @@ const Phases = struct {
                     else
                         previous.phase_started_ms,
                     .reports = previous.reports + 1,
+                    .context = previous.context,
                 } };
                 const kept = try next.dupe(self.context.gpa);
                 self.deinit();
@@ -590,9 +595,9 @@ test "the subagent starts the run with the session values and reports its phases
         \\cat > prompt
         \\printf '%s' "${DRINKY_BASH:-unset}" > marker
         \\report="/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\004\002\001\000\003' >"$report"
-        \\printf 'drinky\000\004\001\010\000\000\000\000\000\000\000\004\100' >"$report"
-        \\printf 'drinky\000\004\002\001\000\002' >"$report"
+        \\printf 'drinky\000\005\002\001\000\003' >"$report"
+        \\printf 'drinky\000\005\001\010\000\000\000\000\000\000\000\004\100' >"$report"
+        \\printf 'drinky\000\005\002\001\000\002' >"$report"
         \\printf 'All good.\n'
         \\
     ;
@@ -735,6 +740,59 @@ test "the subagent forwards the quota and the credits of a run on the session ac
     }
 }
 
+test "the subagent progress shows the last context reading of its run across phases" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\#!/bin/sh
+        \\cd "$(dirname "$0")"
+        \\cat > /dev/null
+        \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
+        \\printf 'Done.\n'
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "drinky",
+        .data = script,
+        .flags = .{ .permissions = .executable_file },
+    });
+    const reading: core.Tool.Progress.Context = .{ .tokens = 45_000, .window = 128_000 };
+    try writeReadings(&tmp, &.{
+        .{ .phase = .thinking },
+        .{ .context = reading },
+        .{ .phase = .writing },
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
+    defer gpa.free(executable);
+    var events: testing.Events = .{};
+    defer events.deinit();
+    const variables = Context.sessionVariables("openai-api-key/gpt-5.6-sol", .high);
+    const context: Context = .{
+        .gpa = gpa,
+        .host = .{ .io = io, .executable = executable },
+        .sink = events.sink(),
+        .variables = &variables,
+    };
+    const result = try run(&context, "{\"prompt\":\"Review.\"}");
+    defer result.deinit(gpa);
+    try std.testing.expectEqualStrings("Done.", result.content);
+    const expected = [_]?core.Tool.Progress.Context{ null, null, reading, reading };
+    var count: usize = 0;
+    for (events.recorded()) |*event| switch (event.*) {
+        .progress => |*progress| {
+            try std.testing.expect(count < expected.len);
+            try std.testing.expectEqual(expected[count], progress.subagent.context);
+            count += 1;
+        },
+        .cost, .quota, .credits => {},
+    };
+    try std.testing.expectEqual(expected.len, count);
+}
+
 test "a cancel stops the subagent process and keeps its costs" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -746,8 +804,8 @@ test "a cancel stops the subagent process and keeps its costs" {
         \\cat > /dev/null
         \\echo $$ > pid
         \\report="/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\004\001\010\000\000\000\000\000\000\000\004\100' >"$report"
-        \\printf 'drinky\000\004\002\001\000\002' >"$report"
+        \\printf 'drinky\000\005\001\010\000\000\000\000\000\000\000\004\100' >"$report"
+        \\printf 'drinky\000\005\002\001\000\002' >"$report"
         \\kill -STOP $$
         \\
     ;
