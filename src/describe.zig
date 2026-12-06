@@ -394,8 +394,13 @@ const tool_processes =
     \\
     \\## Tool processes
     \\
-    \\- A `bash` call ends when its command ends and every process closes the output of the
-    \\  call. A background process that keeps that output open holds the call.
+    \\- Drinky waits for the `bash` command to end and for all processes to close the combined
+    \\  output. A background process that keeps the output open holds the call.
+    \\- When Drinky omits earlier `bash` output, it tries to save the full sanitized output.
+    \\  Drinky uses an owner-only file in `TMPDIR` if that path is absolute.
+    \\  Otherwise, Drinky uses `/tmp`.
+    \\  Drinky requests a cancel if the save does not finish within 10 seconds.
+    \\  The result names the path only when the save succeeds.
     \\- The time limit, the output limit, and a cancel stop every process that Drinky finds in
     \\  the process tree of a `bash` command. A cancel also stops the process tree of a
     \\  subagent. This also covers a process in another process group. A process that leaves

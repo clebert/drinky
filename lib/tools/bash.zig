@@ -5,6 +5,7 @@ const core = @import("core");
 
 const Context = @import("Context.zig");
 const format = @import("format.zig");
+const fs = @import("fs.zig");
 const output = @import("output.zig");
 const parse = @import("parse.zig");
 const process = @import("process.zig");
@@ -12,6 +13,8 @@ const Sandbox = @import("Sandbox.zig");
 const testing = @import("testing.zig");
 
 const capture_bytes_max = 8 << 20;
+
+const spill_random_bytes = 8;
 
 const read_buffer_bytes = 64 * 1024;
 
@@ -25,10 +28,12 @@ pub const marker_variable = "DRINKY_BASH";
 pub const spec: core.Tool = .{
     .name = "bash",
     .description = "Run a bash command in the working directory and return its combined " ++
-        "stdout and stderr. Drinky keeps a bounded tail of the output. The output states a " ++
-        "non-zero exit code. A command that times out or writes too much output still returns " ++
-        "the tail of its output. Give an optional timeout in seconds. The default comes from " ++
-        "the config file. " ++
+        "stdout and stderr. Drinky keeps a bounded tail of the output. When Drinky omits " ++
+        "earlier output, it tries to save the full sanitized output to a file. " ++
+        "The result names the path only when the save succeeds. " ++
+        "The output states a non-zero exit code. A command that times out or writes too much " ++
+        "output still returns the tail of its output. Give an optional timeout in seconds. " ++
+        "The default comes from the config file. " ++
         "A command runs without a terminal, so an interactive prompt fails. " ++
         "Drinky has no web tool, so a network request also runs through this tool. " ++
         "Use the find and grep tools for normal file discovery and literal content searches. " ++
@@ -70,6 +75,17 @@ const Stop = union(enum) {
     completed: std.process.Child.Term,
     timed_out: u64,
     oversized,
+};
+
+const Spill = union(enum) {
+    none,
+    saved: []const u8,
+    worker_unavailable,
+};
+
+const Cut = struct {
+    omitted_index_last: usize,
+    spill: Spill,
 };
 
 pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
@@ -120,7 +136,93 @@ fn runWithTimeout(
     };
     const text = try output.sanitize(gpa, captured.written());
     defer gpa.free(text);
-    return render(gpa, text, limits, stop, elapsed_ms);
+    const start = tailStart(text, limits);
+    const maybe_cut: ?Cut = if (start > 0) .{
+        .omitted_index_last = start - 1,
+        .spill = try saveSpill(gpa, io, context.host.environ, text),
+    } else null;
+    defer if (maybe_cut) |cut| switch (cut.spill) {
+        .saved => |path| gpa.free(path),
+        .none, .worker_unavailable => {},
+    };
+    return render(gpa, text, stop, &.{ .elapsed_ms = elapsed_ms, .maybe_cut = maybe_cut });
+}
+
+fn saveSpill(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    environ: std.process.Environ,
+    text: []const u8,
+) error{ Canceled, OutOfMemory }!Spill {
+    const maybe_path = core.timeout.run(
+        io,
+        fs.timeout_ms,
+        writeSpill,
+        .{ gpa, io, environ, text },
+        releaseSpill,
+    ) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => |known| return known,
+        error.Timeout => {
+            try io.checkCancel();
+            return .none;
+        },
+        error.ConcurrencyUnavailable => return .worker_unavailable,
+    };
+    return if (maybe_path) |path| .{ .saved = path } else .none;
+}
+
+fn writeSpill(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    environ: std.process.Environ,
+    text: []const u8,
+) error{ Canceled, OutOfMemory }!?[]const u8 {
+    const directory = if (environ.getPosix("TMPDIR")) |value|
+        if (std.Io.Dir.path.isAbsolute(value)) value else "/tmp"
+    else
+        "/tmp";
+    var random_bytes: [spill_random_bytes]u8 = undefined;
+    std.Io.random(io, &random_bytes);
+    const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
+    const name = try gpa.print("drinky-bash-{s}.txt", .{&random_hex});
+    defer gpa.free(name);
+    const path = try std.Io.Dir.path.join(gpa, &.{ directory, name });
+    var saved = false;
+    defer if (!saved) gpa.free(path);
+    const file = std.Io.Dir.createFileAbsolute(io, path, .{
+        .exclusive = true,
+        .permissions = .fromMode(0o600),
+    }) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        return null;
+    };
+    const written = file.writeStreamingAll(io, text);
+    file.close(io);
+    written catch |err| {
+        try removeSpill(io, path);
+        if (err == error.Canceled) return error.Canceled;
+        return null;
+    };
+    saved = true;
+    return path;
+}
+
+fn removeSpill(io: std.Io, path: []const u8) error{Canceled}!void {
+    std.Io.Dir.deleteFileAbsolute(io, path) catch |err| {
+        if (err != error.Canceled) return;
+        std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+        return error.Canceled;
+    };
+}
+
+fn releaseSpill(
+    payload: *const ?[]const u8,
+    args: *const std.meta.ArgsTuple(@TypeOf(writeSpill)),
+) void {
+    const path = payload.* orelse return;
+    const gpa, const io, _, _ = args.*;
+    removeSpill(io, path) catch io.recancel();
+    gpa.free(path);
 }
 
 const CollectError = process.SpawnError || std.process.Child.WaitError ||
@@ -220,9 +322,8 @@ fn commandEnviron(
 fn render(
     gpa: std.mem.Allocator,
     text: []const u8,
-    limits: *const Context.Bash,
     stop: Stop,
-    elapsed_ms: i64,
+    details: *const struct { elapsed_ms: i64, maybe_cut: ?Cut },
 ) !core.Tool.Output {
     const failed = switch (stop) {
         .completed => |term| switch (term) {
@@ -231,27 +332,37 @@ fn render(
         },
         .timed_out, .oversized => true,
     };
-    const start = tailStart(text, limits);
-    const window = text[start..];
+    const window = if (details.maybe_cut) |cut| text[cut.omitted_index_last + 1 ..] else text;
 
     var result_writer: std.Io.Writer.Allocating = .init(gpa);
     errdefer result_writer.deinit();
-    if (start > 0) {
-        if (text[start - 1] == '\n') {
+    if (details.maybe_cut) |cut| {
+        try result_writer.writer.writeAll("[Drinky omitted earlier output. ");
+        if (text[cut.omitted_index_last] == '\n') {
             try result_writer.writer.print(
-                "[Drinky omitted earlier output. Drinky shows the last {d} of {d} lines.]\n",
+                "Drinky shows the last {d} of {d} lines.",
                 .{ format.lines(window), format.lines(text) },
             );
         } else {
             try result_writer.writer.print(
-                "[Drinky omitted earlier output. Drinky shows the last {d} byte{s}.]\n",
+                "Drinky shows the last {d} byte{s}.",
                 .{ window.len, core.text.pluralSuffix(window.len) },
             );
         }
+        switch (cut.spill) {
+            .none => {},
+            .saved => |path| try result_writer.writer.print(
+                " Drinky saved the full sanitized output to {s}.",
+                .{path},
+            ),
+            .worker_unavailable => try result_writer.writer.writeAll(
+                " Drinky could not start the task to save the full sanitized output.",
+            ),
+        }
+        try result_writer.writer.writeAll("]\n");
     }
     try result_writer.writer.writeAll(window);
-    if (window.len == 0 and start == 0 and !failed)
-        try result_writer.writer.writeAll("(No output)");
+    if (text.len == 0 and !failed) try result_writer.writer.writeAll("(No output)");
     if (failed) {
         if (result_writer.writer.buffered().len > 0) try result_writer.writer.writeAll("\n\n");
         switch (stop) {
@@ -278,7 +389,7 @@ fn render(
         }
     }
     var result: core.Tool.Output = .{ .content = try result_writer.toOwnedSlice() };
-    result.measures.put(.duration_ms, @intCast(@max(elapsed_ms, 0)));
+    result.measures.put(.duration_ms, @intCast(@max(details.elapsed_ms, 0)));
     switch (stop) {
         .completed => |term| switch (term) {
             .exited => |code| {
@@ -292,7 +403,7 @@ fn render(
     }
     const lines = format.lines(text);
     if (lines > 0) result.measures.put(.lines, lines);
-    if (start > 0) result.conditions.insert(.output_truncated);
+    if (details.maybe_cut != null) result.conditions.insert(.output_truncated);
     return result;
 }
 
@@ -723,26 +834,30 @@ test "the timeout of a call comes from either source and takes the clamp" {
 test "render measures the whole output and marks a cut tail" {
     const gpa = std.testing.allocator;
     {
-        const limits: Context.Bash = .{ .lines_max = 2 };
-        const result =
-            try render(gpa, "a\nb\nc\n", &limits, .{ .completed = .{ .exited = 0 } }, 1_500);
+        const result = try render(gpa, "a\nb\nc\n", .{ .completed = .{ .exited = 0 } }, &.{
+            .elapsed_ms = 1_500,
+            .maybe_cut = .{ .omitted_index_last = 1, .spill = .none },
+        });
         defer result.deinit(gpa);
         try std.testing.expectEqual(@as(?u64, 1_500), result.measures.get(.duration_ms));
         try testing.expectMeasures(&result, &.{ .{ .exit_code, 0 }, .{ .lines, 3 } });
         try testing.expectConditions(&result, &.{.output_truncated});
     }
     {
-        const limits: Context.Bash = .{ .lines_max = 1000, .bytes_max = 4 };
-        const result =
-            try render(gpa, "abcdef\n", &limits, .{ .completed = .{ .exited = 0 } }, 0);
+        const result = try render(gpa, "abcdef\n", .{ .completed = .{ .exited = 0 } }, &.{
+            .elapsed_ms = 0,
+            .maybe_cut = .{ .omitted_index_last = 2, .spill = .none },
+        });
         defer result.deinit(gpa);
         try std.testing.expectEqual(@as(?u64, 0), result.measures.get(.duration_ms));
         try testing.expectMeasures(&result, &.{ .{ .exit_code, 0 }, .{ .lines, 1 } });
         try testing.expectConditions(&result, &.{.output_truncated});
     }
     {
-        const limits: Context.Bash = .{};
-        const result = try render(gpa, "", &limits, .{ .completed = .{ .signal = .KILL } }, 10);
+        const result = try render(gpa, "", .{ .completed = .{ .signal = .KILL } }, &.{
+            .elapsed_ms = 10,
+            .maybe_cut = null,
+        });
         defer result.deinit(gpa);
         try std.testing.expectEqualStrings(
             "[The command stopped before it completed.]",
@@ -981,18 +1096,18 @@ fn readProcessId(gpa: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) !
 
 test "an oversized command keeps its output tail and states the stop" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
     var command_buffer: [160]u8 = undefined;
     const input = try std.mem.print(
         &command_buffer,
         "{{\"command\":\"echo marker; yes x | head -c {d}\"}}",
         .{capture_bytes_max + (1 << 20)},
     );
-    const result = try run(&context, input);
+    const result = try runSpillTest(io, root, &.{ .input = input, .limits = .{} });
     defer result.deinit(gpa);
     try std.testing.expect(result.hasFailure());
     try std.testing.expect(std.mem.find(
@@ -1002,11 +1117,231 @@ test "an oversized command keeps its output tail and states the stop" {
             "Drinky stopped every process that it found in the process tree of the command.]",
     ) != null);
     try std.testing.expect(std.mem.find(u8, result.content, "Drinky omitted") != null);
+    try std.testing.expect(
+        std.mem.find(u8, result.content, "Drinky saved the full sanitized output to ") != null,
+    );
     try std.testing.expect(result.measures.get(.duration_ms) != null);
     try std.testing.expect(result.measures.get(.lines) != null);
     try std.testing.expectEqual(@as(?u64, null), result.measures.get(.exit_code));
     try testing.expectConditions(&result, &.{ .overflowed, .output_truncated });
 }
+
+test "bash saves the full sanitized output of a cut command and names the path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const result = try runSpillTest(io, root, &.{
+        .input =
+        \\{"command":"printf '\\033[31m1\\033[0m\\n2\\r\\n3\\n'"}
+        ,
+        .limits = spill_command.limits,
+    });
+    defer result.deinit(gpa);
+    try testing.expectConditions(&result, &.{.output_truncated});
+    const path = try reportedSpillPath(result.content);
+    try std.testing.expectEqualStrings(root, std.Io.Dir.path.dirname(path).?);
+    const name = std.Io.Dir.path.basename(path);
+    const saved = try tmp.dir.readFileAlloc(io, name, gpa, .limited(64));
+    defer gpa.free(saved);
+    try std.testing.expectEqualStrings("1\n2\n3\n", saved);
+    const stat = try tmp.dir.statFile(io, name, .{});
+    try std.testing.expectEqual(
+        @as(std.posix.mode_t, 0o600),
+        stat.permissions.toMode() & 0o777,
+    );
+}
+
+test "bash names no spill path when the spill directory is missing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const absent = try std.Io.Dir.path.join(gpa, &.{ root, "absent" });
+    defer gpa.free(absent);
+    const result = try runSpillTest(io, absent, &spill_command);
+    defer result.deinit(gpa);
+    try std.testing.expect(std.mem.find(u8, result.content, "Drinky saved") == null);
+    try testing.expectConditions(&result, &.{.output_truncated});
+}
+
+test "a cancel during the spill write ends the call as canceled" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cancel: testing.CancelIo = .init(.file_write);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try std.testing.expectError(error.Canceled, runSpillTest(cancel.io(), root, &spill_command));
+    var iterator = tmp.dir.iterate();
+    try std.testing.expect(try iterator.next(io) == null);
+}
+
+test "bash saves a spill in /tmp when TMPDIR is relative" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory_buffer: [128]u8 = undefined;
+    const directory = try std.fmt.bufPrint(
+        &directory_buffer,
+        ".zig-cache/tmp/{s}",
+        .{tmp.sub_path},
+    );
+    const result = try runSpillTest(io, directory, &spill_command);
+    defer result.deinit(std.testing.allocator);
+    const path = try reportedSpillPath(result.content);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    try std.testing.expectEqualStrings("/tmp", std.Io.Dir.path.dirname(path).?);
+}
+
+test "a cancel during spill cleanup ends the call and removes the file" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cleanup: SpillCleanupIo = .{ .threaded = .init(gpa, .{}) };
+    defer cleanup.threaded.deinit();
+    if (runSpillTest(cleanup.io(), root, &spill_command)) |result| {
+        result.deinit(gpa);
+        return error.TestExpectedCancel;
+    } else |err| try std.testing.expectEqual(error.Canceled, err);
+    var iterator = tmp.dir.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try iterator.next(io));
+}
+
+test "a stalled spill returns the output tail without a path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var stall: testing.StallIo = undefined;
+    stall.init(gpa, .write);
+    defer stall.deinit();
+    const result = try runSpillTest(stall.io(), root, &spill_command);
+    defer result.deinit(gpa);
+    try std.testing.expect(stall.canceled.load(.acquire));
+    try testing.expectConditions(&result, &.{.output_truncated});
+    try std.testing.expect(std.mem.endsWith(u8, result.content, "2\n3\n"));
+    try std.testing.expect(std.mem.find(u8, result.content, "Drinky saved") == null);
+    var iterator = tmp.dir.iterate();
+    try std.testing.expect(try iterator.next(io) == null);
+}
+
+test "spill creation releases allocations when an allocation fails" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const entry = try gpa.printSentinel("TMPDIR={s}", .{root}, 0);
+    defer gpa.free(entry);
+    const entries = [_:null]?[*:0]const u8{entry};
+    const environ: std.process.Environ = .{ .block = .{ .slice = &entries } };
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkSpillAllocations,
+        .{environ},
+    );
+    var iterator = tmp.dir.iterate();
+    try std.testing.expect(try iterator.next(std.testing.io) == null);
+}
+
+fn checkSpillAllocations(gpa: std.mem.Allocator, environ: std.process.Environ) !void {
+    const io = std.testing.io;
+    const path = (try writeSpill(gpa, io, environ, "text\n")) orelse
+        return error.TestExpectedSpill;
+    defer gpa.free(path);
+    try std.Io.Dir.deleteFileAbsolute(io, path);
+}
+
+const SpillTestCommand = struct {
+    input: []const u8,
+    limits: Context.Bash,
+};
+
+const spill_command: SpillTestCommand = .{
+    .input =
+    \\{"command":"seq 3"}
+    ,
+    .limits = .{ .lines_max = 2 },
+};
+
+fn runSpillTest(
+    io: std.Io,
+    directory: []const u8,
+    command: *const SpillTestCommand,
+) !core.Tool.Output {
+    const gpa = std.testing.allocator;
+    const entry = try gpa.printSentinel("TMPDIR={s}", .{directory}, 0);
+    defer gpa.free(entry);
+    const entries = [_:null]?[*:0]const u8{entry};
+    const context: Context = .{
+        .sink = testing.discard_sink,
+        .gpa = gpa,
+        .host = .{
+            .io = io,
+            .environ = .{ .block = .{ .slice = &entries } },
+            .bash = command.limits,
+        },
+    };
+    return run(&context, command.input);
+}
+
+fn reportedSpillPath(content: []const u8) ![]const u8 {
+    const marker = "Drinky saved the full sanitized output to ";
+    const start = std.mem.find(u8, content, marker) orelse return error.TestUnexpectedResult;
+    const suffix = content[start + marker.len ..];
+    const end = std.mem.find(u8, suffix, ".]") orelse return error.TestUnexpectedResult;
+    return suffix[0..end];
+}
+
+const SpillCleanupIo = struct {
+    threaded: std.Io.Threaded,
+    vtable: std.Io.VTable = undefined,
+    cancel_delete: bool = true,
+
+    fn io(self: *SpillCleanupIo) std.Io {
+        const backend = self.threaded.io();
+        self.vtable = backend.vtable.*;
+        self.vtable.operate = operate;
+        self.vtable.dirDeleteFile = deleteFile;
+        return .{ .userdata = backend.userdata, .vtable = &self.vtable };
+    }
+
+    fn operate(
+        userdata: ?*anyopaque,
+        operation: std.Io.Operation,
+    ) std.Io.Cancelable!std.Io.Operation.Result {
+        if (operation == .file_write_streaming) {
+            return .{ .file_write_streaming = error.NoSpaceLeft };
+        }
+        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+        return threaded.io().vtable.operate(userdata, operation);
+    }
+
+    fn deleteFile(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        path: []const u8,
+    ) std.Io.Dir.DeleteFileError!void {
+        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+        const self: *SpillCleanupIo = @fieldParentPtr("threaded", threaded);
+        if (self.cancel_delete) {
+            self.cancel_delete = false;
+            return error.Canceled;
+        }
+        return threaded.io().vtable.dirDeleteFile(userdata, dir, path);
+    }
+};
 
 test "tailStart keeps the last lines within the line budget" {
     const text = "a\nb\nc\nd\n";
