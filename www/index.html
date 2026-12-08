@@ -35,6 +35,8 @@
 
       html {
         height: 100%;
+        -webkit-text-size-adjust: 100%;
+        text-size-adjust: 100%;
       }
 
       body {
@@ -114,6 +116,7 @@
       }
 
       .demo {
+        container-type: inline-size;
         width: 100%;
         margin: 1rem 0;
       }
@@ -127,32 +130,33 @@
       .terminal {
         overflow: hidden;
         border: 1px solid var(--terminal-border);
-        border-radius: 10px;
+        border-radius: 0.625em;
         background: var(--terminal);
         box-shadow: 0 1.5rem 4rem rgb(0 0 0 / 45%);
+        font-size: clamp(10px, 1.75cqi, 1rem);
         text-align: left;
       }
 
       .chrome {
         display: flex;
-        gap: 0.5rem;
-        padding: 0.75rem 1rem;
+        gap: 0.5em;
+        padding: 0.75em 1em;
         border-bottom: 1px solid var(--terminal-border);
         background: var(--terminal-chrome);
       }
 
       .chrome span {
-        width: 0.75rem;
-        height: 0.75rem;
+        width: 0.75em;
+        height: 0.75em;
         border-radius: 50%;
         background: var(--terminal-border);
       }
 
       .screen {
         container-type: inline-size;
-        padding: 1rem;
+        padding: 1.25em;
         color: var(--text);
-        font: clamp(11px, 1.6vw, 13px) / 1.5 var(--mono);
+        font: 0.8125em / 1.5 var(--mono);
       }
 
       .screen p,
@@ -291,7 +295,7 @@
         border-radius: 8px;
         background: var(--terminal-chrome);
         text-align: left;
-        font: 14px/1.6 var(--mono);
+        font: min(14px, 2.9vw) / 1.6 var(--mono);
       }
 
       @keyframes blink {
