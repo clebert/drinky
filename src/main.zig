@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const application = @import("application");
 
 const terminal = @import("terminal");
@@ -70,6 +71,7 @@ fn run(init: *const std.process.Init) !void {
         .terminal, .mcp => unreachable,
         .models => try headless.models(gpa, io, &options),
         .run => |request| run: {
+            catchStopSignal();
             var stdin_buffer: [4096]u8 = undefined;
             var stdin = std.Io.File.stdin().readerStreaming(io, &stdin_buffer);
             const prompt = try stdin.interface.allocRemaining(gpa, .unlimited);
@@ -185,6 +187,23 @@ fn catchSignals() void {
     }
 }
 
+fn catchStopSignal() void {
+    std.posix.sigaction(application.support.stop_signal, &.{
+        .handler = .{ .handler = stopForUser },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    }, null);
+}
+
+fn stopForUser(_: std.posix.SIG) callconv(.c) void {
+    if (builtin.link_libc) {
+        const errno = std.c._errno();
+        const interrupted = errno.*;
+        defer errno.* = interrupted;
+        application.support.stopForUser();
+    } else application.support.stopForUser();
+}
+
 fn restoreAndTerminate(signal: std.posix.SIG) callconv(.c) void {
     application.support.stopCommands();
     terminal.Tty.restore();
@@ -252,6 +271,18 @@ test "a signal that the parent ignores stays ignored, and Drinky catches the oth
         @as(?std.posix.Sigaction.handler_fn, restoreAndTerminate),
         handlerOf(.TERM),
     );
+}
+
+test "a run installs the handler of the stop signal" {
+    const signal = application.support.stop_signal;
+    var inherited: std.posix.Sigaction = undefined;
+    std.posix.sigaction(signal, null, &inherited);
+    defer std.posix.sigaction(signal, &inherited, null);
+
+    catchStopSignal();
+
+    const expected: ?std.posix.Sigaction.handler_fn = stopForUser;
+    try std.testing.expectEqual(expected, handlerOf(signal));
 }
 
 fn setHandler(signal: std.posix.SIG, handler: ?std.posix.Sigaction.handler_fn) void {

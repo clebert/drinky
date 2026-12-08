@@ -49,6 +49,7 @@ page_wait: ?PageWait = null,
 result_page: ?ResultPage = null,
 confirmation: ?ui.status.Confirmation = null,
 notice_id: u64 = 0,
+notice_shown_ms: ?i64 = null,
 picker_depth: usize = 0,
 picker_positions: [picker_positions_max]ui.Picker.Position = undefined,
 
@@ -201,7 +202,7 @@ pub const Turn = struct {
                 const progress = if (running.progress) |*progress| progress else continue;
                 switch (progress.*) {
                     .subagent => |*subagent| return subagent,
-                    .output_bytes => {},
+                    .bash => {},
                 }
             },
         };
@@ -258,6 +259,7 @@ pub fn setVerbose(self: *Screen, verbose: bool) void {
 
 pub fn clearNotice(self: *Screen) void {
     self.confirmation = null;
+    self.notice_shown_ms = null;
     if (self.notice) |notice| {
         notice.deinit(self.gpa);
         self.notice = null;
@@ -741,6 +743,7 @@ pub fn restore(self: *Screen, snapshot: *const application.Snapshot) !void {
         restored.clearNotice();
         restored.notice = self.notice;
         restored.confirmation = self.confirmation;
+        restored.notice_shown_ms = self.notice_shown_ms;
         self.notice = null;
     }
     if (local and restored.widget == .prompt) {
@@ -782,6 +785,7 @@ pub fn paint(
     }
 
     self.transcript.present(self.verbose);
+    if (self.notice != null and self.notice_shown_ms == null) self.notice_shown_ms = time.boot_ms;
     const status = self.statusInfo(time.boot_ms);
 
     const tail: layout.Tail = switch (self.widget) {
@@ -897,6 +901,13 @@ pub fn readingExpiryMs(self: *const Screen, painted_ms: i64) ?i64 {
     return earliest_ms;
 }
 
+pub fn noticeExpiryMs(self: *const Screen) ?i64 {
+    const notice = self.notice orelse return null;
+    if (notice.severity != .information or self.confirmation != null) return null;
+    const shown_ms = self.notice_shown_ms orelse return null;
+    return shown_ms + reference.information_age_ms_max;
+}
+
 pub fn parkCursor(self: *Screen) !void {
     try self.view.parkCursor();
 }
@@ -927,6 +938,15 @@ pub fn animating(self: *const Screen) bool {
         .page => |*page| self.pageWaiting(page),
         .prompt => false,
     };
+}
+
+pub fn runningCommand(self: *const Screen) ?application.ToolProgress.Command {
+    const turn = switch (self.widget) {
+        .turn => |*turn| turn,
+        .prompt, .picking, .page => return null,
+    };
+    const live: application.Live = .{ .calls = turn.calls.items };
+    return live.runningCommand();
 }
 
 pub fn activePicker(self: *Screen) ?*ui.Picker {
@@ -3339,7 +3359,13 @@ test "a turn segment grows without an update and an update returns it to its bas
     try rig.paintInto(&emulator, size);
     try std.testing.expectEqual(@as(usize, 8), activityCells(&emulator));
 
-    try rig.apply(&.{ .tool_progress = .{ .call_id = "c1", .progress = .{ .output_bytes = 5 } } });
+    try rig.apply(&.{ .tool_progress = .{
+        .call_id = "c1",
+        .progress = .{ .bash = .{
+            .timing = .{ .started_ms = 0, .deadline_ms = 120_000 },
+            .output_bytes = 5,
+        } },
+    } });
     try rig.paintInto(&emulator, size);
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 }
@@ -3376,7 +3402,7 @@ test "a subagent work row drops the command, then the context, then the time as 
         .agent = agent,
         .phase = .{ .running = .{
             .names = &.{"bash"},
-            .command = "cd lib && zig build test --summary all",
+            .command = .{ .text = "cd lib && zig build test --summary all" },
         } },
         .phase_started_ms = 184_000,
         .reports = 2,
@@ -3607,6 +3633,39 @@ test "a one-row picker shows notices and confirmations before its selection" {
             try rig.paintInto(&emulator, size);
             try emulator.expectScreen(&.{" > row"});
         }
+    }
+}
+
+test "only a painted information notice without a confirmation expires" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct {
+        severity: ui.Message.Severity,
+        confirmation: ?ui.status.Confirmation = null,
+        expires: bool,
+    }{
+        .{ .severity = .information, .expires = true },
+        .{ .severity = .information, .confirmation = .message, .expires = false },
+        .{ .severity = .warning, .expires = false },
+        .{ .severity = .failure, .expires = false },
+    };
+    for (cases) |case| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        rig.time.boot_ms = 1_000;
+        const notice = try ui.Message.print(gpa, case.severity, "Notice.", .{});
+        if (case.confirmation) |confirmation|
+            rig.screen.confirm(confirmation, notice)
+        else
+            rig.screen.setNotice(notice);
+        try std.testing.expectEqual(@as(?i64, null), rig.screen.noticeExpiryMs());
+        const first = try rig.paintPlain(80);
+        defer gpa.free(first);
+        rig.time.boot_ms = 3_000;
+        const second = try rig.paintPlain(80);
+        defer gpa.free(second);
+        const expected: ?i64 = if (case.expires) 1_000 + reference.information_age_ms_max else null;
+        try std.testing.expectEqual(expected, rig.screen.noticeExpiryMs());
     }
 }
 

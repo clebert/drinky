@@ -41,9 +41,10 @@ frontend text and copies it during creation. A frontend can release that text wh
 The application composes those texts with the shared instructions and reference facts.
 
 The public `support` namespace exposes helpers without a runtime owner or controller access.
-`support.outOfMemory` exposes `core.fatal.outOfMemory`. `support.stopCommands` is the one exception.
-A signal handler calls it, so it stops the running commands of the process without the controller.
-It must stay async-signal-safe: it allocates no memory and takes no lock.
+`support.outOfMemory` exposes `core.fatal.outOfMemory`. `support.stopCommands` and
+`support.stopForUser` are the exceptions. A signal handler calls them, so they stop the running
+commands of the process without the controller. They must stay async-signal-safe: they allocate no
+memory and take no lock.
 
 ## Native clients
 
@@ -75,7 +76,8 @@ controller adds each cost to the session total. `lib/application/billing.zig` ho
 The runner reports tool costs, quota and credit readings, and tool progress through its own sink.
 The `subagent` tool reads the costs, the phases, the context readings, and the quota and credit
 readings of its `drinky run` through a private report pipe. It forwards a quota or credit reading
-only when the run uses the account of the session. The pipe ends with the call.
+only when the run uses the account of the session. The pipe ends with the call. The pipe carries
+reports to the parent only, so a stop for the user reaches the run as `support.stop_signal`.
 
 ## Design
 

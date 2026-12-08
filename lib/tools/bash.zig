@@ -74,6 +74,8 @@ comptime {
 const Stop = union(enum) {
     completed: std.process.Child.Term,
     timed_out: u64,
+    stopped,
+    held_after_stop: u64,
     oversized,
 };
 
@@ -117,15 +119,30 @@ fn runWithTimeout(
     const io = context.host.io;
     const limits = &context.host.bash;
     const started_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    const timing: core.Tool.Progress.Timing = .{
+        .started_ms = started_ms,
+        .deadline_ms = started_ms + @as(i64, @intCast(timeout_ms)),
+    };
     var captured: std.Io.Writer.Allocating = .init(gpa);
     defer captured.deinit();
-    const collected =
-        core.timeout.run(io, timeout_ms, collect, .{ context, command, &captured }, null);
+    var stopped_for_user = false;
+    const collected = core.timeout.run(
+        io,
+        timeout_ms,
+        collect,
+        .{ context, command, timing, &captured, &stopped_for_user },
+        null,
+    );
     const elapsed_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - started_ms;
-    const stop: Stop = if (collected) |term| .{ .completed = term } else |err| switch (err) {
+    const stop: Stop = if (collected) |term|
+        (if (stopped_for_user) .stopped else .{ .completed = term })
+    else |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.OutOfMemory => return error.OutOfMemory,
-        error.Timeout => .{ .timed_out = timeout_ms },
+        error.Timeout => if (stopped_for_user)
+            .{ .held_after_stop = timeout_ms }
+        else
+            .{ .timed_out = timeout_ms },
         error.StreamTooLong => .oversized,
         else => return output.failure(
             gpa,
@@ -232,7 +249,9 @@ const CollectError = process.SpawnError || std.process.Child.WaitError ||
 fn collect(
     context: *const Context,
     command: []const u8,
+    timing: core.Tool.Progress.Timing,
     captured: *std.Io.Writer.Allocating,
+    stopped_for_user: *bool,
 ) CollectError!std.process.Child.Term {
     const io = context.host.io;
     const output_files = try process.pipe();
@@ -240,13 +259,15 @@ fn collect(
     defer if (pipe_owned) std.Io.File.closeMany(io, &output_files);
     var tracked = try spawnCommand(context, command, output_files[1]);
     defer tracked.release();
+    defer stopped_for_user.* = tracked.stoppedForUser();
     output_files[1].close(io);
     defer output_files[0].close(io);
     pipe_owned = false;
     var reaped = false;
     defer if (!reaped) tracked.stop(io);
 
-    var progress: OutputProgress = .{ .context = context };
+    var progress: OutputProgress = .{ .context = context, .timing = timing };
+    progress.emit(0);
     var read_buffer: [read_buffer_bytes]u8 = undefined;
     var reader = std.Io.File.Reader.initStreaming(output_files[0], io, &read_buffer);
     while (captured.written().len <= capture_bytes_max) {
@@ -267,6 +288,7 @@ fn collect(
 
 const OutputProgress = struct {
     context: *const Context,
+    timing: core.Tool.Progress.Timing,
     sent_ms: ?i64 = null,
 
     fn report(self: *OutputProgress, bytes: usize) void {
@@ -276,7 +298,14 @@ const OutputProgress = struct {
             if (now_ms - sent_ms < progress_interval_ms) return;
         }
         self.sent_ms = now_ms;
-        self.context.sink.emit(io, &.{ .progress = .{ .output_bytes = bytes } });
+        self.emit(bytes);
+    }
+
+    fn emit(self: *const OutputProgress, bytes: usize) void {
+        self.context.sink.emit(self.context.host.io, &.{ .progress = .{ .bash = .{
+            .timing = self.timing,
+            .output_bytes = bytes,
+        } } });
     }
 };
 
@@ -300,6 +329,7 @@ fn spawnCommand(
             .output = output_file.handle,
             .errors = output_file.handle,
         },
+        .user_stop = .kill,
     });
 }
 
@@ -330,7 +360,7 @@ fn render(
             .exited => |code| code != 0,
             else => true,
         },
-        .timed_out, .oversized => true,
+        .timed_out, .stopped, .held_after_stop, .oversized => true,
     };
     const window = if (details.maybe_cut) |cut| text[cut.omitted_index_last + 1 ..] else text;
 
@@ -382,6 +412,21 @@ fn render(
                     processes_stopped,
                 });
             },
+            .stopped => {
+                var time_buffer: [24]u8 = undefined;
+                try result_writer.writer.print("[The user stopped the command after {s}. {s}]", .{
+                    core.text.duration(&time_buffer, details.elapsed_ms),
+                    processes_stopped,
+                });
+            },
+            .held_after_stop => |timeout_ms| {
+                var limit_buffer: [24]u8 = undefined;
+                try result_writer.writer.print(
+                    "[The user stopped the command. " ++
+                        "A process kept the output open until the time limit of {s}. {s}]",
+                    .{ core.text.duration(&limit_buffer, @intCast(timeout_ms)), processes_stopped },
+                );
+            },
             .oversized => try result_writer.writer.print(
                 "[The command produced more than {d} MiB of output. {s}]",
                 .{ capture_bytes_max >> 20, processes_stopped },
@@ -399,6 +444,7 @@ fn render(
             else => result.conditions.insert(.terminated),
         },
         .timed_out => result.conditions.insert(.timed_out),
+        .stopped, .held_after_stop => result.conditions.insert(.stopped),
         .oversized => result.conditions.insert(.overflowed),
     }
     const lines = format.lines(text);
@@ -449,21 +495,58 @@ test "bash runs a command and returns its output" {
     try std.testing.expectEqualStrings("hello\n", result.content);
 }
 
-test "bash marks its command and reports the bytes of its output as progress" {
+test "bash marks its command and reports its timing and the bytes of its output as progress" {
     const gpa = std.testing.allocator;
+    const io = std.testing.io;
     var events: testing.Events = .{};
     defer events.deinit();
     const context: Context = .{
         .gpa = gpa,
-        .host = .{ .io = std.testing.io },
+        .host = .{ .io = io },
         .sink = events.sink(),
     };
+    const timeout_ms = 7 * std.time.ms_per_s;
+    const started_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
     const result = try run(&context,
-        \\{"command":"printf %s \"$DRINKY_BASH\""}
+        \\{"command":"printf %s \"$DRINKY_BASH\"","timeout_seconds":7}
     );
     defer result.deinit(gpa);
+    const ended_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
     try std.testing.expectEqualStrings("1", result.content);
-    try events.expectOutputBytes(&.{1});
+    try events.expectBash(&.{
+        .output_bytes = &.{ 0, 1 },
+        .started_ms_min = started_ms,
+        .started_ms_max = ended_ms,
+        .timeout_ms = timeout_ms,
+    });
+}
+
+test "a stop for the user ends the command and names the stop after the output" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var events: testing.Events = .{};
+    defer events.deinit();
+    const context: Context = .{ .gpa = gpa, .host = .{ .io = io }, .sink = events.sink() };
+    var future = try io.concurrent(testing.Events.runTool, .{
+        &events,
+        run,
+        &context,
+        "{\"command\":\"echo armed; exec sleep 600\"}",
+    });
+    var joined = false;
+    defer if (!joined) {
+        const result = future.cancel(io) catch null;
+        if (result) |output_value| output_value.deinit(gpa);
+    };
+    try events.waitFor(2);
+    process.stopForUser();
+    const result = try future.await(io);
+    joined = true;
+    defer result.deinit(gpa);
+    try testing.expectConditions(&result, &.{.stopped});
+    const head = "armed\n\n\n[The user stopped the command after ";
+    try std.testing.expect(std.mem.startsWith(u8, result.content, head));
+    try std.testing.expect(std.mem.endsWith(u8, result.content, processes_stopped ++ "]"));
 }
 
 test "a cancel and a stop of the commands also kill a process in another process group" {
@@ -505,7 +588,7 @@ fn checkEscapeStop(stop: EscapeStop) !void {
         const result = future.cancel(io) catch null;
         if (result) |output_value| output_value.deinit(gpa);
     };
-    try events.waitFor(1);
+    try events.waitFor(2);
     var fifo = try tmp.dir.openFile(io, "fifo", .{});
     defer fifo.close(io);
     switch (stop) {
@@ -882,13 +965,14 @@ const OutputClock = struct {
     seen_len: usize,
     marker_handle: ?std.posix.fd_t,
     fired: std.Io.Event,
+    canceled: std.atomic.Value(bool),
     sleeps: [sleeps_max]u64,
     sleep_count: usize,
 
     const seen_bytes_max = 256;
     const sleeps_max = 4;
 
-    const FireAt = enum { marker, end_after_marker };
+    const FireAt = enum { marker, end_after_marker, stop_at_marker };
 
     fn init(
         self: *OutputClock,
@@ -906,6 +990,7 @@ const OutputClock = struct {
         self.seen_len = 0;
         self.marker_handle = null;
         self.fired = .unset;
+        self.canceled = .init(false);
         self.sleep_count = 0;
     }
 
@@ -946,11 +1031,29 @@ const OutputClock = struct {
         operation: std.Io.Operation,
     ) std.Io.Cancelable!std.Io.Operation.Result {
         const self = of(userdata);
+        if (operation == .file_read_streaming and self.holds(&operation.file_read_streaming)) {
+            try self.hold();
+        }
         const result = try self.backend.operate(userdata, operation);
         if (operation == .file_read_streaming) {
             self.watch(&operation.file_read_streaming, result.file_read_streaming);
         }
         return result;
+    }
+
+    fn holds(self: *OutputClock, read: *const std.Io.Operation.FileReadStreaming) bool {
+        self.mutex.lockUncancelable(self.backendIo());
+        defer self.mutex.unlock(self.backendIo());
+        return self.fire_at == .stop_at_marker and self.marker_handle == read.file.handle;
+    }
+
+    fn hold(self: *OutputClock) std.Io.Cancelable!void {
+        var never: std.Io.Event = .unset;
+        never.wait(self.backendIo()) catch |err| {
+            self.canceled.store(true, .release);
+            return err;
+        };
+        unreachable;
     }
 
     fn watch(
@@ -975,7 +1078,14 @@ const OutputClock = struct {
         if (self.marker_handle != null) return;
         if (std.mem.find(u8, self.seen[0..self.seen_len], self.marker) == null) return;
         self.marker_handle = read.file.handle;
-        if (self.fire_at == .marker) self.fired.set(self.backendIo());
+        switch (self.fire_at) {
+            .marker => self.fired.set(self.backendIo()),
+            .end_after_marker => {},
+            .stop_at_marker => {
+                process.stopForUser();
+                self.fired.set(self.backendIo());
+            },
+        }
     }
 };
 
@@ -1000,6 +1110,28 @@ test "a timed-out command keeps its output and states the stop" {
     try testing.expectTimed(&result, &.{.{ .lines, 1 }});
     try testing.expectConditions(&result, &.{.timed_out});
     try std.testing.expectEqualSlices(u64, &.{test_timeout_ms}, clock.slept());
+}
+
+test "a stop for the user stays the stop when the time limit ends the wait for the output" {
+    const gpa = std.testing.allocator;
+    var clock: OutputClock = undefined;
+    clock.init(gpa, &.{ .marker = "armed\n", .fire_at = .stop_at_marker });
+    defer clock.deinit();
+    const context: Context = .{
+        .sink = testing.discard_sink,
+        .gpa = gpa,
+        .host = .{ .io = clock.io() },
+    };
+    const result = try runWithTimeout(&context, "echo armed; exec sleep 600", test_timeout_ms);
+    defer result.deinit(gpa);
+    try std.testing.expect(clock.canceled.load(.acquire));
+    try testing.expectConditions(&result, &.{.stopped});
+    try std.testing.expectEqualStrings(
+        "armed\n\n\n[The user stopped the command. " ++
+            "A process kept the output open until the time limit of 200ms. " ++
+            processes_stopped ++ "]",
+        result.content,
+    );
 }
 
 test "bash timeout is absolute while output arrives" {

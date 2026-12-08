@@ -125,6 +125,7 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
     if (input_kind == null and options.subject.len > 0) try parts.print("{s}", .{options.subject});
     if (output.conditions.contains(.terminated)) try parts.print("Status: terminated", .{});
     if (output.conditions.contains(.timed_out)) try parts.print("Status: timed out", .{});
+    if (output.conditions.contains(.stopped)) try parts.print("Status: stopped", .{});
     if (output.conditions.contains(.overflowed)) try parts.print("Status: output limit", .{});
     try writeStops(parts, output);
     if (output.measures.get(.entries_unread)) |count| try parts.warn(
@@ -356,6 +357,13 @@ test "a command reports its time, its exit code or its status, and its output" {
         .conditions = &.{.terminated},
         .state = "failed",
         .expected = "Time: 5ms \u{00B7} Status: terminated",
+    });
+    try expectLine(&.{
+        .measures = &.{ .{ .duration_ms, 42_000 }, .{ .lines, 2 } },
+        .name = "bash",
+        .conditions = &.{.stopped},
+        .state = "failed",
+        .expected = "Time: 42.0s \u{00B7} Status: stopped \u{00B7} Lines: 2",
     });
     try expectLine(&.{
         .measures = &.{.{ .duration_ms, 5 }},

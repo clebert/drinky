@@ -143,6 +143,7 @@ pub const Condition = enum {
     target_ambiguous,
     timed_out,
     terminated,
+    stopped,
     overflowed,
     canceled,
     failed,
@@ -169,6 +170,7 @@ pub const Condition = enum {
             .target_ambiguous,
             .timed_out,
             .terminated,
+            .stopped,
             .overflowed,
             .canceled,
             .failed,
@@ -205,8 +207,23 @@ pub const Agent = struct {
 };
 
 pub const Progress = union(enum) {
-    output_bytes: u64,
+    bash: Bash,
     subagent: Subagent,
+
+    pub const Bash = struct {
+        timing: Timing,
+        output_bytes: u64,
+    };
+
+    pub const Timing = struct {
+        started_ms: i64,
+        deadline_ms: i64,
+    };
+
+    pub const Command = struct {
+        text: []const u8,
+        timing: ?Timing = null,
+    };
 
     pub const Subagent = struct {
         agent: Agent,
@@ -243,9 +260,9 @@ pub const Progress = union(enum) {
                     try writer.writeAll("The subagent ran ");
                     try writeNames(writer, tools.names);
                     try writer.print(" for {s}.", .{time});
-                    if (tools.command) |command| try writer.print(
+                    if (tools.command) |*command| try writer.print(
                         " The command was `{s}`.",
-                        .{command},
+                        .{command.text},
                     );
                 },
             }
@@ -289,7 +306,9 @@ pub const Progress = union(enum) {
                 .running => |*tools| tools,
             };
             hashNames(hasher, tools.names);
-            if (tools.command) |command| hasher.update(command);
+            const command = if (tools.command) |*command| command else return;
+            std.hash.autoHash(hasher, command.timing);
+            hasher.update(command.text);
         }
 
         fn dupe(self: *const Phase, gpa: std.mem.Allocator) error{OutOfMemory}!Phase {
@@ -311,33 +330,35 @@ pub const Progress = union(enum) {
 
     pub const Tools = struct {
         names: []const []const u8,
-        command: ?[]const u8,
+        command: ?Command,
 
         fn eql(self: *const Tools, other: *const Tools) bool {
             if (!eqlNames(self.names, other.names)) return false;
             const command = self.command orelse return other.command == null;
             const other_command = other.command orelse return false;
-            return std.mem.eql(u8, command, other_command);
+            return std.mem.eql(u8, command.text, other_command.text) and
+                std.meta.eql(command.timing, other_command.timing);
         }
 
         fn dupe(self: *const Tools, gpa: std.mem.Allocator) error{OutOfMemory}!Tools {
             const names = try dupeNames(gpa, self.names);
             errdefer freeNames(gpa, names);
+            const command = self.command orelse return .{ .names = names, .command = null };
             return .{
                 .names = names,
-                .command = if (self.command) |command| try gpa.dupe(u8, command) else null,
+                .command = .{ .text = try gpa.dupe(u8, command.text), .timing = command.timing },
             };
         }
 
         fn deinit(self: *const Tools, gpa: std.mem.Allocator) void {
             freeNames(gpa, self.names);
-            if (self.command) |command| gpa.free(command);
+            if (self.command) |*command| gpa.free(command.text);
         }
     };
 
     pub fn dupe(self: *const Progress, gpa: std.mem.Allocator) error{OutOfMemory}!Progress {
         return switch (self.*) {
-            .output_bytes => self.*,
+            .bash => self.*,
             .subagent => |*subagent| {
                 const agent = try subagent.agent.dupe(gpa);
                 errdefer agent.deinit(gpa);
@@ -354,7 +375,7 @@ pub const Progress = union(enum) {
 
     pub fn deinit(self: *const Progress, gpa: std.mem.Allocator) void {
         switch (self.*) {
-            .output_bytes => {},
+            .bash => {},
             .subagent => |*subagent| {
                 subagent.agent.deinit(gpa);
                 subagent.phase.deinit(gpa);
@@ -472,7 +493,10 @@ test "a subagent note names the last phase and its time" {
             .expected = "The subagent ran read, grep for 2m 5s.",
         },
         .{
-            .phase = .{ .running = .{ .names = &.{"bash"}, .command = "zig build test" } },
+            .phase = .{ .running = .{
+                .names = &.{"bash"},
+                .command = .{ .text = "zig build test" },
+            } },
             .expected = "The subagent ran bash for 2m 5s. The command was `zig build test`.",
         },
     };
@@ -501,7 +525,7 @@ test "a progress copy releases every partial allocation" {
 fn checkProgressCopy(gpa: std.mem.Allocator) !void {
     const phases = [_]Progress.Phase{
         .{ .calling = &.{ "bash", "read" } },
-        .{ .running = .{ .names = &.{ "bash", "read" }, .command = "zig build" } },
+        .{ .running = .{ .names = &.{ "bash", "read" }, .command = .{ .text = "zig build" } } },
     };
     for (&phases) |*phase| {
         const progress: Progress = .{ .subagent = .{

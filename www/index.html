@@ -427,7 +427,7 @@ zig build -Doptimize=safe
           ms: 500,
           readings: [{ charge: 0.04, subagentTokens: 23000 }],
         },
-        { text: "Work: subagent runs bash", command: "zig build test", ms: 8000, quiet: true },
+        { text: "Work: subagent runs bash", command: "zig build test", ms: 4500, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
         { text: "Work: subagent thinks", ms: 4000 },
         { text: "Work: subagent writes text", ms: 5000, readings: [{ charge: 0.09 }] },

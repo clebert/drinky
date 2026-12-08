@@ -100,7 +100,7 @@ pub fn refusal(
         ),
         .credential_missing => |account| try ui.Message.print(
             gpa,
-            .information,
+            .warning,
             "Set {s} in the environment. Restart Drinky to use {s}.",
             .{
                 application.query.accountSetting(account).?,
@@ -109,7 +109,7 @@ pub fn refusal(
         ),
         .servers_missing => |account| try ui.Message.print(
             gpa,
-            .information,
+            .warning,
             "Set {s} in ~/.drinky/config.json. Then run " ++ reference.line(.new) ++
                 " to use {s}.",
             .{ servers_key, application.query.accountId(account) },
@@ -165,6 +165,7 @@ fn gistFailure(
         .apply_result,
         .discard_result,
         .cancel,
+        .stop_command,
         .dismiss_offer,
         .dismiss_notice,
         .refresh_project,
@@ -200,6 +201,7 @@ fn prerequisite(
         .discard_result,
         .delete_gist,
         .cancel,
+        .stop_command,
         .dismiss_offer,
         .dismiss_notice,
         .refresh_project,

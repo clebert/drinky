@@ -609,7 +609,7 @@ fn writeEvent(writer: *std.Io.Writer, event: *const Session.Event) std.Io.Writer
         .tool_progress => |*progress| {
             try writer.print("tool_progress:{s}", .{progress.call_id});
             switch (progress.progress) {
-                .output_bytes => |bytes| try writer.print(":{d}", .{bytes}),
+                .bash => |bash| try writer.print(":{d}", .{bash.output_bytes}),
                 .subagent => |*subagent| switch (subagent.phase) {
                     .calling => |names| for (names) |name| try writer.print(":{s}", .{name}),
                     .running => |*running| for (running.names) |name| {

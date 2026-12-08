@@ -13,7 +13,7 @@ writer: ?std.Io.File,
 pub const environment = "DRINKY_REPORT_FD";
 pub const names_max = 4;
 
-const header = "drinky\x00\x05";
+const header = "drinky\x00\x06";
 const prefix_bytes = header.len + 1 + 2;
 const atomic_bytes_max = 512;
 const payload_bytes_max = atomic_bytes_max - prefix_bytes;
@@ -22,7 +22,8 @@ const name_bytes_max = 32;
 const command_bytes_max = 256;
 
 comptime {
-    const tools_bytes = 1 + 1 + names_max * (1 + name_bytes_max) + 1 + 2 + command_bytes_max;
+    const tools_bytes = 1 + 1 + names_max * (1 + name_bytes_max) + 1 + 2 + command_bytes_max +
+        1 + 8 + 8;
     std.debug.assert(tools_bytes <= payload_bytes_max);
 }
 
@@ -229,14 +230,21 @@ pub const Decoder = struct {
 
     fn readTools(self: *Decoder, payload: *std.Io.Reader) !core.Tool.Progress.Phase {
         const names = try self.readNames(payload);
-        const command: ?[]const u8 = if (try readPresence(payload)) command: {
-            const length = try payload.takeInt(u16, .little);
-            if (length > command_bytes_max) return error.InvalidReport;
-            const text = try payload.take(length);
-            if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidReport;
-            break :command text;
+        if (!try readPresence(payload)) return .{ .running = .{ .names = names, .command = null } };
+        const length = try payload.takeInt(u16, .little);
+        if (length > command_bytes_max) return error.InvalidReport;
+        const text = try payload.take(length);
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidReport;
+        const timing: ?core.Tool.Progress.Timing = if (try readPresence(payload)) timing: {
+            const started_ms = try payload.takeInt(i64, .little);
+            const deadline_ms = try payload.takeInt(i64, .little);
+            if (started_ms < 0 or deadline_ms < started_ms) return error.InvalidReport;
+            break :timing .{ .started_ms = started_ms, .deadline_ms = deadline_ms };
         } else null;
-        return .{ .running = .{ .names = names, .command = command } };
+        return .{ .running = .{
+            .names = names,
+            .command = .{ .text = text, .timing = timing },
+        } };
     }
 };
 
@@ -305,11 +313,16 @@ fn writePhase(
         .running => |*tools| tools,
     };
     try writeNames(payload, tools.names);
-    const command = tools.command orelse return payload.writeByte(0);
-    const shown = core.text.validPrefix(command[0..@min(command.len, command_bytes_max)]);
+    const command = if (tools.command) |*command| command else return payload.writeByte(0);
+    const text = command.text;
+    const shown = core.text.validPrefix(text[0..@min(text.len, command_bytes_max)]);
     try payload.writeByte(1);
     try payload.writeInt(u16, @intCast(shown.len), .little);
     try payload.writeAll(shown);
+    const timing = command.timing orelse return payload.writeByte(0);
+    try payload.writeByte(1);
+    try payload.writeInt(i64, timing.started_ms, .little);
+    try payload.writeInt(i64, timing.deadline_ms, .little);
 }
 
 fn writeNames(payload: *std.Io.Writer, names: []const []const u8) std.Io.Writer.Error!void {
@@ -399,9 +412,14 @@ test "the report pipe carries costs, phases, quotas, credits, and contexts in sp
     };
     try writer.send(&.{ .cost = 0.42 });
     try writer.send(&.{ .phase = .thinking });
+    const timing: core.Tool.Progress.Timing = .{ .started_ms = 42_000, .deadline_ms = 162_000 };
     try writer.send(&.{ .phase = .{ .running = .{
         .names = &.{ "bash", long_name, "c", "d", "e" },
-        .command = long_command,
+        .command = .{ .text = long_command, .timing = timing },
+    } } });
+    try writer.send(&.{ .phase = .{ .running = .{
+        .names = &.{"bash"},
+        .command = .{ .text = "zig build" },
     } } });
     try writer.send(&.{ .phase = .{ .running = .{ .names = &.{"read"}, .command = null } } });
     try writer.send(&.{ .phase = .{ .calling = &.{ "grep", long_name, "c", "d", "e" } } });
@@ -434,33 +452,39 @@ test "the report pipe carries costs, phases, quotas, credits, and contexts in sp
                     try std.testing.expectEqualStrings("bash", tools.names[0]);
                     const cut_name = long_name[0..name_bytes_max];
                     try std.testing.expectEqualStrings(cut_name, tools.names[1]);
-                    try std.testing.expectEqualStrings(
-                        long_command[0..command_bytes_max],
-                        tools.command.?,
-                    );
+                    const command = tools.command.?;
+                    const cut_command = long_command[0..command_bytes_max];
+                    try std.testing.expectEqualStrings(cut_command, command.text);
+                    const expected: ?core.Tool.Progress.Timing = timing;
+                    try std.testing.expectEqual(expected, command.timing);
                 },
                 3 => {
+                    const command = report.phase.running.command.?;
+                    try std.testing.expectEqualStrings("zig build", command.text);
+                    try std.testing.expect(command.timing == null);
+                },
+                4 => {
                     const tools = report.phase.running;
                     try std.testing.expectEqualStrings("read", tools.names[0]);
                     try std.testing.expect(tools.command == null);
                 },
-                4 => {
+                5 => {
                     const names = report.phase.calling;
                     try std.testing.expectEqual(@as(usize, names_max), names.len);
                     try std.testing.expectEqualStrings("grep", names[0]);
                     try std.testing.expectEqualStrings(long_name[0..name_bytes_max], names[1]);
                 },
-                5 => try std.testing.expectEqualDeep(quota, report.quota),
-                6 => try std.testing.expectEqualDeep(partial_quota, report.quota),
-                7 => try std.testing.expectEqual(
+                6 => try std.testing.expectEqualDeep(quota, report.quota),
+                7 => try std.testing.expectEqualDeep(partial_quota, report.quota),
+                8 => try std.testing.expectEqual(
                     core.Provider.Credits{ .total = 10, .used = 2.864085024 },
                     report.credits,
                 ),
-                8 => try std.testing.expectEqual(
+                9 => try std.testing.expectEqual(
                     core.Tool.Progress.Context{ .tokens = 45_000, .window = 128_000 },
                     report.context,
                 ),
-                9 => try std.testing.expectEqual(
+                10 => try std.testing.expectEqual(
                     core.Tool.Progress.Context{ .tokens = null, .window = null },
                     report.context,
                 ),
@@ -470,7 +494,7 @@ test "the report pipe carries costs, phases, quotas, credits, and contexts in sp
         }
     }
     try decoder.finish();
-    try std.testing.expectEqual(@as(usize, 10), seen);
+    try std.testing.expectEqual(@as(usize, 11), seen);
 }
 
 fn framed(buffer: *[atomic_bytes_max]u8, kind: Kind, payload: []const u8) []const u8 {
@@ -576,6 +600,25 @@ test "the report pipe rejects invalid charges, descriptors, records, and incompl
     var unknown: Decoder = .{};
     const unknown_phase = header ++ [_]u8{ @backingInt(Kind.phase), 1, 0, 9 };
     try std.testing.expectError(error.InvalidReport, unknown.decode(unknown_phase));
+}
+
+test "the report pipe rejects a command timing before zero or with a deadline before its start" {
+    var record_buffer: [atomic_bytes_max]u8 = undefined;
+    var payload_buffer: [payload_bytes_max]u8 = undefined;
+    const timings = [_]core.Tool.Progress.Timing{
+        .{ .started_ms = -1, .deadline_ms = 5 },
+        .{ .started_ms = 10, .deadline_ms = 9 },
+    };
+    for (&timings) |*timing| {
+        var payload: std.Io.Writer = .fixed(&payload_buffer);
+        try writePhase(&payload, &.{ .running = .{
+            .names = &.{"bash"},
+            .command = .{ .text = "zig build", .timing = timing.* },
+        } });
+        var decoder: Decoder = .{};
+        const record = framed(&record_buffer, .phase, payload.buffered());
+        try std.testing.expectError(error.InvalidReport, decoder.decode(record));
+    }
 }
 
 test "the report pipe rejects a quota share outside 0 to 100, a bad flag, and bad credits" {

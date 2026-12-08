@@ -198,7 +198,7 @@ pub const Call = struct {
         const progress = self.progress orelse return null;
         return switch (progress) {
             .subagent => |subagent| subagent.agent,
-            .output_bytes => null,
+            .bash => null,
         };
     }
 };
@@ -294,7 +294,7 @@ fn hashLive(state: *const Live) u64 {
 fn hashProgress(hasher: *std.hash.Wyhash, progress: *const core.Tool.Progress) void {
     std.hash.autoHash(hasher, std.meta.activeTag(progress.*));
     switch (progress.*) {
-        .output_bytes => |count| std.hash.autoHash(hasher, count),
+        .bash => |bash| std.hash.autoHash(hasher, bash),
         .subagent => |*subagent| {
             std.hash.autoHash(hasher, .{
                 subagent.agent.effort,

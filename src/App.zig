@@ -46,6 +46,15 @@ const gist_removal_caption: ui.Caption = .{
     .rows_max = Screen.editor_caption_rows_max,
 };
 const waiting_controls = "Ctrl+N: Edit · Esc: Cancel turn";
+const command_controls = "Ctrl+K: Stop · Esc: Cancel turn";
+const command_waiting_controls = "Ctrl+K: Stop · Ctrl+N: Edit · Esc: Cancel turn";
+const command_prefix = "Command: ";
+const command_fallback = "bash";
+const command_name_bytes_max = 128;
+const duration_bytes_max = 24;
+const command_title_bytes_max = command_prefix.len + command_name_bytes_max +
+    3 * ui.paint.separator.len + "Time: ".len + "Timeout: ".len + 2 * duration_bytes_max +
+    work_title_bytes_max;
 const intro_text = blk: {
     var line: []const u8 = "";
     for (reference.key_hints) |hint| line = line ++ hint ++ ui.paint.separator;
@@ -115,6 +124,7 @@ directory_label: []const u8 = "",
 project_row: bool,
 work_title: [work_title_bytes_max]u8 = undefined,
 work_title_length: usize = 0,
+command_title: [command_title_bytes_max]u8 = undefined,
 endpoint: mcp.Endpoint,
 serving_remote: bool = false,
 resume_owner: ?ResumeOwner = null,
@@ -198,6 +208,11 @@ const Mode = union(enum) {
 };
 
 const KeyStep = struct { account: usize, server: ?application.ServerName, draft: ui.Editor };
+
+const ShownCommand = struct {
+    text: []const u8,
+    timing: application.ToolProgress.Timing,
+};
 
 const Origin = enum { line, help };
 
@@ -590,6 +605,7 @@ fn runLoop(self: *App) !void {
         try self.keepInterface(.{ .after_typing = self.nowMs() });
         if (ticked) {
             const woke = self.awaitTick() == .wake;
+            self.expireNotice();
             const activity_changed = self.screen.advanceFrame(self.nowMs());
             if (self.dirty or woke or activity_changed) {
                 try self.refresh();
@@ -607,6 +623,15 @@ fn runLoop(self: *App) !void {
     }
 }
 
+fn expireNotice(self: *App) void {
+    const expiry_ms = self.screen.noticeExpiryMs() orelse return;
+    if (self.nowBootMs() < expiry_ms) return;
+    self.screen.clearNotice();
+    if (self.confirmation == null)
+        _ = self.controller.submit(&.{ .dismiss_notice = self.screen.notice_id });
+    self.dirty = true;
+}
+
 fn working(self: *const App) bool {
     return self.work == .turn or self.work == .aside;
 }
@@ -618,7 +643,10 @@ fn armTick(self: *App) !void {
 }
 
 fn armWake(self: *App) !void {
-    const expiry_ms = self.screen.readingExpiryMs(self.painted_boot_ms) orelse return;
+    var maybe_expiry_ms = self.screen.readingExpiryMs(self.painted_boot_ms);
+    if (self.screen.noticeExpiryMs()) |notice_ms|
+        maybe_expiry_ms = @min(maybe_expiry_ms orelse notice_ms, notice_ms);
+    const expiry_ms = maybe_expiry_ms orelse return;
     const now = std.Io.Timestamp.now(self.io, .boot);
     const wait_ms = std.math.clamp(expiry_ms - now.toMilliseconds(), 0, idle_wake_ms_max);
     const deadline = now.addDuration(.fromMilliseconds(wait_ms));
@@ -874,7 +902,7 @@ fn refresh(self: *App) !void {
     try self.device.setAlternateScreen(self.mode() == .page);
     try self.device.setMouseReport(self.mode() == .picker);
     const time = self.screenTime();
-    try self.screen.paint(size, time, &self.caption());
+    try self.screen.paint(size, time, &self.caption(time.awake_ms));
     self.painted_boot_ms = time.boot_ms;
 }
 
@@ -894,7 +922,7 @@ fn nowNs(self: *App) i96 {
     return std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
 }
 
-fn caption(self: *const App) ?ui.Caption {
+fn caption(self: *App, now_ms: i64) ?ui.Caption {
     return switch (self.mode()) {
         .sign_in => |sign_in| .{
             .title = self.work_title[0..self.work_title_length],
@@ -919,13 +947,58 @@ fn caption(self: *const App) ?ui.Caption {
                 .gist => gist_removal_caption,
             },
         },
-        .turn => if (waitingOf(&self.work) > 0) .{
-            .title = self.work_title[0..self.work_title_length],
-            .controls = waiting_controls,
-            .rows_max = Screen.editor_caption_rows_max,
-        } else null,
+        .turn => self.turnCaption(now_ms),
         .picker, .picker_fetch, .page => null,
     };
+}
+fn turnCaption(self: *App, now_ms: i64) ?ui.Caption {
+    const waiting = waitingOf(&self.work) > 0;
+    const waiting_title = self.work_title[0..self.work_title_length];
+    const shown = self.shownCommand(now_ms) orelse return if (waiting) .{
+        .title = waiting_title,
+        .controls = waiting_controls,
+        .rows_max = Screen.editor_caption_rows_max,
+    } else null;
+    var writer: std.Io.Writer = .fixed(&self.command_title);
+    if (waiting) writer.print("{s}{s}", .{ waiting_title, ui.paint.separator }) catch unreachable;
+    writeCommandTitle(&writer, &shown, now_ms) catch unreachable;
+    return .{
+        .title = writer.buffered(),
+        .controls = if (waiting) command_waiting_controls else command_controls,
+        .rows_max = Screen.editor_caption_rows_max,
+    };
+}
+fn shownCommand(self: *const App, now_ms: i64) ?ShownCommand {
+    switch (self.mode()) {
+        .turn => {},
+        .prompt, .fetch, .picker, .picker_fetch, .page, .sign_in, .key => return null,
+    }
+    const running = self.screen.runningCommand() orelse return null;
+    const timing = running.timing orelse return null;
+    if (now_ms - timing.started_ms < reference.command_caption_delay_ms) return null;
+    return .{ .text = running.text, .timing = timing };
+}
+fn writeCommandTitle(
+    writer: *std.Io.Writer,
+    shown: *const ShownCommand,
+    now_ms: i64,
+) std.Io.Writer.Error!void {
+    var name_buffer: [command_name_bytes_max]u8 = undefined;
+    const name = format.mainCommand(&name_buffer, shown.text) orelse command_fallback;
+    var time_buffer: [duration_bytes_max]u8 = undefined;
+    const time = format.durationSeconds(&time_buffer, now_ms - shown.timing.started_ms);
+    const left_ms = @max(shown.timing.deadline_ms - now_ms, 0);
+    const left_seconds = @divCeil(left_ms, std.time.ms_per_s);
+    var timeout_buffer: [duration_bytes_max]u8 = undefined;
+    const timeout = format.durationSeconds(&timeout_buffer, left_seconds * std.time.ms_per_s);
+    try writer.print("{s}{s}{s}Time: {s}{s}Timeout: {s}", .{
+        command_prefix,
+        name,
+        ui.paint.separator,
+        time,
+        ui.paint.separator,
+        timeout,
+    });
 }
 fn waitingOf(work: *const application.State.Work) usize {
     return switch (work.*) {
@@ -1780,11 +1853,21 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
             if (try self.editKey(event)) return;
             switch (event.*) {
                 .enter => try self.submit(),
-                .ctrl => |letter| if (letter == 'n') switch (self.mode()) {
-                    .prompt => try self.takeOffer(),
-                    .turn => |operation| try self.returnMessages(operation),
-                    .fetch, .sign_in, .key => {},
-                    .picker, .picker_fetch, .page => unreachable,
+                .ctrl => |letter| switch (letter) {
+                    'n' => switch (self.mode()) {
+                        .prompt => try self.takeOffer(),
+                        .turn => |operation| try self.returnMessages(operation),
+                        .fetch, .sign_in, .key => {},
+                        .picker, .picker_fetch, .page => unreachable,
+                    },
+                    'k' => switch (self.mode()) {
+                        .turn => |operation| if (self.shownCommand(self.nowMs()) != null) {
+                            _ = try self.send(&.{ .stop_command = operation });
+                        },
+                        .prompt, .fetch, .sign_in, .key => {},
+                        .picker, .picker_fetch, .page => unreachable,
+                    },
+                    else => {},
                 },
                 .char,
                 .paste,
@@ -2896,7 +2979,7 @@ test "an idle screen repaints each minute and hides the cache rate when its read
         const shown = try rig.seesAll(&.{.{ .status = "Cache: 0%" }});
         try std.testing.expectEqual(wake < wakes, shown);
     }
-    try rig.expectSees(&.{.{ .status = "Cost: ~$" }});
+    try rig.expectSees(&.{.{ .status = "Context: " }});
 }
 
 test "a reading that expires while a draft waits for its save leaves the idle screen" {
@@ -2951,6 +3034,107 @@ test "a tick of a timer that no longer runs does not hold back the next repaint"
     try rig.waitFor(&.{.{ .editor = "next" }});
 }
 
+test "an information notice of the terminal or the controller hides after five seconds" {
+    const cases = [_]struct { key: []const u8, notice: []const u8 }{
+        .{ .key = "\x1b", .notice = "You canceled the effort selection." },
+        .{ .key = "\r", .notice = "The effort level is already xhigh." },
+    };
+    for (cases) |case| {
+        var rig: Rig = undefined;
+        try rig.init(&.{
+            .keys = &.{.{ "openai-api-key", "sk-openai" }},
+            .model = "gpt-5.6-sol",
+        });
+        defer rig.deinit();
+        try rig.keys("/effort\r");
+        try rig.waitFor(&.{.{ .text = effort_picker }});
+        try rig.keys(case.key);
+        try rig.waitFor(&.{.{ .status = case.notice }});
+        const shown_ms = std.Io.Timestamp.now(rig.clock.io(), .awake).toMilliseconds();
+        const expiry_ms = try rig.waitWake();
+        try std.testing.expectEqual(shown_ms + reference.information_age_ms_max, expiry_ms);
+        const painted = rig.device.frameCount();
+        rig.advanceTo(expiry_ms);
+        try rig.device.waitFrame(painted);
+        try rig.expectSees(&.{ .{ .absent = case.notice }, .{ .status = "Effort: xhigh" } });
+        try rig.keys("\x04");
+        try rig.finish();
+        try std.testing.expect(rig.app.controller.state().notice == null);
+    }
+}
+
+const sleep_call_stream =
+    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
+    "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
+    "\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 600\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+
+test "the caption offers a stop of a long command, and Ctrl+K stops only the command" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .replies = &.{
+            .{ .body = sleep_call_stream },
+            .{ .body = providers.testing.reply_stream },
+        },
+    });
+    defer rig.deinit();
+    try rig.keys("check\r");
+    try rig.waitFor(&.{.{ .text = "Work: agent runs bash $ sleep" }});
+    try rig.keys("Also.\r");
+    try rig.waitFor(&.{.{ .text = "Waiting message · " ++ waiting_controls }});
+    rig.clock.advance(reference.command_caption_delay_ms - Rig.frame_interval_ms);
+    const title = "Waiting message · " ++ command_prefix ++ "sleep · Time: ";
+    try rig.waitFor(&.{.{ .text = title }});
+    try rig.expectSees(&.{.{ .text = " · " ++ command_waiting_controls }});
+    try rig.device.resize(.{ .columns = 48, .rows = 30 });
+    try rig.waitFor(&.{ .{ .line = command_waiting_controls }, .{ .text = title } });
+    try rig.keys("\x0b");
+    try rig.waitFor(&.{
+        .{ .text = "done" },
+        .{ .activity = false },
+        .{ .absent = command_prefix },
+    });
+    try expectRequested(&rig, "The user stopped the command after ");
+    try expectRequested(&rig, "Also.");
+}
+
+test "a command title names the main command, its time, and the rounded-up time to its limit" {
+    const timing: application.ToolProgress.Timing = .{
+        .started_ms = 1_000,
+        .deadline_ms = 121_000,
+    };
+    const cases = [_]struct { text: []const u8, now_ms: i64, expected: []const u8 }{
+        .{
+            .text = "cd lib && zig build test --summary all",
+            .now_ms = 43_400,
+            .expected = "Command: zig build test · Time: 42s · Timeout: 1m 18s",
+        },
+        .{
+            .text = "cd lib",
+            .now_ms = 6_000,
+            .expected = "Command: bash · Time: 5s · Timeout: 1m 55s",
+        },
+        .{
+            .text = "sleep 600",
+            .now_ms = 120_001,
+            .expected = "Command: sleep · Time: 1m 59s · Timeout: 1s",
+        },
+        .{
+            .text = "sleep 600",
+            .now_ms = 125_000,
+            .expected = "Command: sleep · Time: 2m 4s · Timeout: 0s",
+        },
+    };
+    for (cases) |case| {
+        var buffer: [command_title_bytes_max]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try writeCommandTitle(&writer, &.{ .text = case.text, .timing = timing }, case.now_ms);
+        try std.testing.expectEqualStrings(case.expected, writer.buffered());
+    }
+}
+
 test "a picker turns on mouse reports, rotates on a wheel step, and ends the reports on Esc" {
     var rig: Rig = undefined;
     try rig.init(&.{
@@ -2981,6 +3165,7 @@ test "a wheel step after the picker closes keeps the notice" {
     try rig.waitFor(&.{.{ .text = effort_picker }});
     try rig.keys("\x1b");
     try rig.waitFor(&.{.{ .status = "You canceled the effort selection." }});
+    _ = try rig.waitWake();
 
     try rig.keyFrame("\x1b[<64;1;1M\x1b[<65;1;1M");
     try rig.expectSees(&.{.{ .status = "You canceled the effort selection." }});
@@ -3861,7 +4046,7 @@ test "a sign-in to a server opens the model list of that server" {
     try rig.waitFor(&.{.{ .text = "Server: server-key · ↑/↓" }});
 }
 
-test "a pick of the server account without servers names the key and opens no step" {
+test "a pick of the server account without servers names the key until a key press" {
     var rig: Rig = undefined;
     try rig.init(&.{
         .keys = &.{ .{ "openai-api-key", "sk-openai" }, .{ "server-key/llama", "none" } },
@@ -3872,11 +4057,18 @@ test "a pick of the server account without servers names the key and opens no st
     try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai-api-key" } });
     const steps = accounts.testing.server_key - accounts.testing.openai_api_key;
     try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
+    const hint = "Set servers in ~/.drinky/config.json. Then run /new to use server-key.";
     try rig.waitFor(&.{
         .{ .absent = "Sign in · ↑/↓" },
         .{ .absent = "Sign in: server-key" },
-        .{ .text = "Set servers in ~/.drinky/config.json. Then run /new to use server-key." },
+        .{ .text = hint },
     });
+    rig.clock.advance(reference.information_age_ms_max);
+    const painted = rig.device.frameCount();
+    try rig.device.resize(rig.device.window);
+    rig.clock.advance(Rig.frame_interval_ms);
+    try rig.device.waitFrame(painted);
+    try rig.expectSees(&.{.{ .status = "⚠ " ++ hint }});
 }
 
 test "a pick of the server account lists its servers and opens the key step of the picked one" {

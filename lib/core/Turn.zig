@@ -395,7 +395,7 @@ fn closedCallText(pending: *const Staging.Pending) []const u8 {
 fn closedCallContent(self: *const Turn, pending: *const Staging.Pending) error{OutOfMemory}![]u8 {
     const subagent = if (pending.progress) |*progress| switch (progress.*) {
         .subagent => |*subagent| subagent,
-        .output_bytes => null,
+        .bash => null,
     } else null;
     const known = subagent orelse return self.gpa.dupe(u8, closedCallText(pending));
     var content: std.Io.Writer.Allocating = .init(self.gpa);

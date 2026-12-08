@@ -131,7 +131,7 @@ pub const Work = struct {
             try writeNames(writer, tools.names);
             const command = tools.command orelse return null;
             var buffer: [command_bytes_max]u8 = undefined;
-            const shown = format.mainCommand(&buffer, command) orelse return null;
+            const shown = format.mainCommand(&buffer, command.text) orelse return null;
             const start = writer.buffered().len;
             try writer.print(" {s}{s}", .{ paint.command_marker, shown });
             return .{ .start = start, .end = writer.buffered().len };
@@ -1207,7 +1207,7 @@ test "an open work summary words each phase with a verb and keeps the main comma
         .{
             .phase = .{ .running = .{
                 .names = &.{"bash"},
-                .command = "cd lib && zig build test",
+                .command = .{ .text = "cd lib && zig build test" },
             } },
             .expected = "Work: subagent runs bash $ zig build test" ++ time,
         },

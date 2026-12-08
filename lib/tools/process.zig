@@ -14,7 +14,19 @@ const ChildErrorInt = @Int(.unsigned, @sizeOf(anyerror) * 8);
 
 const groups_tracked_max = 16;
 
-var running_groups: [groups_tracked_max]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
+const group_reserved: std.posix.pid_t = -1;
+
+pub const stop_signal: std.posix.SIG = .USR1;
+
+pub const UserStop = enum(u8) { kill, relay };
+
+const Slot = struct {
+    group: std.atomic.Value(std.posix.pid_t) = .init(0),
+    user_stop: std.atomic.Value(UserStop) = .init(.kill),
+    stopped: std.atomic.Value(bool) = .init(false),
+};
+
+var slots: [groups_tracked_max]Slot = @splat(.{});
 
 pub const Files = struct {
     input: std.posix.fd_t,
@@ -27,6 +39,7 @@ pub const Options = struct {
     program: []const ?[*:0]const u8,
     environ: [*:null]const ?[*:0]const u8,
     files: Files,
+    user_stop: UserStop,
 };
 
 pub const SpawnError = std.process.SpawnError || std.Io.File.ReadStreamingError;
@@ -56,9 +69,14 @@ pub const Tracked = struct {
         self.child.kill(io);
     }
 
+    pub fn stoppedForUser(self: *const Tracked) bool {
+        const slot = self.slot orelse return false;
+        return slots[slot].stopped.load(.acquire);
+    }
+
     pub fn release(self: *const Tracked) void {
         const slot = self.slot orelse return;
-        running_groups[slot].store(0, .release);
+        slots[slot].group.store(0, .release);
     }
 };
 
@@ -117,7 +135,7 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
             .request_resource_usage_statistics = false,
         },
         .group = process_id,
-        .slot = track(process_id),
+        .slot = track(process_id, options.user_stop),
     };
 }
 
@@ -156,15 +174,33 @@ pub fn environ(
 }
 
 pub fn stopCommands() void {
-    for (&running_groups) |*group| {
-        const process_group = group.load(.acquire);
+    for (&slots) |*slot| {
+        const process_group = slot.group.load(.acquire);
         if (process_group > 0) process_tree.kill(process_group);
     }
 }
 
-fn track(process_group: std.posix.pid_t) ?usize {
-    for (&running_groups, 0..) |*group, index| {
-        if (group.cmpxchgStrong(0, process_group, .acq_rel, .acquire) == null) return index;
+pub fn stopForUser() void {
+    for (&slots) |*slot| {
+        const process_group = slot.group.load(.acquire);
+        if (process_group <= 0) continue;
+        switch (slot.user_stop.load(.acquire)) {
+            .kill => {
+                slot.stopped.store(true, .release);
+                process_tree.kill(process_group);
+            },
+            .relay => _ = std.posix.system.kill(process_group, stop_signal),
+        }
+    }
+}
+
+fn track(process_group: std.posix.pid_t, user_stop: UserStop) ?usize {
+    for (&slots, 0..) |*slot, index| {
+        if (slot.group.cmpxchgStrong(0, group_reserved, .acq_rel, .acquire) != null) continue;
+        slot.user_stop.store(user_stop, .release);
+        slot.stopped.store(false, .release);
+        slot.group.store(process_group, .release);
+        return index;
     }
     return null;
 }

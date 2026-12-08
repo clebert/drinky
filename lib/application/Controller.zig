@@ -134,7 +134,13 @@ pub const Handle = opaque {
             error.Canceled => {},
         };
         switch (command_value.*) {
-            .snapshot, .refresh_project, .dismiss_notice, .keep_interface, .end_session => {},
+            .snapshot,
+            .refresh_project,
+            .dismiss_notice,
+            .stop_command,
+            .keep_interface,
+            .end_session,
+            => {},
             .send_message,
             .wait_message,
             .return_messages,
@@ -303,6 +309,7 @@ pub const Command = union(enum) {
     apply_gist: Gists.Id,
     delete_gist: Gists.Id,
     cancel: u64,
+    stop_command: u64,
     dismiss_offer,
     dismiss_notice: u64,
     refresh_project,
@@ -1210,6 +1217,12 @@ fn returnMessages(self: *Controller, id: u64) void {
     const turn = self.targetTurn(id) orelse return self.refuse(.stale);
     if (turn.waiting == 0) return self.refuse(.stale);
     self.returnWaiting(turn);
+}
+
+fn stopCommand(self: *Controller, id: u64) void {
+    if (self.targetTurn(id) == null) return self.refuse(.stale);
+    if (self.surface.live().runningCommand() == null) return self.refuse(.stale);
+    tools.process.stopForUser();
 }
 
 fn targetTurn(self: *Controller, id: u64) ?*Work.Turn {
@@ -2216,6 +2229,7 @@ fn execute(self: *Controller, value: *const Command) !void {
             .discard_result,
             .apply_gist,
             .delete_gist,
+            .stop_command,
             .dismiss_offer,
             .dismiss_notice,
             .refresh_project,
@@ -2253,6 +2267,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .apply_gist,
         .delete_gist,
         .cancel,
+        .stop_command,
         .dismiss_offer,
         => {},
     }
@@ -2283,6 +2298,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .apply_gist => |*id| try self.applyGist(id),
         .delete_gist => |*id| try self.deleteGist(id),
         .cancel => |id| try self.cancelWork(id),
+        .stop_command => |id| self.stopCommand(id),
     }
 }
 
@@ -4613,6 +4629,52 @@ test "requests and tools use the selected model and effort across turns" {
     try expectRequest(&rig, 3, "choice:openai-api-key/gpt-5.6-sol:max");
     try expectRequest(&rig, 3, "\"text\":\"check\"");
     try expectRequest(&rig, 3, "\"text\":\"again\"");
+}
+
+const sleep_call_stream =
+    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
+    "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
+    "\"name\":\"bash\",\"arguments\":" ++
+    "\"{\\\"command\\\":\\\"echo armed; exec sleep 600\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+
+test "a stop ends the running command alone, and the turn continues with its result" {
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = sleep_call_stream, .hold = &hold },
+        .{ .body = providers.testing.reply_stream },
+    } });
+    defer rig.deinit();
+    defer hold.released.set(std.testing.io);
+    const operation = rig.send(&.{ .send_message = "check" }).operation.?;
+    try hold.reached.wait(std.testing.io);
+    try expectRefusal(rig.send(&.{ .stop_command = operation }), .stale);
+    hold.released.set(std.testing.io);
+    try waitCommandOutput(&rig);
+    try expectRefusal(rig.send(&.{ .stop_command = operation + 1 }), .stale);
+    try std.testing.expect(rig.send(&.{ .stop_command = operation }).accepted());
+    try rig.expectTurn(.stopped);
+    try expectRequest(&rig, 1, "The user stopped the command after");
+}
+
+fn waitCommandOutput(rig: *testing.Rig) !void {
+    for (0..4096) |_| {
+        const event = try rig.next();
+        defer event.deinit(std.testing.allocator);
+        if (event != .live) continue;
+        for (event.live.calls) |*call| switch (call.phase) {
+            .pending => {},
+            .running => |*running| {
+                const progress = running.progress orelse continue;
+                switch (progress) {
+                    .bash => |bash| if (bash.output_bytes > 0) return,
+                    .subagent => {},
+                }
+            },
+        };
+    }
+    return error.TestExpectedCommandOutput;
 }
 
 test "a model selection switches the account and the model without a picker" {

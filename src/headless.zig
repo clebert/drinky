@@ -527,7 +527,9 @@ test "a run reports each change of its phase for the subagent tool" {
     defer reports.deinit();
     try rig.reportTo(&reports.pipe);
 
+    const started_ms = std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds();
     try std.testing.expect(try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
+    const ended_ms = std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds();
     try reports.collect();
     const phases = reports.phases.items;
     try std.testing.expect(phases.len >= 3);
@@ -540,6 +542,11 @@ test "a run reports each change of its phase for the subagent tool" {
     try std.testing.expectEqual(.writing, phases[phases.len - 1]);
     try std.testing.expectEqualStrings("bash", reports.tool_name.items);
     try std.testing.expect(std.mem.startsWith(u8, reports.command.items, "echo marker:"));
+    const timeout_ms: i64 = @intCast((tools.Context.Bash{}).timeout_ms);
+    const timing = reports.timing orelse return error.TestExpectedTiming;
+    try std.testing.expect(timing.started_ms >= started_ms);
+    try std.testing.expect(timing.started_ms <= ended_ms);
+    try std.testing.expectEqual(timing.started_ms + timeout_ms, timing.deadline_ms);
 }
 
 test "a run reports each new quota and credit reading once for the subagent tool" {
@@ -637,6 +644,7 @@ const Reports = struct {
     contexts: std.ArrayList(application.ToolProgress.Context) = .empty,
     tool_name: std.ArrayList(u8) = .empty,
     command: std.ArrayList(u8) = .empty,
+    timing: ?application.ToolProgress.Timing = null,
 
     const Tag = std.meta.Tag(application.ToolProgress.Phase);
     const gpa = std.testing.allocator;
@@ -711,7 +719,8 @@ const Reports = struct {
                             try self.tool_name.appendSlice(gpa, running.names[0]);
                             if (running.command) |command| {
                                 self.command.clearRetainingCapacity();
-                                try self.command.appendSlice(gpa, command);
+                                try self.command.appendSlice(gpa, command.text);
+                                self.timing = command.timing orelse self.timing;
                             }
                         },
                         .starting, .waiting, .thinking, .writing, .retrying, .calling => {},

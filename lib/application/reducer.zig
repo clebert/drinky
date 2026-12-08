@@ -316,7 +316,7 @@ test "a progress report reaches the live call, and its agent reaches the result 
     _ = try reduction.apply(&.{ .tool_started = call }, time);
     const progress: core.Tool.Progress = .{ .subagent = .{
         .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .max },
-        .phase = .{ .running = .{ .names = &.{"bash"}, .command = "zig build" } },
+        .phase = .{ .running = .{ .names = &.{"bash"}, .command = .{ .text = "zig build" } } },
         .phase_started_ms = 1,
         .reports = 1,
     } };
@@ -326,11 +326,14 @@ test "a progress report reaches the live call, and its agent reaches the result 
     } }, time);
     _ = try reduction.apply(&.{ .tool_progress = .{
         .call_id = "unknown",
-        .progress = .{ .output_bytes = 1 },
+        .progress = .{ .bash = .{
+            .timing = .{ .started_ms = 0, .deadline_ms = 1_000 },
+            .output_bytes = 1,
+        } },
     } }, time);
     const live = lastLive(&reduction).?;
     const shown = live.calls[0].phase.running.progress.?.subagent;
-    try std.testing.expectEqualStrings("zig build", shown.phase.running.command.?);
+    try std.testing.expectEqualStrings("zig build", shown.phase.running.command.?.text);
 
     _ = try reduction.apply(&.{ .tool_result = .{
         .call = call,
@@ -421,7 +424,7 @@ fn checkReductionAllocations(gpa: std.mem.Allocator) error{OutOfMemory}!void {
         .{ .tool_started = call },
         .{ .tool_progress = .{ .call_id = "call", .progress = .{ .subagent = .{
             .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
-            .phase = .{ .running = .{ .names = &.{"bash"}, .command = "zig build" } },
+            .phase = .{ .running = .{ .names = &.{"bash"}, .command = .{ .text = "zig build" } } },
             .phase_started_ms = 1,
             .reports = 1,
         } } } },

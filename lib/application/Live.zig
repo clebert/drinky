@@ -86,14 +86,11 @@ pub fn activity(self: *const Live, names: [][]const u8) ?core.Tool.Progress.Phas
         if (call.phase == .running) break true;
     } else false;
     var count: usize = 0;
-    var command: ?[]const u8 = null;
+    var command: ?core.Tool.Progress.Command = null;
     for (self.calls) |*call| {
         switch (call.phase) {
             .pending => if (running) continue,
-            .running => |*started| if (started.subject) |subject| switch (subject.kind) {
-                .command => command = command orelse subject.text,
-                .path, .pattern, .prompt => {},
-            },
+            .running => |*started| command = command orelse commandOf(started),
         }
         const listed = for (names[0..count]) |name| {
             if (std.mem.eql(u8, name, call.name)) break true;
@@ -104,6 +101,38 @@ pub fn activity(self: *const Live, names: [][]const u8) ?core.Tool.Progress.Phas
     }
     if (!running) return .{ .calling = names[0..count] };
     return .{ .running = .{ .names = names[0..count], .command = command } };
+}
+
+pub fn runningCommand(self: *const Live) ?core.Tool.Progress.Command {
+    for (self.calls) |*call| {
+        const running = switch (call.phase) {
+            .pending => continue,
+            .running => |*running| running,
+        };
+        if (commandOf(running)) |command| return command;
+        const progress = running.progress orelse continue;
+        switch (progress) {
+            .bash => {},
+            .subagent => |*subagent| switch (subagent.phase) {
+                .running => |*phase_tools| if (phase_tools.command) |command| return command,
+                .starting, .waiting, .thinking, .writing, .retrying, .calling => {},
+            },
+        }
+    }
+    return null;
+}
+
+fn commandOf(running: *const Call.Running) ?core.Tool.Progress.Command {
+    const subject = running.subject orelse return null;
+    switch (subject.kind) {
+        .command => {},
+        .path, .pattern, .prompt => return null,
+    }
+    const progress = running.progress orelse return .{ .text = subject.text };
+    return .{ .text = subject.text, .timing = switch (progress) {
+        .bash => |bash| bash.timing,
+        .subagent => null,
+    } };
 }
 
 test "a live copy releases every partial allocation" {
@@ -124,7 +153,10 @@ fn checkCopyAllocations(gpa: std.mem.Allocator) !void {
             .subject = .{ .kind = .prompt, .text = "Review." },
             .progress = .{ .subagent = .{
                 .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
-                .phase = .{ .running = .{ .names = &.{"bash"}, .command = "zig build" } },
+                .phase = .{ .running = .{
+                    .names = &.{"bash"},
+                    .command = .{ .text = "zig build" },
+                } },
                 .phase_started_ms = 3,
                 .reports = 1,
             } },
@@ -166,7 +198,10 @@ test "a live activity puts thinking first and names only the running calls while
         },
         .{
             .live = .{ .calls = &.{ running_bash, pending_read } },
-            .expected = .{ .running = .{ .names = &.{"bash"}, .command = "zig build" } },
+            .expected = .{ .running = .{
+                .names = &.{"bash"},
+                .command = .{ .text = "zig build" },
+            } },
         },
     };
     for (&cases) |*case| {
@@ -177,6 +212,53 @@ test "a live activity puts thinking first and names only the running calls while
             continue;
         };
         try std.testing.expect((shown orelse return error.TestUnexpectedResult).eql(expected));
+    }
+}
+
+test "the running command of the agent or of its subagent carries the timing of its bash call" {
+    const timing: core.Tool.Progress.Timing = .{ .started_ms = 1_000, .deadline_ms = 9_000 };
+    const agent: core.Tool.Agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high };
+    const read = liveCall("read", .{ .running = .{
+        .subject = .{ .kind = .path, .text = "a.zig" },
+    } });
+    const bash = liveCall("bash", .{ .running = .{
+        .subject = .{ .kind = .command, .text = "zig build" },
+        .progress = .{ .bash = .{ .timing = timing, .output_bytes = 3 } },
+    } });
+    const subagent = liveCall("subagent", .{ .running = .{
+        .subject = .{ .kind = .prompt, .text = "Review." },
+        .progress = .{ .subagent = .{
+            .agent = agent,
+            .phase = .{ .running = .{
+                .names = &.{"bash"},
+                .command = .{ .text = "zig build", .timing = timing },
+            } },
+            .phase_started_ms = 1_000,
+            .reports = 2,
+        } },
+    } });
+    const thinking = liveCall("subagent", .{ .running = .{
+        .subject = .{ .kind = .prompt, .text = "Review." },
+        .progress = .{ .subagent = .{
+            .agent = agent,
+            .phase = .thinking,
+            .phase_started_ms = 1_000,
+            .reports = 1,
+        } },
+    } });
+    for ([_][]const Call{ &.{ read, bash }, &.{subagent} }) |calls| {
+        const live: Live = .{ .calls = calls };
+        const command = live.runningCommand().?;
+        try std.testing.expectEqualStrings("zig build", command.text);
+        try std.testing.expectEqual(@as(?core.Tool.Progress.Timing, timing), command.timing);
+    }
+    var buffer: [4][]const u8 = undefined;
+    const live: Live = .{ .calls = &.{ read, bash } };
+    const shown = live.activity(&buffer).?.running.command.?;
+    try std.testing.expectEqual(@as(?core.Tool.Progress.Timing, timing), shown.timing);
+    for ([_][]const Call{ &.{read}, &.{thinking}, &.{} }) |calls| {
+        const idle: Live = .{ .calls = calls };
+        try std.testing.expect(idle.runningCommand() == null);
     }
 }
 

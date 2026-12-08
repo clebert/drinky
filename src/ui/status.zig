@@ -372,8 +372,8 @@ fn writeContext(line: *Line, info: *const Info, form: gauge.Form) !void {
 }
 
 fn writeCost(line: *Line, info: *const Info) !void {
-    const cost = if (info.cost > 0) @max(info.cost, 0.01) else info.cost;
-    try line.out.print("{s}Cost: ~${d:.2}", .{ paint.separator, cost });
+    if (info.cost <= 0) return;
+    try line.out.print("{s}Cost: ~${d:.2}", .{ paint.separator, @max(info.cost, 0.01) });
 }
 
 fn writeUsd(out: *std.Io.Writer, amount: f64) !void {
@@ -484,12 +484,12 @@ const test_info: Info = .{
     .credits = null,
 };
 
-test "a positive sub-cent cost never displays as zero" {
-    const cases = [_]struct { cost: f64, expected: []const u8 }{
+test "a positive sub-cent cost never displays as zero, and a zero cost hides" {
+    const cases = [_]struct { cost: f64, expected: ?[]const u8 }{
         .{ .cost = 0.000123, .expected = " · Cost: ~$0.01 · " },
         .{ .cost = 0.00999, .expected = " · Cost: ~$0.01 · " },
         .{ .cost = 1e-12, .expected = " · Cost: ~$0.01 · " },
-        .{ .cost = 0, .expected = " · Cost: ~$0.00 · " },
+        .{ .cost = 0, .expected = null },
         .{ .cost = 0.01, .expected = " · Cost: ~$0.01 · " },
         .{ .cost = 0.42, .expected = " · Cost: ~$0.42 · " },
     };
@@ -500,7 +500,13 @@ test "a positive sub-cent cost never displays as zero" {
         rig.init(std.testing.allocator);
         defer rig.deinit();
         try renderForTest(&rig, &info, 200);
-        try testing.expectShows(try rig.painted(), &.{case.expected});
+        const painted = try rig.painted();
+        if (case.expected) |expected| {
+            try testing.expectShows(painted, &.{expected});
+        } else {
+            try testing.expectShows(painted, &.{"(206k/1.0M) · 5h: 12%"});
+            try testing.expectHides(painted, &.{"Cost:"});
+        }
     }
 }
 

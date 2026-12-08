@@ -258,6 +258,7 @@ fn spawnRun(
         },
         .environ = environ.ptr,
         .files = files.*,
+        .user_stop = .relay,
     });
 }
 
@@ -595,9 +596,9 @@ test "the subagent starts the run with the session values and reports its phases
         \\cat > prompt
         \\printf '%s' "${DRINKY_BASH:-unset}" > marker
         \\report="/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\005\002\001\000\003' >"$report"
-        \\printf 'drinky\000\005\001\010\000\000\000\000\000\000\000\004\100' >"$report"
-        \\printf 'drinky\000\005\002\001\000\002' >"$report"
+        \\printf 'drinky\000\006\002\001\000\003' >"$report"
+        \\printf 'drinky\000\006\001\010\000\000\000\000\000\000\000\004\100' >"$report"
+        \\printf 'drinky\000\006\002\001\000\002' >"$report"
         \\printf 'All good.\n'
         \\
     ;
@@ -804,8 +805,8 @@ test "a cancel stops the subagent process and keeps its costs" {
         \\cat > /dev/null
         \\echo $$ > pid
         \\report="/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\005\001\010\000\000\000\000\000\000\000\004\100' >"$report"
-        \\printf 'drinky\000\005\002\001\000\002' >"$report"
+        \\printf 'drinky\000\006\001\010\000\000\000\000\000\000\000\004\100' >"$report"
+        \\printf 'drinky\000\006\002\001\000\002' >"$report"
         \\kill -STOP $$
         \\
     ;
@@ -848,6 +849,57 @@ test "a cancel stops the subagent process and keeps its costs" {
     const process_id = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
     const probe = std.posix.kill(process_id, @fromBackingInt(0));
     try std.testing.expectError(error.ProcessNotFound, probe);
+}
+
+test "a stop for the user reaches the subagent run as its signal, and the run continues" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\#!/bin/sh
+        \\cat > /dev/null
+        \\trap 'printf "Stopped.\n"; exit 0' USR1
+        \\printf 'drinky\000\006\002\001\000\002' >"/dev/fd/$DRINKY_REPORT_FD"
+        \\while :; do sleep 0.05; done
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "drinky",
+        .data = script,
+        .flags = .{ .permissions = .executable_file },
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
+    defer gpa.free(executable);
+    var events: testing.Events = .{};
+    defer events.deinit();
+    const variables = Context.sessionVariables("openai-api-key/gpt-5.6-sol", .high);
+    const context: Context = .{
+        .gpa = gpa,
+        .host = .{ .io = io, .executable = executable },
+        .sink = events.sink(),
+        .variables = &variables,
+    };
+    var future = try io.concurrent(testing.Events.runTool, .{
+        &events,
+        run,
+        &context,
+        "{\"prompt\":\"Wait.\"}",
+    });
+    var joined = false;
+    defer if (!joined) {
+        const result = future.cancel(io) catch null;
+        if (result) |output_value| output_value.deinit(gpa);
+    };
+    try events.waitFor(2);
+    process.stopForUser();
+    const result = try future.await(io);
+    joined = true;
+    defer result.deinit(gpa);
+    try std.testing.expect(!result.hasFailure());
+    try std.testing.expectEqualStrings("Stopped.", result.content);
 }
 
 test "a drain after a stop emits each cost that waits in the report pipe" {

@@ -269,6 +269,13 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\  get a refusal. After the refusal of an unknown command, an unknown skill, or an
         \\  argument, a second Enter sends the line as a waiting message.
         \\- Ctrl+N returns every waiting message to the editor before the draft.
+        \\- After a `bash` command runs for {[command_seconds]d} seconds, the caption above the
+        \\  editor names its main command. The caption also shows the time of the command and the
+        \\  time until its time limit, for example
+        \\  `Command: zig build test · Time: 42s · Timeout: 1m 18s`. A waiting message puts
+        \\  `Waiting message`, or `Waiting messages:` with the count, before that text.
+        \\- Ctrl+K stops that command while the caption offers it. The model receives the output
+        \\  so far and a note of the stop, and the turn continues.
         \\- Esc cancels the turn. Esc with a draft warns first and cancels on the second press.
         \\- When a notice other than that warning replaces the status line, Esc first clears the
         \\  notice.
@@ -291,6 +298,7 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\
     , .{
         .repeat = reference.repeat_window_ms,
+        .command_seconds = @divExact(reference.command_caption_delay_ms, std.time.ms_per_s),
         .servers = config_keys.servers,
         .account = application.support.config.server_account,
     });
@@ -298,6 +306,10 @@ fn writeKeys(writer: *std.Io.Writer) !void {
 
 const reading_minutes = std.fmt.comptimePrint("{d}", .{
     @divExact(reference.reading_age_ms_max, std.time.ms_per_min),
+});
+
+const information_seconds = std.fmt.comptimePrint("{d}", .{
+    @divExact(reference.information_age_ms_max, std.time.ms_per_s),
 });
 
 fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -322,7 +334,11 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "A new reading replaces the old one. " ++
             "A change of the account drops the quota windows and the credits. " ++
             "A change of the account, the model, or the effort drops the cache rate. " ++
-            "A clear of the conversation drops the cache rate too.\n\n" ++
+            "A clear of the conversation drops the cache rate too. " ++
+            "The status line shows the cost of the session once it is above zero.\n\n" ++
+            "A notice replaces the status line. A key press hides the notice. " ++
+            "An information notice also hides after " ++ information_seconds ++ " seconds, " ++
+            "unless it asks for a second key press.\n\n" ++
             "The frame of the editor or a picker animates while Drinky works. " ++
             "The config key `" ++ config_keys.animation ++ "` selects the animation. " ++
             "`orbit` moves a segment around the frame. " ++
@@ -362,6 +378,8 @@ fn writeSubagents(writer: *std.Io.Writer) !void {
         \\  `subagent` tool.
         \\- The call has no time limit. The limits of the subagent stop each of its tool calls and
         \\  model requests. Esc cancels the whole turn, as during a `bash` call.
+        \\- A `bash` command of the subagent gets the caption of a long command too. Ctrl+K then
+        \\  stops only that command, and the subagent continues.
         \\- Subagent calls run one at a time, because a subagent can change files.
         \\- While the call runs, the work row shows the phase of the subagent, for example
         \\  `Work: subagent runs bash $ zig build test`.
@@ -401,10 +419,12 @@ const tool_processes =
     \\  Otherwise, Drinky uses `/tmp`.
     \\  Drinky requests a cancel if the save does not finish within 10 seconds.
     \\  The result names the path only when the save succeeds.
-    \\- The time limit, the output limit, and a cancel stop every process that Drinky finds in
-    \\  the process tree of a `bash` command. A cancel also stops the process tree of a
+    \\- The time limit, the output limit, Ctrl+K, and a cancel stop every process that Drinky
+    \\  finds in the process tree of a `bash` command. A cancel also stops the process tree of a
     \\  subagent. This also covers a process in another process group. A process that leaves
-    \\  the process tree before the stop can escape, for example a daemon.
+    \\  the process tree before the stop can escape, for example a daemon. When such a process
+    \\  keeps the output open, Ctrl+K cannot end the call. The call then ends at its time limit.
+    \\  Esc can cancel the turn before that.
     \\- On SIGHUP and SIGTERM, Drinky stops every process that it finds in the process tree of
     \\  each running command and subagent. A signal that the parent process ignores stays
     \\  ignored, for example SIGHUP under `nohup`.
@@ -432,11 +452,14 @@ fn writeHeadless(writer: *std.Io.Writer) !void {
         \\  variable is set, so a subagent always starts through the `subagent` tool.
         \\- A run sets `{[nested_variable]s}` for its commands. Drinky refuses to start a run where
         \\  that variable is set, so a run cannot start another run.
+        \\- {[stop_signal]s} stops the running `bash` command of a run, as Ctrl+K does in a
+        \\  terminal. The `subagent` tool sends this signal for Ctrl+K.
         \\
     , .{
         .levels = application.support.effort_levels,
         .bash_variable = application.support.environment.bash,
         .nested_variable = application.reference.nested,
+        .stop_signal = "SIG" ++ @tagName(application.support.stop_signal),
     });
 }
 

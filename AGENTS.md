@@ -41,7 +41,8 @@ reaches them only through `application`.
   text for the user. The terminal loop hosts the controller. Each native client supplies the words
   of every typed fact. The screen keeps a disposable presentation copy. Native clients use only
   public application commands, queries, and events for application operations. A signal handler is
-  the one exception. It calls `support.stopCommands`, because it must not call the controller.
+  the one exception. It calls `support.stopCommands` or `support.stopForUser`, because it must not
+  call the controller.
 - `src/ui/role.zig` maps a role to terminal colors. A widget names a role and writes no color of its
   own.
 

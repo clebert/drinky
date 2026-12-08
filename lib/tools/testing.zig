@@ -71,22 +71,34 @@ pub const Events = struct {
         try std.testing.expectEqual(expected.len, seen);
     }
 
-    pub fn expectOutputBytes(self: *Events, expected: []const u64) !void {
+    pub fn expectBash(self: *Events, expected: *const struct {
+        output_bytes: []const u64,
+        started_ms_min: i64,
+        started_ms_max: i64,
+        timeout_ms: i64,
+    }) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var seen: usize = 0;
         for (self.events[0..self.count]) |event| switch (event) {
             .progress => |progress| switch (progress) {
-                .output_bytes => |bytes| {
-                    try std.testing.expect(seen < expected.len);
-                    try std.testing.expectEqual(expected[seen], bytes);
+                .bash => |bash| {
+                    try std.testing.expect(seen < expected.output_bytes.len);
+                    try std.testing.expectEqual(expected.output_bytes[seen], bash.output_bytes);
+                    const timing = bash.timing;
+                    try std.testing.expect(timing.started_ms >= expected.started_ms_min);
+                    try std.testing.expect(timing.started_ms <= expected.started_ms_max);
+                    try std.testing.expectEqual(
+                        timing.started_ms + expected.timeout_ms,
+                        timing.deadline_ms,
+                    );
                     seen += 1;
                 },
                 .subagent => {},
             },
             .cost, .quota, .credits => {},
         };
-        try std.testing.expectEqual(expected.len, seen);
+        try std.testing.expectEqual(expected.output_bytes.len, seen);
     }
 
     pub fn recorded(self: *Events) []const core.Runner.Event {
