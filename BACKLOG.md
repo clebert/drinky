@@ -25,7 +25,8 @@ when the user drops it.
   `Session` fail in about one of three runs. A Debug build of Drinky records stacks through the same
   allocator, so it can lose a cancel too. The pull request
   [ziglang/zig#36010](https://codeberg.org/ziglang/zig/pulls/36010) adds the missing cancel
-  protection. Trigger: a Zig release that fixes the defect.
+  protection. It merged into the Zig main branch on 2026-11-14, after the 0.17.1 release. Zig 0.18.0
+  is the next release with the fix. Trigger: the Zig 0.18.0 release.
 - The start of Drinky reads the config file, the instruction files, and the sandbox file without a
   time limit. It also resolves the directories of the sandbox file and scans the skill directories
   without a time limit. Each clear of the conversation reads these files again without a time limit.
