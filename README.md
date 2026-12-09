@@ -16,8 +16,8 @@ that you can read, build from source, and change.
   `describe_drinky`. Drinky has no plugin system and calls no MCP server.
 - **Fork it and own it.** The repository holds the instructions, the skills, and the check script
   that a coding agent needs. Let your agent change what you do not like.
-- **No history, no telemetry.** Old conversations are a privacy risk, so Drinky keeps none. A quit
-  ends the conversation. Only the [resume](#rex), which is off by default, keeps the open
+- **No history, no telemetry.** Old conversations are a privacy risk, so Drinky keeps none by
+  default. A quit ends the conversation. The [resume](#rex), which is off by default, keeps the open
   conversation in a file.
 - **No vendor lock-in.** Sign in with a Claude, ChatGPT, or Grok plan, or pay per token at seven
   providers.
@@ -113,9 +113,9 @@ Rex functions below.
 - **Remote access.** A Rex app on another device, such as a phone, shows the same tab.
 
 With resume on, a conversation in Rex lives as long as its tab. Drinky keeps the open conversation
-in an owner-only file in `~/.drinky/sessions/`. A quit deletes the file. A signal or the loss of the
-terminal keeps the file. A start without `--resume` deletes each file that is older than 7 days. The
-`session.retention_days` config key sets that number of days.
+in an owner-only file in `~/.drinky/sessions/`. By default, a quit deletes the file. A signal or the
+loss of the terminal keeps the file. A start without `--resume` deletes each file that is older than
+7 days. The `session.retention_days` config key sets that number of days.
 
 ## Sandbox and security
 

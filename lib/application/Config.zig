@@ -23,6 +23,7 @@ mcp_access: bool = (Settings{}).mcp_access,
 gauge: Settings.Gauge = .{},
 animation: Settings.Animation = (Settings{}).animation,
 session_resume: bool = (File.Session{}).@"resume",
+session_retain: bool = (File.Session{}).retain,
 session_retention_days: usize = session_retention_days_default,
 effort_default: ?core.Provider.Effort = null,
 user_instructions: discovery.instructions.Result,
@@ -105,6 +106,7 @@ const File = struct {
 
     const Session = struct {
         @"resume": bool = false,
+        retain: bool = false,
         retention_days: usize = session_retention_days_default,
     };
 
@@ -343,8 +345,16 @@ const keys = [_]Key{
         .path = "session.resume",
         .description = "The program resume switch. While it is true, a terminal that supports " ++
             "program resume can start the session again after a restart. Drinky then saves the " ++
-            "session in a file in `~/.drinky/sessions/`. While it is false, Drinky creates no " ++
-            "new session file.",
+            "session in a file in `~/.drinky/sessions/`. While it and `session.retain` are " ++
+            "false, Drinky creates no new session file.",
+    },
+    .{
+        .path = "session.retain",
+        .description = "The retain switch. While it is true, Drinky keeps the session file of " ++
+            "each conversation that a quit or a clear ends. Drinky then saves every " ++
+            "interactive session in `~/.drinky/sessions/`, also while " ++
+            "`session.resume` is false. The files serve an analysis of past sessions. " ++
+            "`session.retention_days` still limits their age. A clear reads this key again.",
     },
     .{
         .path = "session.retention_days",
@@ -615,10 +625,11 @@ pub fn document(
         \\
         \\Drinky reads {s} at startup and at each clear of the conversation. A
         \\change to that file applies at the next clear or start, and never to the conversation
-        \\that runs now. Tell the user so. A clear keeps the current detail and MCP access
-        \\preferences of the frontend, so `interface.verbose` and `interface.mcp_access` apply only
-        \\at the next start. The `session` keys and `default_effort` also apply only at the next
-        \\start.
+        \\that runs now. Tell the user so. `session.retain` is the exception, because the value
+        \\that a clear reads decides whether the clear keeps the old conversation. A clear keeps
+        \\the current detail and MCP access preferences of the frontend, so `interface.verbose`
+        \\and `interface.mcp_access` apply only at the next start. `session.resume`,
+        \\`session.retention_days`, and `default_effort` also apply only at the next start.
         \\
         \\The file is optional, so create it when it is absent. Any subset of the keys below is
         \\valid, and an absent key keeps its default. A dot shows a nested JSON object. Empty
@@ -879,6 +890,7 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         .gauge = gauge,
         .animation = animation,
         .session_resume = session.@"resume",
+        .session_retain = session.retain,
         .session_retention_days = session_retention_days,
         .effort_default = effort_default,
         .user_instructions = user_instructions,
@@ -1257,17 +1269,19 @@ test "verbosity rejects nonboolean values through the existing config error" {
     try expectLoadError(error.UnexpectedToken, "{\"interface\":{\"verbose\":\"false\"}}");
 }
 
-test "load reads the session section, and resume stays off without the key" {
+test "load reads the session section, and resume and retain stay off without their keys" {
     var config = try loadDataForTest(
-        \\{ "session": { "resume": true, "retention_days": 30 } }
+        \\{ "session": { "resume": true, "retain": true, "retention_days": 30 } }
     );
     defer config.deinit(std.testing.allocator);
     try std.testing.expect(config.session_resume);
+    try std.testing.expect(config.session_retain);
     try std.testing.expectEqual(@as(usize, 30), config.session_retention_days);
 
     var empty = try loadDataForTest("{}");
     defer empty.deinit(std.testing.allocator);
     try std.testing.expect(!empty.session_resume);
+    try std.testing.expect(!empty.session_retain);
     try std.testing.expectEqual(session_retention_days_default, empty.session_retention_days);
 }
 
@@ -1660,6 +1674,7 @@ test "the config document names the file, each key, and each limit, and its exam
         "- `interface.verbose` — boolean, default: false.",
         "- `interface.animation` — string, default: orbit.",
         "- `session.resume` — boolean, default: false.",
+        "- `session.retain` — boolean, default: false.",
         std.fmt.comptimePrint(
             "- `session.retention_days` — integer, default: {d}.",
             .{session_retention_days_default},

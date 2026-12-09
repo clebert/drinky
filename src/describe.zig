@@ -23,6 +23,7 @@ const config_keys = struct {
     const gauge_percent_error = application.support.config.keyPath("interface.gauge_percent_error");
     const animation = application.support.config.keyPath("interface.animation");
     const session_resume = application.support.config.keyPath("session.resume");
+    const session_retain = application.support.config.keyPath("session.retain");
     const session_retention_days = application.support.config.keyPath("session.retention_days");
     const servers = application.support.config.keyPath("servers");
 };
@@ -88,10 +89,10 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\`/system` shows the system prompt. When the selected account sends a fixed system block
         \\first, the page shows that block above the system prompt.
         \\
-        \\`/new` clears the conversation. Drinky keeps no history of old conversations. Each
-        \\clear of the conversation also reads the config file, the sandbox file, the instruction
-        \\files, and the skills again. A clear through MCP reads them again too. The transcript of
-        \\the new conversation shows each problem of these files.
+        \\`/new` clears the conversation. Without the config key `{[retain]s}`, Drinky keeps no
+        \\history of old conversations. Each clear of the conversation also reads the config file,
+        \\the sandbox file, the instruction files, and the skills again. A clear through MCP reads
+        \\them again too. The transcript of the new conversation shows each problem of these files.
         \\
         \\`/verbose` toggles the displayed detail for the current session, even during a turn.
         \\Verbose starts off by default. The config key `{[verbose]s}` can change that default.
@@ -134,7 +135,7 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\the rewind drops ran `write`, `edit`, or `bash`, Enter warns first and rewinds on the
         \\second press.
         \\
-    , .{ .verbose = config_keys.verbose });
+    , .{ .verbose = config_keys.verbose, .retain = config_keys.session_retain });
 }
 
 fn writeKeys(writer: *std.Io.Writer) !void {
@@ -462,9 +463,9 @@ fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\  missing directory with access for the owner only.
         \\- At startup, Drinky reports the command `<executable> --resume <file>` and the working
         \\  directory to the terminal. The executable is the absolute path of the running program.
-        \\  When Drinky has no session file, it tells the terminal to forget the command. When it
-        \\  cannot find its executable, it shows a warning and reports no command. Without
-        \\  `--resume`, it then saves no session.
+        \\  When Drinky has no file for the resume, it tells the terminal to forget the command.
+        \\  When it cannot find its executable, it shows a warning and reports no command. Without
+        \\  `--resume` and without `{[retain_key]s}`, it then saves no session.
         \\- The file holds the model conversation, the transcript, the `/rewind` prompts, the
         \\  waiting messages, and the draft. It also holds the account, the model, the effort, the
         \\  cost, the context tokens, the `/verbose` value, and the MCP access.
@@ -472,9 +473,11 @@ fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\  command. It saves the draft one second after the last key press. The file holds no
         \\  reply that streams.
         \\- The file exists only while the session holds work: a conversation, a draft, or a waiting
-        \\  message. `/new` and a clear through MCP delete it when no draft stays.
-        \\- A quit with Ctrl+D or Ctrl+C deletes the file and tells the terminal to forget the
-        \\  command. A signal or the loss of the terminal keeps both.
+        \\  message. Without `{[retain_key]s}`, `/new` and a clear through MCP delete it when no
+        \\  draft stays.
+        \\- A quit with Ctrl+D or Ctrl+C tells the terminal to forget the command. Without
+        \\  `{[retain_key]s}`, the quit also deletes the file. A signal or the loss of the terminal
+        \\  keeps both.
         \\- A resume clears the scrollback and paints the complete transcript again. The transcript
         \\  then shows `Drinky resumed the session.` The waiting messages and the draft return to
         \\  the editor.
@@ -487,7 +490,8 @@ fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\- Drinky reads only an unchanged file of its own format version. A checksum detects a
         \\  damaged or edited file. Drinky keeps a file that it cannot read, a file of another
         \\  version, and a file that another instance uses. It then starts a new session and shows
-        \\  a warning. The new session gets a new file only while the resume is on.
+        \\  a warning. The new session gets a new file only while the resume or `{[retain_key]s}` is
+        \\  on.
         \\- A missing file starts an empty conversation and keeps the path. When its directory is
         \\  missing, Drinky also starts a new session and shows a warning.
         \\- A failed save shows one warning. Drinky warns again only after a successful save.
@@ -501,8 +505,32 @@ fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\- The command `drinky --resume <file>` also resumes a session file while the resume is
         \\  off or the token is absent. Without the token, Drinky sends no report to the terminal.
         \\
+        \\## Retained sessions
+        \\
+        \\The config key `{[retain_key]s}` keeps the session file of each conversation that ends,
+        \\for an analysis of past sessions. The key is off by default. Drinky shows no notice while
+        \\it is on.
+        \\
+        \\- While the key is on, Drinky saves every terminal session in a file in
+        \\  `~/.drinky/sessions/`. It does so also while `{[resume_key]s}` is off or the terminal
+        \\  sets no `OSC7577_TOKEN`. A `drinky run` saves no file.
+        \\- A quit keeps the file of a conversation without the draft, because the quit discards
+        \\  the draft. `/new` and a clear through MCP keep the file of the old conversation and
+        \\  start a new file. While the resume is on and the terminal sets the token, Drinky then
+        \\  reports the new file to the terminal.
+        \\- A clear reads the key again, and the new value decides about the old conversation. When
+        \\  the key turns on, the old conversation gets a file. When the key turns off, the clear
+        \\  deletes a file that only the key kept.
+        \\- A rewind changes the file of the conversation, as without the key.
+        \\- Drinky never reports a retained file to the terminal, so the terminal does not resume
+        \\  it. The command `drinky --resume <file>` continues a retained file like any other
+        \\  session file.
+        \\- Each start without `--resume` deletes a retained file after the retention of
+        \\  `{[retention_key]s}`, as it does for any other session file.
+        \\
     , .{
         .resume_key = config_keys.session_resume,
+        .retain_key = config_keys.session_retain,
         .retention_key = config_keys.session_retention_days,
     });
 }

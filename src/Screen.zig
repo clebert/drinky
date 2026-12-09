@@ -279,6 +279,7 @@ pub fn changeOf(event: *const application.Event) ?Change {
         .no_account,
         .charge,
         .startup_refused,
+        .session_moved,
         => null,
     };
 }

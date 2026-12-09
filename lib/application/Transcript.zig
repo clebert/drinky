@@ -573,6 +573,7 @@ const Changes = struct {
             .charge,
             .display,
             .startup_refused,
+            .session_moved,
             => unreachable,
         } catch unreachable;
         self.lines.append(gpa, line) catch unreachable;

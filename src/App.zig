@@ -136,7 +136,7 @@ const Options = struct {
     transport: ?application.Transport = null,
     browser: ?application.Browser = null,
     loopback: ?application.Loopback = null,
-    saving: application.Saving = .off,
+    saving: application.Saving = .unresumable,
     resume_owner: ?ResumeOwner = null,
     executable: ?[]const u8 = null,
     executable_error: ?ExecutableError = null,
@@ -256,6 +256,7 @@ const Transition = union(enum) {
     fetch: application.Event.FetchEnd,
     no_account,
     remote_clear,
+    resume_moved,
 };
 
 const Confirmation = union(enum) {
@@ -435,7 +436,7 @@ fn prepareTerminalExit(self: *App) void {
 
 fn reportResume(self: *App) !void {
     const owner = self.resume_owner orelse return;
-    const path = self.controller.sessionFile() orelse return self.clearResume();
+    const path = self.controller.resumeFile() orelse return self.clearResume();
     const writer = self.device.writer();
     try program_resume.writeReport(writer, &self.resumeOwner(&owner), &.{
         .argv = &.{ owner.executable, command_line.resume_flag, path },
@@ -1041,6 +1042,7 @@ fn applyEvent(self: *App, event: *const application.Event) !void {
         .fetch_ended => |ended| self.postpone(.{ .fetch = ended }),
         .no_account => self.postpone(.no_account),
         .clear_conversation => if (self.serving_remote) self.postpone(.remote_clear),
+        .session_moved => self.postpone(.resume_moved),
         .turn_ended => |*ended| self.unseen = unseenOfTurn(ended),
         .messages_returned => |texts| try self.returnDraft(texts),
         .append_record,
@@ -1086,6 +1088,7 @@ fn settle(self: *App) !void {
                 "An MCP client cleared the conversation.",
                 .{},
             ),
+            .resume_moved => try self.reportResume(),
         }
     }
     self.pending_count = 0;
@@ -1977,7 +1980,7 @@ const Rig = struct {
         model_accounts: []const usize = &.{accounts.testing.openai_api_key},
         window: terminal.View.Size = .{ .columns = 160, .rows = 40 },
         herdr: ?Herdr.Endpoint = null,
-        saving: application.Saving = .off,
+        saving: application.Saving = .unresumable,
         resume_owner: ?ResumeOwner = null,
     };
 
@@ -2799,7 +2802,7 @@ test "a reading that expires while a draft waits for its save leaves the idle sc
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .model = "gpt-5.6-sol",
         .config = application.testing.config_resume,
-        .saving = .new,
+        .saving = .resumable,
     });
     defer rig.deinit();
     try rig.keys("hello\r");
@@ -4603,7 +4606,7 @@ test "a resume token reports the resume command, and an explicit quit clears it 
         .model = "gpt-5.6-sol",
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .config = application.testing.config_resume,
-        .saving = .new,
+        .saving = .resumable,
         .resume_owner = test_owner,
     });
     defer rig.deinit();
@@ -4634,6 +4637,44 @@ test "a resume token reports the resume command, and an explicit quit clears it 
     );
 }
 
+test "a retained session reports the new file after /new, and a quit clears it and keeps both" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .replies = &.{
+            .{ .body = providers.testing.reply_stream },
+            .{ .body = providers.testing.reply_stream },
+        },
+        .config = "{\"request\":{\"delay_ms_initial\":0,\"delay_ms_max\":0}," ++
+            "\"session\":{\"resume\":true,\"retain\":true}}",
+        .saving = .resumable,
+        .resume_owner = test_owner,
+    });
+    defer rig.deinit();
+    try rig.keys("first\r");
+    try rig.waitFor(&.{ .{ .rows = &.{ "first", "done" } }, .{ .activity = false } });
+    try rig.keys("/new\r");
+    try rig.waitFor(&.{ .{ .absent = "first" }, .{ .text = "/help: Commands" } });
+    try rig.keys("second\r");
+    try rig.waitFor(&.{ .{ .rows = &.{ "second", "done" } }, .{ .activity = false } });
+    try rig.keys("\x04");
+    try rig.finish();
+
+    var reports = try resumeReports(gpa, &rig);
+    defer releaseReports(gpa, &reports);
+    try std.testing.expectEqual(@as(usize, 3), reports.items.len);
+    const first = try reportedArgument(gpa, reports.items[0], 2);
+    defer gpa.free(first);
+    const second = try reportedArgument(gpa, reports.items[1], 2);
+    defer gpa.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    try testing.expectContains(reports.items[2], ":clear=1:");
+    for ([_][]const u8{ first, second }) |path|
+        try std.Io.Dir.cwd().access(std.testing.io, path, .{});
+}
+
 test "a closed input keeps the session and its draft, and a resume repaints and returns it" {
     const gpa = std.testing.allocator;
     const sub_path = ".drinky/sessions/0123456789abcdef.json";
@@ -4644,7 +4685,7 @@ test "a closed input keeps the session and its draft, and a resume repaints and 
             .model = "gpt-5.6-sol",
             .replies = &.{.{ .body = providers.testing.reply_stream }},
             .config = application.testing.config_resume,
-            .saving = .new,
+            .saving = .resumable,
             .resume_owner = test_owner,
         });
         defer rig.deinit();

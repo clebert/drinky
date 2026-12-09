@@ -69,6 +69,7 @@ ready: bool = false,
 run_block: ?std.process.Environ.PosixBlock = null,
 startup_refusal: ?StartupRefusal = null,
 session_file: ?SessionFile = null,
+resume_file: bool = false,
 commands_sent: u64 = 0,
 revision_seen: u64 = 0,
 persist_pending: bool = false,
@@ -81,6 +82,18 @@ const Kept = struct {
     draft: std.ArrayList(u8) = .empty,
     verbose: bool = false,
     mcp_access: bool = false,
+};
+
+const Scope = enum { session, conversation };
+
+const Retained = struct {
+    file: SessionFile,
+    bytes: ?[]u8,
+
+    fn release(self: *Retained, gpa: std.mem.Allocator, io: std.Io) void {
+        if (self.bytes) |bytes| gpa.free(bytes);
+        self.file.close(io, .release);
+    }
 };
 
 pub const Handle = opaque {
@@ -192,6 +205,10 @@ pub const Handle = opaque {
         const file = if (controllerOf(handle).session_file) |*file| file else return null;
         return file.path;
     }
+    pub fn resumeFile(handle: *Handle) ?[]const u8 {
+        if (!controllerOf(handle).resume_file) return null;
+        return sessionFile(handle);
+    }
     pub fn documents(handle: *Handle) query.Documents {
         const self = controllerOf(handle);
         const harness = &self.harness;
@@ -232,7 +249,7 @@ pub const Options = struct {
     loopback: ?accounts.oauth.callback.Loopback = null,
     sink: Sink,
     mailbox: Mailbox,
-    saving: SessionFile.Request = .off,
+    saving: SessionFile.Request = .unresumable,
     executable: ?[]const u8 = null,
 };
 pub const Command = union(enum) {
@@ -452,6 +469,7 @@ pub const Event = union(enum) {
     charge: f64,
     display: Settings.Display,
     startup_refused: StartupRefusal,
+    session_moved,
 
     pub const RecordText = struct { id: u64, text: []const u8 };
     pub const TurnEnd = struct { outcome: core.Session.Outcome, answer: []const u8 };
@@ -499,6 +517,7 @@ pub const Event = union(enum) {
             .no_account,
             .charge,
             .display,
+            .session_moved,
             => self.*,
         };
     }
@@ -528,6 +547,7 @@ pub const Event = union(enum) {
             .no_account,
             .charge,
             .display,
+            .session_moved,
             => {},
         }
     }
@@ -848,8 +868,7 @@ fn reportLoad(self: *Controller) !void {
     try self.recordReports(&loaded.skill_registry.reports);
 }
 
-fn reload(self: *Controller) !void {
-    try self.harness.reload(self.gpa, self.io);
+fn adoptReload(self: *Controller) !void {
     const config = &self.harness.loaded.config;
     self.account_registry.setTimeouts(&config.timeouts);
     try self.account_registry.setServers(config.servers);
@@ -1141,9 +1160,17 @@ fn invokeSkill(self: *Controller, skill: *const Command.Skill) !void {
 
 fn newConversation(self: *Controller) !void {
     if (self.refuseBusy()) return;
+    try self.harness.reload(self.gpa, self.io);
+    var maybe_retained = try self.takeRetained();
+    defer if (maybe_retained) |*retained| retained.release(self.gpa, self.io);
     try self.sendDurable(&.clear);
     self.clearConversation();
-    try self.reload();
+    try self.adoptReload();
+    if (maybe_retained) |*retained| try self.saveRetained(retained);
+    const missing = self.session_file == null;
+    if (missing) try self.createSessionFile();
+    if (maybe_retained != null or (missing and self.session_file != null))
+        self.emit(&.session_moved);
     try self.sync();
 }
 
@@ -1992,10 +2019,40 @@ fn keepInterface(self: *Controller, interface: *const Command.Interface) !void {
     self.persist_pending = true;
 }
 
-fn endSession(self: *Controller) void {
+fn endSession(self: *Controller) !void {
     const file = if (self.session_file) |*file| file else return;
-    file.close(self.io, .delete);
+    defer self.session_file = null;
+    const retained = self.retainsConversation();
+    defer file.close(self.io, if (retained) .release else .delete);
+    if (!retained) return;
+    const bytes = try self.settledSession(.conversation) orelse return;
+    defer self.gpa.free(bytes);
+    file.write(self.io, bytes) catch |err| return self.reportUnsaved(file, @errorName(err));
+}
+
+fn retainsConversation(self: *const Controller) bool {
+    return self.harness.loaded.config.session_retain and self.turns.all().len > 0;
+}
+
+fn takeRetained(self: *Controller) !?Retained {
+    if (!self.retainsConversation()) {
+        if (self.resume_file or self.harness.loaded.config.session_retain) return null;
+        if (self.session_file) |*file| file.close(self.io, .delete);
+        self.session_file = null;
+        return null;
+    }
+    if (self.session_file == null) try self.createSessionFile();
+    var file = self.session_file orelse return null;
     self.session_file = null;
+    errdefer file.close(self.io, .release);
+    return .{ .file = file, .bytes = try self.settledSession(.conversation) };
+}
+
+fn saveRetained(self: *Controller, retained: *const Retained) !void {
+    const bytes = retained.bytes orelse return;
+    retained.file.write(self.io, bytes) catch |err| return self.recordEvent(&.{
+        .session_unsaved = .{ .path = retained.file.path, .cause = @errorName(err) },
+    });
 }
 
 fn releaseReturned(self: *Controller) void {
@@ -2012,10 +2069,17 @@ fn releaseSession(self: *Controller) void {
 }
 
 fn openSessionFile(self: *Controller, request: SessionFile.Request) !void {
+    const resume_configured = self.harness.loaded.config.session_resume;
     switch (request) {
-        .off => {},
-        .new => try self.createSessionFile(),
-        .@"resume" => |path| return self.resumeSessionFile(path),
+        .unresumable => try self.createSessionFile(),
+        .resumable => {
+            self.resume_file = resume_configured;
+            try self.createSessionFile();
+        },
+        .@"resume" => |path| {
+            self.resume_file = resume_configured;
+            return self.resumeSessionFile(path);
+        },
     }
     const now_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
     try SessionFile.sweep(
@@ -2028,7 +2092,7 @@ fn openSessionFile(self: *Controller, request: SessionFile.Request) !void {
 }
 
 fn createSessionFile(self: *Controller) !void {
-    if (!self.harness.loaded.config.session_resume) return;
+    if (!self.resume_file and !self.harness.loaded.config.session_retain) return;
     self.session_file = SessionFile.create(self.gpa, self.io, self.home_directory) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -2067,6 +2131,7 @@ fn resumeSessionFile(self: *Controller, path: []const u8) !void {
         return err;
     }) orelse {
         self.session_file = file;
+        self.resume_file = true;
         if (self.resumed) try self.recordEvent(&.session_resumed);
         return;
     };
@@ -2235,16 +2300,18 @@ fn persist(self: *Controller) error{OutOfMemory}!void {
         file.failed = false;
         return;
     }
-    const locked = self.session.lockDurable();
-    const bytes = encoded: {
-        defer self.session.unlockDurable();
-        if (locked.handled != self.commands_sent or locked.revision != self.revision_seen) return;
-        break :encoded try self.encodeSession(&locked.durable);
-    };
+    const bytes = try self.settledSession(.session) orelse return;
     defer self.gpa.free(bytes);
     self.persist_pending = false;
     file.write(self.io, bytes) catch |err| return self.reportUnsaved(file, @errorName(err));
     file.failed = false;
+}
+
+fn settledSession(self: *Controller, scope: Scope) error{OutOfMemory}!?[]u8 {
+    const locked = self.session.lockDurable();
+    defer self.session.unlockDurable();
+    if (locked.handled != self.commands_sent or locked.revision != self.revision_seen) return null;
+    return try self.encodeSession(&locked.durable, scope);
 }
 
 fn reportUnsaved(self: *Controller, file: *SessionFile, cause: []const u8) error{OutOfMemory}!void {
@@ -2261,6 +2328,7 @@ fn reportUnsaved(self: *Controller, file: *SessionFile, cause: []const u8) error
 fn encodeSession(
     self: *Controller,
     durable: *const core.Session.Durable,
+    scope: Scope,
 ) error{OutOfMemory}![]u8 {
     const gpa = self.gpa;
     const entries = self.surface.transcript.entries();
@@ -2275,10 +2343,14 @@ fn encodeSession(
     const turns = try gpa.alloc(Turns.Saved, all_turns.len);
     defer gpa.free(turns);
     for (all_turns, turns) |*turn, *saved| saved.* = turn.saved();
+    const returned: []const []const u8, const draft: []const u8 = switch (scope) {
+        .session => .{ self.returned.items, self.kept.draft.items },
+        .conversation => .{ &.{}, "" },
+    };
     var waiting = try self.session.copyWaiting();
     defer core.Session.Waiting.release(gpa, &waiting);
-    try waiting.ensureUnusedCapacity(gpa, self.returned.items.len);
-    for (self.returned.items) |text| waiting.appendAssumeCapacity(try gpa.dupe(u8, text));
+    try waiting.ensureUnusedCapacity(gpa, returned.len);
+    for (returned) |text| waiting.appendAssumeCapacity(try gpa.dupe(u8, text));
     const content: SessionFile.Content = .{
         .awake_ms = self.nowMs(),
         .durable = durable.*,
@@ -2294,7 +2366,7 @@ fn encodeSession(
             .removal => .removal,
         } else null,
         .waiting = waiting.items,
-        .draft = self.kept.draft.items,
+        .draft = draft,
         .verbose = self.kept.verbose,
         .mcp_access = self.kept.mcp_access,
     };
@@ -4293,7 +4365,7 @@ test "a resume restores the conversation, the transcript, the choice, and the in
             .{ .body = providers.testing.reply_stream },
         },
         .config = testing.config_resume,
-        .saving = .new,
+        .saving = .resumable,
     });
     defer rig.deinit();
     _ = rig.send(&.{ .send_message = "Fix the test." });
@@ -4340,6 +4412,148 @@ test "a resume restores the conversation, the transcript, the choice, and the in
     try std.testing.expectEqualStrings(state_before, state_after);
 }
 
+test "retain keeps each ended conversation without the draft, and only resume makes a resume file" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .replies = &.{
+            .{ .body = providers.testing.reply_stream },
+            .{ .body = providers.testing.reply_stream },
+        },
+        .config = testing.config_retain,
+        .saving = .resumable,
+    });
+    defer rig.deinit();
+    try std.testing.expect(rig.controller.resumeFile() == null);
+    _ = rig.send(&.{ .send_message = "First task." });
+    try rig.expectTurn(.stopped);
+    const first = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(first);
+    _ = rig.send(&.{ .keep_interface = .{
+        .draft = "Unsent idea.",
+        .verbose = false,
+        .mcp_access = false,
+    } });
+
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    const moved = try rig.eventOf(.session_moved);
+    moved.deinit(gpa);
+    const second = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    _ = rig.send(&.{ .send_message = "Second task." });
+    try rig.expectTurn(.stopped);
+    const drafted = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, second, gpa, .unlimited);
+    defer gpa.free(drafted);
+    try testing.expectContains(drafted, "Unsent idea.");
+    _ = rig.send(&.end_session);
+    try std.testing.expect(rig.controller.sessionFile() == null);
+
+    for ([_][2][]const u8{ .{ first, "First task." }, .{ second, "Second task." } }) |saved| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, saved[0], gpa, .unlimited);
+        defer gpa.free(bytes);
+        try testing.expectContains(bytes, saved[1]);
+        try std.testing.expect(std.mem.find(u8, bytes, "Unsent idea.") == null);
+    }
+}
+
+test "a clear shows the failed save of the retained conversation in the next conversation" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .config = testing.config_retain,
+    });
+    defer rig.deinit();
+    _ = rig.send(&.{ .send_message = "Task." });
+    try rig.expectTurn(.stopped);
+    const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(path);
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, path);
+    const blocker = try std.mem.concat(gpa, u8, &.{
+        ".drinky/sessions/",
+        std.Io.Dir.path.basename(path),
+        "/held",
+    });
+    defer gpa.free(blocker);
+    try rig.tree.directory(blocker);
+
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    const cleared = try rig.snapshot();
+    defer cleared.deinit(gpa);
+    try std.testing.expectEqualStrings(
+        path,
+        testing.eventOf(cleared.records, .session_unsaved).?.path,
+    );
+}
+
+test "a clear that creates the missing resume file reports the move" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = testing.config_resume,
+        .files = &.{.{ ".drinky/sessions", "blocker" }},
+        .saving = .resumable,
+    });
+    defer rig.deinit();
+    try std.testing.expect(rig.controller.resumeFile() == null);
+    try rig.tree.tmp.dir.deleteFile(std.testing.io, ".drinky/sessions");
+
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    const moved = try rig.eventOf(.session_moved);
+    moved.deinit(std.testing.allocator);
+    try std.testing.expect(rig.controller.resumeFile() != null);
+}
+
+test "a clear retains or deletes the old conversation by the retain key that it reads" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = providers.testing.reply_stream },
+        .{ .body = providers.testing.reply_stream },
+    } });
+    defer rig.deinit();
+    _ = rig.send(&.{ .send_message = "Kept task." });
+    try rig.expectTurn(.stopped);
+    try std.testing.expect(rig.controller.sessionFile() == null);
+
+    try rig.tree.write(".drinky/config.json", testing.config_retain);
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    const kept = try retainedSessionText(gpa, &rig);
+    defer gpa.free(kept);
+    try testing.expectContains(kept, "Kept task.");
+    _ = rig.send(&.{ .send_message = "Dropped task." });
+    try rig.expectTurn(.stopped);
+    const dropped = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(dropped);
+
+    try rig.tree.write(".drinky/config.json", "{}");
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    try std.testing.expect(rig.controller.sessionFile() == null);
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(std.testing.io, dropped, .{}),
+    );
+    const still = try retainedSessionText(gpa, &rig);
+    defer gpa.free(still);
+    try std.testing.expectEqualStrings(kept, still);
+}
+
+fn retainedSessionText(gpa: std.mem.Allocator, rig: *testing.Rig) ![]u8 {
+    const io = std.testing.io;
+    var dir = try rig.tree.tmp.dir.openDir(io, ".drinky/sessions", .{ .iterate = true });
+    defer dir.close(io);
+    var found: ?[]u8 = null;
+    errdefer if (found) |text| gpa.free(text);
+    var iterator = dir.iterate();
+    for (0..16) |_| {
+        const entry = (try iterator.next(io)) orelse break;
+        if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+        if (found != null) return error.TestExpectedOneSessionFile;
+        found = try dir.readFileAlloc(io, entry.name, gpa, .unlimited);
+    }
+    return found orelse error.TestExpectedOneSessionFile;
+}
+
 test "a new conversation deletes the session file, a draft keeps it, and an end removes it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -4347,7 +4561,7 @@ test "a new conversation deletes the session file, a draft keeps it, and an end 
     try rig.init(&.{
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .config = testing.config_resume,
-        .saving = .new,
+        .saving = .resumable,
     });
     defer rig.deinit();
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
@@ -4493,7 +4707,7 @@ test "a resume refuses a locked, foreign, or broken file, keeps it, and starts a
 test "a failed save warns once until a save succeeds again" {
     const gpa = std.testing.allocator;
     var rig: testing.Rig = undefined;
-    try rig.init(&.{ .config = testing.config_resume, .saving = .new });
+    try rig.init(&.{ .config = testing.config_resume, .saving = .resumable });
     defer rig.deinit();
     const drafts = [_]struct { text: []const u8, directory: bool }{
         .{ .text = "A", .directory = false },
@@ -4568,8 +4782,8 @@ test "only a start without a resume deletes an old session file of another sessi
     const io = std.testing.io;
     const other_sub_path = ".drinky/sessions/fedcba9876543210.json";
     const cases = [_]struct { saving: SessionFile.Request, kept: bool }{
-        .{ .saving = .off, .kept = false },
-        .{ .saving = .new, .kept = false },
+        .{ .saving = .unresumable, .kept = false },
+        .{ .saving = .resumable, .kept = false },
         .{ .saving = .{ .@"resume" = ".drinky/sessions/0123456789abcdef.json" }, .kept = true },
     };
     for (cases) |case| {
@@ -4586,12 +4800,16 @@ test "only a start without a resume deletes an old session file of another sessi
     }
 }
 
-test "a start creates a new session file only while the config turns resume on" {
+test "a start creates a new session file only while the config turns resume or retain on" {
     const broken = ".drinky/sessions/0123456789abcdef.json";
+    const retain = "{\"session\":{\"retain\":true}}";
     const cases = [_]struct { config: []const u8, saving: SessionFile.Request, saved: bool }{
-        .{ .config = "{}", .saving = .new, .saved = false },
-        .{ .config = "{\"session\":{\"resume\":false}}", .saving = .new, .saved = false },
-        .{ .config = testing.config_resume, .saving = .new, .saved = true },
+        .{ .config = "{}", .saving = .resumable, .saved = false },
+        .{ .config = "{\"session\":{\"resume\":false}}", .saving = .resumable, .saved = false },
+        .{ .config = testing.config_resume, .saving = .resumable, .saved = true },
+        .{ .config = testing.config_resume, .saving = .unresumable, .saved = false },
+        .{ .config = retain, .saving = .unresumable, .saved = true },
+        .{ .config = retain, .saving = .{ .@"resume" = broken }, .saved = true },
         .{ .config = "{}", .saving = .{ .@"resume" = broken }, .saved = false },
         .{ .config = testing.config_resume, .saving = .{ .@"resume" = broken }, .saved = true },
     };
@@ -4626,7 +4844,7 @@ test "a start without a resume deletes a session file older than the configured 
         } });
         file.close(io);
 
-        try rig.restart(.off);
+        try rig.restart(.unresumable);
         const lookup = rig.tree.tmp.dir.access(io, sub_path, .{});
         if (case.kept) try lookup else try std.testing.expectError(error.FileNotFound, lookup);
     }

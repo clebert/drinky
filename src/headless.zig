@@ -123,6 +123,7 @@ const Listener = struct {
             .fetch_ended,
             .no_account,
             .display,
+            .session_moved,
             => {},
         }
     }

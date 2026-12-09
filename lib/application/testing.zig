@@ -33,6 +33,8 @@ pub const plan_models_body =
     "{\"models\":[{\"slug\":\"gpt-next\",\"visibility\":\"list\",\"context_window\":400000}]}";
 pub const config_resume =
     "{\"request\":{\"delay_ms_initial\":0,\"delay_ms_max\":0},\"session\":{\"resume\":true}}";
+pub const config_retain =
+    "{\"request\":{\"delay_ms_initial\":0,\"delay_ms_max\":0},\"session\":{\"retain\":true}}";
 
 pub fn expectContains(text: []const u8, needle: []const u8) !void {
     if (std.mem.find(u8, text, needle) != null) return;
@@ -172,7 +174,7 @@ pub const Rig = struct {
         remembered: []const struct { account: usize, name: []const u8 } = &.{},
         files: []const [2][]const u8 = &.{},
         working_directory: ?[]const u8 = null,
-        saving: @FieldType(Controller.Options, "saving") = .off,
+        saving: @FieldType(Controller.Options, "saving") = .unresumable,
     };
 
     pub fn init(self: *Rig, options: *const Options) !void {

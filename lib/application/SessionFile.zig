@@ -24,7 +24,7 @@ temporary: []u8,
 lock: std.Io.File,
 failed: bool = false,
 
-pub const Request = union(enum) { off, new, @"resume": []const u8 };
+pub const Request = union(enum) { unresumable, resumable, @"resume": []const u8 };
 
 pub const Content = struct {
     awake_ms: i64,

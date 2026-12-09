@@ -213,8 +213,8 @@ pub const definitions = [_]Definition{
     .{
         .name = "new_conversation",
         .description = "Clear the conversation of an instance, so that the next message " ++
-            "starts a new conversation. The files stay. Nothing can restore the conversation, " ++
-            "so call this tool only when the user asks for a new conversation.",
+            "starts a new conversation. The files stay. The client cannot restore the " ++
+            "conversation, so call this tool only when the user asks for a new conversation.",
         .hints = .{ .read_only = false, .destructive = true },
     },
     .{

@@ -132,7 +132,7 @@ fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void
         null;
     const saving: application.Saving = if (start.resume_path) |path|
         .{ .@"resume" = path }
-    else if (maybe_owner != null) .new else .off;
+    else if (maybe_owner != null) .resumable else .unresumable;
     var tty: terminal.Tty = undefined;
     try tty.init(io);
     defer tty.deinit();
