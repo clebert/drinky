@@ -34,10 +34,7 @@ pub const spec: core.Tool = .{
         "The output states a non-zero exit code. A command that times out or writes too much " ++
         "output still returns the tail of its output. Give an optional timeout in seconds. " ++
         "A command runs without a terminal, so an interactive prompt fails. " ++
-        "Drinky has no web tool, so a network request also runs through this tool. " ++
-        "Use the find and grep tools for normal file discovery and literal content searches. " ++
-        "They skip noise directories and save time. Use this tool when they cannot express " ++
-        "the search. Keep a recursive search narrow.",
+        "Drinky has no web tool, so a network request also runs through this tool.",
     .parameters = &.{
         .{
             .name = "command",

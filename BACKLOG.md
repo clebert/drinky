@@ -74,13 +74,17 @@ when the user drops it.
   kept file conflicts with the rule that Drinky keeps no history by default, unless its lifetime
   ends with the parent conversation. Whether `session.retain` also keeps the file of a failed run is
   an open decision. A continue after a context overflow fails again, so only the digest helps there.
-- Drinky has no measurement of how the models use the harness after commit `bef7c89`. The commit
-  follows [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/). For
-  each model, count these facts in the retained session files. Count the bash timeouts at the
-  default and the bash calls that set `timeout_seconds`. Count the `grep` and `rg` commands in bash
-  against the grep tool calls. Count the subagent calls and failures, the context overflows, and the
-  repeated skill reads. Use ratios, because the length of a session changes the counts. Trigger: one
-  week of retained session files.
+- Drinky has no report that helps identify delays, failures, and repeated work in retained sessions.
+  Report counts, rates, and tool durations by model. Rank recurring patterns and point to example
+  turns. Count tool failures, request retries, context overflows, and repeat reads of the same skill
+  file within a session. Label possible tool retries as estimates. Count `bash` calls and timeouts
+  with and without `timeout_seconds`. Estimate the count of `bash` calls that use `grep` or `rg`.
+  Compare that estimate with the count of `grep` tool calls. Count subagent calls and failures. Use
+  Anthropic's [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/) to
+  guide the analysis. Use `git log` to identify relevant harness changes. A build does not identify
+  the config, instructions, or skills of a session. A file save time does not identify the setup.
+  Compare sessions across a change only when the relevant setup is known. Include sessions with an
+  unknown setup in the general analysis.
 - The model sees no context usage, and Drinky has no compaction. A notice near the end of the
   context window can state the last measured usage and an estimate of the remaining tokens. The
   trigger must use the remaining tokens and not a share of the window. The notice must state facts

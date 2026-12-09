@@ -17,10 +17,10 @@ const files_max = 100_000;
 
 pub const spec: core.Tool = .{
     .name = "grep",
-    .description = "Search the content of files for a literal substring, not a regular " ++
-        "expression. Use this tool for a literal search in place of a grep or rg command in " ++
-        "bash. The output shows each line that matches as 'path:line:text', and each path " ++
-        "starts with the search path. " ++ walk.noise_note ++ " " ++ search.timeoutNote("glob"),
+    .description = "Search file contents for a literal substring, not a regular expression. " ++
+        "The output shows each line that matches as 'path:line:text'. " ++
+        "Each path starts with the search path. " ++ walk.noise_note ++ " " ++
+        search.timeoutNote("glob"),
     .parameters = &.{
         .{
             .name = "pattern",
