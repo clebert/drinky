@@ -28,15 +28,15 @@ reaches them only through `application`.
   shows.
 - `lib/accounts` owns the account table, credentials, sign-in flows, model catalog, public metadata,
   usage sources, and saved state.
-- `lib/application` owns the shared controller, workflows, canonical transcript, work state,
-  generated results, turn boundaries, accounts, saved choices, session files, and statistics. It
-  owns their lifetimes. A session file holds a copy of the draft of the client. The controller
-  validates commands and owns the workflow rules. Work stays exclusive across turns, asides,
-  sign-ins, and model fetches. Record changes use stable ids. Events and snapshots carry typed
-  facts, not terminal layout, navigation, editor instructions, control bindings, or text for the
-  user. The `interface` preferences are the exception. The application also owns the config,
-  discovery, shared model instructions, tools, and the writable paths of the sandbox. Config
-  schemas, defaults, validation, and neutral descriptions stay with the application.
+- `lib/application` owns the shared controller, workflows, canonical transcript, work state, turn
+  boundaries, accounts, saved choices, session files, and statistics. It owns their lifetimes. A
+  session file holds a copy of the draft of the client. The controller validates commands and owns
+  the workflow rules. Work stays exclusive across turns, sign-ins, and model fetches. Record changes
+  use stable ids. Events and snapshots carry typed facts, not terminal layout, navigation, editor
+  instructions, control bindings, or text for the user. The `interface` preferences are the
+  exception. The application also owns the config, discovery, shared model instructions, tools, and
+  the writable paths of the sandbox. Config schemas, defaults, validation, and neutral descriptions
+  stay with the application.
 - `src` owns the native clients, terminal controls, editor, pages, drafts, confirmation policy, and
   text for the user. The terminal loop hosts the controller. Each native client supplies the words
   of every typed fact. The screen keeps a disposable presentation copy. Native clients use only
@@ -71,8 +71,7 @@ These rules outrank existing behavior and repository precedent.
 - A failure is not a decision. Every draft and user message survives a failure. Out of memory is the
   exception. It ends Drinky, and the draft is lost.
 - `user_note` is the role of a message that Drinky writes for the user. An event reports session
-  state. A user message holds typed text, the text of an MCP request, or the body of a gist that the
-  user applied.
+  state. A user message holds typed text or the text of an MCP request.
 
 ### Terminal policies
 

@@ -12,7 +12,7 @@ list: std.ArrayList(Turn),
 pub const Turn = struct {
     id: u64,
     range: Transcript.Range,
-    prompt: ?Prompt,
+    prompt: ?[]const u8,
     mutated: bool,
     joined: std.ArrayList([]const u8) = .empty,
     end: ?End = null,
@@ -32,38 +32,10 @@ pub const Turn = struct {
 pub const Saved = struct {
     id: u64,
     range: Transcript.Range,
-    prompt: ?Prompt,
+    prompt: ?[]const u8,
     mutated: bool,
     joined: []const []const u8,
     end: ?End,
-};
-
-pub const Prompt = union(enum) {
-    line: []const u8,
-    gist: Gist,
-
-    pub const Gist = struct { title: []const u8, text: []const u8 };
-
-    fn dupe(self: *const Prompt, gpa: std.mem.Allocator) error{OutOfMemory}!Prompt {
-        return switch (self.*) {
-            .line => |line| .{ .line = try gpa.dupe(u8, line) },
-            .gist => |gist| {
-                const title = try gpa.dupe(u8, gist.title);
-                errdefer gpa.free(title);
-                return .{ .gist = .{ .title = title, .text = try gpa.dupe(u8, gist.text) } };
-            },
-        };
-    }
-
-    pub fn deinit(self: *const Prompt, gpa: std.mem.Allocator) void {
-        switch (self.*) {
-            .line => |line| gpa.free(line),
-            .gist => |gist| {
-                gpa.free(gist.title);
-                gpa.free(gist.text);
-            },
-        }
-    }
 };
 
 pub const End = struct {
@@ -93,10 +65,10 @@ pub fn find(self: *const Turns, id: u64) ?usize {
 
 pub fn begin(
     self: *Turns,
-    options: *const struct { id: u64, start: usize, prompt: ?Prompt },
+    options: *const struct { id: u64, start: usize, prompt: ?[]const u8 },
 ) error{OutOfMemory}!void {
     try self.list.ensureUnusedCapacity(self.gpa, 1);
-    const prompt: ?Prompt = if (options.prompt) |*value| try value.dupe(self.gpa) else null;
+    const prompt = if (options.prompt) |text| try self.gpa.dupe(u8, text) else null;
     self.list.appendAssumeCapacity(.{
         .id = options.id,
         .range = .{ .start = options.start, .end = options.start },
@@ -136,7 +108,7 @@ pub fn join(self: *Turns, text: []const u8) error{OutOfMemory}!void {
     joined.appendAssumeCapacity(try self.gpa.dupe(u8, text));
 }
 
-pub fn takePrompt(self: *Turns, index: usize) ?Prompt {
+pub fn takePrompt(self: *Turns, index: usize) ?[]const u8 {
     const turn = &self.list.items[index];
     defer turn.prompt = null;
     return turn.prompt;
@@ -157,7 +129,7 @@ pub fn releaseJoined(gpa: std.mem.Allocator, joined: *std.ArrayList([]const u8))
 pub fn truncate(self: *Turns, count: usize) void {
     std.debug.assert(count <= self.list.items.len);
     for (self.list.items[count..]) |*turn| {
-        if (turn.prompt) |*prompt| prompt.deinit(self.gpa);
+        if (turn.prompt) |prompt| self.gpa.free(prompt);
         releaseJoined(self.gpa, &turn.joined);
         const ended = turn.end orelse continue;
         ended.outcome.deinit(self.gpa);
@@ -181,11 +153,11 @@ test "each joined message is freed after a take or a truncate, and a failed copy
 fn checkJoinAllocations(gpa: std.mem.Allocator) error{OutOfMemory}!void {
     var turns: Turns = .init(gpa);
     defer turns.deinit();
-    try turns.begin(&.{ .id = 1, .start = 0, .prompt = .{ .line = "First." } });
+    try turns.begin(&.{ .id = 1, .start = 0, .prompt = "First." });
     try turns.join("Also.");
     var taken = turns.takeJoined(0);
     releaseJoined(gpa, &taken);
-    try turns.begin(&.{ .id = 2, .start = 0, .prompt = .{ .line = "Second." } });
+    try turns.begin(&.{ .id = 2, .start = 0, .prompt = "Second." });
     try turns.join("More.");
 }
 
@@ -216,7 +188,7 @@ fn checkRestore(gpa: std.mem.Allocator) !void {
     try turns.restore(&.{
         .id = 3,
         .range = .{ .start = 1, .end = 4 },
-        .prompt = .{ .gist = .{ .title = "Fix it", .text = "# Fix it" } },
+        .prompt = "Fix it.",
         .mutated = true,
         .joined = &.{ "Also.", "Then." },
         .end = .{
@@ -225,7 +197,7 @@ fn checkRestore(gpa: std.mem.Allocator) !void {
         },
     });
     const turn = turns.all()[0];
-    try std.testing.expectEqualStrings("# Fix it", turn.prompt.?.gist.text);
+    try std.testing.expectEqualStrings("Fix it.", turn.prompt.?);
     try std.testing.expectEqual(@as(usize, 4), turn.range.end);
     try std.testing.expectEqualStrings("Then.", turn.joined.items[1]);
     try std.testing.expectEqualStrings("down", turn.end.?.outcome.failed.message);

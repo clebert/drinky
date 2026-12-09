@@ -59,12 +59,6 @@ pub fn coarseDuration(buffer: []u8, seconds: u64) []const u8 {
         unreachable;
 }
 
-pub fn gistLabel(gpa: std.mem.Allocator, title: []const u8) error{OutOfMemory}![]u8 {
-    const copy = try gpa.dupe(u8, title);
-    defer gpa.free(copy);
-    return gpa.print("Gist: {s}", .{singleLine(copy)});
-}
-
 pub fn singleLine(text: []u8) []u8 {
     var writer: std.Io.Writer = .fixed(text);
     writeSingleLine(&writer, text) catch unreachable;

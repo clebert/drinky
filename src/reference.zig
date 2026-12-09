@@ -14,8 +14,6 @@ pub const key_hints = [_][]const u8{
 
 pub const Command = enum {
     effort,
-    gist,
-    gists,
     help,
     login,
     logout,
@@ -30,7 +28,6 @@ pub const Command = enum {
 
     const Facts = struct {
         summary: []const u8,
-        tail: []const u8 = "",
         during_work: bool = false,
         alias: []const u8 = "",
     };
@@ -38,11 +35,6 @@ pub const Command = enum {
 
 pub const commands: std.enums.EnumArray(Command, Command.Facts) = .init(.{
     .effort = .{ .summary = "Set the reasoning effort" },
-    .gist = .{
-        .summary = "Write and review a gist of the current task",
-        .tail = "an optional instruction",
-    },
-    .gists = .{ .summary = "Read, apply, or delete a saved gist" },
     .help = .{ .summary = "List every command", .alias = "/" },
     .login = .{ .summary = "Sign in or switch the account" },
     .logout = .{ .summary = "Drop the credentials of an account" },
@@ -81,7 +73,6 @@ pub const summaries = list: {
             .name = @tagName(command),
             .summary = facts.summary,
             .alias = facts.alias,
-            .tail = facts.tail,
         };
     }
     result[values.len] = .{

@@ -40,11 +40,6 @@ const removal_caption: ui.Caption = .{
     .controls = "Ctrl+N: Remove and edit · Esc: Keep turn",
     .rows_max = Screen.editor_caption_rows_max,
 };
-const gist_removal_caption: ui.Caption = .{
-    .title = removal_caption.title,
-    .controls = "Ctrl+N: Remove and review · Esc: Keep turn",
-    .rows_max = Screen.editor_caption_rows_max,
-};
 const waiting_controls = "Ctrl+N: Edit · Esc: Cancel turn";
 const command_controls = "Ctrl+K: Stop · Esc: Cancel turn";
 const command_waiting_controls = "Ctrl+K: Stop · Ctrl+N: Edit · Esc: Cancel turn";
@@ -112,8 +107,6 @@ unseen: ?Unseen = null,
 confirmation: ?Confirmation = null,
 flow: ?Flow = null,
 key_step: ?KeyStep = null,
-preview: ?Preview = null,
-command_result: ?u64 = null,
 pending: [pending_max]Transition = undefined,
 pending_count: usize = 0,
 edits: u64 = 0,
@@ -220,10 +213,6 @@ const PendingEscape = struct { deadline_ms: i64, mode: Mode };
 
 const Exit = enum { escape, ctrl_c, ctrl_d };
 
-const Preview = struct { id: application.GistId, row: usize };
-
-const GistsView = union(enum) { open: Origin, reopen: usize };
-
 const ProgramStatus = enum {
     idle,
     working,
@@ -276,14 +265,12 @@ const Confirmation = union(enum) {
     retry,
     removal: u64,
     rewind: u64,
-    delete_gist: application.GistId,
     remove_key: usize,
     cancel,
 
     fn confirms(self: Confirmation, event: *const terminal.Input.Key) bool {
         return switch (self) {
             .message, .rewind, .remove_key => event.* == .enter,
-            .delete_gist => event.* == .backspace,
             .quit => event.* == .ctrl and event.ctrl == 'd',
             .clear => event.* == .ctrl and event.ctrl == 'c',
             .retry, .removal => event.* == .ctrl and event.ctrl == 'n',
@@ -529,7 +516,7 @@ fn reportProgramStatus(self: *App) !void {
 
 fn programStatus(self: *const App) ProgramStatus {
     return switch (self.work) {
-        .turn, .aside, .fetch => .working,
+        .turn, .fetch => .working,
         .sign_in => .sign_in,
         .idle => if (self.unseen) |unseen| switch (unseen) {
             .done => .done,
@@ -546,14 +533,6 @@ fn unseenOfTurn(ended: *const application.Event.TurnEnd) ?Unseen {
         },
         .exhausted, .failed => .failed,
         .canceled => null,
-    };
-}
-
-fn unseenOfAside(phase: *const application.State.Result.Phase) Unseen {
-    return switch (phase.*) {
-        .generating => unreachable,
-        .complete => .done,
-        .incomplete => .failed,
     };
 }
 
@@ -606,7 +585,7 @@ fn runLoop(self: *App) !void {
         if (ticked) {
             const woke = self.awaitTick() == .wake;
             self.expireNotice();
-            const activity_changed = self.screen.advanceFrame(self.nowMs());
+            const activity_changed = self.screen.advanceFrame();
             if (self.dirty or woke or activity_changed) {
                 try self.refresh();
                 self.dirty = false;
@@ -633,7 +612,7 @@ fn expireNotice(self: *App) void {
 }
 
 fn working(self: *const App) bool {
-    return self.work == .turn or self.work == .aside;
+    return self.work == .turn;
 }
 
 fn armTick(self: *App) !void {
@@ -779,7 +758,6 @@ fn mode(self: *const App) Mode {
         .turn => |turn| .{ .turn = turn.operation },
         .fetch => |fetch| .{ .fetch = fetch },
         .sign_in => |sign_in| .{ .sign_in = sign_in },
-        .aside => .page,
     };
 }
 
@@ -799,7 +777,6 @@ fn confirm(self: *App, confirmation: Confirmation, notice: ui.Message) void {
         .retry => .retry,
         .removal => .removal,
         .rewind => .rewind,
-        .delete_gist => .delete_gist,
         .remove_key => .remove_key,
         .quit, .clear, .cancel => unreachable,
     }, notice);
@@ -942,10 +919,7 @@ fn caption(self: *App, now_ms: i64) ?ui.Caption {
         .prompt => switch (self.offer) {
             .none => null,
             .retry => retry_caption,
-            .removal => |removal| switch (removal.prompt) {
-                .line => removal_caption,
-                .gist => gist_removal_caption,
-            },
+            .removal => removal_caption,
         },
         .turn => self.turnCaption(now_ms),
         .picker, .picker_fetch, .page => null,
@@ -1003,7 +977,7 @@ fn writeCommandTitle(
 fn waitingOf(work: *const application.State.Work) usize {
     return switch (work.*) {
         .turn => |turn| turn.waiting,
-        .idle, .aside, .sign_in, .fetch => 0,
+        .idle, .sign_in, .fetch => 0,
     };
 }
 fn applyBatch(self: *App, events: []const UiEvent) !bool {
@@ -1183,9 +1157,6 @@ fn adopt(self: *App, value: *const application.State) void {
         self.confirmation = null;
         self.screen.clearNotice();
     }
-    if (self.work == .aside and value.work != .aside) {
-        self.unseen = if (value.result) |*result| unseenOfAside(&result.phase) else null;
-    }
     if (waitingOf(&self.work) > 0 and waitingOf(&value.work) == 0)
         self.waiting_end_ms = self.nowMs();
     self.work = value.work;
@@ -1207,7 +1178,7 @@ fn adopt(self: *App, value: *const application.State) void {
                 std.fmt.bufPrint(&self.work_title, waiting_prefix ++ "{d}", .{turn.waiting});
             self.work_title_length = (title catch unreachable).len;
         },
-        .idle, .aside => {},
+        .idle => {},
     }
 }
 fn setSignInTitle(self: *App, account: usize, server: ?[]const u8) void {
@@ -1327,7 +1298,7 @@ fn submitLine(self: *App, line: []const u8) !void {
         if (response.accepted()) self.clearDraft();
         return;
     }
-    try self.runCommand(command.lookup(command_name).?, tail, .line);
+    try self.runCommand(command.lookup(command_name).?, .line);
 }
 fn submitDuringWork(self: *App, line: []const u8, work: command.Work) !void {
     const skills = self.controller.listSkills();
@@ -1341,7 +1312,7 @@ fn submitDuringWork(self: *App, line: []const u8, work: command.Work) !void {
         return self.showMessage(&message);
     }
     const command_name = command.name(line) orelse return self.sendMessage(line);
-    try self.runCommand(command.lookup(command_name).?, command.tail(line, command_name), .line);
+    try self.runCommand(command.lookup(command_name).?, .line);
 }
 fn sendMessage(self: *App, line: []const u8) !void {
     const value: application.Command = switch (self.mode()) {
@@ -1357,12 +1328,7 @@ fn sendMessage(self: *App, line: []const u8) !void {
         .prompt, .picker, .picker_fetch, .page, .sign_in, .key => {},
     }
 }
-fn runCommand(
-    self: *App,
-    value: reference.Command,
-    tail: []const u8,
-    origin: Origin,
-) !void {
+fn runCommand(self: *App, value: reference.Command, origin: Origin) !void {
     switch (value) {
         .effort => try self.openCommandStep(.effort, origin),
         .help => try self.openCommandStep(.help, origin),
@@ -1375,12 +1341,6 @@ fn runCommand(
             self.closeFlow();
             try self.reportNotice(.warning, "Drinky found no skill.", .{});
         },
-        .gist => {
-            self.closeFlow();
-            self.command_result = (try self.send(&.{ .prepare_gist = tail })).operation;
-            if (origin == .help) try self.screen.setDraft(reference.line(.gist));
-        },
-        .gists => try self.presentGists(.{ .open = origin }),
         .new => {
             self.closeFlow();
             const accepted = (try self.send(&.new_conversation)).accepted();
@@ -1427,56 +1387,6 @@ fn openCommandStep(self: *App, step: Flow.Step, origin: Origin) !void {
         },
         .help => try self.openStep(step),
     }
-}
-fn presentGists(self: *App, view: GistsView) !void {
-    const gists = self.controller.listGists();
-    const listed = switch (gists.listing) {
-        .listed => |listed| listed,
-        .unreadable => |cause| {
-            self.closeFlow();
-            return self.reportNotice(
-                .failure,
-                "Drinky could not read the gists in {s} because of error {t}.",
-                .{ gists.directory, cause },
-            );
-        },
-    };
-    const directory = try self.gpa.dupe(u8, gists.directory);
-    defer self.gpa.free(directory);
-    const unreadable = listed.unreadable;
-    const invalid = listed.invalid;
-    const scan_limit = listed.scan_limit;
-    if (listed.entries.len == 0) self.closeFlow() else switch (view) {
-        .open => |origin| try self.openCommandStep(.gists, origin),
-        .reopen => |row| try self.showStep(.gists, .{ .cursor = row }),
-    }
-    if (scan_limit) |limit| return self.reportNotice(
-        .warning,
-        "Drinky stopped the scan of {s} after {d} entries. The list can miss newer gists.",
-        .{ directory, limit },
-    );
-    if (unreadable > 0 and invalid > 0) return self.reportNotice(
-        .warning,
-        "Drinky could not read {d} gist{s} and found {d} invalid gist{s} in {s}.",
-        .{
-            unreadable,
-            application.support.pluralSuffix(unreadable),
-            invalid,
-            application.support.pluralSuffix(invalid),
-            directory,
-        },
-    );
-    if (unreadable > 0) return self.reportNotice(
-        .warning,
-        "Drinky could not read {d} gist{s} in {s}.",
-        .{ unreadable, application.support.pluralSuffix(unreadable), directory },
-    );
-    if (invalid > 0) return self.reportNotice(
-        .warning,
-        "Drinky found {d} invalid gist{s} in {s}.",
-        .{ invalid, application.support.pluralSuffix(invalid), directory },
-    );
-    if (self.flow == null) try self.reportNotice(.warning, "Drinky found no gist.", .{});
 }
 fn openCheckedStep(self: *App, checked: CheckedStep, origin: Origin) !void {
     if (self.work != .idle) return self.closeFlow();
@@ -1540,7 +1450,7 @@ fn startAccess(self: *App) !void {
 }
 fn startFlow(self: *App, step: Flow.Step) !void {
     self.closeFlow();
-    self.flow = .init(self.gpa, self.io);
+    self.flow = .init(self.gpa);
     try self.showStep(Flow.resolve(self.controller, step), .{});
 }
 fn openStep(self: *App, step: Flow.Step) !void {
@@ -1560,7 +1470,6 @@ fn showStep(self: *App, step: Flow.Step, options: struct { cursor: ?usize = null
         .preselected = shown.preselected,
         .cursor = options.cursor,
         .depth = flow.depth,
-        .deletes = shown.deletes,
     });
 }
 fn closeFlow(self: *App) void {
@@ -1582,7 +1491,7 @@ fn selectRow(self: *App) !void {
     const flow = &self.flow.?;
     const item = flow.target(self.screen.activePicker().?.cursor().?);
     switch (item) {
-        .command => |value| try self.runCommand(value, "", .help),
+        .command => |value| try self.runCommand(value, .help),
         .vendor => |account| try self.openStep(.{ .account = account }),
         .account => |account| {
             try self.openStep(Flow.forAccount(&self.controller.listAccounts(), account));
@@ -1664,67 +1573,7 @@ fn selectRow(self: *App) !void {
             const response = try self.send(&.{ .rewind = turn.id });
             if (response.recovered) |text| try self.prependDraft(text);
         },
-        .gist => |id| try self.openPreview(&id, self.screen.activePicker().?.cursor().?),
     }
-}
-fn openPreview(self: *App, id: *const application.GistId, row: usize) !void {
-    const read = self.controller.readGist(id);
-    const message = switch (read) {
-        .text => |text| {
-            self.screen.closePicker();
-            try self.screen.openPage(&.{ .title = "Gist", .content = text, .action = .apply });
-            self.preview = .{ .id = id.*, .row = row };
-            return;
-        },
-        .invalid => |path| try wording.gistInvalid(self.gpa, path),
-        .failed => |*failure| try wording.gistUnread(self.gpa, failure),
-    };
-    defer message.deinit(self.gpa);
-    try self.presentGists(.{ .reopen = row });
-    try self.showMessage(&message);
-}
-fn closePreview(self: *App) !void {
-    const row = self.preview.?.row;
-    self.preview = null;
-    self.screen.closePage();
-    try self.presentGists(.{ .reopen = row });
-}
-fn applyPreview(self: *App) !void {
-    const preview = self.preview.?;
-    self.preview = null;
-    self.screen.closePage();
-    const value: application.Command = .{ .apply_gist = preview.id };
-    const response = self.controller.submit(&value);
-    const refusal = if (response.refusal) |*refusal| refusal else return self.closeFlow();
-    const maybe_message = try wording.refusal(self.gpa, &value, refusal);
-    defer if (maybe_message) |message| message.deinit(self.gpa);
-    try self.presentGists(.{ .reopen = preview.row });
-    if (maybe_message) |*message| try self.showMessage(message);
-}
-fn deleteRow(self: *App) !void {
-    const flow = &self.flow.?;
-    const row = self.screen.activePicker().?.cursor().?;
-    const id = switch (flow.target(row)) {
-        .gist => |id| id,
-        .command,
-        .vendor,
-        .account,
-        .fetch,
-        .author,
-        .server,
-        .model,
-        .effort,
-        .sign_in,
-        .sign_out,
-        .skill,
-        .turn,
-        => return,
-    };
-    if (!self.armed(.{ .delete_gist = id })) return self.confirmTurn(.{ .delete_gist = id });
-    self.confirmation = null;
-    if (!(try self.send(&.{ .delete_gist = id })).accepted()) return;
-    try self.presentGists(.{ .reopen = row });
-    try self.reportNotice(.information, "Drinky deleted the gist.", .{});
 }
 fn afterWaiting(self: *App) bool {
     return self.nowMs() - self.waiting_end_ms < reference.repeat_window_ms;
@@ -1761,37 +1610,6 @@ fn cancelFetch(self: *App) !void {
     if (fetch.canceled) return;
     fetch.canceled = true;
     _ = try self.send(&.{ .cancel = fetch.operation });
-}
-fn closePage(self: *App) !void {
-    const shown = self.screen.result_page orelse return self.screen.closePage();
-    if (shown.phase == .generating) {
-        _ = try self.send(&.{ .cancel = shown.id });
-        return;
-    }
-    _ = try self.send(&.{ .discard_result = shown.id });
-}
-fn saveResult(self: *App) !void {
-    const id = self.screen.result_page.?.id;
-    if (!try self.submitOnPage(&.{ .save_result = id })) return;
-    self.clearCommandLine(id);
-    try self.reportNotice(.information, "Drinky saved the gist.", .{});
-}
-fn applyResult(self: *App) !void {
-    const id = self.screen.result_page.?.id;
-    if (!try self.submitOnPage(&.{ .apply_result = id })) return;
-    self.clearCommandLine(id);
-}
-fn clearCommandLine(self: *App, result: u64) void {
-    if (self.command_result == result) self.clearDraft();
-}
-fn submitOnPage(self: *App, value: *const application.Command) !bool {
-    const response = self.controller.submit(value);
-    const refusal = if (response.refusal) |*refusal| refusal else return true;
-    const message = try wording.refusal(self.gpa, value, refusal) orelse return false;
-    defer message.deinit(self.gpa);
-    const page = self.screen.activePage() orelse return false;
-    try page.setNotice(&message);
-    return false;
 }
 fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
     const current = self.mode();
@@ -1836,7 +1654,7 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
         .turn => |operation| try self.cancelWork(operation),
         .sign_in => |sign_in| try self.cancelWork(sign_in.operation),
         .key => |account| try self.cancelKeyStep(account),
-        .page => if (self.preview != null) try self.closePreview() else try self.closePage(),
+        .page => self.screen.closePage(),
     }
 }
 fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
@@ -1897,13 +1715,13 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
                 .wheel_up => try picker.rotateUp(),
                 .wheel_down => try picker.rotateDown(),
                 .enter => try self.selectRow(),
-                .backspace => try self.deleteRow(),
                 .escape => unreachable,
                 .char,
                 .ctrl,
                 .paste,
                 .shift_enter,
                 .tab,
+                .backspace,
                 .left,
                 .right,
                 .page_up,
@@ -1922,10 +1740,6 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
                 .rows = self.screen.rows,
             };
             switch (event.*) {
-                .enter => switch (page.action) {
-                    .save => try self.saveResult(),
-                    .close, .discard, .apply => {},
-                },
                 .up => page.moveUp(size),
                 .down => page.moveDown(size),
                 .page_up => page.pageUp(size),
@@ -1934,14 +1748,10 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
                 .end => page.moveEnd(size),
                 .char => |codepoint| switch (codepoint) {
                     'm', 'M' => page.toggleSource(size),
-                    'a', 'A' => switch (page.action) {
-                        .save => try self.applyResult(),
-                        .apply => try self.applyPreview(),
-                        .close, .discard => {},
-                    },
                     else => {},
                 },
                 .escape => unreachable,
+                .enter,
                 .ctrl,
                 .paste,
                 .shift_enter,
@@ -4387,7 +4197,7 @@ test "help keeps its command position across nested steps and fetch cancellation
     const model_caption = "Model: openai-api-key · ↑/↓: Move · Enter: Select · Esc: Back";
     try rig.keys("/help\r");
     try rig.waitFor(&.{.{ .text = help_caption }});
-    try rig.keys(core.text.repeat("\x1b[B", 6));
+    try rig.keys(core.text.repeat("\x1b[B", 4));
     try rig.waitFor(&.{.{ .text = " > /model" }});
     try rig.keys("\r");
     try rig.waitFor(&.{.{ .text = model_caption }});
@@ -4574,533 +4384,6 @@ test "the system prompt page shows the fixed system block of the account above t
     });
 }
 
-const gist_wait_caption = "Gist · Esc: Discard";
-const gist_page_caption = "Gist · Enter: Save · A: Apply · Esc: Discard";
-const gist_preview_caption = "Gist · A: Apply · Esc: Back";
-const gist_picker = "Gist · ↑/↓: Move · Enter: Select · Backspace: Delete · Esc: Cancel";
-const wait_line = "Work: agent waits for the model · Time: 0s";
-
-const partial_failure_stream = "data: {\"type\":\"response.output_text.delta\"," ++
-    "\"item_id\":\"msg_1\",\"delta\":\"partial\"}\n" ++
-    "\n" ++
-    "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"**down**\"}\n" ++
-    "\n";
-
-test "incomplete page replies use the transcript failure symbol and color" {
-    const gpa = std.testing.allocator;
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = cut_stream },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("Task.\r");
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("/gist\r");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = true },
-        .{ .text = testing.truncated_text },
-    });
-    const output = try rig.device.outputBytes(gpa);
-    defer gpa.free(output);
-    try testing.expectContains(output, "\x1b[31m⚠ " ++ testing.truncated_text);
-}
-
-test "a failed attempt adds its note below the wait line of the gist until Esc" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .config = "{\"request\":{\"attempts_max\":2,\"delay_ms_initial\":60000," ++
-            "\"delay_ms_max\":60000},\"interface\":{\"animation\":\"orbit\"}}",
-        .replies = &.{ .{ .body = providers.testing.reply_stream }, failed_reply },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-
-    try rig.keys("hello\r");
-    try rig.waitFor(&.{ .{ .rows = &.{ "hello", "done" } }, .{ .activity = false } });
-    try rig.keys("/gist\r");
-    try rig.waitFor(&.{
-        .{ .text = gist_wait_caption },
-        .{ .text = wait_line },
-        .{ .text = "Attempt 1 failed. The provider is overloaded. Drinky tries again in " },
-    });
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{.{ .alternate_screen = false }});
-    try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
-}
-
-test "/gist after a sign-out asks for a sign-in and sends no request" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .store = accounts.testing.planStore("first"),
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
-        .model = "gpt-5.6-sol",
-        .model_accounts = &.{accounts.testing.openai_plan},
-    });
-    defer rig.deinit();
-
-    try rig.keys("hello\r");
-    try rig.waitFor(&.{ .{ .rows = &.{ "hello", "done" } }, .{ .activity = false } });
-    try rig.keys("/logout\r");
-    try rig.waitFor(&.{.{ .text = "Sign out · ↑/↓" }});
-    try rig.keys("\r");
-    try rig.waitFor(&.{.{ .text = "Sign in · ↑/↓" }});
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{.{ .absent = "Sign in · ↑/↓" }});
-    try rig.keys("/gist\r");
-    try rig.waitFor(&.{
-        .{ .status = "Sign in with /login before you write a gist." },
-        .{ .editor = "/gist" },
-        .{ .alternate_screen = false },
-    });
-    try std.testing.expectEqual(@as(usize, 1), rig.transport.requests.items.len);
-}
-
-test "Herdr hears working while /gist streams and idle after the page closes" {
-    const gpa = std.testing.allocator;
-    var herdr: testing.FakeHerdr = undefined;
-    try herdr.init(gpa, std.testing.io);
-    defer herdr.deinit();
-    var serving = try std.testing.io.concurrent(testing.FakeHerdr.serve, .{ &herdr, 16 });
-    defer _ = serving.cancel(std.testing.io) catch {};
-    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
-    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
-    const replies = [_]providers.testing.FakeTransport.Reply{
-        .{ .body = providers.testing.reply_stream, .hold = &hold },
-        .{ .stall = &stall },
-    };
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &replies,
-        .model = "gpt-5.6-sol",
-        .herdr = herdr.endpoint(),
-    });
-    defer rig.deinit();
-
-    try rig.keys("hello\r");
-    try hold.reached.wait(std.testing.io);
-    try expectHerdrState(&herdr, "working");
-    hold.released.set(std.testing.io);
-    try expectHerdrState(&herdr, "idle");
-    try rig.keys("/gist\r");
-    try stall.reached.wait(std.testing.io);
-    try expectHerdrState(&herdr, "working");
-    try rig.waitFor(&.{.{ .text = gist_wait_caption }});
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{.{ .alternate_screen = false }});
-    try expectHerdrState(&herdr, "idle");
-}
-
-test "/gist restores its command after a discard and saves the gist with Enter" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = providers.testing.replyStream("First gist.\\nBody.") },
-            .{ .body = providers.testing.replyStream("Resume the task.\\nKeep the tests.") },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-
-    try rig.keys("Original task.\r");
-    try rig.waitFor(&.{ .{ .rows = &.{ "Original task.", "done" } }, .{ .activity = false } });
-    try rig.keys("/gist Keep the constraints.\r");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = true },
-        .{ .text = gist_page_caption },
-        .{ .text = "First gist." },
-    });
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = false },
-        .{ .editor = "/gist Keep the constraints." },
-        .{ .rows = &.{ "Original task.", "done" } },
-    });
-    try rig.keys("\r");
-    try rig.waitFor(&.{ .{ .text = "Resume the task." }, .{ .text = gist_page_caption } });
-    try rig.keys("\r");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = false },
-        .{ .status = "Drinky saved the gist." },
-        .{ .rows = &.{ "Original task.", "done" } },
-        .{ .editor = "" },
-    });
-    try std.testing.expectEqual(@as(usize, 3), rig.transport.requests.items.len);
-    try rig.keys("/gists\r");
-    try rig.waitFor(&.{ .{ .text = gist_picker }, .{ .line = " > Resume the task. (0m)" } });
-}
-
-test "/gists previews a gist, applies it with A, and a rewind returns it to the gist page" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .files = &.{.{ ".drinky/gists/0123456789ab.md", "# Resume the task\nKeep the tests." }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = providers.testing.replyStream("Continued.") },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("Original task.\r");
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("/gists\r");
-    try rig.waitFor(&.{ .{ .text = gist_picker }, .{ .line = " > Resume the task (0m)" } });
-    try rig.keys("\r");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = true },
-        .{ .text = gist_preview_caption },
-        .{ .text = "Keep the tests." },
-    });
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = false },
-        .{ .text = gist_picker },
-        .{ .line = " > Resume the task (0m)" },
-        .{ .rows = &.{ "Original task.", "done" } },
-    });
-    try rig.keys("\r");
-    try rig.waitFor(&.{.{ .text = gist_preview_caption }});
-    try rig.keys("\ra");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = false },
-        .{ .rows = &.{ "→ Gist: Resume the task", "Keep the tests.", "Continued." } },
-        .{ .absent = "Original task." },
-        .{ .absent = gist_picker },
-        .{ .activity = false },
-    });
-    try expectRequested(
-        &rig,
-        "\"text\":\"<gist>\\n# Resume the task\\nKeep the tests.\\n</gist>\"",
-    );
-    try rig.keys("/rewind\r");
-    try rig.waitFor(&.{ .{ .text = rewind_picker }, .{ .line = " > Gist: Resume the task" } });
-    try rig.keys("\r");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = true },
-        .{ .text = gist_page_caption },
-        .{ .text = "Keep the tests." },
-    });
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = false },
-        .{ .editor = "" },
-        .{ .absent = "Gist: Resume the task" },
-        .{ .absent = "Continued." },
-    });
-}
-
-test "/gists hides invalid and unreadable gists, counts them, and deletes after a warning" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .files = &.{
-            .{ ".drinky/gists/aaaaaaaaaaaa.md", " \n" },
-            .{ ".drinky/gists/dddddddddddd.md", "Title\x00Body." },
-            .{ ".drinky/gists/bbbbbbbbbbbb.md/unreadable", "" },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("/gists\r");
-    try rig.waitFor(&.{
-        .{ .status = "Drinky could not read 1 gist and found 2 invalid gists in " },
-        .{ .editor = "/gists" },
-        .{ .absent = gist_picker },
-    });
-    try rig.tmp.dir.deleteTree(std.testing.io, ".drinky/gists/bbbbbbbbbbbb.md");
-    try rig.tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = ".drinky/gists/0123456789ab.md",
-        .data = "Kept gist\nBody.",
-    });
-    try rig.keys("\r");
-    try rig.waitFor(&.{
-        .{ .text = gist_picker },
-        .{ .line = " > Kept gist (0m)" },
-        .{ .status = "Drinky found 2 invalid gists in " },
-    });
-    try rig.keys("\r");
-    try rig.waitFor(&.{.{ .text = gist_preview_caption }});
-    for ([_][]const u8{ "\x03", "\x04" }) |exit| {
-        try rig.keys(exit);
-        try rig.waitFor(&.{
-            .{ .alternate_screen = false },
-            .{ .text = gist_picker },
-            .{ .line = " > Kept gist (0m)" },
-        });
-        try rig.keys("\r");
-        try rig.waitFor(&.{.{ .text = gist_preview_caption }});
-    }
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{ .{ .alternate_screen = false }, .{ .line = " > Kept gist (0m)" } });
-    try rig.keys("\x7f");
-    try rig.waitFor(&.{.{ .status = "Press Backspace again to delete the gist." }});
-    try rig.keys("\x7f");
-    try rig.waitFor(&.{
-        .{ .status = "Drinky deleted the gist." },
-        .{ .absent = gist_picker },
-        .{ .editor = "" },
-    });
-}
-
-test "/gists titles a full list with the listed count and the count of all gist files" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .files = &.{.{ ".drinky/gists/0000000000ff.md", "Gist" }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    for (1..101) |number| {
-        var buffer: [32]u8 = undefined;
-        const sub_path = try std.mem.print(&buffer, ".drinky/gists/{x:0>12}.md", .{number});
-        try rig.tmp.dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = "Gist" });
-    }
-    try rig.tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = ".drinky/gists/000000000000.md",
-        .data = " \n",
-    });
-    try rig.keys("/gists\r");
-    try rig.waitFor(&.{
-        .{ .text = "Gist: newest 100 of 102 files · ↑/↓: Move" },
-        .{ .status = "Drinky found 1 invalid gist in " },
-    });
-    try rig.keys("\x7f\x7f");
-    try rig.waitFor(&.{
-        .{ .status = "Drinky deleted the gist." },
-        .{ .text = gist_picker },
-    });
-}
-
-test "a list that /gists cannot read again after a preview closes with its failure" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .files = &.{.{ ".drinky/gists/0123456789ab.md", "Kept gist\nBody." }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("/gists\r");
-    try rig.waitFor(&.{.{ .line = " > Kept gist (0m)" }});
-    try rig.keys("\r");
-    try rig.waitFor(&.{.{ .text = gist_preview_caption }});
-    try rig.tmp.dir.deleteTree(std.testing.io, ".drinky/gists");
-    try rig.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".drinky/gists", .data = "" });
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = false },
-        .{ .status = "Drinky could not read the gists in " },
-        .{ .status = "because of error NotDir." },
-        .{ .absent = gist_picker },
-    });
-}
-
-test "a failed save keeps the page and shows its failure on the page" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .files = &.{.{ ".drinky/gists", "blocked" }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = providers.testing.replyStream("Kept gist.\\nBody.") },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("Task.\r");
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("/gist\r");
-    try rig.waitFor(&.{ .{ .text = gist_page_caption }, .{ .text = "Kept gist." } });
-    try rig.keys("\r");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = true },
-        .{ .text = gist_page_caption },
-        .{ .text = "Kept gist." },
-        .{ .text = "because of error NotDir." },
-    });
-}
-
-test "a gist from the command picker restores its command after a discard" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = providers.testing.replyStream("Gist text.\\nBody.") },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("Task.\r");
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("/help\r");
-    try rig.waitFor(&.{.{ .text = "Command ·" }});
-    try rig.keys("\x1b[B\r");
-    try rig.waitFor(&.{.{ .text = "Gist · Enter: Save" }});
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{ .{ .alternate_screen = false }, .{ .editor = "/gist" } });
-}
-
-test "gist exits cancel generation without saving it or losing the command" {
-    for ([_][]const u8{ "\x1b", "\x03", "\x04" }) |exit| {
-        var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
-        var rig: Rig = undefined;
-        try rig.init(&.{
-            .keys = &.{.{ "openai-api-key", "sk-openai" }},
-            .replies = &.{
-                .{ .body = providers.testing.reply_stream },
-                .{ .stall = &stall },
-                .{ .body = providers.testing.replyStream("Next answer.") },
-            },
-            .model = "gpt-5.6-sol",
-        });
-        defer rig.deinit();
-        try rig.keys("Original task.\r");
-        try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-        try rig.keys("/gist Keep the goal.\r");
-        try stall.reached.wait(std.testing.io);
-        try rig.waitFor(&.{
-            .{ .text = gist_wait_caption },
-            .{ .absent = "Enter: Save" },
-        });
-        try rig.keys("\r");
-        try rig.keys(exit);
-        try rig.waitFor(&.{
-            .{ .alternate_screen = false },
-            .{ .editor = "/gist Keep the goal." },
-            .{ .rows = &.{ "Original task.", "done" } },
-        });
-        try std.testing.expect(stall.canceled);
-        try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
-        try rig.keys("\x03Next prompt.\r");
-        try rig.waitFor(&.{ .{ .text = "Next answer." }, .{ .activity = false } });
-        try expectRequested(&rig, "Original task.");
-        try expectRequested(&rig, "Next prompt.");
-        try std.testing.expect(std.mem.find(u8, rig.lastRequest(), "Keep the goal.") == null);
-    }
-}
-
-test "a failed, truncated, or non-text gist cannot save, and its command survives" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = partial_failure_stream },
-            .{ .body = cut_stream },
-            .{ .body = providers.testing.replyStream("Title\\u0000Body.") },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("Original task.\r");
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("/gist Keep checks.\r");
-    try rig.waitFor(&.{
-        .{ .text = "The provider is overloaded." },
-        .{ .absent = "Enter: Save" },
-    });
-    try rig.keys("\rM");
-    try rig.waitFor(&.{ .{ .text = "M: Render" }, .{ .text = "partial" } });
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{ .{ .alternate_screen = false }, .{ .editor = "/gist Keep checks." } });
-    try rig.keys("\r");
-    try rig.waitFor(
-        &.{ .{ .text = testing.truncated_text }, .{ .absent = "Enter: Save" } },
-    );
-    try rig.keys("\r\x1b");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = false },
-        .{ .editor = "/gist Keep checks." },
-        .{ .rows = &.{ "Original task.", "done" } },
-    });
-    try rig.keys("\r");
-    try rig.waitFor(&.{
-        .{ .text = "The reply of the model is not valid text. Drinky cannot save it." },
-        .{ .text = gist_wait_caption },
-        .{ .absent = "Enter: Save" },
-    });
-    try rig.keys("\ra\x1b");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = false },
-        .{ .editor = "/gist Keep checks." },
-        .{ .rows = &.{ "Original task.", "done" } },
-    });
-    try std.testing.expectEqual(@as(usize, 4), rig.transport.requests.items.len);
-}
-
-test "the removal of a canceled gist turn returns the gist to its page and keeps the draft" {
-    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = providers.testing.replyStream("Resume this task.\\nBody.") },
-            .{ .stall = &stall },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("Original task.\r");
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("/gist\r");
-    try rig.waitFor(&.{.{ .text = gist_page_caption }});
-    try expectRequested(&rig, "\"text\":\"Write the gist.\"");
-    try rig.keys("a");
-    try stall.reached.wait(std.testing.io);
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{
-        .{ .text = "Canceled turn · Ctrl+N: Remove and review · Esc: Keep turn" },
-        .{ .editor = "" },
-    });
-    try rig.keys("Draft.\x0e");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = true },
-        .{ .text = gist_page_caption },
-        .{ .text = "Resume this task." },
-    });
-    try rig.keys("\r");
-    try rig.waitFor(&.{
-        .{ .alternate_screen = false },
-        .{ .status = "Drinky saved the gist." },
-        .{ .editor = "Draft." },
-        .{ .absent = "Gist: Resume this task." },
-        .{ .absent = "Original task." },
-        .{ .absent = "Canceled turn" },
-    });
-}
-
-test "a gist without a conversation refuses and keeps its command" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("/gist Keep tests.\r");
-    try rig.waitFor(&.{
-        .{ .status = "No conversation is available for a gist." },
-        .{ .editor = "/gist Keep tests." },
-        .{ .alternate_screen = false },
-    });
-    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
-}
-
-const cut_stream = "data: {\"type\":\"response.output_text.delta\"," ++
-    "\"item_id\":\"msg_1\",\"delta\":\"cut\"}\n" ++
-    "\n" ++
-    "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}\n" ++
-    "\n";
-
 test "Herdr hears working during a turn, blocked at a retry offer, and idle after Esc" {
     const gpa = std.testing.allocator;
     var herdr: testing.FakeHerdr = undefined;
@@ -5237,40 +4520,6 @@ test "the terminal hears working while a model fetch runs" {
     try rig.keys("\x1b");
     try rig.waitFor(&.{.{ .status = "You canceled the model fetch." }});
     try expectProgramStatuses(&rig, &.{ idle_status, working_status, idle_status });
-}
-
-test "the terminal hears done after a complete gist and error after a cut one" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = providers.testing.replyStream("Resume the task.\\nBody.") },
-            .{ .body = cut_stream },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-
-    try rig.keys("Task.\r");
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("/gist\r");
-    try rig.waitFor(&.{.{ .text = "Gist · Enter: Save" }});
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{ .{ .alternate_screen = false }, .{ .editor = "/gist" } });
-    try rig.keys("\r");
-    try rig.waitFor(&.{.{ .text = testing.truncated_text }});
-    const done_status = "state=done:app=drinky";
-    try expectProgramStatuses(&rig, &.{
-        idle_status,
-        working_status,
-        done_status,
-        working_status,
-        done_status,
-        idle_status,
-        working_status,
-        "state=error:app=drinky",
-    });
 }
 
 test "a complete reply leaves done, a failure or a limit leaves error, and a cancel leaves none" {

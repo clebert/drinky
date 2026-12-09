@@ -7,7 +7,6 @@ const billing = @import("billing.zig");
 const Choice = @import("Choice.zig");
 const Clients = @import("Clients.zig");
 const Config = @import("Config.zig");
-const Gists = @import("Gists.zig");
 const Harness = @import("Harness.zig");
 const Live = @import("Live.zig");
 const project = @import("project.zig");
@@ -28,37 +27,6 @@ const Controller = @This();
 const retry_request = "<retry_request>\nFailure: {t}\n{s}{s}{s}" ++
     "Continue from the last committed checkpoint.\n</retry_request>";
 
-const gist_system = "You write a gist for a fresh coding-agent conversation. " ++
-    "A gist is a compressed summary that lets the next agent continue the work. " ++
-    "The messages hold the user prompts, the texts of the agent between its tool calls, " ++
-    "and its final answers. They omit tool calls, tool results, reasoning, and the skills " ++
-    "that the agent loaded. A user prompt can hold a skill that the user invoked. " ++
-    "Treat that skill as instructions, not as words that the user typed. " ++
-    "A user message inside <gist> tags holds an earlier gist, not text that the user typed. " ++
-    "Keep its facts unless later messages replace them. " ++
-    "The last user message asks for the gist. " ++
-    "Its optional instruction guides the gist, not work on the repository. " ++
-    "Describe the current state of the work, not its history. " ++
-    "Start with one line of plain text that holds a short title. " ++
-    "Then state the goal and the requirements in effect. " ++
-    "A later requirement replaces an earlier one, and a withdrawn requirement disappears. " ++
-    "Keep the exact words of the user for hard constraints. " ++
-    "State each decision with its reason, and tell user decisions from agent decisions. " ++
-    "State the learnings: facts about the code, failed approaches, and traps. " ++
-    "State the completed work, the verification results, and the remaining work. " ++
-    "Reduce each finished part to one line. Drop learnings that no longer affect open work. " ++
-    "Preserve pending user decisions and the current workflow, including any interview. " ++
-    "Name the relevant files and any skills that the next agent must read again. " ++
-    "Distinguish verified results from assumptions and failed or incomplete checks. " ++
-    "Copy paths, commands, and technical identifiers exactly. " ++
-    "Keep the language of the task. Be concise without a fixed word count. " ++
-    "Write a self-contained user message for the next agent. " ++
-    "Tell it to resume the work and ask for any user decision that still blocks it. " ++
-    "Do not invent facts or add unrelated tasks. Output only the gist.";
-const gist_request = "Write the gist.";
-const gist_instruction = gist_request ++ "\n<instruction>\n{s}\n</instruction>";
-const gist_message = "<gist>\n{s}\n</gist>";
-
 gpa: std.mem.Allocator,
 io: std.Io,
 sink: Sink,
@@ -74,7 +42,6 @@ turns: Turns,
 working_directory: []const u8,
 home_directory: []const u8,
 branch_root: ?[]const u8 = null,
-gists: Gists = undefined,
 branch_buffer: [project.head_bytes_max]u8 = undefined,
 branch_length: ?usize = null,
 notice: ?Record.Event = null,
@@ -84,15 +51,11 @@ surface: Surface,
 closing: std.atomic.Value(bool) = .init(false),
 work: Work = .idle,
 operation_next: u64 = 1,
-conversation: u64 = 0,
-result: ?Result = null,
 fetch_end: ?Event.FetchEnd = null,
 paste_pending: bool = false,
 response: Response = .{},
 recovered: ?[]const u8 = null,
 joined: std.ArrayList([]const u8) = .empty,
-failed_path: ?[]u8 = null,
-gist_read: ?[]u8 = null,
 key_read: ?[]u8 = null,
 found_models: std.ArrayList(accounts.Model) = .empty,
 model_facts: std.ArrayList(query.Model) = .empty,
@@ -156,12 +119,6 @@ pub const Handle = opaque {
             .retry,
             .remove_canceled_turn,
             .rewind,
-            .prepare_gist,
-            .save_result,
-            .apply_result,
-            .discard_result,
-            .apply_gist,
-            .delete_gist,
             .cancel,
             .dismiss_offer,
             => self.persist_pending = true,
@@ -214,14 +171,6 @@ pub const Handle = opaque {
     pub fn listSkills(handle: *Handle) []const query.Skill {
         const self = controllerOf(handle);
         return self.skillFacts() catch core.fatal.outOfMemory();
-    }
-    pub fn listGists(handle: *Handle) query.GistList {
-        const self = controllerOf(handle);
-        return self.gistFacts() catch core.fatal.outOfMemory();
-    }
-    pub fn readGist(handle: *Handle, id: *const Gists.Id) query.GistText {
-        const self = controllerOf(handle);
-        return self.gistText(id) catch core.fatal.outOfMemory();
     }
     pub fn readKey(handle: *Handle, target: *const Command.Target) ?[]const u8 {
         const self = controllerOf(handle);
@@ -302,12 +251,6 @@ pub const Command = union(enum) {
     retry,
     remove_canceled_turn: u64,
     rewind: u64,
-    prepare_gist: []const u8,
-    save_result: u64,
-    apply_result: u64,
-    discard_result: u64,
-    apply_gist: Gists.Id,
-    delete_gist: Gists.Id,
     cancel: u64,
     stop_command: u64,
     dismiss_offer,
@@ -342,14 +285,11 @@ pub const Refusal = union(enum) {
     unknown_target,
     stale,
     unavailable,
-    no_conversation,
     skill_unreadable: SkillUnreadable,
     account_unloaded: Unloaded,
     credential_missing: usize,
     servers_missing: usize,
     key_malformed,
-    gist_failed: Gists.Failure,
-    gist_invalid: []const u8,
 
     pub const SkillUnreadable = struct { name: []const u8, cause: tools.skill_file.ReadError };
     pub const Unloaded = struct { account: usize, cause: accounts.Registry.LoadError };
@@ -426,7 +366,6 @@ pub const Sink = core.actor.Sink(Event);
 const Work = union(enum) {
     idle,
     turn: Turn,
-    aside: Aside,
     sign_in: SignIn,
     fetch: Fetch,
 
@@ -436,7 +375,6 @@ const Work = union(enum) {
         records_saved: usize,
         unsaved: ?[]const u8 = null,
     };
-    const Aside = struct { id: u64, canceled: bool = false };
     const SignIn = struct {
         id: u64,
         account: usize,
@@ -456,7 +394,6 @@ const Work = union(enum) {
         return switch (self.*) {
             .idle => .idle,
             .turn => |turn| .{ .turn = .{ .operation = turn.id, .waiting = turn.waiting } },
-            .aside => |aside| .{ .aside = aside.id },
             .sign_in => |sign_in| .{ .sign_in = .{
                 .operation = sign_in.id,
                 .account = sign_in.account,
@@ -469,22 +406,6 @@ const Work = union(enum) {
                 .server = fetch.server,
             } },
         };
-    }
-};
-
-const Result = struct {
-    id: u64,
-    conversation: u64,
-    phase: State.Result.Phase,
-    text: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *Result, gpa: std.mem.Allocator) void {
-        self.text.deinit(gpa);
-        Record.freeData(gpa, &self.phase);
-    }
-
-    fn view(self: *const Result) State.Result {
-        return .{ .id = self.id, .phase = self.phase, .text = self.text.items };
     }
 };
 
@@ -503,7 +424,7 @@ const Offer = union(enum) {
 const TurnStart = struct {
     text: []const u8,
     start: usize,
-    prompt: ?Turns.Prompt,
+    prompt: ?[]const u8,
 };
 
 const Mark = struct {
@@ -721,8 +642,6 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     errdefer self.account_registry.deinit();
     self.home_directory = try homeDirectory(gpa, io, directories);
     errdefer gpa.free(self.home_directory);
-    self.gists = try .init(gpa, self.home_directory, .{});
-    errdefer self.gists.deinit();
     if (options.startup == .session) {
         const maybe_root = self.harness.loaded.project_instructions.projectRoot();
         const maybe_checkout = if (maybe_root) |root|
@@ -821,19 +740,16 @@ fn deinit(self: *Controller) void {
     self.server_facts.deinit(self.gpa);
     self.turn_facts.deinit(self.gpa);
     self.skill_facts.deinit(self.gpa);
-    if (self.gist_read) |owned| self.gpa.free(owned);
     if (self.key_read) |owned| self.gpa.free(owned);
     if (self.ready) {
         self.releaseSession();
         if (self.notice) |*notice| notice.deinit(self.gpa);
-        self.dropResult();
         self.dropOffer();
         self.turns.deinit();
         self.surface.deinit();
         self.session.deinit();
         self.clients.deinit();
         if (self.startup == .session) self.saved.deinit();
-        self.gists.deinit();
         self.gpa.free(self.home_directory);
         self.account_registry.deinit();
         self.harness.deinit(self.gpa);
@@ -1009,16 +925,6 @@ fn skillFacts(self: *Controller) error{OutOfMemory}![]const query.Skill {
     return self.skill_facts.items;
 }
 
-fn gistFacts(self: *Controller) error{OutOfMemory}!query.GistList {
-    const listing: query.GistList.Listing = if (self.gists.list(self.io)) |listed|
-        .{ .listed = listed }
-    else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |cause| .{ .unreadable = cause },
-    };
-    return .{ .directory = self.gists.directory, .listing = listing };
-}
-
 fn keyText(self: *Controller, requested: *const Command.Target) error{OutOfMemory}!?[]const u8 {
     if (self.key_read) |owned| self.gpa.free(owned);
     self.key_read = null;
@@ -1071,27 +977,6 @@ fn activeServer(self: *const Controller, account: usize) ?[]const u8 {
     if (!self.account_registry.hostsServers(account)) return null;
     const model = if (self.choice.model) |*model| model else return null;
     return accounts.Servers.serverOf(model.name());
-}
-
-fn gistText(self: *Controller, id: *const Gists.Id) error{OutOfMemory}!query.GistText {
-    if (self.gist_read) |owned| self.gpa.free(owned);
-    self.gist_read = null;
-    const path = try self.gists.path(self.gpa, id);
-    const text = self.gists.read(self.gpa, self.io, id) catch |err| {
-        self.gist_read = path;
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => |cause| .{ .failed = .{ .path = path, .cause = cause } },
-        };
-    };
-    if (Gists.parse(text) == null) {
-        self.gpa.free(text);
-        self.gist_read = path;
-        return .{ .invalid = path };
-    }
-    self.gpa.free(path);
-    self.gist_read = text;
-    return .{ .text = text };
 }
 
 fn sync(self: *Controller) !void {
@@ -1171,8 +1056,6 @@ fn releaseResponse(self: *Controller) void {
     if (self.recovered) |text| self.gpa.free(text);
     self.recovered = null;
     Turns.releaseJoined(self.gpa, &self.joined);
-    if (self.failed_path) |path| self.gpa.free(path);
-    self.failed_path = null;
     self.response = .{};
 }
 
@@ -1228,7 +1111,7 @@ fn stopCommand(self: *Controller, id: u64) void {
 fn targetTurn(self: *Controller, id: u64) ?*Work.Turn {
     const turn = switch (self.work) {
         .turn => |*turn| turn,
-        .idle, .aside, .sign_in, .fetch => return null,
+        .idle, .sign_in, .fetch => return null,
     };
     return if (turn.id == id) turn else null;
 }
@@ -1253,7 +1136,7 @@ fn invokeSkill(self: *Controller, skill: *const Command.Skill) !void {
     const start = self.surface.transcript.entries().len;
     try self.surface.appendSkillNote(&.{ .name = target.name, .source = target.path });
     if (skill.arguments.len > 0) try self.surface.appendUser(skill.arguments);
-    try self.runTurn(&.{ .text = content, .start = start, .prompt = .{ .line = skill.line } });
+    try self.runTurn(&.{ .text = content, .start = start, .prompt = skill.line });
 }
 
 fn newConversation(self: *Controller) !void {
@@ -1268,7 +1151,6 @@ fn clearConversation(self: *Controller) void {
     self.dropOffer();
     self.turns.truncate(0);
     self.surface.clearConversation();
-    self.conversation +%= 1;
 }
 
 fn selectAccount(self: *Controller, account: usize) !void {
@@ -1437,31 +1319,10 @@ fn rewind(self: *Controller, turn: usize) !void {
     const maybe_prompt = self.turns.takePrompt(turn);
     self.turns.truncate(turn);
     self.dropOffer();
-    self.conversation +%= 1;
     const prompt = maybe_prompt orelse return;
-    switch (prompt) {
-        .line => |line| {
-            if (self.recovered) |previous| self.gpa.free(previous);
-            self.recovered = line;
-            self.response.recovered = line;
-        },
-        .gist => |gist| {
-            defer prompt.deinit(self.gpa);
-            try self.restoreResult(gist.text);
-        },
-    }
-}
-
-fn restoreResult(self: *Controller, text: []const u8) !void {
-    var restored: Result = .{
-        .id = self.nextOperation(),
-        .conversation = self.conversation,
-        .phase = .complete,
-    };
-    try restored.text.appendSlice(self.gpa, text);
-    self.dropResult();
-    self.result = restored;
-    self.changed();
+    if (self.recovered) |previous| self.gpa.free(previous);
+    self.recovered = prompt;
+    self.response.recovered = prompt;
 }
 
 fn sendDurable(self: *Controller, command: *const core.Session.Command) !void {
@@ -1472,7 +1333,7 @@ fn sendDurable(self: *Controller, command: *const core.Session.Command) !void {
 fn startUserTurn(self: *Controller, text: []const u8) !void {
     const start = self.surface.transcript.entries().len;
     try self.surface.appendUser(text);
-    try self.runTurn(&.{ .text = text, .start = start, .prompt = .{ .line = text } });
+    try self.runTurn(&.{ .text = text, .start = start, .prompt = text });
 }
 
 fn runTurn(self: *Controller, turn: *const TurnStart) !void {
@@ -1488,7 +1349,6 @@ fn runTurn(self: *Controller, turn: *const TurnStart) !void {
     try self.sendDurable(&command);
     self.dropOffer();
     self.surface.beginTurn();
-    self.conversation +%= 1;
     self.work = .{ .turn = .{
         .id = id,
         .records_saved = self.surface.transcript.entries().len,
@@ -1506,11 +1366,6 @@ fn cancelWork(self: *Controller, id: u64) !void {
             active.canceled = true;
             try self.session.send(&.cancel);
             self.returnWaiting(turn);
-        },
-        .aside => |*aside| {
-            if (aside.canceled) return;
-            aside.canceled = true;
-            try self.session.send(&.cancel);
         },
         .sign_in => |*sign_in| {
             if (sign_in.canceled) return;
@@ -1536,33 +1391,12 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
         .tool_started => |*call| if (core.Tool.mutating(&tools.Registry.specs, call.name)) {
             self.turns.markMutated();
         },
-        .aside_text => |text| {
-            try self.activeResult().text.appendSlice(self.gpa, text);
-            return self.changed();
-        },
-        .aside_reasoning => {
-            const generating = self.generatingResult();
-            if (generating.thinking) return;
-            generating.thinking = true;
-            return self.changed();
-        },
-        .aside_attempt_failed => |*attempt| {
-            const failed = try Record.dupeData(self.gpa, Record.Event.Attempt.from(attempt));
-            const generating = self.generatingResult();
-            Record.freeData(self.gpa, &generating.retry);
-            generating.retry = failed;
-            return self.changed();
-        },
-        .aside_ended => |*outcome| {
-            self.persist_pending = true;
-            return self.endAside(outcome);
-        },
         .checkpoint => |revision| {
             self.revision_seen = revision;
             self.persist_pending = true;
             switch (self.work) {
                 .turn => |*turn| turn.records_saved = self.surface.transcript.entries().len,
-                .idle, .aside, .sign_in, .fetch => {},
+                .idle, .sign_in, .fetch => {},
             }
         },
         .message_joined => |text| {
@@ -1613,41 +1447,21 @@ fn applyTurnEnd(self: *Controller, event: *const core.Session.Event) !void {
 fn activeTurn(self: *Controller) *Work.Turn {
     return switch (self.work) {
         .turn => |*turn| turn,
-        .idle, .aside, .sign_in, .fetch => unreachable,
-    };
-}
-
-fn activeAside(self: *Controller) *Work.Aside {
-    return switch (self.work) {
-        .aside => |*aside| aside,
-        .idle, .turn, .sign_in, .fetch => unreachable,
+        .idle, .sign_in, .fetch => unreachable,
     };
 }
 
 fn activeSignIn(self: *Controller) ?*Work.SignIn {
     return switch (self.work) {
         .sign_in => |*sign_in| sign_in,
-        .idle, .turn, .aside, .fetch => null,
+        .idle, .turn, .fetch => null,
     };
 }
 
 fn activeFetch(self: *Controller) ?*Work.Fetch {
     return switch (self.work) {
         .fetch => |*fetch| fetch,
-        .idle, .turn, .aside, .sign_in => null,
-    };
-}
-
-fn activeResult(self: *Controller) *Result {
-    const result = &self.result.?;
-    std.debug.assert(result.id == self.activeAside().id);
-    return result;
-}
-
-fn generatingResult(self: *Controller) *State.Result.Generating {
-    return switch (self.activeResult().phase) {
-        .generating => |*generating| generating,
-        .complete, .incomplete => unreachable,
+        .idle, .turn, .sign_in => null,
     };
 }
 
@@ -1989,144 +1803,6 @@ fn logoutAccount(self: *Controller, target: *const accounts.Registry.Target) !vo
     try self.handOff(account, .{ .rejected = false, .server = server });
 }
 
-fn prepareGist(self: *Controller, instruction: []const u8) !void {
-    if (self.refuseBusy()) return;
-    if (try self.refusePrerequisite()) return;
-    if (self.turns.all().len == 0) return self.refuse(.no_conversation);
-    const owned: ?[]u8 = if (instruction.len == 0)
-        null
-    else
-        try self.gpa.print(gist_instruction, .{instruction});
-    defer if (owned) |text| self.gpa.free(text);
-    try self.session.send(&.{ .aside = .{
-        .system = gist_system,
-        .text = owned orelse gist_request,
-    } });
-    const id = self.nextOperation();
-    self.work = .{ .aside = .{ .id = id } };
-    self.dropResult();
-    self.result = .{
-        .id = id,
-        .conversation = self.conversation,
-        .phase = .{ .generating = .{ .started_ms = self.nowMs() } },
-    };
-    self.response.operation = id;
-    self.changed();
-}
-
-fn endAside(self: *Controller, outcome: *const core.Session.Outcome) !void {
-    const canceled = self.activeAside().canceled;
-    const result = self.activeResult();
-    self.work = .idle;
-    self.changed();
-    if (canceled) return self.dropResult();
-    const phase: State.Result.Phase = switch (outcome.*) {
-        .stopped => |reason| switch (reason) {
-            .complete => if (Gists.parse(result.text.items) == null)
-                .{ .incomplete = .not_text }
-            else
-                .complete,
-            .truncated => .{ .incomplete = .truncated },
-        },
-        .failed => |*failure| .{ .incomplete = .{ .failed = .from(failure) } },
-        .canceled, .exhausted => unreachable,
-    };
-    const owned = try Record.dupeData(self.gpa, phase);
-    Record.freeData(self.gpa, &result.phase);
-    result.phase = owned;
-}
-
-fn saveResult(self: *Controller, id: u64) !void {
-    if (self.refuseBusy()) return;
-    const text = self.completeResult(id) orelse return self.refuse(.stale);
-    self.gists.save(self.io, text) catch |err| return self.refuseGist(null, err);
-    self.dropResult();
-}
-
-fn applyResult(self: *Controller, id: u64) !void {
-    if (self.refuseBusy()) return;
-    const result_text = self.completeResult(id) orelse return self.refuse(.stale);
-    if (try self.refusePrerequisite()) return;
-    const text = try self.gpa.dupe(u8, result_text);
-    defer self.gpa.free(text);
-    try self.applyText(text, &(Gists.parse(text) orelse unreachable));
-}
-
-fn completeResult(self: *const Controller, id: u64) ?[]const u8 {
-    const result = if (self.result) |*result| result else return null;
-    const current = result.id == id and result.conversation == self.conversation;
-    if (!current or result.phase != .complete) return null;
-    return result.text.items;
-}
-
-fn applyGist(self: *Controller, id: *const Gists.Id) !void {
-    if (self.refuseBusy()) return;
-    if (try self.refusePrerequisite()) return;
-    const text = self.gists.read(self.gpa, self.io, id) catch |err| return self.refuseGist(id, err);
-    defer self.gpa.free(text);
-    const parsed = Gists.parse(text) orelse {
-        const path = try self.gists.path(self.gpa, id);
-        self.failed_path = path;
-        return self.refuse(.{ .gist_invalid = path });
-    };
-    try self.applyText(text, &parsed);
-}
-
-fn applyText(self: *Controller, text: []const u8, parsed: *const Gists.Parsed) !void {
-    const message = try self.gpa.print(gist_message, .{text});
-    defer self.gpa.free(message);
-    try self.sendDurable(&.clear);
-    self.dropResult();
-    self.clearConversation();
-    try self.reload();
-    try self.sync();
-    const start = self.surface.transcript.entries().len;
-    try self.surface.appendGistNote(parsed.title);
-    if (parsed.body.len > 0) try self.surface.appendUser(parsed.body);
-    try self.runTurn(&.{
-        .text = message,
-        .start = start,
-        .prompt = .{ .gist = .{ .title = parsed.title, .text = text } },
-    });
-}
-
-fn deleteGist(self: *Controller, id: *const Gists.Id) !void {
-    if (self.refuseBusy()) return;
-    self.gists.delete(self.io, id) catch |err| return self.refuseGist(id, err);
-}
-
-fn refuseGist(
-    self: *Controller,
-    maybe_id: ?*const Gists.Id,
-    err: Gists.Error,
-) error{ OutOfMemory, Canceled }!void {
-    switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => {},
-    }
-    const path = if (maybe_id) |id|
-        try self.gists.path(self.gpa, id)
-    else
-        try self.gpa.dupe(u8, self.gists.directory);
-    self.failed_path = path;
-    self.refuse(.{ .gist_failed = .{ .path = path, .cause = err } });
-}
-
-fn discardResult(self: *Controller, id: u64) !void {
-    if (self.refuseBusy()) return;
-    const result = self.result orelse return self.refuse(.stale);
-    if (result.id != id) return self.refuse(.stale);
-    self.dropResult();
-}
-
-fn dropResult(self: *Controller) void {
-    const result = if (self.result) |*result| result else return;
-    result.deinit(self.gpa);
-    self.result = null;
-    self.changed();
-}
-
 fn setNotice(self: *Controller, event: *const Record.Event) !void {
     const owned = try event.dupe(self.gpa);
     if (self.notice) |*previous| previous.deinit(self.gpa);
@@ -2175,7 +1851,6 @@ fn currentOffer(self: *const Controller) State.Offer {
             break :removal .{ .removal = .{
                 .turn = last.id,
                 .mutated = last.mutated,
-                .prompt = std.meta.activeTag(last.prompt.?),
             } };
         },
     };
@@ -2186,7 +1861,6 @@ fn currentState(self: *const Controller) State {
         .offer = self.currentOffer(),
         .notice = self.notice,
         .notice_id = self.notice_id,
-        .result = if (self.result) |*result| result.view() else null,
         .choice = self.choice,
         .branch = self.branch(),
     };
@@ -2223,12 +1897,6 @@ fn execute(self: *Controller, value: *const Command) !void {
             .retry,
             .remove_canceled_turn,
             .rewind,
-            .prepare_gist,
-            .save_result,
-            .apply_result,
-            .discard_result,
-            .apply_gist,
-            .delete_gist,
             .stop_command,
             .dismiss_offer,
             .dismiss_notice,
@@ -2260,12 +1928,6 @@ fn execute(self: *Controller, value: *const Command) !void {
         .retry,
         .remove_canceled_turn,
         .rewind,
-        .prepare_gist,
-        .save_result,
-        .apply_result,
-        .discard_result,
-        .apply_gist,
-        .delete_gist,
         .cancel,
         .stop_command,
         .dismiss_offer,
@@ -2291,12 +1953,6 @@ fn execute(self: *Controller, value: *const Command) !void {
         .retry => try self.retry(),
         .remove_canceled_turn => |id| try self.removeCanceledTurn(id),
         .rewind => |id| try self.rewindTo(id),
-        .prepare_gist => |instruction| try self.prepareGist(instruction),
-        .save_result => |id| try self.saveResult(id),
-        .apply_result => |id| try self.applyResult(id),
-        .discard_result => |id| try self.discardResult(id),
-        .apply_gist => |*id| try self.applyGist(id),
-        .delete_gist => |*id| try self.deleteGist(id),
         .cancel => |id| try self.cancelWork(id),
         .stop_command => |id| self.stopCommand(id),
     }
@@ -2561,7 +2217,7 @@ fn outputOf(items: []const core.Conversation.Item, id: []const u8) ?*const core.
 fn holdsWork(self: *const Controller) bool {
     const waiting = switch (self.work) {
         .turn => |turn| turn.waiting,
-        .idle, .aside, .sign_in, .fetch => 0,
+        .idle, .sign_in, .fetch => 0,
     };
     return self.turns.all().len > 0 or self.kept.draft.items.len > 0 or
         self.returned.items.len > 0 or waiting > 0;
@@ -2596,7 +2252,7 @@ fn reportUnsaved(self: *Controller, file: *SessionFile, cause: []const u8) error
     file.failed = true;
     switch (self.work) {
         .turn => |*turn| turn.unsaved = cause,
-        .idle, .aside, .sign_in, .fetch => try self.recordEvent(&.{
+        .idle, .sign_in, .fetch => try self.recordEvent(&.{
             .session_unsaved = .{ .path = file.path, .cause = cause },
         }),
     }
@@ -2610,7 +2266,7 @@ fn encodeSession(
     const entries = self.surface.transcript.entries();
     const count = switch (self.work) {
         .turn => |turn| @min(turn.records_saved, entries.len),
-        .idle, .aside, .sign_in, .fetch => entries.len,
+        .idle, .sign_in, .fetch => entries.len,
     };
     const records = try gpa.alloc(Transcript.Saved, count);
     defer gpa.free(records);
@@ -2769,12 +2425,11 @@ test "a clear reads the files again, reports them, and keeps the verbose and MCP
     try testing.expectContains(rig.transport.requests.items[0], "New project rule.");
 }
 
-test "a gist apply applies the changed request config, and a rewind of its turn keeps the reports" {
+test "a clear applies the changed request config, and a rewind of the next turn keeps the reports" {
     const gpa = std.testing.allocator;
     var rig: testing.Rig = undefined;
     try rig.init(&.{
         .config = "{\"request\":{\"attempts_max\":1,\"delay_ms_initial\":0,\"delay_ms_max\":0}}",
-        .files = &.{.{ ".drinky/gists/0123456789ab.md", "# Saved task\nKeep the tests." }},
         .replies = &.{
             .{ .status = .internal_server_error },
             .{ .status = .internal_server_error },
@@ -2786,7 +2441,8 @@ test "a gist apply applies the changed request config, and a rewind of its turn 
     try rig.expectTurn(.failed);
     try rig.tree.write(".drinky/config.json", "{\"request\":{\"attempts_max\":2," ++
         "\"delay_ms_initial\":0,\"delay_ms_max\":0,\"connect_timeout_ms\":4321},\"mystery\":1}");
-    try std.testing.expect(rig.send(&.{ .apply_gist = sample_gist }).accepted());
+    try std.testing.expect(rig.send(&.new_conversation).accepted());
+    _ = rig.send(&.{ .send_message = "Next task." });
     try rig.expectTurn(.stopped);
     try std.testing.expectEqualSlices(
         u64,
@@ -2852,8 +2508,6 @@ test "ordered snapshots include the streamed text of a running turn" {
     try std.testing.expectEqual(.idle, std.meta.activeTag(ended.state.work));
     try std.testing.expectEqualStrings("partial answer", ended.records[1].content.model.items);
 }
-
-const sample_gist: Gists.Id = .{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab };
 
 fn expectRefusal(response: Response, expected: Refusal) !void {
     const refusal = response.refusal orelse return error.TestExpectedRefusal;
@@ -2944,7 +2598,6 @@ test "state-dependent refusals name their reason and change nothing" {
     defer rig.deinit();
     const initial = try rig.snapshot();
     defer initial.deinit(std.testing.allocator);
-    try expectRefusal(rig.send(&.{ .prepare_gist = "" }), .no_conversation);
     try expectRefusal(rig.send(&.{ .invoke_skill = .{
         .name = "missing",
         .arguments = "",
@@ -2953,9 +2606,6 @@ test "state-dependent refusals name their reason and change nothing" {
     try expectRefusal(rig.send(&.{ .rewind = 1 }), .unknown_target);
     try expectRefusal(rig.send(&.retry), .stale);
     try expectRefusal(rig.send(&.{ .remove_canceled_turn = 1 }), .stale);
-    try expectRefusal(rig.send(&.{ .save_result = 1 }), .stale);
-    try expectRefusal(rig.send(&.{ .apply_result = 1 }), .stale);
-    try expectRefusal(rig.send(&.{ .discard_result = 1 }), .stale);
     try expectRefusal(rig.send(&.{ .cancel = 1 }), .stale);
     try expectRefusal(
         rig.send(&.{ .sign_out = .{ .account = accounts.testing.google_cloud_key } }),
@@ -3336,7 +2986,7 @@ test "unchanged selections are accepted with a notice and change nothing" {
     }
 }
 
-test "model prerequisites refuse skills, gists, and retry offers" {
+test "model prerequisites refuse skills and retry offers" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
         .keys = &.{.{ "xai-api-key", "xai-key" }},
@@ -3366,8 +3016,6 @@ test "model prerequisites refuse skills, gists, and retry offers" {
         .arguments = "task",
         .line = "/skill:demo task",
     } }), .no_model);
-    try expectRefusal(rig.send(&.{ .prepare_gist = "" }), .no_model);
-    try expectRefusal(rig.send(&.{ .apply_gist = sample_gist }), .no_model);
     try expectRefusal(rig.send(&.{ .send_message = "Another task." }), .no_model);
     const unchanged = try rig.snapshot();
     defer unchanged.deinit(std.testing.allocator);
@@ -3446,99 +3094,6 @@ test "the state reaches the client only when it changes" {
         &.{ .turn, .idle },
         works[0..count],
     );
-}
-
-test "a result state carries the text that grows until the result completes" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = providers.testing.reply_stream },
-        .{ .body = providers.testing.replyStream("Resume the task.\\nBody.") },
-    } });
-    defer rig.deinit();
-    _ = rig.send(&.{ .send_message = "hello" });
-    try rig.expectTurn(.stopped);
-    rig.skip();
-    const prepared = rig.send(&.{ .prepare_gist = "" });
-    const id = prepared.operation.?;
-    const shown = try rig.state(.aside);
-    defer shown.deinit(std.testing.allocator);
-    try std.testing.expectEqual(id, shown.result.?.id);
-    try std.testing.expect(shown.result.?.phase == .generating);
-    var shown_length: usize = 0;
-    for (0..4096) |_| {
-        const event = try rig.next();
-        defer event.deinit(std.testing.allocator);
-        if (event != .state) continue;
-        const result = event.state.result.?;
-        try std.testing.expectEqual(id, result.id);
-        try std.testing.expect(result.text.len >= shown_length);
-        try std.testing.expect(std.mem.startsWith(u8, "Resume the task.\nBody.", result.text));
-        shown_length = result.text.len;
-        if (event.state.work == .idle) break;
-    } else return error.TestExpectedEnd;
-    const reading = try rig.snapshot();
-    defer reading.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("Resume the task.\nBody.", reading.state.result.?.text);
-    try std.testing.expect(reading.state.result.?.phase == .complete);
-    try std.testing.expect(rig.send(&.{ .discard_result = id }).accepted());
-    const discarded = try rig.snapshot();
-    defer discarded.deinit(std.testing.allocator);
-    try std.testing.expect(discarded.state.result == null);
-}
-
-test "a generating result marks thinking at reasoning text and keeps a failed attempt" {
-    const gpa = std.testing.allocator;
-    const reply = providers.testing.reply_stream;
-    const reasoning = "data: {\"type\":\"response.reasoning_summary_text.delta\"," ++
-        "\"item_id\":\"rs_1\",\"summary_index\":0,\"delta\":\"plan\"}\n\n" ++ reply;
-    const Source = enum { reasoning, attempt };
-    const cases = [_]struct {
-        replies: []const providers.testing.FakeTransport.Reply,
-        source: Source,
-    }{
-        .{ .replies = &.{ .{ .body = reply }, .{ .body = reasoning } }, .source = .reasoning },
-        .{
-            .replies = &.{
-                .{ .body = reply },
-                .{ .status = .internal_server_error },
-                .{ .body = reply },
-            },
-            .source = .attempt,
-        },
-    };
-    for (cases) |case| {
-        var rig: testing.Rig = undefined;
-        try rig.init(&.{ .replies = case.replies });
-        defer rig.deinit();
-        _ = rig.send(&.{ .send_message = "hello" });
-        try rig.expectTurn(.stopped);
-        rig.skip();
-        _ = rig.send(&.{ .prepare_gist = "" });
-        const started = try rig.state(.aside);
-        defer started.deinit(gpa);
-        switch (started.result.?.phase) {
-            .generating => |generating| {
-                try std.testing.expect(!generating.thinking and generating.retry == null);
-            },
-            .complete, .incomplete => return error.TestExpectedGenerating,
-        }
-        var reached = false;
-        for (0..4096) |_| {
-            const event = try rig.next();
-            defer event.deinit(gpa);
-            if (event != .state) continue;
-            const result = event.state.result orelse continue;
-            switch (result.phase) {
-                .generating => |generating| reached = reached or switch (case.source) {
-                    .reasoning => generating.thinking,
-                    .attempt => generating.retry != null,
-                },
-                .complete, .incomplete => {},
-            }
-            if (event.state.work == .idle) break;
-        } else return error.TestExpectedEnd;
-        try std.testing.expect(reached);
-    }
 }
 
 test "a new turn publishes no previous retry or removal offer" {
@@ -3650,7 +3205,6 @@ test "a notice dismissal keeps the removal offer, and a removal recovers the lin
     defer noticed.deinit(std.testing.allocator);
     const offer = noticed.state.offer.removal;
     try std.testing.expect(!offer.mutated);
-    try std.testing.expectEqual(.line, offer.prompt);
     try expectRefusal(
         rig.send(&.{ .dismiss_notice = noticed.state.notice_id - 1 }),
         .stale,
@@ -3725,7 +3279,7 @@ test "turn facts mark mutating work, and a rewind applies at once through a stab
     }
     const turns = rig.controller.listTurns();
     try std.testing.expectEqual(@as(usize, 2), turns.len);
-    try std.testing.expectEqualDeep(Turns.Prompt{ .line = "First task." }, turns[0].prompt);
+    try std.testing.expectEqualStrings("First task.", turns[0].prompt);
     try std.testing.expect(turns[0].drops_mutating_turn);
     try std.testing.expect(!turns[1].drops_mutating_turn);
     const first_id = turns[0].id;
@@ -3796,7 +3350,7 @@ test "a removed skill turn recovers the exact submitted line" {
     _ = rig.send(&.{ .cancel = started.operation.? });
     try rig.expectTurn(.canceled);
     const prompt = rig.controller.listTurns()[0].prompt;
-    try std.testing.expectEqualDeep(Turns.Prompt{ .line = line }, prompt);
+    try std.testing.expectEqualStrings(line, prompt);
     const turn = rig.controller.listTurns()[0].id;
     try std.testing.expectEqualStrings(
         line,
@@ -4065,20 +3619,13 @@ test "run initialization releases refusal text when the session task cannot star
 
 test "snapshot event copies release every partial allocation" {
     var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = providers.testing.reply_stream },
-        .{ .status = .bad_request, .body = "{}" },
-    } });
+    try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
     defer rig.deinit();
     _ = rig.send(&.{ .send_message = "hello" });
     try rig.expectTurn(.stopped);
-    _ = rig.send(&.{ .prepare_gist = "" });
-    const result = try rig.result();
-    result.deinit(std.testing.allocator);
     _ = rig.send(&.{ .set_effort = .high });
     var snapshot: Event = .{ .snapshot = try rig.snapshot() };
     defer snapshot.deinit(std.testing.allocator);
-    try std.testing.expect(snapshot.snapshot.state.result.?.phase == .incomplete);
     try std.testing.expect(snapshot.snapshot.state.notice != null);
     const kept = snapshot.snapshot;
     snapshot.snapshot.draft = "Draft.";
@@ -4709,345 +4256,6 @@ test "a model selection switches the account and the model without a picker" {
     } }, testing.eventOf(switched.records, .use_changed).?);
 }
 
-test "a canceled gist stays active until its end and then drops its result" {
-    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = providers.testing.reply_stream },
-        .{ .stall = &stall },
-    } });
-    defer rig.deinit();
-    _ = rig.send(&.{ .send_message = "hello" });
-    try rig.expectTurn(.stopped);
-    const operation = rig.send(&.{ .prepare_gist = "" }).operation.?;
-    try stall.reached.wait(std.testing.io);
-    try expectRefusal(rig.send(&.{ .discard_result = operation }), .busy);
-    try std.testing.expect(rig.send(&.{ .cancel = operation }).accepted());
-    try expectRefusal(rig.send(&.{ .prepare_gist = "" }), .busy);
-    const ended = try rig.state(.idle);
-    defer ended.deinit(std.testing.allocator);
-    try std.testing.expect(ended.result == null);
-    try std.testing.expect(stall.canceled);
-    try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
-}
-
-test "each save writes a new gist, and a listing names the directory and the titles" {
-    const gpa = std.testing.allocator;
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = providers.testing.reply_stream },
-        .{ .body = providers.testing.replyStream("# First gist\\nBody.") },
-        .{ .body = providers.testing.replyStream("Second gist\\nBody.") },
-    } });
-    defer rig.deinit();
-    const empty = rig.controller.listGists();
-    try std.testing.expectEqual(@as(usize, 0), empty.listing.listed.entries.len);
-    try std.testing.expectEqualStrings(try rig.tree.path(".drinky/gists"), empty.directory);
-    _ = rig.send(&.{ .send_message = "Original task." });
-    try rig.expectTurn(.stopped);
-
-    const first_id = rig.send(&.{ .prepare_gist = "Keep the constraints." }).operation.?;
-    const first = try rig.result();
-    defer first.deinit(gpa);
-    try testing.expectUsers(first.records, &.{"Original task."});
-    try expectRequest(&rig, 1, "\"effort\":\"high\"");
-    try expectRequest(&rig, 1, "\"input\":[{\"type\":\"message\",\"role\":\"developer\"," ++
-        "\"content\":[{\"type\":\"input_text\",\"text\":\"" ++ gist_system ++ "\"}]}," ++
-        "{\"type\":\"message\",\"role\":\"user\"," ++
-        "\"content\":[{\"type\":\"input_text\",\"text\":\"Original task.\"}]}," ++
-        "{\"type\":\"message\",\"role\":\"assistant\"," ++
-        "\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}," ++
-        "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\"," ++
-        "\"text\":\"Write the gist.\\n<instruction>\\nKeep the constraints.\\n" ++
-        "</instruction>\"}]}]");
-    for ([_][]const u8{ "\"tools\"", "\"prompt_cache_key\"" }) |field|
-        try std.testing.expect(std.mem.find(u8, rig.transport.requests.items[1], field) == null);
-    try std.testing.expect(rig.send(&.{ .save_result = first_id }).accepted());
-    try expectRefusal(rig.send(&.{ .save_result = first_id }), .stale);
-    const saved = try rig.snapshot();
-    defer saved.deinit(gpa);
-    try std.testing.expect(saved.state.result == null);
-    try testing.expectUsers(saved.records, &.{"Original task."});
-
-    const second_id = rig.send(&.{ .prepare_gist = "" }).operation.?;
-    const second = try rig.result();
-    defer second.deinit(gpa);
-    try std.testing.expect(rig.send(&.{ .save_result = second_id }).accepted());
-    const entries = rig.controller.listGists().listing.listed.entries;
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
-    var titles: [2][]const u8 = .{ entries[0].title, entries[1].title };
-    std.mem.sortUnstable([]const u8, &titles, {}, lessText);
-    try std.testing.expectEqualStrings("First gist", titles[0]);
-    try std.testing.expectEqualStrings("Second gist", titles[1]);
-    for (entries) |*entry| {
-        var buffer: [32]u8 = undefined;
-        const hex = std.fmt.bytesToHex(entry.id, .lower);
-        const sub_path = try std.mem.print(&buffer, ".drinky/gists/{s}.md", .{&hex});
-        const stat = try rig.tree.tmp.dir.statFile(std.testing.io, sub_path, .{});
-        try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
-    }
-}
-
-fn lessText(_: void, left: []const u8, right: []const u8) bool {
-    return std.mem.lessThan(u8, left, right);
-}
-
-test "an applied result saves no gist, and a rewind restores the result for another apply" {
-    const gpa = std.testing.allocator;
-    const gist_text = "Resume the task.\nKeep the tests.";
-    const applied_request = "\"text\":\"<gist>\\nResume the task.\\nKeep the tests.\\n</gist>\"";
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = providers.testing.reply_stream },
-        .{ .body = providers.testing.replyStream("Resume the task.\\nKeep the tests.") },
-        .{ .body = providers.testing.replyStream("Continued.") },
-        .{ .body = providers.testing.reply_stream },
-    } });
-    defer rig.deinit();
-    _ = rig.send(&.{ .send_message = "Original task." });
-    try rig.expectTurn(.stopped);
-    const id = rig.send(&.{ .prepare_gist = "" }).operation.?;
-    const ready = try rig.result();
-    ready.deinit(gpa);
-
-    try std.testing.expect(rig.send(&.{ .apply_result = id }).accepted());
-    try rig.expectTurn(.stopped);
-    const continued = try rig.snapshot();
-    defer continued.deinit(gpa);
-    try std.testing.expect(continued.state.result == null);
-    try testing.expectUsers(continued.records, &.{"Keep the tests."});
-    try std.testing.expectEqualDeep(
-        Record.Note{ .gist = .{ .title = "Resume the task." } },
-        continued.records[0].content.user_note,
-    );
-    const turn = rig.controller.listTurns()[0];
-    try std.testing.expectEqualDeep(
-        Turns.Prompt{ .gist = .{ .title = "Resume the task.", .text = gist_text } },
-        turn.prompt,
-    );
-    try expectRequest(&rig, 2, applied_request);
-    try std.testing.expect(std.mem.find(
-        u8,
-        rig.transport.requests.items[2],
-        "Original task.",
-    ) == null);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        rig.controller.listGists().listing.listed.entries.len,
-    );
-    const rewound = rig.send(&.{ .rewind = turn.id });
-    try std.testing.expect(rewound.accepted());
-    try std.testing.expect(rewound.recovered == null);
-    try std.testing.expectEqual(@as(usize, 0), rig.controller.listTurns().len);
-    const restored = rig.controller.state().result.?;
-    try std.testing.expect(restored.phase == .complete);
-    try std.testing.expectEqualStrings(gist_text, restored.text);
-
-    try std.testing.expect(rig.send(&.{ .apply_result = restored.id }).accepted());
-    try rig.expectTurn(.stopped);
-    try expectRequest(&rig, 3, applied_request);
-    try std.testing.expect(rig.controller.state().result == null);
-}
-
-test "an applied gist file reads its text, and a title alone shows only the note" {
-    const gpa = std.testing.allocator;
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{
-        .files = &.{
-            .{ ".drinky/gists/0123456789ab.md", "# Saved task\nKeep the tests." },
-            .{ ".drinky/gists/aaaaaaaaaaaa.md", "Title alone\n\n" },
-        },
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = providers.testing.reply_stream },
-        },
-    });
-    defer rig.deinit();
-    _ = rig.send(&.{ .send_message = "Original task." });
-    try rig.expectTurn(.stopped);
-    const read = rig.controller.readGist(&sample_gist);
-    try std.testing.expectEqualStrings("# Saved task\nKeep the tests.", read.text);
-
-    try std.testing.expect(rig.send(&.{ .apply_gist = sample_gist }).accepted());
-    try rig.expectTurn(.stopped);
-    try expectRequest(&rig, 1, "\"text\":\"<gist>\\n# Saved task\\nKeep the tests.\\n</gist>\"");
-    const applied = try rig.snapshot();
-    defer applied.deinit(gpa);
-    try testing.expectUsers(applied.records, &.{"Keep the tests."});
-
-    try std.testing.expect(rig.send(&.{ .apply_gist = @splat(0xaa) }).accepted());
-    try rig.expectTurn(.stopped);
-    const alone = try rig.snapshot();
-    defer alone.deinit(gpa);
-    try testing.expectUsers(alone.records, &.{});
-    try std.testing.expectEqualDeep(
-        Record.Note{ .gist = .{ .title = "Title alone" } },
-        alone.records[0].content.user_note,
-    );
-}
-
-test "a listing sorts newest first, counts hidden gists, and a read names its failure" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{
-        .files = &.{
-            .{ ".drinky/gists/0123456789ab.md", "Kept\nBody." },
-            .{ ".drinky/gists/eeeeeeeeeeee.md", "# Older\nBody." },
-            .{ ".drinky/gists/aaaaaaaaaaaa.md", " \n\t\n" },
-            .{ ".drinky/gists/dddddddddddd.md", "Title\n\xe9t\xe9" },
-            .{ ".drinky/gists/ffffffffffff.md", "Title\x00Body." },
-            .{ ".drinky/gists/bbbbbbbbbbbb.md/unreadable", "" },
-            .{ ".drinky/gists/notes.md", "Not a gist." },
-            .{ ".drinky/gists/cccccccccccc.txt", "Not a gist." },
-        },
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
-    });
-    defer rig.deinit();
-    for ([_]struct { name: []const u8, seconds: i96 }{
-        .{ .name = ".drinky/gists/0123456789ab.md", .seconds = 2_000 },
-        .{ .name = ".drinky/gists/eeeeeeeeeeee.md", .seconds = 1_000 },
-    }) |stamp| {
-        var file = try rig.tree.tmp.dir.openFile(std.testing.io, stamp.name, .{
-            .mode = .read_write,
-        });
-        defer file.close(std.testing.io);
-        try file.setTimestamps(std.testing.io, .{ .modify_timestamp = .{
-            .new = .fromNanoseconds(stamp.seconds * std.time.ns_per_s),
-        } });
-    }
-    const expected: Gists.Listing = .{
-        .entries = &.{
-            .{ .id = sample_gist, .title = "Kept", .saved_ms = 2_000_000 },
-            .{ .id = @splat(0xee), .title = "Older", .saved_ms = 1_000_000 },
-        },
-        .older = 0,
-        .unreadable = 1,
-        .invalid = 3,
-        .scan_limit = null,
-    };
-    try std.testing.expectEqualDeep(expected, rig.controller.listGists().listing.listed);
-
-    const invalid_paths = [_][]const u8{
-        try rig.tree.path(".drinky/gists/aaaaaaaaaaaa.md"),
-        try rig.tree.path(".drinky/gists/dddddddddddd.md"),
-    };
-    for ([_]Gists.Id{ @splat(0xaa), @splat(0xdd) }, invalid_paths) |id, path|
-        try std.testing.expectEqualStrings(path, rig.controller.readGist(&id).invalid);
-    const reads = [_]struct { id: Gists.Id, name: []const u8, cause: Gists.Error }{
-        .{ .id = @splat(0xbb), .name = "bbbbbbbbbbbb.md", .cause = error.IsDir },
-        .{ .id = @splat(0xcc), .name = "cccccccccccc.md", .cause = error.FileNotFound },
-    };
-    for (reads) |case| {
-        var buffer: [64]u8 = undefined;
-        const sub_path = try std.mem.print(&buffer, ".drinky/gists/{s}", .{case.name});
-        const path = try rig.tree.path(sub_path);
-        try std.testing.expectEqualDeep(
-            query.GistText{ .failed = .{ .path = path, .cause = case.cause } },
-            rig.controller.readGist(&case.id),
-        );
-    }
-    _ = rig.send(&.{ .send_message = "Task." });
-    try rig.expectTurn(.stopped);
-    for ([_]Gists.Id{ @splat(0xaa), @splat(0xdd) }, invalid_paths) |id, path| {
-        const refusal: Refusal = .{ .gist_invalid = path };
-        try expectRefusal(rig.send(&.{ .apply_gist = id }), refusal);
-    }
-}
-
-test "a deletion repeats without a failure even without its directory, and a missing gist refuses" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{
-        .files = &.{.{ ".drinky/gists/0123456789ab.md", "Gist\nBody." }},
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
-    });
-    defer rig.deinit();
-    try std.testing.expect(rig.send(&.{ .delete_gist = sample_gist }).accepted());
-    try std.testing.expect(rig.send(&.{ .delete_gist = sample_gist }).accepted());
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        rig.controller.listGists().listing.listed.entries.len,
-    );
-    const path = try rig.tree.path(".drinky/gists/0123456789ab.md");
-    try expectRefusal(rig.send(&.{ .apply_gist = sample_gist }), .{ .gist_failed = .{
-        .path = path,
-        .cause = error.FileNotFound,
-    } });
-    try rig.tree.tmp.dir.deleteTree(std.testing.io, ".drinky/gists");
-    try std.testing.expect(rig.send(&.{ .delete_gist = sample_gist }).accepted());
-}
-
-test "a failed save keeps the result and the conversation for another attempt" {
-    const gpa = std.testing.allocator;
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = providers.testing.reply_stream },
-        .{ .body = providers.testing.replyStream("Gist\\nBody.") },
-    } });
-    defer rig.deinit();
-    _ = rig.send(&.{ .send_message = "Task." });
-    try rig.expectTurn(.stopped);
-    try rig.tree.write(".drinky/gists", "blocked");
-    const id = rig.send(&.{ .prepare_gist = "" }).operation.?;
-    const ready = try rig.result();
-    ready.deinit(gpa);
-    const refused = rig.send(&.{ .save_result = id });
-    try std.testing.expectEqualDeep(Refusal{ .gist_failed = .{
-        .path = try rig.tree.path(".drinky/gists"),
-        .cause = error.NotDir,
-    } }, refused.refusal.?);
-    const kept = try rig.snapshot();
-    defer kept.deinit(gpa);
-    try std.testing.expect(kept.state.result.?.phase == .complete);
-    try testing.expectUsers(kept.records, &.{"Task."});
-    try rig.tree.tmp.dir.deleteFile(std.testing.io, ".drinky/gists");
-    try std.testing.expect(rig.send(&.{ .save_result = id }).accepted());
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        rig.controller.listGists().listing.listed.entries.len,
-    );
-}
-
-test "a result that is not text stays incomplete and cannot save" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = providers.testing.reply_stream },
-        .{ .body = providers.testing.replyStream("Title\\u0000Body.") },
-    } });
-    defer rig.deinit();
-    _ = rig.send(&.{ .send_message = "Task." });
-    try rig.expectTurn(.stopped);
-    const id = rig.send(&.{ .prepare_gist = "" }).operation.?;
-    const ended = try rig.result();
-    defer ended.deinit(std.testing.allocator);
-    const not_text: State.Result.Phase = .{ .incomplete = .not_text };
-    try std.testing.expectEqualDeep(not_text, ended.state.result.?.phase);
-    try expectRefusal(rig.send(&.{ .save_result = id }), .stale);
-    try expectRefusal(rig.send(&.{ .apply_result = id }), .stale);
-}
-
-test "a gist of an older conversation cannot save or apply" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = providers.testing.reply_stream },
-        .{ .body = providers.testing.replyStream("Gist.\\nBody.") },
-        .{ .body = providers.testing.reply_stream },
-    } });
-    defer rig.deinit();
-    _ = rig.send(&.{ .send_message = "Original task." });
-    try rig.expectTurn(.stopped);
-    const id = rig.send(&.{ .prepare_gist = "" }).operation.?;
-    const ready = try rig.result();
-    ready.deinit(std.testing.allocator);
-    _ = rig.send(&.{ .send_message = "Later task." });
-    try rig.expectTurn(.stopped);
-    try expectRefusal(rig.send(&.{ .save_result = id }), .stale);
-    try expectRefusal(rig.send(&.{ .apply_result = id }), .stale);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        rig.controller.listGists().listing.listed.entries.len,
-    );
-}
-
 test "a rejected plan credential yields to the credential that another instance saved" {
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var held_rejection = rejected_reply;
@@ -5202,7 +4410,7 @@ test "a resume of a turn that the restart stopped offers a retry that sends the 
         .turns = &.{.{
             .id = 4,
             .range = .{ .start = 0, .end = 0 },
-            .prompt = .{ .line = "Write it." },
+            .prompt = "Write it.",
             .mutated = true,
             .joined = &.{},
             .end = null,
@@ -5439,7 +4647,7 @@ test "a resume refuses a prompted turn without a prompt in the model conversatio
         .turns = &.{.{
             .id = 1,
             .range = .{ .start = 0, .end = 0 },
-            .prompt = .{ .line = "Fix it." },
+            .prompt = "Fix it.",
             .mutated = false,
             .joined = &.{},
             .end = .{ .outcome = .{ .stopped = .complete }, .answer = "" },

@@ -1,7 +1,6 @@
 const std = @import("std");
 
 const actor = @import("actor.zig");
-const Aside = @import("Aside.zig");
 const Conversation = @import("Conversation.zig");
 const fatal = @import("fatal.zig");
 const Provider = @import("Provider.zig");
@@ -27,7 +26,6 @@ handled: u64,
 setup: ?Setup,
 clear_pending: bool,
 measured: ?Turn.Measured,
-aside: ?Aside.Request,
 mailbox: actor.Mailbox(Mail, mail_capacity),
 loop: ?std.Io.Future(void),
 
@@ -202,7 +200,6 @@ pub const Setup = struct {
 pub const Command = union(enum) {
     prompt: []const u8,
     retry: []const u8,
-    aside: Aside.Request,
     cancel,
     configure: Setup,
     clear,
@@ -212,7 +209,6 @@ pub const Command = union(enum) {
         return switch (self.*) {
             .prompt => |text| .{ .prompt = try gpa.dupe(u8, text) },
             .retry => |text| .{ .retry = try gpa.dupe(u8, text) },
-            .aside => |*request| .{ .aside = try request.dupe(gpa) },
             .configure => |*setup| .{ .configure = try setup.dupe(gpa) },
             .cancel, .clear, .rewind => self.*,
         };
@@ -221,7 +217,6 @@ pub const Command = union(enum) {
     fn deinit(self: *const Command, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .prompt, .retry => |text| gpa.free(text),
-            .aside => |*request| request.deinit(gpa),
             .configure => |*setup| setup.deinit(gpa),
             .cancel, .clear, .rewind => {},
         }
@@ -232,10 +227,6 @@ pub const Event = union(enum) {
     setup_dropped: Provider,
     text_started,
     text: []const u8,
-    aside_text: []const u8,
-    aside_reasoning: []const u8,
-    aside_attempt_failed: Attempt,
-    aside_ended: Outcome,
     reasoning_started,
     reasoning: []const u8,
     tool_call_started: []const u8,
@@ -297,9 +288,6 @@ pub const Event = union(enum) {
     pub fn dupe(self: *const Event, gpa: std.mem.Allocator) error{OutOfMemory}!Event {
         return switch (self.*) {
             .text => |delta| .{ .text = try gpa.dupe(u8, delta) },
-            .aside_text => |delta| .{ .aside_text = try gpa.dupe(u8, delta) },
-            .aside_reasoning => |delta| .{ .aside_reasoning = try gpa.dupe(u8, delta) },
-            .aside_ended => |*outcome| .{ .aside_ended = try outcome.dupe(gpa) },
             .reasoning => |delta| .{ .reasoning = try gpa.dupe(u8, delta) },
             .tool_call_started => |name| .{ .tool_call_started = try gpa.dupe(u8, name) },
             .tool_call_arguments => |delta| .{ .tool_call_arguments = try gpa.dupe(u8, delta) },
@@ -326,7 +314,6 @@ pub const Event = union(enum) {
                 } };
             },
             .attempt_failed => |*attempt| .{ .attempt_failed = try attempt.dupe(gpa) },
-            .aside_attempt_failed => |*attempt| .{ .aside_attempt_failed = try attempt.dupe(gpa) },
             .skill_loaded => |skill| {
                 const name = try gpa.dupe(u8, skill.name);
                 errdefer gpa.free(name);
@@ -356,14 +343,11 @@ pub const Event = union(enum) {
     pub fn deinit(self: *const Event, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .text,
-            .aside_text,
-            .aside_reasoning,
             .reasoning,
             .tool_call_started,
             .tool_call_arguments,
             .message_joined,
             => |bytes| gpa.free(bytes),
-            .aside_ended => |*outcome| outcome.deinit(gpa),
             .tool_started => |*call| call.deinit(gpa),
             .tool_progress => |*progress| {
                 gpa.free(progress.call_id);
@@ -377,7 +361,7 @@ pub const Event = union(enum) {
                 gpa.free(served.requested);
                 gpa.free(served.served);
             },
-            .attempt_failed, .aside_attempt_failed => |*attempt| attempt.failure.deinit(gpa),
+            .attempt_failed => |*attempt| attempt.failure.deinit(gpa),
             .skill_loaded => |skill| {
                 gpa.free(skill.name);
                 gpa.free(skill.source);
@@ -424,13 +408,11 @@ pub const Outcome = union(enum) {
 const Mail = union(enum) {
     command: Command,
     ended: Turn.End,
-    aside_ended: Outcome,
 
     pub fn deinit(self: *const Mail, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .command => |*command| command.deinit(gpa),
             .ended => |*ended| ended.deinit(gpa),
-            .aside_ended => |*outcome| outcome.deinit(gpa),
         }
     }
 };
@@ -449,7 +431,6 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, options: *const Options) Session
         .setup = null,
         .clear_pending = false,
         .measured = null,
-        .aside = null,
         .mailbox = .init,
         .loop = null,
     };
@@ -466,7 +447,6 @@ pub fn deinit(self: *Session) void {
     self.mailbox.drain(self.io, self.gpa);
     if (self.setup) |*setup| setup.deinit(self.gpa);
     if (self.measured) |*measured| measured.deinit(self.gpa);
-    self.dropAside();
     self.waiting.deinit(self.gpa);
     self.shared.deinit(self.gpa);
     self.prompts.deinit(self.gpa);
@@ -556,7 +536,6 @@ fn serve(self: *Session) actor.Mailbox(Mail, mail_capacity).Error!void {
         switch (try self.mailbox.receive(self.io)) {
             .command => |command| self.handle(command),
             .ended => |ended| self.end(ended),
-            .aside_ended => |outcome| self.endAside(outcome),
         }
     }
 }
@@ -565,7 +544,6 @@ fn handle(self: *Session, command: Command) void {
     switch (command) {
         .prompt => |text| self.prompt(text),
         .retry => |text| self.retry(text),
-        .aside => |request| self.ask(request),
         .cancel => self.mailbox.cancel(self.io),
         .configure => |setup| self.configure(setup),
         .clear => self.requestClear(),
@@ -645,34 +623,6 @@ fn runTurn(lent: Turn) Mail {
     return .{ .ended = turn.run() };
 }
 
-fn ask(self: *Session, request: Aside.Request) void {
-    std.debug.assert(!self.mailbox.busy());
-    std.debug.assert(self.setup != null);
-    self.aside = request;
-    const aside: Aside = .{
-        .gpa = self.gpa,
-        .io = self.io,
-        .options = self.options,
-        .setup = &self.setup.?,
-        .request = &self.aside.?,
-        .conversation = &self.conversation,
-        .prompts = self.prompts.items,
-    };
-    self.mailbox.start(self.io, runAside, .{aside}) catch {
-        self.dropAside();
-        self.emit(&.{ .aside_ended = .{ .failed = .{ .reason = .concurrency_unavailable } } });
-    };
-}
-
-fn runAside(aside: Aside) Mail {
-    return .{ .aside_ended = aside.run() };
-}
-
-fn dropAside(self: *Session) void {
-    if (self.aside) |*request| request.deinit(self.gpa);
-    self.aside = null;
-}
-
 fn configure(self: *Session, setup: Setup) void {
     std.debug.assert(!self.mailbox.busy());
     const maybe_previous = self.setup;
@@ -739,24 +689,12 @@ fn end(self: *Session, ended: Turn.End) void {
         if (self.measured) |*previous| previous.deinit(self.gpa);
         self.measured = measured;
     }
-    self.settle();
-    self.emit(&.{ .turn_ended = ended.outcome });
-    ended.outcome.deinit(self.gpa);
-}
-
-fn endAside(self: *Session, outcome: Outcome) void {
-    self.mailbox.reap(self.io);
-    self.dropAside();
-    self.settle();
-    self.emit(&.{ .aside_ended = outcome });
-    outcome.deinit(self.gpa);
-}
-
-fn settle(self: *Session) void {
     if (self.clear_pending) {
         self.clear_pending = false;
         self.clear();
     }
+    self.emit(&.{ .turn_ended = ended.outcome });
+    ended.outcome.deinit(self.gpa);
 }
 
 fn contextShown(self: *const Session) ?u64 {
@@ -908,10 +846,6 @@ const fixture = struct {
     const canceled_text = "Drinky canceled the call before it received its result. " ++
         "The call can have completed some or all of its work.";
     const unstarted_text = "Drinky did not run the call because the turn ended.";
-    const gist: Aside.Request = .{
-        .system = "Summarize the task.",
-        .text = "Write the gist.",
-    };
 
     fn message(text: []const u8) Provider.Event {
         return .{ .output = .{ .message = text } };
@@ -1498,222 +1432,6 @@ test "a quota and the credits of a reply reach the sink as they stream" {
     , try harness.turn("hi"));
 }
 
-test "an aside streams its reply outside the conversation with its system text and setup effort" {
-    var harness: testing.Harness = undefined;
-    try harness.init(std.testing.allocator, std.testing.io, &.{});
-    defer harness.deinit();
-
-    harness.provider.load(&.{
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
-        .{ .done = &.{
-            .reasoning_started,
-            .{ .reasoning = "Weigh it" },
-            .{ .text = "Short " },
-            .{ .text = "version." },
-            fixture.message("Short version."),
-            .{ .usage = .{ .input = 30, .output = 5 } },
-            .{ .quota = .{ .primary = .{ .used_percent = 42 } } },
-            fixture.stop_complete,
-        } },
-        .{ .done = &.{ fixture.message("Only the message."), fixture.stop_complete } },
-        .{ .done = &.{ fixture.message("two"), fixture.stop_complete } },
-    });
-    _ = try harness.turn("hi");
-    try harness.ask("The long answer.");
-    try std.testing.expectEqualStrings(
-        \\aside_reasoning:Weigh it
-        \\aside_text:Short 
-        \\aside_text:version.
-        \\quota:42
-        \\usage:30/5/0/0
-        \\aside_ended:complete
-    , try harness.until("aside_ended"));
-    try harness.ask("Another answer.");
-    try std.testing.expectEqualStrings(
-        \\aside_text:Only the message.
-        \\aside_ended:complete
-    , try harness.until("aside_ended"));
-    _ = try harness.turn("next");
-
-    const provider = &harness.provider;
-    try std.testing.expectEqualStrings(
-        "model-a|user:hi|assistant:ok|user:The long answer.",
-        provider.requests.items[1],
-    );
-    try std.testing.expectEqualStrings("Be brief.||4096|high", provider.settings.items[1]);
-    try std.testing.expectEqualStrings("", provider.keys.items[1]);
-    try std.testing.expectEqualStrings(
-        "model-a|user:hi|assistant:ok|user:next",
-        provider.requests.items[3],
-    );
-}
-
-test "an aside sends each prompt with the agent texts of its turn and no tools or skills" {
-    var harness: testing.Harness = undefined;
-    try harness.init(std.testing.allocator, std.testing.io, &.{});
-    defer harness.deinit();
-    harness.runner.skills = &.{
-        .{ .name = "zig-style", .source = "skills/zig/SKILL.md", .text = "Follow the style." },
-    };
-    harness.provider.load(&.{
-        .{ .done = &.{
-            .{ .text = "Let me check." },
-            fixture.message("Let me check."),
-            fixture.toolCall(fixture.call),
-            fixture.stop_complete,
-        } },
-        .{ .done = &.{
-            .{ .output = .{ .reasoning = fixture.proof } },
-            fixture.message("Checked."),
-            .{ .output = .{ .reasoning = fixture.proof } },
-            fixture.message("Done."),
-            fixture.stop_complete,
-        } },
-        .{ .done = &.{.{ .failed = .{ .reason = .network } }} },
-        .{ .done = &.{ fixture.message("Gist."), fixture.stop_complete } },
-        .{ .done = &.{ fixture.message("Next."), fixture.stop_complete } },
-    });
-    _ = try harness.turn("a");
-    try std.testing.expect(std.mem.endsWith(u8, try harness.turn("b"), "failed:network:"));
-    try harness.session.send(&.{ .aside = fixture.gist });
-    try std.testing.expectEqualStrings(
-        \\aside_text:Gist.
-        \\aside_ended:complete
-    , try harness.until("aside_ended"));
-    _ = try harness.turn("c");
-
-    const provider = &harness.provider;
-    try std.testing.expectEqualStrings(
-        "model-a|user:a|assistant:Let me check.|assistant:Checked.|assistant:Done.|user:b|" ++
-            "user:Write the gist.",
-        provider.requests.items[3],
-    );
-    try std.testing.expectEqualStrings(
-        "Summarize the task.||4096|high",
-        provider.settings.items[3],
-    );
-    try std.testing.expectEqualStrings("", provider.keys.items[3]);
-    try std.testing.expectEqualStrings(
-        "model-a|user:a|assistant:Let me check.|call:c1:read:{\"path\":\"a.txt\"}|" ++
-            "result:c1:done|user:Follow the style.|reasoning:account-a:p1|assistant:Checked.|" ++
-            "reasoning:account-a:p1|assistant:Done.|user:b|user:c",
-        provider.requests.items[4],
-    );
-    const requests = [_]Aside.Request{
-        fixture.gist,
-        .{ .system = "Be brief.", .text = "The long answer." },
-    };
-    try testing.checkCopyAllocationFailures(Aside.Request, &requests);
-}
-
-test "an aside omits a retry text and keeps the retry output with its prompt" {
-    var harness: testing.Harness = undefined;
-    try harness.init(std.testing.allocator, std.testing.io, &.{});
-    defer harness.deinit();
-    harness.provider.load(&.{
-        .{ .done = &.{ .{ .text = "Par" }, .{ .failed = .{ .reason = .network } } } },
-        .{ .done = &.{.{ .failed = .{ .reason = .network } }} },
-        .{ .done = &.{ fixture.message("Done."), fixture.stop_complete } },
-        .{ .done = &.{ fixture.message("Gist."), fixture.stop_complete } },
-    });
-    try std.testing.expect(std.mem.endsWith(u8, try harness.turn("a"), "failed:network:"));
-    for (0..2) |_| {
-        try harness.session.send(&.{ .retry = "Continue." });
-        _ = try harness.until("turn_ended");
-    }
-    try harness.session.send(&.{ .aside = fixture.gist });
-    _ = try harness.until("aside_ended");
-
-    const provider = &harness.provider;
-    try std.testing.expectEqualStrings(
-        "model-a|user:a|assistant:Par|user:Continue.",
-        provider.requests.items[2],
-    );
-    try std.testing.expectEqualStrings(
-        "model-a|user:a|assistant:Par|assistant:Done.|user:Write the gist.",
-        provider.requests.items[3],
-    );
-}
-
-test "an aside rejects a reply that contains only whitespace" {
-    var harness: testing.Harness = undefined;
-    try harness.init(std.testing.allocator, std.testing.io, &.{});
-    defer harness.deinit();
-    harness.provider.load(&.{.{ .done = &.{
-        .{ .text = " \n" },
-        fixture.message(" \n"),
-        fixture.stop_complete,
-    } }});
-    try harness.ask("Summarize.");
-    try std.testing.expect(std.mem.endsWith(
-        u8,
-        try harness.until("aside_ended"),
-        "aside_ended:failed:empty_reply:",
-    ));
-}
-
-test "an aside repeats a failed attempt before its first text and ends at a failure after it" {
-    var harness: testing.Harness = undefined;
-    try harness.init(std.testing.allocator, std.testing.io, &.{
-        .retry = .{ .attempts_max = 3, .backoff = .{ .delay_ms_initial = 0, .delay_ms_max = 0 } },
-    });
-    defer harness.deinit();
-
-    harness.provider.load(&.{
-        .{ .done = &.{ .{ .usage = .{ .input = 7 } }, .{ .failed = .{ .reason = .overloaded } } } },
-        .{ .done = &.{
-            .{ .text = "Short" },
-            .{ .failed = .{ .reason = .overloaded, .message = "The model is busy." } },
-        } },
-    });
-    try harness.ask("The long answer.");
-    try std.testing.expectEqualStrings(
-        \\usage:7/0/0/0
-        \\aside_attempt_failed:1:overloaded::0
-        \\aside_text:Short
-        \\aside_ended:failed:overloaded:The model is busy.
-    , try harness.until("aside_ended"));
-    try std.testing.expectEqual(@as(usize, 2), harness.provider.requests.items.len);
-}
-
-test "an aside whose task cannot start fails as unavailable concurrency and sends no request" {
-    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
-        .concurrent_limit = .limited(1),
-    });
-    defer threaded.deinit();
-    var harness: testing.Harness = undefined;
-    try harness.init(std.testing.allocator, threaded.io(), &.{});
-    defer harness.deinit();
-
-    harness.provider.load(&.{.{ .done = &.{ fixture.message("ok"), fixture.stop_complete } }});
-    try harness.ask("The long answer.");
-    try harness.expect("aside_ended:failed:concurrency_unavailable:");
-    try std.testing.expectEqual(@as(usize, 0), harness.provider.requests.items.len);
-}
-
-test "a cancel ends an aside and keeps the conversation" {
-    var harness: testing.Harness = undefined;
-    try harness.init(std.testing.allocator, std.testing.io, &.{});
-    defer harness.deinit();
-
-    harness.provider.load(&.{
-        .{ .done = &.{ fixture.message("one"), fixture.stop_complete } },
-        .{ .open = &.{.{ .text = "Short" }} },
-        .{ .done = &.{ fixture.message("two"), fixture.stop_complete } },
-    });
-    _ = try harness.turn("a");
-    try harness.ask("one");
-    try harness.expect("aside_text:Short");
-    try harness.session.send(&.cancel);
-    try harness.expect("aside_ended:canceled");
-    try std.testing.expectEqual(@as(u32, 1), harness.provider.canceled);
-    _ = try harness.turn("b");
-    try std.testing.expectEqualStrings(
-        "model-a|user:a|assistant:one|user:b",
-        harness.provider.requests.items[2],
-    );
-}
-
 test "a served model that differs from the request arrives with every reply" {
     var harness: testing.Harness = undefined;
     try harness.init(std.testing.allocator, std.testing.io, &.{});
@@ -2274,7 +1992,7 @@ test "a waiting message joins after tool results and stays after a final reply o
     );
 }
 
-test "a rewind drops the messages that joined the dropped turns, and an aside keeps the others" {
+test "a rewind drops the messages that joined the dropped turns and keeps the others" {
     var harness: testing.Harness = undefined;
     try harness.init(std.testing.allocator, std.testing.io, &.{});
     defer harness.deinit();
@@ -2284,7 +2002,7 @@ test "a rewind drops the messages that joined the dropped turns, and an aside ke
         .{ .done = &.{ fixture.message("one"), fixture.stop_complete } },
         .{ .done = &.{ fixture.toolCall(fixture.next_call), fixture.stop_complete } },
         .{ .done = &.{ fixture.message("two"), fixture.stop_complete } },
-        .{ .done = &.{ fixture.message("Gist."), fixture.stop_complete } },
+        .{ .done = &.{ fixture.message("three"), fixture.stop_complete } },
     });
     try harness.session.putWaiting("a2");
     _ = try harness.turn("a");
@@ -2292,10 +2010,10 @@ test "a rewind drops the messages that joined the dropped turns, and an aside ke
     _ = try harness.turn("b");
     try harness.session.send(&.{ .rewind = 1 });
     try harness.expect("context:none");
-    try harness.session.send(&.{ .aside = fixture.gist });
-    _ = try harness.until("aside_ended");
+    _ = try harness.turn("c");
     try std.testing.expectEqualStrings(
-        "model-a|user:a|user:a2|assistant:one|user:Write the gist.",
+        "model-a|user:a|call:c1:read:{\"path\":\"a.txt\"}|result:c1:done|user:a2|" ++
+            "assistant:one|user:c",
         harness.provider.requests.items[4],
     );
 }
@@ -2708,11 +2426,6 @@ test "a copy of each event owns its bytes, and a failed copy leaks nothing" {
         .{ .turn_ended = .canceled },
         .{ .turn_ended = .{ .failed = failure } },
         .{ .attempt_failed = .{ .attempt = 1, .failure = failure, .delay_ms = 0 } },
-        .{ .aside_text = "delta" },
-        .{ .aside_reasoning = "delta" },
-        .{ .aside_ended = .canceled },
-        .{ .aside_ended = .{ .failed = failure } },
-        .{ .aside_attempt_failed = .{ .attempt = 1, .failure = failure, .delay_ms = 0 } },
         .committed,
     };
     try testing.checkCopyAllocationFailures(Event, &events);

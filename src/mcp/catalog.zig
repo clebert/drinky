@@ -150,9 +150,8 @@ pub const definitions = [_]Definition{
     .{
         .name = "list_turns",
         .description = "List the prompts of the conversation, with the oldest prompt first. " ++
-            "Each prompt has the operation id of its turn. A turn that applied a gist " ++
-            "has the gist title as its prompt and gist set to true. A message that joined " ++
-            "a running turn gets no entry.",
+            "Each prompt has the operation id of its turn. A message that joined a running " ++
+            "turn gets no entry.",
         .hints = read_only,
     },
     .{
@@ -576,7 +575,7 @@ fn writeWork(
     const account = switch (work.*) {
         .sign_in => |sign_in| sign_in.account,
         .fetch => |fetch| fetch.account,
-        .idle, .turn, .aside => return json.endObject(),
+        .idle, .turn => return json.endObject(),
     };
     try protocol.field(json, "account", application.query.accountId(account));
     try json.endObject();
@@ -592,16 +591,11 @@ fn writeTurns(
     try json.objectField("turns");
     try json.beginArray();
     for (shown) |*turn| {
-        const text = switch (turn.prompt) {
-            .line => |line| line,
-            .gist => |gist| gist.title,
-        };
-        const prompt = clip(text, prompt_bytes_max);
+        const prompt = clip(turn.prompt, prompt_bytes_max);
         try json.beginObject();
         try protocol.field(json, "operation", OperationId{ .value = turn.id });
         try protocol.field(json, "prompt", prompt);
-        try protocol.field(json, "prompt_truncated", prompt.len < text.len);
-        try protocol.field(json, "gist", turn.prompt == .gist);
+        try protocol.field(json, "prompt_truncated", prompt.len < turn.prompt.len);
         try json.endObject();
     }
     try json.endArray();
@@ -703,7 +697,6 @@ fn writeRefusal(
         .unknown_target => "The instance does not know the target of the request.",
         .stale => "The target of the request is no longer current.",
         .unavailable => "The instance cannot run the request.",
-        .no_conversation => "The conversation is empty.",
         .skill_unreadable => |unreadable| skill: {
             try protocol.field(json, "skill", unreadable.name);
             try protocol.field(json, "cause", @errorName(unreadable.cause));
@@ -737,7 +730,7 @@ fn writeRefusal(
                 .{ application.support.config.keyPath("servers"), id },
             );
         },
-        .key_malformed, .gist_failed, .gist_invalid => unreachable,
+        .key_malformed => unreachable,
     };
     try protocol.field(json, "message", message);
     try json.endObject();
@@ -867,36 +860,6 @@ test "the catalog maps outcomes, refusals, and malformed requests to their conte
     const read = try Reply.of(&facts, request("get_state", "{}"));
     defer read.deinit();
     try std.testing.expectEqualStrings("/work", try read.text("working_directory"));
-}
-
-test "a turn that applied a gist lists the gist title as its prompt" {
-    var rig: application.testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = providers.testing.reply_stream },
-        .{ .body = providers.testing.replyStream("Resume the task.\\nKeep the tests.") },
-        .{ .body = providers.testing.reply_stream },
-    } });
-    defer rig.deinit();
-    _ = rig.send(&.{ .send_message = "Task." });
-    try rig.expectTurn(.stopped);
-    const id = rig.send(&.{ .prepare_gist = "" }).operation.?;
-    const ready = try rig.result();
-    ready.deinit(std.testing.allocator);
-    _ = rig.send(&.{ .apply_result = id });
-    try rig.expectTurn(.stopped);
-    const facts: Facts = .{
-        .controller = rig.controller,
-        .instance = "0123456789ab".*,
-        .working_directory = "/work",
-        .interaction = false,
-    };
-    const listed = try Reply.of(&facts, request("list_turns", "{}"));
-    defer listed.deinit();
-    const turns = (try mcp_testing.member(listed.content, "turns")).array.items;
-    try std.testing.expectEqual(@as(usize, 1), turns.len);
-    const prompt = try mcp_testing.member(turns[0], "prompt");
-    try std.testing.expectEqualStrings("Resume the task.", prompt.string);
-    try std.testing.expect((try mcp_testing.member(turns[0], "gist")).bool);
 }
 
 test "the server account lists its servers, fetches one server, and names the server of a model" {

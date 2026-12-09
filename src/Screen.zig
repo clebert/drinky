@@ -45,8 +45,6 @@ intro: []const u8 = "",
 startup_failures: std.ArrayList([]const u8) = .empty,
 verbose: bool = true,
 repaint_transcript: bool = false,
-page_wait: ?PageWait = null,
-result_page: ?ResultPage = null,
 confirmation: ?ui.status.Confirmation = null,
 notice_id: u64 = 0,
 notice_shown_ms: ?i64 = null,
@@ -58,33 +56,6 @@ pub const Time = struct {
     boot_ms: i64,
 };
 
-const PageWait = struct {
-    started_ms: i64,
-    thinking: bool = false,
-    shown: ?ui.Page.Wait = null,
-
-    fn at(self: *const PageWait, now_ms: i64) ui.Page.Wait {
-        return .{
-            .elapsed_ms = wholeSeconds(now_ms - self.started_ms),
-            .thinking = self.thinking,
-        };
-    }
-
-    fn outdated(self: *const PageWait, now_ms: i64) bool {
-        const shown = self.shown orelse return true;
-        return !std.meta.eql(shown, self.at(now_ms));
-    }
-
-    fn wholeSeconds(milliseconds: i64) i64 {
-        return @divFloor(@max(milliseconds, 0), std.time.ms_per_s) * std.time.ms_per_s;
-    }
-};
-
-pub const ResultPage = struct {
-    id: u64,
-    phase: std.meta.Tag(application.State.Result.Phase),
-};
-
 pub const PickerOptions = struct {
     title: []const u8,
     options: []const ui.Picker.Option,
@@ -92,7 +63,6 @@ pub const PickerOptions = struct {
     preselected: ?usize = null,
     cursor: ?usize = null,
     depth: usize = 0,
-    deletes: bool = false,
 };
 
 pub const Change = union(enum) {
@@ -345,7 +315,6 @@ fn blockFrom(self: *Screen, record: *const application.Record) !ui.Block {
         .user => |text| try .init(self.gpa, &.{ .user = text.items }),
         .user_note => |*note| switch (note.*) {
             .skill => |*skill| try self.skillBlock(skill),
-            .gist => |*gist| try self.gistBlock(gist),
             .retry => try .init(self.gpa, &.{ .user_note = .{ .text = retry_note } }),
         },
         .model => |text| try .init(self.gpa, &.{ .model = text.items }),
@@ -422,12 +391,6 @@ fn skillBlock(self: *Screen, skill: *const application.SkillLoaded) !ui.Block {
             .fields = &.{.{ .end = text.len }},
         },
     } });
-}
-
-fn gistBlock(self: *Screen, gist: *const application.Record.Note.Gist) !ui.Block {
-    const text = try format.gistLabel(self.gpa, gist.title);
-    defer self.gpa.free(text);
-    return .init(self.gpa, &.{ .user_note = .{ .text = text } });
 }
 
 fn toolBlock(self: *Screen, result: *const application.Record.Result) !ui.Block {
@@ -518,7 +481,6 @@ pub fn applyState(self: *Screen, value: *const application.State) !void {
             self.beginTurn();
         }
     } else if (self.widget == .turn) self.endTurn();
-    try self.showResult(if (value.result) |*result| result else null);
     if (value.notice_id != self.notice_id) {
         const notice = if (value.notice) |*event| try wording.event(self.gpa, event) else null;
         self.notice_id = value.notice_id;
@@ -533,64 +495,6 @@ fn leaveWidget(self: *Screen) void {
         .picking => self.closePicker(),
         .page => self.closePage(),
     }
-}
-
-fn showResult(self: *Screen, maybe_result: ?*const application.State.Result) !void {
-    const result = maybe_result orelse {
-        if (self.result_page != null) self.closePage();
-        return;
-    };
-    if (self.result_page == null or self.result_page.?.id != result.id) {
-        self.leaveWidget();
-        try self.openPage(&.{ .title = "Gist", .content = "" });
-    }
-    self.result_page = .{ .id = result.id, .phase = result.phase };
-    const page = self.activePage().?;
-    const shown_text = page.text();
-    if (result.text.len > shown_text.len) try page.append(result.text[shown_text.len..]);
-    page.action = switch (result.phase) {
-        .complete => .save,
-        .generating, .incomplete => .discard,
-    };
-    switch (result.phase) {
-        .generating => |*generating| try self.showGenerating(page, generating),
-        .complete => self.endPageWait(page),
-        .incomplete => |notice| {
-            self.endPageWait(page);
-            const message = switch (notice) {
-                .truncated => try wording.event(self.gpa, &.reply_truncated),
-                .not_text => try wording.replyNotText(self.gpa),
-                .failed => |failure| try wording.event(self.gpa, &.{ .request_failed = failure }),
-            };
-            defer message.deinit(self.gpa);
-            if (!sameMessage(&page.notice, &message)) try page.setNotice(&message);
-        },
-    }
-}
-
-fn endPageWait(self: *Screen, page: *ui.Page) void {
-    self.page_wait = null;
-    page.endWait();
-}
-
-fn showGenerating(
-    self: *Screen,
-    page: *ui.Page,
-    generating: *const application.State.Result.Generating,
-) !void {
-    if (generating.retry) |attempt| {
-        const message = try wording.event(self.gpa, &.{ .attempt_failed = attempt });
-        defer message.deinit(self.gpa);
-        if (!sameMessage(&page.retry, &message)) try page.setRetry(&message);
-    }
-    if (self.page_wait == null) self.page_wait = .{ .started_ms = generating.started_ms };
-    const wait = &self.page_wait.?;
-    wait.thinking = generating.thinking;
-}
-
-fn sameMessage(maybe_shown: *const ?ui.Message, message: *const ui.Message) bool {
-    const shown = maybe_shown.* orelse return false;
-    return shown.severity == message.severity and std.mem.eql(u8, shown.content, message.content);
 }
 
 pub fn setDraft(self: *Screen, text: []const u8) !void {
@@ -612,7 +516,6 @@ pub fn openPicker(self: *Screen, options: *const PickerOptions) !void {
             .rotation = step.rotation,
         } else null,
         .can_step_back = options.depth > 0,
-        .deletes = options.deletes,
     });
     self.leaveWidget();
     self.widget = .{ .picking = picker };
@@ -655,22 +558,7 @@ pub fn openPage(self: *Screen, options: *const ui.Page.Options) !void {
     self.widget = .{ .page = page };
 }
 
-fn pageWaiting(self: *const Screen, page: *const ui.Page) bool {
-    return self.page_wait != null and page.text().len == 0 and page.notice == null;
-}
-
-fn showPageWait(self: *Screen, page: *ui.Page, now_ms: i64) void {
-    if (!self.pageWaiting(page)) return;
-    const wait = &self.page_wait.?;
-    if (!wait.outdated(now_ms)) return;
-    const shown = wait.at(now_ms);
-    page.refreshWait(&shown);
-    wait.shown = shown;
-}
-
 pub fn closePage(self: *Screen) void {
-    self.page_wait = null;
-    self.result_page = null;
     switch (self.widget) {
         .page => |*page| {
             page.deinit();
@@ -728,15 +616,8 @@ pub fn restore(self: *Screen, snapshot: *const application.Snapshot) !void {
         restored.transcript.block_list.appendAssumeCapacity(try restored.blockFrom(record));
     try restored.applyState(state);
     if (state.work == .turn) try restored.showLive(&snapshot.live);
-    if (restored.result_page) |shown| {
-        const page = restored.activePage().?;
-        if (self.result_page) |previous| if (previous.id == shown.id) {
-            page.restorePosition(self.activePage().?);
-        };
-    }
     const local = switch (self.widget) {
-        .picking => true,
-        .page => self.result_page == null,
+        .picking, .page => true,
         .prompt, .turn => false,
     };
     if (self.notice != null and self.notice_id == state.notice_id) {
@@ -775,7 +656,6 @@ pub fn paint(
     self.rows = size.rows;
     switch (self.widget) {
         .page => |*page| {
-            self.showPageWait(page, time.awake_ms);
             page.reflow(size);
             const scene: layout.Scene = .{ .page = page };
             try layout.project(self.gpa, &self.page_view, size, &scene);
@@ -912,31 +792,17 @@ pub fn parkCursor(self: *Screen) !void {
     try self.view.parkCursor();
 }
 
-pub fn advanceFrame(self: *Screen, now_ms: i64) bool {
-    var activity_changed = false;
-    switch (self.widget) {
-        .turn => {
-            self.animation.advance();
-            activity_changed = true;
-        },
-        .picking => |*picker| if (picker.waiting()) {
-            self.animation.advance();
-            activity_changed = true;
-        },
-        .page => |*page| if (self.pageWaiting(page)) {
-            activity_changed = self.page_wait.?.outdated(now_ms);
-        },
-        .prompt => {},
-    }
-    return activity_changed;
+pub fn advanceFrame(self: *Screen) bool {
+    if (!self.animating()) return false;
+    self.animation.advance();
+    return true;
 }
 
 pub fn animating(self: *const Screen) bool {
     return switch (self.widget) {
         .turn => true,
         .picking => |*picker| picker.waiting(),
-        .page => |*page| self.pageWaiting(page),
-        .prompt => false,
+        .prompt, .page => false,
     };
 }
 
@@ -1100,19 +966,6 @@ const Rig = struct {
         return result;
     }
 
-    fn showResult(self: *Rig, result: *const application.State.Result) !void {
-        try self.screen.applyState(&self.shown(&.{
-            .work = if (result.phase == .generating) .{ .aside = result.id } else .idle,
-            .result = result.*,
-            .notice_id = self.screen.notice_id,
-            .choice = self.screen.choice,
-        }));
-    }
-
-    fn setRetry(self: *Rig, text: []const u8) !void {
-        try self.screen.activePage().?.setRetry(&.{ .content = text, .severity = .information });
-    }
-
     fn apply(self: *Rig, event: *const core.Session.Event) !void {
         try std.testing.expect(try self.step(event) == null);
     }
@@ -1154,12 +1007,6 @@ const Rig = struct {
 };
 
 const no_caption: ?ui.Caption = null;
-const overloaded_attempt: application.Record.Event.Attempt = .{
-    .attempt = 1,
-    .reason = .overloaded,
-    .details = null,
-    .delay_ms = 0,
-};
 
 test "tool metadata removes whole segments after a call" {
     const gpa = std.testing.allocator;
@@ -1671,7 +1518,7 @@ test "the smallest window keeps one draft row inside the animated editor frame" 
     emulator.resize(size.rows);
     try rig.paintInto(&emulator, size);
     for (0..40) |_| {
-        _ = rig.screen.advanceFrame(0);
+        _ = rig.screen.advanceFrame();
         try rig.paintInto(&emulator, size);
         try std.testing.expect(
             std.mem.find(u8, rig.out.written(), terminal.escape.screen_reset) == null,
@@ -1711,7 +1558,7 @@ test "a tall draft in a short window keeps the scrollback while the turn streams
                 try rig.apply(&.{ .tool_started = call });
             }
             rig.time.awake_ms += std.time.ms_per_s;
-            _ = rig.screen.advanceFrame(rig.time.awake_ms);
+            _ = rig.screen.advanceFrame();
             try rig.paintInto(&emulator, size);
             try std.testing.expect(
                 std.mem.find(u8, rig.out.written(), terminal.escape.screen_reset) == null,
@@ -3239,7 +3086,7 @@ test "new data during a turn neither delays nor resets the chomper" {
     try rig.paintInto(&emulator, size);
     try rig.apply(&.text_started);
     for (0..8) |_| {
-        _ = rig.screen.advanceFrame(0);
+        _ = rig.screen.advanceFrame();
         try rig.apply(&.{ .text = "x" });
     }
     try rig.paintInto(&emulator, size);
@@ -3268,7 +3115,7 @@ test "a waiting picker frame shows the chomper like the editor frame of a turn" 
 
 fn expectChomper(rig: *Rig) !void {
     for (0..8) |_| {
-        _ = rig.screen.advanceFrame(0);
+        _ = rig.screen.advanceFrame();
         const painted = try rig.paintPlain(80);
         defer std.testing.allocator.free(painted);
         if (std.mem.find(u8, painted, "ᗧ") != null) return;
@@ -3283,7 +3130,7 @@ test "the game keeps its level from one turn to the next" {
     try rig.selectAnimation(.chomp);
     try rig.start("first");
     std.testing.allocator.free(try rig.paintPlain(80));
-    for (0..6000) |_| _ = rig.screen.advanceFrame(0);
+    for (0..6000) |_| _ = rig.screen.advanceFrame();
     const first = try rig.paintPlain(80);
     defer std.testing.allocator.free(first);
     const label = try shownLevel(first);
@@ -3308,7 +3155,7 @@ test "a conversation clear starts a new game at level 1" {
     try rig.selectAnimation(.chomp);
     try rig.start("first");
     std.testing.allocator.free(try rig.paintPlain(80));
-    for (0..6000) |_| _ = rig.screen.advanceFrame(0);
+    for (0..6000) |_| _ = rig.screen.advanceFrame();
     const first = try rig.paintPlain(80);
     defer std.testing.allocator.free(first);
     try std.testing.expect(!std.mem.eql(u8, try shownLevel(first), " Level 1 "));
@@ -3336,7 +3183,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     try rig.paintInto(&emulator, size);
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 
-    for (0..37) |_| _ = rig.screen.advanceFrame(0);
+    for (0..37) |_| _ = rig.screen.advanceFrame();
     try rig.paintInto(&emulator, size);
     try std.testing.expectEqual(@as(usize, 8), activityCells(&emulator));
 
@@ -3346,7 +3193,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 
     try rig.apply(&.{ .tool_call_started = "bash" });
-    for (0..37) |_| _ = rig.screen.advanceFrame(0);
+    for (0..37) |_| _ = rig.screen.advanceFrame();
     try rig.paintInto(&emulator, size);
     try std.testing.expectEqual(@as(usize, 8), activityCells(&emulator));
 
@@ -3355,7 +3202,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 
     try rig.apply(&.{ .tool_started = .{ .id = "c1", .name = "bash", .arguments = "{}" } });
-    for (0..37) |_| _ = rig.screen.advanceFrame(0);
+    for (0..37) |_| _ = rig.screen.advanceFrame();
     try rig.paintInto(&emulator, size);
     try std.testing.expectEqual(@as(usize, 8), activityCells(&emulator));
 
@@ -3513,7 +3360,7 @@ test "a turn keeps the caret of the editor visible on every frame" {
     emulator.resize(size.rows);
     try rig.start("hi");
     for (0..100) |_| {
-        _ = rig.screen.advanceFrame(0);
+        _ = rig.screen.advanceFrame();
         try rig.paintInto(&emulator, size);
         try std.testing.expect(emulator.cursor_visible);
     }
@@ -3742,227 +3589,6 @@ test "a picker wait keeps its text after the event text is gone and the next pai
     try testing.expectContains(painted, Flow.fetch_wait_text);
 }
 
-test "a waiting page ticks its time, adds a note, and ends at text" {
-    const gpa = std.testing.allocator;
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    try rig.showResult(&.{
-        .id = 1,
-        .text = "",
-        .phase = .{ .generating = .{ .started_ms = 1_000 } },
-    });
-    rig.time.awake_ms = 1_000;
-    try std.testing.expect(rig.screen.animating());
-    const waiting = try rig.paintPlain(80);
-    defer gpa.free(waiting);
-    try testing.expectContains(waiting, "Work: agent waits for the model · Time: 0s");
-    try std.testing.expect(!rig.screen.advanceFrame(1_999));
-    try std.testing.expect(rig.screen.advanceFrame(3_000));
-
-    rig.time.awake_ms = 3_000;
-    try rig.showResult(&.{
-        .id = 1,
-        .text = "",
-        .phase = .{ .generating = .{
-            .started_ms = 1_000,
-            .thinking = true,
-            .retry = overloaded_attempt,
-        } },
-    });
-    const thinking = try rig.paintPlain(80);
-    defer gpa.free(thinking);
-    try testing.expectContains(thinking, "Work: agent thinks · Time: 2s");
-    try testing.expectContains(thinking, "Attempt 1 failed.");
-
-    try std.testing.expect(!rig.screen.advanceFrame(3_999));
-    try std.testing.expect(rig.screen.advanceFrame(9_000));
-    rig.time.awake_ms = 9_000;
-    const ticked = try rig.paintPlain(80);
-    defer gpa.free(ticked);
-    try testing.expectContains(ticked, "Work: agent thinks · Time: 8s");
-
-    try rig.screen.activePage().?.append("Gist.");
-    try std.testing.expect(!rig.screen.animating());
-    try std.testing.expect(!rig.screen.advanceFrame(12_000));
-    const answered = try rig.paintPlain(80);
-    defer gpa.free(answered);
-    try testing.expectContains(answered, "Gist.");
-    try std.testing.expect(std.mem.find(u8, answered, "Work: ") == null);
-    rig.screen.closePage();
-}
-
-test "page wait lines keep one adaptive row with the transcript work style" {
-    const gpa = std.testing.allocator;
-    const cases = [_]struct { columns: usize, waiting: []const u8, thinking: []const u8 }{
-        .{
-            .columns = 80,
-            .waiting = "Work: agent waits for the model · Time: 0s",
-            .thinking = "Work: agent thinks · Time: 0s",
-        },
-        .{
-            .columns = 42,
-            .waiting = "Work: agent waits for the model · Time: 0s",
-            .thinking = "Work: agent thinks · Time: 0s",
-        },
-        .{
-            .columns = 41,
-            .waiting = "Work: agent waits for the model",
-            .thinking = "Work: agent thinks · Time: 0s",
-        },
-        .{
-            .columns = 29,
-            .waiting = "Work: agent waits for the mo…",
-            .thinking = "Work: agent thinks · Time: 0s",
-        },
-        .{
-            .columns = 28,
-            .waiting = "Work: agent waits for the m…",
-            .thinking = "Work: agent thinks",
-        },
-        .{ .columns = 18, .waiting = "Work: agent waits…", .thinking = "Work: agent thinks" },
-        .{ .columns = 17, .waiting = "Work: agent wait…", .thinking = "Work: agent thin…" },
-        .{ .columns = 12, .waiting = "Work: agent…", .thinking = "Work: agent…" },
-        .{ .columns = 7, .waiting = "Work: …", .thinking = "Work: …" },
-        .{ .columns = 1, .waiting = "…", .thinking = "…" },
-    };
-    for ([_]ui.Page.Presentation{ .markdown, .source }) |presentation| {
-        for (cases) |case| {
-            for ([_]bool{ false, true }) |thinking| {
-                var rig: Rig = undefined;
-                rig.init();
-                defer rig.deinit();
-                try rig.showResult(&.{
-                    .id = 1,
-                    .text = "",
-                    .phase = .{ .generating = .{
-                        .started_ms = 0,
-                        .thinking = thinking,
-                    } },
-                });
-                if (presentation == .source) rig.screen.activePage().?.toggleSource(.{
-                    .columns = case.columns,
-                    .rows = 24,
-                });
-                const plain = try rig.paintPlain(case.columns);
-                defer gpa.free(plain);
-                const expected = if (thinking) case.thinking else case.waiting;
-                try expectSummary(plain, expected);
-                try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, plain, "\r\n"));
-                const colored = try gpa.print(
-                    "\x1b[36m\x1b[2m{s}",
-                    .{expected[0..@min(expected.len, "Work: ".len)]},
-                );
-                defer gpa.free(colored);
-                try testing.expectContains(rig.out.written(), colored);
-                if (case.columns >= 42)
-                    try testing.expectContains(rig.out.written(), "\x1b[2;39m · Time: 0s");
-            }
-        }
-    }
-}
-
-test "page retry notes use the transcript information symbol and color in both presentations" {
-    const gpa = std.testing.allocator;
-    for ([_]ui.Page.Presentation{ .markdown, .source }) |presentation| {
-        var rig: Rig = undefined;
-        rig.init();
-        defer rig.deinit();
-        try rig.showResult(&.{
-            .id = 1,
-            .text = "",
-            .phase = .{ .generating = .{
-                .started_ms = 0,
-                .retry = .{
-                    .attempt = 1,
-                    .reason = .overloaded,
-                    .details = "**down**",
-                    .delay_ms = 0,
-                },
-            } },
-        });
-        if (presentation == .source)
-            rig.screen.activePage().?.toggleSource(.{ .columns = 80, .rows = 24 });
-        const plain = try rig.paintPlain(80);
-        defer gpa.free(plain);
-        try testing.expectContains(rig.out.written(), "\x1b[22;36mℹ Attempt 1 failed.");
-        try testing.expectContains(plain, "**down**");
-        try rig.screen.activePage().?.append("Answer");
-        const answer = try rig.paintPlain(80);
-        defer gpa.free(answer);
-        try testing.expectContains(answer, "Answer");
-        try std.testing.expect(std.mem.find(u8, answer, "Attempt 1 failed.") == null);
-    }
-}
-
-test "a result that completes without text ends its wait line" {
-    const gpa = std.testing.allocator;
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    var emulator = try terminal.testing.Emulator.init(gpa, 80);
-    defer emulator.deinit();
-    const size: terminal.View.Size = .{ .columns = 80, .rows = 6 };
-    emulator.resize(size.rows);
-    try rig.showResult(&.{
-        .id = 1,
-        .text = "",
-        .phase = .{ .generating = .{ .started_ms = 0 } },
-    });
-    try rig.paintInto(&emulator, size);
-    try expectBodyRows(&emulator, &.{"Work: agent waits for the model · Time: 0s"});
-    try rig.showResult(&.{ .id = 1, .phase = .complete, .text = "" });
-    try std.testing.expect(!rig.screen.animating());
-    try rig.paintInto(&emulator, size);
-    try testing.expectContains(
-        emulator.document.items[emulator.screen_top].items,
-        "Gist · Enter: Save",
-    );
-    for (emulator.document.items) |row|
-        try std.testing.expect(std.mem.find(u8, row.items, "Work: ") == null);
-}
-
-test "a tick of the wait line keeps the scroll position, and a new note returns to the top" {
-    const gpa = std.testing.allocator;
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    var emulator = try terminal.testing.Emulator.init(gpa, 80);
-    defer emulator.deinit();
-    const size: terminal.View.Size = .{ .columns = 80, .rows = 4 };
-    emulator.resize(size.rows);
-    try rig.showResult(&.{
-        .id = 1,
-        .text = "",
-        .phase = .{ .generating = .{ .started_ms = 0 } },
-    });
-    try rig.setRetry("N1\nN2\nN3");
-    try rig.paintInto(&emulator, size);
-    rig.screen.activePage().?.moveDown(size);
-    try rig.paintInto(&emulator, size);
-    try expectBodyRows(&emulator, &.{ "ℹ N1", "N2" });
-
-    rig.time.awake_ms = 1_000;
-    try rig.paintInto(&emulator, size);
-    try expectBodyRows(&emulator, &.{ "ℹ N1", "N2" });
-
-    try rig.setRetry("M1");
-    try rig.paintInto(&emulator, size);
-    try expectBodyRows(&emulator, &.{ "Work: agent waits for the model · Time: 1s", "ℹ M1" });
-    rig.screen.closePage();
-}
-
-fn expectBodyRows(emulator: *const terminal.testing.Emulator, expected: []const []const u8) !void {
-    const body_top = emulator.screen_top + 2;
-    for (expected, body_top..) |row, index| {
-        try std.testing.expectEqualStrings(row, std.mem.trimEnd(
-            u8,
-            emulator.document.items[index].items,
-            " ",
-        ));
-    }
-}
-
 test "a step back restores the scroll row and the rotation of the parent picker" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
@@ -4131,31 +3757,25 @@ test "a snapshot keeps a local picker with its position and its wait" {
     }
 }
 
-test "page snapshots keep the source position and start new content at its first row" {
+test "a snapshot keeps a local page with its presentation and its scroll position" {
     const snapshot: application.Snapshot = .{
         .records = &.{},
         .statistics = .{},
-        .state = .{
-            .result = .{
-                .id = 1,
-                .phase = .complete,
-                .text = application.support.repeat(
-                    "# Heading\n\nA long paragraph with **bold text**.\n\n",
-                    40,
-                ),
-            },
-            .choice = .{ .effort = .high },
-        },
+        .state = .{ .choice = .{ .effort = .high } },
         .working_directory = "/work",
         .home_directory = "/home",
     };
+    const content = application.support.repeat(
+        "# Heading\n\nA long paragraph with **bold text**.\n\n",
+        40,
+    );
     for (std.enums.values(ui.Page.Presentation)) |presentation| {
         for ([_]usize{ 24, 80 }) |columns| {
             var rig: Rig = undefined;
             rig.init();
             defer rig.deinit();
             const size: terminal.View.Size = .{ .columns = columns, .rows = 24 };
-            try rig.screen.restore(&snapshot);
+            try rig.screen.openPage(&.{ .title = "Page", .content = content });
             try rig.screen.paint(size, rig.time, &no_caption);
             const page = rig.screen.activePage().?;
             if (presentation == .source) page.toggleSource(size);
@@ -4179,28 +3799,6 @@ test "page snapshots keep the source position and start new content at its first
             try std.testing.expectEqual(resized_scroll, rig.screen.activePage().?.scroll);
         }
     }
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    var waiting = snapshot;
-    waiting.state.result.?.text = "";
-    waiting.state.result.?.phase = .{ .generating = .{
-        .started_ms = 0,
-        .retry = .{
-            .attempt = 1,
-            .reason = .overloaded,
-            .details = application.support.repeat("The attempt failed. ", 100),
-            .delay_ms = 0,
-        },
-    } };
-    const size: terminal.View.Size = .{ .columns = 24, .rows = 24 };
-    try rig.screen.restore(&waiting);
-    try rig.screen.paint(size, rig.time, &no_caption);
-    rig.screen.activePage().?.moveEnd(size);
-    try std.testing.expect(rig.screen.activePage().?.scroll > 0);
-    try rig.screen.restore(&snapshot);
-    try rig.screen.paint(size, rig.time, &no_caption);
-    try std.testing.expectEqual(@as(usize, 0), rig.screen.activePage().?.scroll);
 }
 
 test "a streaming snapshot continues the current text record after restoration" {

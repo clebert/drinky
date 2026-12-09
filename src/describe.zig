@@ -88,10 +88,10 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\`/system` shows the system prompt. When the selected account sends a fixed system block
         \\first, the page shows that block above the system prompt.
         \\
-        \\`/new` clears the conversation. Each clear of the conversation also reads the config file,
-        \\the sandbox file, the instruction files, and the skills again. A gist apply and a clear
-        \\through MCP are clears too. The transcript of the new conversation shows each problem of
-        \\these files.
+        \\`/new` clears the conversation. Drinky keeps no history of old conversations. Each
+        \\clear of the conversation also reads the config file, the sandbox file, the instruction
+        \\files, and the skills again. A clear through MCP reads them again too. The transcript of
+        \\the new conversation shows each problem of these files.
         \\
         \\`/verbose` toggles the displayed detail for the current session, even during a turn.
         \\Verbose starts off by default. The config key `{[verbose]s}` can change that default.
@@ -127,61 +127,12 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\A cancel while the model streams removes each tool call of the unfinished reply.
         \\
         \\`/rewind` lists the prompts of the conversation, with the oldest prompt first. A row
-        \\holds a user message, the typed line of a skill command, or an applied gist. A retry
-        \\gets no row. A message that joined a running turn gets no row, and a rewind drops it with
-        \\its turn. Enter drops the chosen turn and every later turn. It returns the line of a
-        \\message or a skill command to the editor as editable text. It returns an applied gist
-        \\to the page of `/gist`. Tool changes and the cost stay. When a turn that the rewind
-        \\drops ran `write`, `edit`, or `bash`, Enter warns first and rewinds on the second press.
-        \\
-        \\`/gist` writes a gist of the current task with the current model. A gist is a
-        \\compressed summary that lets a new conversation continue the work. Drinky keeps no
-        \\history of old conversations. The request holds each user prompt, the agent texts
-        \\between tool calls, and the final answer of each turn. A skill that the user invoked
-        \\counts as a user prompt.
-        \\A message that joined a running turn counts as a user prompt too.
-        \\The request omits tool calls, tool results, reasoning, and the skills that the model
-        \\loaded, so it stays small. A request that exceeds the context window fails. The request
-        \\offers no tools and uses the effort of normal turns. A last user message asks for the
-        \\gist, and an optional instruction after the command joins it. The command leaves the
-        \\conversation unchanged and streams the gist into a read-only page. Until the first text
-        \\arrives, the page shows a wait line like the open work row, for example
-        \\`Work: agent waits for the model · Time: 0s`.
-        \\A failed attempt adds its note below the line.
-        \\The cost of the request joins the session cost.
-        \\The first line of the gist that holds text is its title, without heading marks.
-        \\Enter saves a complete gist, closes the page, and shows a notice.
-        \\A applies a complete gist at once and does not save it.
-        \\Each save creates a new gist.
-        \\A failed save shows its failure on the page, and Enter tries again.
-        \\Esc, Ctrl+C, and Ctrl+D cancel generation or discard the preview. Each exit closes only
-        \\the page and restores the original command with its instruction to the editor.
-        \\Drinky cannot save a failed or truncated gist.
-        \\Every invocation generates a fresh preview.
-        \\The gist has no fixed word count. It states the goal, the requirements in effect, the
-        \\decisions, the learnings, the completed and remaining work, and the pending user
-        \\decisions. It describes the current state of the work, not its history.
-        \\
-        \\`/gists` lists the newest gists in `~/.drinky/gists/`, with the newest gist first. All
-        \\repositories and working directories share these gists. A row shows the title and the
-        \\age of the gist. The list hides each gist file that Drinky cannot read. It also hides
-        \\each file that holds only spaces, tabs, and line breaks, or holds invalid UTF-8 or a NUL
-        \\byte. A notice reports the hidden files. When the scan stops at its entry limit, a warning
-        \\replaces that notice and says that the list can miss newer gists.
-        \\Enter opens the selected gist in a read-only page. A applies the gist. Esc, Ctrl+C, and
-        \\Ctrl+D close only the page and return to the list.
-        \\An apply clears the conversation as /new does and sends the gist inside `<gist>` tags
-        \\as a normal user message. The transcript shows the note `Gist:` with the title. The rest
-        \\of the gist follows as a user message. The model resumes the task and asks for any user
-        \\decision that still blocks it.
-        \\In `/rewind`, the row of an applied gist shows `Gist:` with the title.
-        \\A rewind to that row returns no text to the editor. The removal of that canceled turn
-        \\returns only each message that joined the turn. Both open the page of `/gist` with the
-        \\applied gist. That page takes the same keys, and the draft stays.
-        \\Rewind cannot recover the old conversation after an apply.
-        \\Backspace warns first and deletes the selected gist on the second press.
-        \\Drinky keeps each gist until a deletion.
-        \\Each gist is a Markdown file that only its owner can read.
+        \\holds a user message or the typed line of a skill command. A retry gets no row. A message
+        \\that joined a running turn gets no row, and a rewind drops it with its turn. Enter drops
+        \\the chosen turn and every later turn. It returns the line of the message or the skill
+        \\command to the editor as editable text. Tool changes and the cost stay. When a turn that
+        \\the rewind drops ran `write`, `edit`, or `bash`, Enter warns first and rewinds on the
+        \\second press.
         \\
     , .{ .verbose = config_keys.verbose });
 }
@@ -206,9 +157,8 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\  also asks the model to continue from the committed work. The draft stays. Under
         \\  `Canceled turn`, Ctrl+N removes the canceled turn from the conversation. It returns the
         \\  line of the turn and each message that joined the turn to the editor before the draft,
-        \\  as editable text. An applied gist returns to the page of `/gist` instead of a line.
-        \\  Tool changes stay. After a turn that ran `write`, `edit`, or `bash`, Ctrl+N warns first
-        \\  and removes the turn on the second press.
+        \\  as editable text. Tool changes stay. After a turn that ran `write`, `edit`, or `bash`,
+        \\  Ctrl+N warns first and removes the turn on the second press.
         \\- Within {[repeat]d} milliseconds after the caption `Waiting message` closes, Ctrl+N warns
         \\  first and acts on the offer on the second press. In that time, Ctrl+C with a draft warns
         \\  first and clears the editor on the second press.
@@ -486,8 +436,8 @@ fn writeAccess(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\work, and try a failed turn again. It can also clear the conversation, fetch a model
         \\list, and select a saved model and the effort. The terminal shows a notice when a client
         \\clears the conversation. A client cannot rewind the conversation or remove a turn. It
-        \\cannot write, apply, or delete a gist, and it cannot sign in or out. A remote request
-        \\that changes the instance fails while the terminal shows a picker, a page, or a sign-in.
+        \\cannot sign in or out. A remote request that changes the instance fails while the
+        \\terminal shows a picker, a page, or a sign-in.
         \\
         \\MCP access lets another agent submit work to this agent. Drinky has no permission gate, so
         \\access is as powerful as the terminal.
@@ -522,8 +472,7 @@ fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\  command. It saves the draft one second after the last key press. The file holds no
         \\  reply that streams.
         \\- The file exists only while the session holds work: a conversation, a draft, or a waiting
-        \\  message. `/new` and a clear through MCP delete it when no draft stays. A gist apply
-        \\  replaces the old conversation in the file.
+        \\  message. `/new` and a clear through MCP delete it when no draft stays.
         \\- A quit with Ctrl+D or Ctrl+C deletes the file and tells the terminal to forget the
         \\  command. A signal or the loss of the terminal keeps both.
         \\- A resume clears the scrollback and paints the complete transcript again. The transcript

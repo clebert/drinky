@@ -296,16 +296,6 @@ pub const Rig = struct {
         }
         return error.TestExpectedState;
     }
-    pub fn result(self: *Rig) !Snapshot {
-        for (0..4096) |_| {
-            const event = try self.next();
-            defer event.deinit(std.testing.allocator);
-            if (event != .state) continue;
-            const value = event.state.result orelse continue;
-            if (value.phase != .generating) return self.snapshot();
-        }
-        return error.TestExpectedResult;
-    }
     pub fn eventOf(self: *Rig, tag: std.meta.Tag(Controller.Event)) !Controller.Event {
         for (0..4096) |_| {
             const value = try self.next();

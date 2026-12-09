@@ -17,8 +17,8 @@ that you can read, build from source, and change.
 - **Fork it and own it.** The repository holds the instructions, the skills, and the check script
   that a coding agent needs. Let your agent change what you do not like.
 - **No history, no telemetry.** Old conversations are a privacy risk, so Drinky keeps none. A quit
-  ends the conversation. `/gist` carries a task into a clean conversation. Only the [resume](#rex),
-  which is off by default, keeps the open conversation in a file.
+  ends the conversation. Only the [resume](#rex), which is off by default, keeps the open
+  conversation in a file.
 - **No vendor lock-in.** Sign in with a Claude, ChatGPT, or Grok plan, or pay per token at seven
   providers.
 
@@ -74,7 +74,6 @@ reads a built-in reference and can change the config file for you.
 | Command                       | Effect                                                         |
 | ----------------------------- | -------------------------------------------------------------- |
 | `/login`, `/model`, `/effort` | Select the account, the model, and the reasoning effort.       |
-| `/gist`, `/gists`             | Write a gist of the task, or continue a task from a gist.      |
 | `/rewind`                     | Return to an earlier prompt. Tool changes stay.                |
 | `/verbose`                    | Show or hide each tool call and the thinking text.             |
 | `/system`, `/sources`         | Show the system prompt, the instruction files, and the skills. |

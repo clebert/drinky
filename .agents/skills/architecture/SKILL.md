@@ -18,9 +18,7 @@ These contracts and design checks supplement the ownership and concurrency rules
 helpers. A timed call with a zero timeout window starts its task without a timer.
 
 For `lib/core`, an account is an opaque id. A reasoning proof holds that id and opaque payload
-bytes. The session is an actor with one command loop and one child task for a turn or an aside. An
-aside sends one request outside the conversation. It uses no tools and uses the model and the effort
-of a turn.
+bytes. The session is an actor with one command loop and one child task for a turn.
 
 The account registry is an actor with a child task for a sign-in, a key check, or a model fetch. A
 row is an index into the account table. The `Client` in `lib/accounts` builds the provider of one
@@ -29,9 +27,9 @@ row. It reports its usage source before the stop of every reply.
 ## Controller
 
 The controller exposes an opaque handle with semantic commands, queries, synchronous responses,
-events, and snapshots. A command names its target by an account, a model, a turn id, an operation
-id, or a gist id. No client repeats a turn rule on the records. The controller validates the target
-and the current state of each command. It asks for no confirmation.
+events, and snapshots. A command names its target by an account, a model, a turn id, or an operation
+id. No client repeats a turn rule on the records. The controller validates the target and the
+current state of each command. It asks for no confirmation.
 
 A refusal, a startup refusal, a notice, and a record event are typed facts with data fields. Each
 client words them. A client dismisses a notice by its id. A stale notice id changes no state.
@@ -71,13 +69,13 @@ paints Markdown through one shared layout walk. `Herdr.Endpoint` stays terminal 
 
 ## Billing
 
-A turn and an aside report the final available usage of each model attempt to the controller. The
-controller adds each cost to the session total. `lib/application/billing.zig` holds the charge rule.
-The runner reports tool costs, quota and credit readings, and tool progress through its own sink.
-The `subagent` tool reads the costs, the phases, the context readings, and the quota and credit
-readings of its `drinky run` through a private report pipe. It forwards a quota or credit reading
-only when the run uses the account of the session. The pipe ends with the call. The pipe carries
-reports to the parent only, so a stop for the user reaches the run as `support.stop_signal`.
+A turn reports the final available usage of each model attempt to the controller. The controller
+adds each cost to the session total. `lib/application/billing.zig` holds the charge rule. The runner
+reports tool costs, quota and credit readings, and tool progress through its own sink. The
+`subagent` tool reads the costs, the phases, the context readings, and the quota and credit readings
+of its `drinky run` through a private report pipe. It forwards a quota or credit reading only when
+the run uses the account of the session. The pipe ends with the call. The pipe carries reports to
+the parent only, so a stop for the user reaches the run as `support.stop_signal`.
 
 ## Design
 

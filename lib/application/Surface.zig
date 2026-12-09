@@ -70,10 +70,6 @@ pub const Statistics = struct {
             .setup_dropped,
             .text_started,
             .text,
-            .aside_text,
-            .aside_reasoning,
-            .aside_attempt_failed,
-            .aside_ended,
             .reasoning_started,
             .reasoning,
             .tool_call_started,
@@ -424,9 +420,6 @@ pub fn appendUser(self: *Surface, text: []const u8) !void {
 }
 pub fn appendSkillNote(self: *Surface, skill: *const core.Session.Event.SkillLoaded) !void {
     try self.transcript.append(&.{ .user_note = .{ .skill = skill.* } }, .{});
-}
-pub fn appendGistNote(self: *Surface, title: []const u8) !void {
-    try self.transcript.append(&.{ .user_note = .{ .gist = .{ .title = title } } }, .{});
 }
 pub fn replaceEvent(self: *Surface, index: usize, event: *const Record.Event) !void {
     try self.transcript.replaceEvent(index, event);

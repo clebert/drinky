@@ -13,12 +13,7 @@ pub fn apply(
     self.applyAccounting(event, time);
     const turn = self.activeTurn() orelse return null;
     switch (event.*) {
-        .setup_dropped,
-        .aside_text,
-        .aside_reasoning,
-        .aside_attempt_failed,
-        .aside_ended,
-        => unreachable,
+        .setup_dropped => unreachable,
         .text_started => {
             finishThinking(self);
             try beginText(self, turn);

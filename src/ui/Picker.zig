@@ -12,7 +12,6 @@ const testing = @import("testing.zig");
 const Picker = @This();
 
 const hint_select = "↑/↓: Move · Enter: Select · ";
-const hint_delete = "Backspace: Delete · ";
 const hint_cancel = "Esc: Cancel";
 const hint_back = "Esc: Back";
 const tag_current = " (Current)";
@@ -67,7 +66,6 @@ const Start = struct {
     preselected: ?usize = null,
     position: ?Position = null,
     can_step_back: bool = false,
-    deletes: bool = false,
 };
 
 const Body = union(enum) {
@@ -91,7 +89,6 @@ const List = struct {
     rotation: usize,
     current: ?usize,
     can_step_back: bool,
-    deletes: bool,
 };
 
 const Wait = struct {
@@ -154,7 +151,6 @@ pub fn init(
             .rotation = @min(opened.rotation, index_max),
             .current = start.current,
             .can_step_back = start.can_step_back,
-            .deletes = start.deletes,
         } },
         .content = .empty,
         .line_roles = .empty,
@@ -315,13 +311,7 @@ fn caption(self: *const Picker, rows_max: usize) Caption {
 }
 
 fn listControls(list: *const List) []const u8 {
-    return switch (list.deletes) {
-        inline else => |deletes| switch (list.can_step_back) {
-            inline else => |can_step_back| hint_select ++
-                (if (deletes) hint_delete else "") ++
-                (if (can_step_back) hint_back else hint_cancel),
-        },
-    };
+    return if (list.can_step_back) hint_select ++ hint_back else hint_select ++ hint_cancel;
 }
 
 fn compose(self: *Picker) !void {
