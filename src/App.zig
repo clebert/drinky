@@ -12,7 +12,6 @@ const command_line = @import("command_line.zig");
 const Flow = @import("Flow.zig");
 const format = @import("format.zig");
 const Herdr = @import("Herdr.zig");
-const mcp = @import("mcp/root.zig");
 const program_resume = @import("program_resume.zig");
 const Screen = @import("Screen.zig");
 const sources = @import("sources.zig");
@@ -24,9 +23,7 @@ const turn_cancel_notice = "Press Esc again to cancel the turn. The draft stays.
 const clear_notice = "Press Ctrl+C again to clear the editor.";
 const turn_message_notice =
     "Drinky sends no message until the canceled turn ends. The draft stays.";
-const fetch_message_notice = "Drinky sends no message while a model fetch runs. The draft stays.";
 const fetch_cancel_notice = "You canceled the model fetch.";
-const access_failure = "Drinky could not turn on MCP access because of error {s}.";
 const login_callback_controls = "Enter: Replay callback URL · Esc: Cancel";
 const key_controls = "Enter: Save key · Esc: Cancel";
 const cancel_controls = "Esc: Cancel";
@@ -57,11 +54,9 @@ const intro_text = blk: {
 };
 const escape_wait_ms = 50;
 const sign_in_prefix = "Sign in: ";
-const fetch_prefix = "Model fetch: ";
 const waiting_prefix = "Waiting messages: ";
 const work_title_bytes_max = @max(
     sign_in_prefix.len + target_bytes_max,
-    fetch_prefix.len + target_bytes_max,
     waiting_prefix.len + std.fmt.count("{d}", .{std.math.maxInt(usize)}),
 );
 const target_bytes_max = bytes: {
@@ -118,8 +113,6 @@ project_row: bool,
 work_title: [work_title_bytes_max]u8 = undefined,
 work_title_length: usize = 0,
 command_title: [command_title_bytes_max]u8 = undefined,
-endpoint: mcp.Endpoint,
-serving_remote: bool = false,
 resume_owner: ?ResumeOwner = null,
 quitting: bool = false,
 kept: ?Kept = null,
@@ -128,7 +121,6 @@ draft_due: ?DraftDue = null,
 const Options = struct {
     working_directory: []const u8,
     home: []const u8,
-    mcp_directory: []const u8,
     device: terminal.Device,
     environment: *const std.process.Environ.Map,
     environ: std.process.Environ = .empty,
@@ -152,14 +144,12 @@ pub const ResumeOwner = struct {
 const UiEvent = union(enum) {
     keys: []u8,
     mail: application.Mail,
-    remote: *mcp.Endpoint.Request,
     tick: u64,
     resize,
-    fn deinit(self: *const UiEvent, gpa: std.mem.Allocator, io: std.Io) void {
+    fn deinit(self: *const UiEvent, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .keys => |bytes| gpa.free(bytes),
             .mail => |*mail| mail.deinit(gpa),
-            .remote => |request| request.release(gpa, io),
             .tick, .resize => {},
         }
     }
@@ -192,7 +182,6 @@ const FrameGrid = struct {
 const Mode = union(enum) {
     prompt,
     turn: u64,
-    fetch: application.State.Fetch,
     picker,
     picker_fetch,
     page,
@@ -255,7 +244,6 @@ const Transition = union(enum) {
     sign_in: application.Event.SignInEnd,
     fetch: application.Event.FetchEnd,
     no_account,
-    remote_clear,
     resume_moved,
 };
 
@@ -282,7 +270,6 @@ const Confirmation = union(enum) {
 
 const sink_vtable: application.Sink.VTable = .{ .emit = emitApplicationEvent };
 const mailbox_vtable: application.Mailbox.VTable = .{ .post = postMail };
-const host_vtable: mcp.Endpoint.Host.VTable = .{ .post = postRemote };
 
 fn emitApplicationEvent(ptr: *anyopaque, event: *const application.Event) void {
     const self: *App = @ptrCast(@alignCast(ptr));
@@ -295,17 +282,10 @@ fn postMail(ptr: *anyopaque, mail: application.Mail) void {
     const self: *App = @ptrCast(@alignCast(ptr));
     self.keep(.{ .mail = mail });
 }
-fn postRemote(ptr: *anyopaque, request: *mcp.Endpoint.Request) mcp.Endpoint.Host.PostError!void {
-    const self: *App = @ptrCast(@alignCast(ptr));
-    if (self.queue_closing.load(.acquire)) return error.Closed;
-    const count = self.queue.putUncancelable(self.io, &.{.{ .remote = request }}, 0) catch
-        return error.Closed;
-    if (count == 0) return error.Full;
-}
 fn keep(self: *App, event: UiEvent) void {
-    if (self.queue_closing.load(.acquire)) return event.deinit(self.gpa, self.io);
+    if (self.queue_closing.load(.acquire)) return event.deinit(self.gpa);
     self.queue.putOneUncancelable(self.io, event) catch {
-        event.deinit(self.gpa, self.io);
+        event.deinit(self.gpa);
         std.debug.assert(self.queue_closing.load(.acquire));
     };
 }
@@ -334,7 +314,6 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
         .working_directory = options.working_directory,
         .project_row = !paneShowsProject(options),
         .resume_owner = options.resume_owner,
-        .endpoint = .init(gpa, io, options.mcp_directory, .{ .ptr = self, .vtable = &host_vtable }),
     };
     self.screen.verbose = (application.Settings{}).verbose;
     self.screen.intro = intro_text;
@@ -363,7 +342,6 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
     });
     errdefer {
         self.stopQueue();
-        self.endpoint.deinit();
         self.closeFlow();
         self.controller.destroy();
         self.drainQueue();
@@ -397,7 +375,6 @@ fn paneShowsProject(options: *const Options) bool {
 }
 pub fn deinit(self: *App) void {
     self.stopQueue();
-    self.endpoint.deinit();
     self.closeFlow();
     self.closeKeyStep();
     self.controller.destroy();
@@ -478,7 +455,7 @@ fn keepInterface(self: *App, timing: KeepTiming) !void {
     const editor = if (self.key_step) |*step| &step.draft else &self.screen.editor;
     var hasher: std.hash.Wyhash = .init(0);
     hasher.update(editor.visible());
-    std.hash.autoHash(&hasher, .{ self.screen.verbose, self.endpoint.published() != null });
+    std.hash.autoHash(&hasher, self.screen.verbose);
     const hash = hasher.final();
     const typed = if (self.kept) |kept| typed: {
         if (kept.hash == hash) {
@@ -500,7 +477,6 @@ fn keepInterface(self: *App, timing: KeepTiming) !void {
     _ = self.controller.submit(&.{ .keep_interface = .{
         .draft = draft,
         .verbose = self.screen.verbose,
-        .mcp_access = self.endpoint.published() != null,
     } });
     self.kept = .{ .hash = hash, .edits = self.edits };
     self.draft_due = null;
@@ -566,7 +542,7 @@ fn drainQueue(self: *App) void {
     while (true) {
         const count = self.queue.get(self.io, &batch, 0) catch break;
         if (count == 0) break;
-        for (batch[0..count]) |event| event.deinit(self.gpa, self.io);
+        for (batch[0..count]) |event| event.deinit(self.gpa);
     }
 }
 
@@ -757,7 +733,7 @@ fn mode(self: *const App) Mode {
     return switch (self.work) {
         .idle => if (self.key_step) |*step| .{ .key = step.account } else .prompt,
         .turn => |turn| .{ .turn = turn.operation },
-        .fetch => |fetch| .{ .fetch = fetch },
+        .fetch => unreachable,
         .sign_in => |sign_in| .{ .sign_in = sign_in },
     };
 }
@@ -907,11 +883,6 @@ fn caption(self: *App, now_ms: i64) ?ui.Caption {
             .controls = if (sign_in.callback) login_callback_controls else cancel_controls,
             .rows_max = Screen.editor_caption_rows_max,
         },
-        .fetch => .{
-            .title = self.work_title[0..self.work_title_length],
-            .controls = cancel_controls,
-            .rows_max = Screen.editor_caption_rows_max,
-        },
         .key => .{
             .title = self.work_title[0..self.work_title_length],
             .controls = key_controls,
@@ -946,7 +917,7 @@ fn turnCaption(self: *App, now_ms: i64) ?ui.Caption {
 fn shownCommand(self: *const App, now_ms: i64) ?ShownCommand {
     switch (self.mode()) {
         .turn => {},
-        .prompt, .fetch, .picker, .picker_fetch, .page, .sign_in, .key => return null,
+        .prompt, .picker, .picker_fetch, .page, .sign_in, .key => return null,
     }
     const running = self.screen.runningCommand() orelse return null;
     const timing = running.timing orelse return null;
@@ -983,7 +954,7 @@ fn waitingOf(work: *const application.State.Work) usize {
 }
 fn applyBatch(self: *App, events: []const UiEvent) !bool {
     var applied_count: usize = 0;
-    errdefer for (events[applied_count..]) |*event| event.deinit(self.gpa, self.io);
+    errdefer for (events[applied_count..]) |*event| event.deinit(self.gpa);
     var ticked = false;
     for (events) |event| {
         applied_count += 1;
@@ -1003,31 +974,9 @@ fn applyBatch(self: *App, events: []const UiEvent) !bool {
                 self.controller.receive(mail);
                 try self.settle();
             },
-            .remote => |request| {
-                defer request.release(self.gpa, self.io);
-                self.dirty = true;
-                try self.serveRemote(request);
-            },
         }
     }
     return ticked;
-}
-fn serveRemote(self: *App, request: *mcp.Endpoint.Request) !void {
-    const instance = self.endpoint.published() orelse return;
-    if (!self.endpoint.admit(request)) return;
-    self.serving_remote = true;
-    defer self.serving_remote = false;
-    const reply = try mcp.catalog.answer(self.gpa, &.{
-        .controller = self.controller,
-        .instance = instance,
-        .working_directory = self.working_directory,
-        .interaction = switch (self.mode()) {
-            .picker, .picker_fetch, .page, .sign_in, .key => true,
-            .prompt, .turn, .fetch => false,
-        },
-    }, request.line);
-    request.deliver(self.gpa, self.io, reply);
-    try self.settle();
 }
 fn applyEvent(self: *App, event: *const application.Event) !void {
     if (Screen.changeOf(event)) |*change| try self.screen.applyChange(change);
@@ -1041,10 +990,10 @@ fn applyEvent(self: *App, event: *const application.Event) !void {
         .sign_in_ended => |ended| self.postpone(.{ .sign_in = ended }),
         .fetch_ended => |ended| self.postpone(.{ .fetch = ended }),
         .no_account => self.postpone(.no_account),
-        .clear_conversation => if (self.serving_remote) self.postpone(.remote_clear),
         .session_moved => self.postpone(.resume_moved),
         .turn_ended => |*ended| self.unseen = unseenOfTurn(ended),
         .messages_returned => |texts| try self.returnDraft(texts),
+        .clear_conversation,
         .append_record,
         .record_text,
         .replace_record,
@@ -1083,37 +1032,22 @@ fn settle(self: *App) !void {
                 self.closeFlow();
                 try self.startFlow(.login);
             },
-            .remote_clear => try self.reportNotice(
-                .information,
-                "An MCP client cleared the conversation.",
-                .{},
-            ),
             .resume_moved => try self.reportResume(),
         }
     }
     self.pending_count = 0;
 }
 fn finishFetch(self: *App, ended: *const application.Event.FetchEnd) !void {
-    const flow = if (self.flow) |*flow| flow else return self.reportFetch(ended);
-    const fetch = flow.fetch orelse return self.reportFetch(ended);
+    const flow = if (self.flow) |*flow| flow else return;
+    const fetch = flow.fetch orelse return;
     if (fetch.operation != ended.operation) return;
     flow.fetch = null;
     if (!fetch.canceled) {
-        if (ended.outcome == .listed) return self.showStep(flow.step, .{});
+        if (ended.listed) return self.showStep(flow.step, .{});
         return self.closeFlow();
     }
     try self.showStep(flow.step, .{});
     try self.reportNotice(.information, fetch_cancel_notice, .{});
-}
-fn reportFetch(self: *App, ended: *const application.Event.FetchEnd) !void {
-    switch (ended.outcome) {
-        .listed => try self.reportNotice(
-            .information,
-            "Drinky fetched the model list of {f}.",
-            .{format.Target{ .account = ended.account, .server = serverText(&ended.server) }},
-        ),
-        .canceled, .failed => {},
-    }
 }
 fn applySnapshot(self: *App, snapshot: *const application.Snapshot) !void {
     const initialize_roots = self.home_directory.len == 0;
@@ -1130,10 +1064,7 @@ fn applySnapshot(self: *App, snapshot: *const application.Snapshot) !void {
     else
         self.directory_label;
     errdefer if (initialize_roots) self.gpa.free(label);
-    if (initialize_roots) {
-        self.screen.verbose = snapshot.settings.verbose;
-        if (snapshot.settings.mcp_access) try self.startAccess();
-    }
+    if (initialize_roots) self.screen.verbose = snapshot.settings.verbose;
     try self.screen.restore(snapshot);
     if (initialize_roots) try self.restoreDraft(snapshot);
     self.home_directory = home;
@@ -1166,14 +1097,6 @@ fn adopt(self: *App, value: *const application.State) void {
     self.offer = value.offer;
     switch (value.work) {
         .sign_in => |*sign_in| self.setSignInTitle(sign_in.account, serverText(&sign_in.server)),
-        .fetch => |*fetch| {
-            const title = std.fmt.bufPrint(
-                &self.work_title,
-                fetch_prefix ++ "{f}",
-                .{format.Target{ .account = fetch.account, .server = serverText(&fetch.server) }},
-            ) catch unreachable;
-            self.work_title_length = title.len;
-        },
         .turn => |turn| {
             const title = if (turn.waiting == 1)
                 std.fmt.bufPrint(&self.work_title, "Waiting message", .{})
@@ -1181,7 +1104,7 @@ fn adopt(self: *App, value: *const application.State) void {
                 std.fmt.bufPrint(&self.work_title, waiting_prefix ++ "{d}", .{turn.waiting});
             self.work_title_length = (title catch unreachable).len;
         },
-        .idle => {},
+        .idle, .fetch => {},
     }
 }
 fn setSignInTitle(self: *App, account: usize, server: ?[]const u8) void {
@@ -1203,7 +1126,7 @@ fn send(self: *App, value: *const application.Command) !application.Response {
 fn submit(self: *App) !void {
     switch (self.mode()) {
         .key => |account| return self.submitKey(account),
-        .prompt, .turn, .fetch, .picker, .picker_fetch, .page, .sign_in => {},
+        .prompt, .turn, .picker, .picker_fetch, .page, .sign_in => {},
     }
     const confirmed = self.armed(.message);
     self.confirmation = null;
@@ -1222,8 +1145,7 @@ fn submit(self: *App) !void {
         .turn => if (confirmed)
             try self.sendMessage(text)
         else
-            try self.submitDuringWork(text, .turn),
-        .fetch => try self.submitDuringWork(text, .fetch),
+            try self.submitDuringTurn(text),
         .prompt => if (confirmed) try self.sendMessage(text) else try self.submitLine(text),
         .picker, .picker_fetch, .page, .key => unreachable,
     }
@@ -1303,14 +1225,11 @@ fn submitLine(self: *App, line: []const u8) !void {
     }
     try self.runCommand(command.lookup(command_name).?, .line);
 }
-fn submitDuringWork(self: *App, line: []const u8, work: command.Work) !void {
+fn submitDuringTurn(self: *App, line: []const u8) !void {
     const skills = self.controller.listSkills();
-    switch (work) {
-        .turn => if (try command.check(self.gpa, line, skills)) |message|
-            return self.confirm(.message, message),
-        .fetch => {},
-    }
-    if (try command.checkDuringWork(self.gpa, line, skills, work)) |message| {
+    if (try command.check(self.gpa, line, skills)) |message|
+        return self.confirm(.message, message);
+    if (try command.checkDuringTurn(self.gpa, line, skills)) |message| {
         defer message.deinit(self.gpa);
         return self.showMessage(&message);
     }
@@ -1320,16 +1239,11 @@ fn submitDuringWork(self: *App, line: []const u8, work: command.Work) !void {
 fn sendMessage(self: *App, line: []const u8) !void {
     const value: application.Command = switch (self.mode()) {
         .turn => |operation| .{ .wait_message = .{ .operation = operation, .text = line } },
-        .prompt, .fetch, .picker, .picker_fetch, .page, .sign_in, .key => .{ .send_message = line },
+        .prompt, .picker, .picker_fetch, .page, .sign_in, .key => .{ .send_message = line },
     };
     const response = try self.send(&value);
     const refusal = response.refusal orelse return self.clearDraft();
-    if (refusal != .busy) return;
-    switch (self.mode()) {
-        .turn => try self.reportNotice(.information, turn_message_notice, .{}),
-        .fetch => try self.reportNotice(.information, fetch_message_notice, .{}),
-        .prompt, .picker, .picker_fetch, .page, .sign_in, .key => {},
-    }
+    if (refusal == .busy) try self.reportNotice(.information, turn_message_notice, .{});
 }
 fn runCommand(self: *App, value: reference.Command, origin: Origin) !void {
     switch (value) {
@@ -1373,11 +1287,6 @@ fn runCommand(self: *App, value: reference.Command, origin: Origin) !void {
         .verbose => {
             self.closeFlow();
             try self.toggleVerbose();
-            if (origin == .line) self.clearDraft();
-        },
-        .mcp => {
-            self.closeFlow();
-            try self.toggleAccess();
             if (origin == .line) self.clearDraft();
         },
     }
@@ -1427,29 +1336,6 @@ fn toggleVerbose(self: *App) !void {
         "Verbose output is {s}.",
         .{if (self.screen.verbose) "on" else "off"},
     );
-}
-fn toggleAccess(self: *App) !void {
-    defer self.screen.mcp_access = self.endpoint.published() != null;
-    if (self.endpoint.published() != null) {
-        self.endpoint.disable() catch |err| return self.reportNotice(
-            .failure,
-            "MCP access is off. Drinky could not remove the entry of this instance because " ++
-                "of error {s}.",
-            .{@errorName(err)},
-        );
-        return self.reportNotice(.information, "MCP access is off.", .{});
-    }
-    self.endpoint.enable() catch |err|
-        return self.reportNotice(.failure, access_failure, .{@errorName(err)});
-    try self.reportNotice(.information, "MCP access is on.", .{});
-}
-fn startAccess(self: *App) !void {
-    self.endpoint.enable() catch |err| {
-        const text = try self.gpa.print(access_failure, .{@errorName(err)});
-        defer self.gpa.free(text);
-        return self.screen.addStartupFailure(text);
-    };
-    self.screen.mcp_access = true;
 }
 fn startFlow(self: *App, step: Flow.Step) !void {
     self.closeFlow();
@@ -1618,7 +1504,7 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
     const current = self.mode();
     if (exit == .ctrl_d and current != .prompt) self.ctrl_d_ms_last = self.nowMs();
     const editing = switch (current) {
-        .prompt, .turn, .fetch, .sign_in, .key => true,
+        .prompt, .turn, .sign_in, .key => true,
         .picker, .picker_fetch, .page => false,
     };
     if (exit == .ctrl_c and editing and !self.draftEmpty()) {
@@ -1641,7 +1527,7 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
             }
             return self.cancelWork(operation);
         },
-        .prompt, .fetch, .picker, .picker_fetch, .page, .sign_in, .key => {},
+        .prompt, .picker, .picker_fetch, .page, .sign_in, .key => {},
     };
     switch (current) {
         .prompt => switch (exit) {
@@ -1651,9 +1537,6 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
         },
         .picker => try self.backFlow(),
         .picker_fetch => try self.cancelFetch(),
-        .fetch => |fetch| if ((try self.send(&.{ .cancel = fetch.operation })).accepted()) {
-            try self.reportNotice(.information, fetch_cancel_notice, .{});
-        },
         .turn => |operation| try self.cancelWork(operation),
         .sign_in => |sign_in| try self.cancelWork(sign_in.operation),
         .key => |account| try self.cancelKeyStep(account),
@@ -1670,7 +1553,7 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
         _ = self.controller.submit(&.{ .dismiss_notice = self.screen.notice_id });
     if (exitOf(event)) |exit| return self.handleExit(exit, notice_shown);
     switch (self.mode()) {
-        .prompt, .turn, .fetch, .sign_in, .key => {
+        .prompt, .turn, .sign_in, .key => {
             if (try self.editKey(event)) return;
             switch (event.*) {
                 .enter => try self.submit(),
@@ -1678,14 +1561,14 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
                     'n' => switch (self.mode()) {
                         .prompt => try self.takeOffer(),
                         .turn => |operation| try self.returnMessages(operation),
-                        .fetch, .sign_in, .key => {},
+                        .sign_in, .key => {},
                         .picker, .picker_fetch, .page => unreachable,
                     },
                     'k' => switch (self.mode()) {
                         .turn => |operation| if (self.shownCommand(self.nowMs()) != null) {
                             _ = try self.send(&.{ .stop_command = operation });
                         },
-                        .prompt, .fetch, .sign_in, .key => {},
+                        .prompt, .sign_in, .key => {},
                         .picker, .picker_fetch, .page => unreachable,
                     },
                     else => {},
@@ -1795,7 +1678,6 @@ fn checkStartupFailures(resume_lost: bool) !void {
     var tree = try application.testing.Tree.init();
     defer tree.deinit();
     try tree.write(".git/HEAD", "ref: refs/heads/main\n");
-    try tree.write(".drinky/config.json", "{\"interface\":{\"mcp_access\":true}}");
     var environment: std.process.Environ.Map = .init(gpa);
     defer environment.deinit();
     var device: terminal.testing.FakeDevice = undefined;
@@ -1805,7 +1687,6 @@ fn checkStartupFailures(resume_lost: bool) !void {
     try app.init(gpa, io, &.{
         .working_directory = tree.root,
         .home = tree.root,
-        .mcp_directory = try tree.path(".git/HEAD/mcp"),
         .environment = &environment,
         .device = device.device(),
         .herdr = .{ .socket_path = "/unused", .pane_id = "p1" },
@@ -1821,7 +1702,6 @@ fn checkStartupFailures(resume_lost: bool) !void {
             executable,
         "Drinky could not start the state reports to Herdr because of error " ++
             "ConcurrencyUnavailable.",
-        "Drinky could not turn on MCP access because of error NotDir.",
     };
     for (0..2) |_| {
         const blocks = app.screen.transcript.block_list.items;
@@ -1835,7 +1715,6 @@ fn checkStartupFailures(resume_lost: bool) !void {
             "Select an account to sign in.",
             app.screen.notice.?.content,
         );
-        try std.testing.expect(!app.screen.mcp_access);
         try std.testing.expectEqualStrings("main", app.screen.branch().?);
         _ = app.controller.submit(&.snapshot);
     }
@@ -1937,8 +1816,6 @@ const rewind_warning = "Press Enter again to rewind. Tool changes stay.";
 const Rig = struct {
     tmp: std.testing.TmpDir,
     directory: [:0]const u8,
-    mcp_buffer: [128]u8,
-    mcp_directory: []const u8,
     environment: std.process.Environ.Map,
     transport: providers.testing.FakeTransport,
     browser: accounts.testing.FakeBrowser,
@@ -2023,11 +1900,9 @@ const Rig = struct {
         try self.device.device().writer().writeAll(options.history);
         try self.device.device().writer().flush();
 
-        self.mcp_directory = try accounts.testing.tmpPath(&self.mcp_buffer, &self.tmp, "mcp");
         try self.app.init(options.allocator, io, &.{
             .working_directory = self.directory,
             .home = self.directory,
-            .mcp_directory = self.mcp_directory,
             .device = self.device.device(),
             .environment = &self.environment,
             .herdr = options.herdr,
@@ -2879,7 +2754,8 @@ test "an information notice of the terminal or the controller hides after five s
         try rig.expectSees(&.{ .{ .absent = case.notice }, .{ .status = "Effort: xhigh" } });
         try rig.keys("\x04");
         try rig.finish();
-        try std.testing.expect(rig.app.controller.state().notice == null);
+        _ = rig.app.controller.submit(&.snapshot);
+        try std.testing.expect(rig.app.screen.notice == null);
     }
 }
 
@@ -3317,7 +3193,7 @@ test "command lines during a turn get a notice, and a second Enter sends a refus
     });
     try rig.keys("\x03/\r");
     try rig.waitFor(&.{
-        .{ .status = "Commands during a turn: /mcp, /verbose." },
+        .{ .status = "Commands during a turn: /verbose." },
         .{ .editor = "/" },
         .{ .activity = true },
     });
@@ -3325,6 +3201,34 @@ test "command lines during a turn get a notice, and a second Enter sends a refus
     try rig.waitFor(&.{ .{ .status = refusal_offer }, .{ .editor = "/nope" } });
     try rig.keys("\r");
     try rig.waitFor(&.{ .{ .text = "Waiting message · " }, .{ .editor = "" } });
+}
+
+test "a refused line during a turn is not sent as a message after the turn ends" {
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .replies = &.{
+            .{ .body = providers.testing.reply_stream, .hold = &hold },
+            .{ .body = providers.testing.reply_stream },
+        },
+        .model = "gpt-5.6-sol",
+    });
+    defer rig.deinit();
+    defer hold.released.set(std.testing.io);
+    try rig.keys("hello\r");
+    try hold.reached.wait(std.testing.io);
+    try rig.keys("/nope\r");
+    try rig.waitFor(&.{ .{ .status = refusal_offer }, .{ .editor = "/nope" } });
+    hold.released.set(std.testing.io);
+    try rig.waitFor(&.{
+        .{ .text = "done" },
+        .{ .activity = false },
+        .{ .absent = refusal_offer },
+    });
+    try rig.keys("\r");
+    try rig.waitFor(&.{ .{ .status = refusal_offer }, .{ .editor = "/nope" } });
+    try std.testing.expectEqual(@as(usize, 1), rig.transport.requests.items.len);
 }
 
 test "a waiting message returns on Ctrl+N or at the turn end, and Ctrl+D with the draft warns" {
@@ -4200,7 +4104,7 @@ test "help keeps its command position across nested steps and fetch cancellation
     const model_caption = "Model: openai-api-key · ↑/↓: Move · Enter: Select · Esc: Back";
     try rig.keys("/help\r");
     try rig.waitFor(&.{.{ .text = help_caption }});
-    try rig.keys(core.text.repeat("\x1b[B", 4));
+    try rig.keys(core.text.repeat("\x1b[B", 3));
     try rig.waitFor(&.{.{ .text = " > /model" }});
     try rig.keys("\r");
     try rig.waitFor(&.{.{ .text = model_caption }});
@@ -4859,475 +4763,4 @@ test "a frame timer task failure withdraws the send as message confirmation" {
     try rig.keyFrame("\r");
     try rig.waitFor(&.{ .{ .status = refusal_offer }, .{ .editor = "/nope" } });
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
-}
-
-const access_on = "MCP access is on.";
-
-test "/mcp publishes the instance, and a second gateway reads the outcome of a remote turn" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    const sent = try remote.target("send_message", &instance, ",\"text\":\"Task.\"");
-    defer sent.deinit();
-    try std.testing.expect(!sent.failed);
-    const operation = (try mcp.testing.member(sent.content, "operation")).string;
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    var restarted: mcp.testing.Client = undefined;
-    restarted.init(rig.mcp_directory);
-    defer restarted.deinit();
-    try std.testing.expectEqualStrings(&instance, &try restarted.instance(rig.directory));
-    const rest = try std.testing.allocator.print(",\"operation\":\"{s}\"", .{operation});
-    defer std.testing.allocator.free(rest);
-    const ended = try restarted.target("get_operation", &instance, rest);
-    defer ended.deinit();
-    const status = try mcp.testing.member(ended.content, "status");
-    try std.testing.expectEqualStrings("ended", status.string);
-    try std.testing.expectEqualStrings(
-        "complete",
-        (try mcp.testing.member(ended.content, "outcome")).string,
-    );
-    try std.testing.expectEqualStrings("done", try ended.text("answer"));
-    const turns = try restarted.target("list_turns", &instance, "");
-    defer turns.deinit();
-    const turn = (try mcp.testing.member(turns.content, "turns")).array.items[0];
-    try std.testing.expectEqualStrings("Task.", (try mcp.testing.member(turn, "prompt")).string);
-    const turn_operation = try mcp.testing.member(turn, "operation");
-    try std.testing.expectEqualStrings(operation, turn_operation.string);
-}
-
-test "remote reads keep the notice and the draft, and a second message is refused as busy" {
-    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{.{ .body = providers.testing.reply_stream, .hold = &hold }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    defer hold.released.set(std.testing.io);
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    try rig.keys("draft");
-    try rig.waitFor(&.{.{ .editor = "draft" }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    const initial = try remote.target("get_state", &instance, "");
-    defer initial.deinit();
-    const effort = (try mcp.testing.member(initial.content, "effort")).string;
-    const rest = try std.testing.allocator.print(",\"effort\":\"{s}\"", .{effort});
-    defer std.testing.allocator.free(rest);
-    const unchanged = try remote.target("set_effort", &instance, rest);
-    defer unchanged.deinit();
-    try std.testing.expect(!unchanged.failed);
-    var notices: [2][]const u8 = undefined;
-    var reads: [2]mcp.testing.Client.Called = undefined;
-    for (&notices, &reads) |*notice, *read| {
-        read.* = try remote.target("get_state", &instance, "");
-        const shown = try mcp.testing.member(read.content, "notice");
-        notice.* = (try mcp.testing.member(shown, "text")).string;
-    }
-    defer for (&reads) |*read| read.deinit();
-    try std.testing.expectEqualStrings(notices[0], notices[1]);
-    try rig.waitFor(&.{ .{ .status = notices[0] }, .{ .editor = "draft" } });
-    const sent = try remote.target("send_message", &instance, ",\"text\":\"Task.\"");
-    defer sent.deinit();
-    try std.testing.expect(!sent.failed);
-    try hold.reached.wait(std.testing.io);
-    const refused = try remote.target("send_message", &instance, ",\"text\":\"More.\"");
-    defer refused.deinit();
-    try std.testing.expect(refused.failed);
-    const refusal = try mcp.testing.member(refused.content, "refusal");
-    try std.testing.expectEqualStrings("busy", refusal.string);
-    try rig.waitFor(&.{ .{ .activity = true }, .{ .editor = "draft" } });
-    hold.released.set(std.testing.io);
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false }, .{ .editor = "draft" } });
-}
-
-test "the end of access keeps the accepted turn and revokes the instance id" {
-    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{.{ .body = providers.testing.reply_stream, .hold = &hold }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    defer hold.released.set(std.testing.io);
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    const sent = try remote.target("send_message", &instance, ",\"text\":\"Task.\"");
-    defer sent.deinit();
-    try hold.reached.wait(std.testing.io);
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{ .{ .status = "MCP access is off." }, .{ .activity = true } });
-    const revoked = try remote.target("get_state", &instance, "");
-    defer revoked.deinit();
-    try std.testing.expectEqualStrings(
-        "unknown_instance",
-        (try mcp.testing.member(revoked.content, "failure")).string,
-    );
-    hold.released.set(std.testing.io);
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    try std.testing.expect(!std.mem.eql(u8, &instance, &try remote.instance(rig.directory)));
-}
-
-test "an Esc warning of an ended turn does not cancel a later remote turn at once" {
-    var holds: [2]providers.testing.FakeTransport.Hold = @splat(.{ .io = std.testing.io });
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream, .hold = &holds[0] },
-            .{ .body = providers.testing.reply_stream, .hold = &holds[1] },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    defer for (&holds) |*hold| hold.released.set(std.testing.io);
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    try rig.keys("Task.\r");
-    try holds[0].reached.wait(std.testing.io);
-    try rig.keys("draft");
-    try rig.waitFor(&.{ .{ .editor = "draft" }, .{ .activity = true } });
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{.{ .status = turn_cancel_notice }});
-    holds[0].released.set(std.testing.io);
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    const sent = try remote.target("send_message", &instance, ",\"text\":\"More.\"");
-    defer sent.deinit();
-    try holds[1].reached.wait(std.testing.io);
-    try rig.waitFor(&.{.{ .activity = true }});
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{ .{ .status = turn_cancel_notice }, .{ .activity = true } });
-}
-
-test "a remote turn withdraws a quit warning and its confirmation" {
-    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{.{ .body = providers.testing.reply_stream, .hold = &hold }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    defer hold.released.set(std.testing.io);
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    try rig.keys("draft\x04");
-    const draft_quit_warning = "Press Ctrl+D again to quit. The quit discards the draft.";
-    try rig.waitFor(&.{.{ .status = draft_quit_warning }});
-    const sent = try remote.target("send_message", &instance, ",\"text\":\"Task.\"");
-    defer sent.deinit();
-    try hold.reached.wait(std.testing.io);
-    try rig.waitFor(&.{ .{ .activity = true }, .{ .absent = draft_quit_warning } });
-    hold.released.set(std.testing.io);
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false }, .{ .editor = "draft" } });
-}
-
-test "a remote notice that replaces a quit warning withdraws its confirmation" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    const draft_quit_warning = "Press Ctrl+D again to quit. The quit discards the draft.";
-    try rig.keys("draft\x04");
-    try rig.waitFor(&.{.{ .status = draft_quit_warning }});
-    const unchanged = try remote.target("set_effort", &instance, ",\"effort\":\"xhigh\"");
-    defer unchanged.deinit();
-    try std.testing.expect(!unchanged.failed);
-    try rig.waitFor(&.{ .{ .absent = draft_quit_warning }, .{ .editor = "draft" } });
-    try rig.keys("\x04");
-    try rig.waitFor(&.{ .{ .status = draft_quit_warning }, .{ .editor = "draft" } });
-}
-
-test "an Esc at the prompt does not reach a remote turn that starts within its wait" {
-    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{.{ .body = providers.testing.reply_stream, .hold = &hold }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    defer hold.released.set(std.testing.io);
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    try rig.keys("draft");
-    try rig.waitFor(&.{ .{ .absent = access_on }, .{ .editor = "draft" } });
-    try rig.keys("\x1b");
-    const sent = try remote.target("send_message", &instance, ",\"text\":\"Task.\"");
-    defer sent.deinit();
-    try std.testing.expect(!sent.failed);
-    try hold.reached.wait(std.testing.io);
-    const painted = rig.device.frameCount();
-    rig.clock.advance(escape_wait_ms * 2);
-    try rig.device.waitFrame(painted);
-    try rig.expectSees(&.{ .{ .absent = turn_cancel_notice }, .{ .editor = "draft" } });
-    hold.released.set(std.testing.io);
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-}
-
-test "remote changes fail while the terminal shows a picker, and remote reads still work" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    try rig.keys("/help\r");
-    try rig.waitFor(&.{.{ .text = "Command · ↑/↓" }});
-    for ([_][]const u8{ ",\"text\":\"Task.\"", ",\"effort\":\"low\"" }, 0..) |rest, index| {
-        const refused = if (index == 0)
-            try remote.target("send_message", &instance, rest)
-        else
-            try remote.target("set_effort", &instance, rest);
-        defer refused.deinit();
-        try std.testing.expectEqualStrings("terminal_interaction", try refused.text("failure"));
-    }
-    const read = try remote.target("get_state", &instance, "");
-    defer read.deinit();
-    try std.testing.expectEqualStrings("xhigh", try read.text("effort"));
-    try rig.waitFor(&.{.{ .text = "Command · ↑/↓" }});
-    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
-}
-
-test "a remote fetch of a server names the server in its notice" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{ .{ "openai-api-key", "sk-openai" }, .{ "server-key/llama", "none" } },
-        .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}}}",
-        .model = "gpt-5.6-sol",
-        .replies = &.{.{ .body = "{\"data\":[{\"id\":\"qwen4\"}]}" }},
-    });
-    defer rig.deinit();
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    const target = ",\"account\":\"server-key\",\"server\":\"llama\"";
-    const listed = try remote.target("fetch_models", &instance, target);
-    defer listed.deinit();
-    try rig.waitFor(&.{.{ .status = "Drinky fetched the model list of server-key/llama." }});
-}
-
-test "a remote model fetch shows its caption, refuses messages, and reports its end" {
-    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .store = accounts.testing.planStore("first"),
-        .replies = &.{
-            .{ .stall = &stall },
-            .{ .body = application.testing.plan_models_body },
-            .{ .body = "{\"data\":[]}" },
-            .{ .status = .bad_request },
-            .{ .body = "{\"data\":[]}" },
-        },
-    });
-    defer rig.deinit();
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    const account = ",\"account\":\"openai-plan\"";
-    const canceled = try remote.target("fetch_models", &instance, account);
-    defer canceled.deinit();
-    try stall.reached.wait(std.testing.io);
-    const fetch_caption = "Model fetch: openai-plan · Esc: Cancel";
-    try rig.keys("draft\r");
-    try rig.waitFor(&.{
-        .{ .text = fetch_caption },
-        .{ .status = fetch_message_notice },
-        .{ .editor = "draft" },
-    });
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{
-        .{ .absent = fetch_caption },
-        .{ .status = fetch_cancel_notice },
-        .{ .editor = "draft" },
-    });
-    try std.testing.expect(stall.canceled);
-    try expectFetchOutcome(&remote, &instance, try canceled.text("operation"), &.{
-        .outcome = "canceled",
-    });
-    const listed = try remote.target("fetch_models", &instance, account);
-    defer listed.deinit();
-    try rig.waitFor(&.{
-        .{ .status = "Drinky fetched the model list of openai-plan." },
-        .{ .editor = "draft" },
-    });
-    try expectFetchOutcome(&remote, &instance, try listed.text("operation"), &.{
-        .outcome = "listed",
-    });
-    const models = try remote.target("list_models", &instance, account);
-    defer models.deinit();
-    const first = (try mcp.testing.member(models.content, "models")).array.items[0];
-    try std.testing.expectEqualStrings("gpt-next", (try mcp.testing.member(first, "model")).string);
-    const failed = try remote.target("fetch_models", &instance, account);
-    defer failed.deinit();
-    try rig.waitFor(&.{
-        .{ .absent = fetch_caption },
-        .{ .text = "Drinky could not fetch the model list of openai-plan" },
-    });
-    try expectFetchOutcome(&remote, &instance, try failed.text("operation"), &.{
-        .outcome = "failed",
-        .cause = "ModelListRequestFailed",
-    });
-}
-
-fn expectFetchOutcome(
-    remote: *mcp.testing.Client,
-    instance: *const mcp.discovery.Id,
-    operation: []const u8,
-    expected: *const struct { outcome: []const u8, cause: ?[]const u8 = null },
-) !void {
-    const rest = try std.testing.allocator.print(",\"operation\":\"{s}\"", .{operation});
-    defer std.testing.allocator.free(rest);
-    const ended = try remote.target("get_operation", instance, rest);
-    defer ended.deinit();
-    try std.testing.expectEqualStrings("ended", try ended.text("status"));
-    try std.testing.expectEqualStrings(expected.outcome, try ended.text("outcome"));
-    const cause = expected.cause orelse
-        return std.testing.expectError(error.TestExpectedMember, ended.text("cause"));
-    try std.testing.expectEqualStrings(cause, try ended.text("cause"));
-}
-
-test "a remote clear keeps the draft and names the MCP client, and a terminal clear does not" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = providers.testing.reply_stream },
-        },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    const remote_clear_notice = "An MCP client cleared the conversation.";
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    try rig.keys("First task.\r");
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("/new\r");
-    try rig.waitFor(&.{ .{ .absent = "done" }, .{ .absent = remote_clear_notice } });
-    try rig.keys("Second task.\r");
-    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
-    try rig.keys("draft");
-    const cleared = try remote.target("new_conversation", &instance, "");
-    defer cleared.deinit();
-    try std.testing.expect(!cleared.failed);
-    try rig.waitFor(&.{
-        .{ .absent = "done" },
-        .{ .status = remote_clear_notice },
-        .{ .editor = "draft" },
-    });
-    const turns = try remote.target("list_turns", &instance, "");
-    defer turns.deinit();
-    const listed = (try mcp.testing.member(turns.content, "turns")).array.items;
-    try std.testing.expectEqual(@as(usize, 0), listed.len);
-}
-
-test "the status line shows MCP access while it is on and keeps it across a snapshot" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "key" }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-    const model_label = "Model: openai-api-key/gpt-5.6-sol";
-    const access_label = "MCP: on · " ++ model_label;
-    try rig.waitFor(&.{ .{ .status = model_label }, .{ .absent = "MCP:" } });
-    try rig.keys("/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    try rig.keys("x");
-    try rig.waitFor(&.{ .{ .status = access_label }, .{ .editor = "x" } });
-    try rig.keys("\x7f/mcp\r");
-    try rig.waitFor(&.{.{ .status = "MCP access is off." }});
-    try rig.keys("x");
-    try rig.waitFor(&.{ .{ .status = model_label }, .{ .absent = "MCP:" } });
-    try rig.keys("\x7f/mcp\r");
-    try rig.waitFor(&.{.{ .status = access_on }});
-    try rig.keys("\x04");
-    try rig.finish();
-    _ = rig.app.controller.submit(&.snapshot);
-    try rig.app.screen.paint(rig.device.window, .{ .awake_ms = 0, .boot_ms = 0 }, &null);
-    try rig.expectSees(&.{.{ .status = access_label }});
-}
-
-test "the startup config turns on MCP access, keeps the sign-in notice, and /mcp turns it off" {
-    var rig: Rig = undefined;
-    try rig.init(&.{ .config = "{\"interface\":{\"mcp_access\":true}}" });
-    defer rig.deinit();
-    try rig.waitFor(&.{
-        .{ .text = "Sign in · ↑/↓" },
-        .{ .status = "Select an account to sign in." },
-    });
-    var remote: mcp.testing.Client = undefined;
-    remote.init(rig.mcp_directory);
-    defer remote.deinit();
-    const instance = try remote.instance(rig.directory);
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{.{ .absent = "Sign in · ↑/↓" }});
-    try rig.keys("x");
-    try rig.waitFor(&.{ .{ .status = "MCP: on · " }, .{ .editor = "x" } });
-    try rig.keys("\x7f/mcp\r");
-    try rig.waitFor(&.{.{ .status = "MCP access is off." }});
-    const revoked = try remote.target("get_state", &instance, "");
-    defer revoked.deinit();
-    try std.testing.expectEqualStrings(
-        "unknown_instance",
-        (try mcp.testing.member(revoked.content, "failure")).string,
-    );
 }

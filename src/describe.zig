@@ -15,7 +15,6 @@ pub const run_instructions =
 
 const config_keys = struct {
     const verbose = application.support.config.keyPath("interface.verbose");
-    const mcp_access = application.support.config.keyPath("interface.mcp_access");
     const window_pages = application.support.config.keyPath("interface.window_pages");
     const gauge_percent_warning = application.support.config.keyPath(
         "interface.gauge_percent_warning",
@@ -63,7 +62,6 @@ fn write(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writeSubagents(writer);
     try writer.writeAll(tool_processes);
     try writeHeadless(writer);
-    try writeAccess(writer);
     try writeResume(writer);
 }
 
@@ -78,11 +76,10 @@ fn writeCommands(writer: *std.Io.Writer) !void {
     }
     try writer.writeAll(
         "\nA command refuses text after its name unless its row names trailing text. " ++
-            "The " ++ reference.line(.mcp) ++ " and " ++ reference.line(.verbose) ++
-            " commands also work while a turn or a model fetch runs. " ++
-            "During that work, the line `/` or `" ++ reference.line(.help) ++ "` lists the " ++
+            "The " ++ reference.line(.verbose) ++ " command also works while a turn runs. " ++
+            "During a turn, the line `/` or `" ++ reference.line(.help) ++ "` lists the " ++
             "commands that work then. " ++
-            "Drinky refuses other commands during that work. The draft stays in both cases.\n",
+            "Drinky refuses other commands during a turn. The draft stays in both cases.\n",
     );
     try writer.print(
         \\
@@ -91,8 +88,8 @@ fn writeCommands(writer: *std.Io.Writer) !void {
         \\
         \\`/new` clears the conversation. Without the config key `{[retain]s}`, Drinky keeps no
         \\history of old conversations. Each clear of the conversation also reads the config file,
-        \\the sandbox file, the instruction files, and the skills again. A clear through MCP reads
-        \\them again too. The transcript of the new conversation shows each problem of these files.
+        \\the sandbox file, the instruction files, and the skills again. The transcript of the new
+        \\conversation shows each problem of these files.
         \\
         \\`/verbose` toggles the displayed detail for the current session, even during a turn.
         \\Verbose starts off by default. The config key `{[verbose]s}` can change that default.
@@ -197,16 +194,6 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\also list the servers of `{[account]s}` first, but only the servers with a key. After a
         \\sign-in to a server, the model step lists the models of that server.
         \\
-        \\A model fetch outside the model picker shows the caption `Model fetch:` and its account
-        \\above the editor. For a server, the caption shows `{[account]s}/<server>`. An MCP
-        \\client can start such a fetch. The fetch takes these keys:
-        \\
-        \\- Enter runs `/mcp` or `/verbose` and clears its command line. Enter on `/` or `/help`
-        \\  lists the commands that work during the fetch. Enter refuses other lines and keeps
-        \\  them.
-        \\- Esc or Ctrl+D cancels the fetch and keeps the draft.
-        \\- Ctrl+C clears a draft, and it cancels the fetch at an empty editor.
-        \\
         \\A running turn takes these keys:
         \\
         \\- Enter sends the line as a waiting message and clears the editor. The caption above the
@@ -216,10 +203,10 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\- When the turn ends, each waiting message that did not join returns to the editor before
         \\  the draft. After a final reply, the user can read the answer first.
         \\- After a cancel, Enter sends no message until the turn ends. The draft stays.
-        \\- Enter runs `/mcp` or `/verbose` and clears its command line. Enter on `/` or `/help`
-        \\  lists the commands that work during a turn and keeps the line. Other slash commands
-        \\  get a refusal. After the refusal of an unknown command, an unknown skill, or an
-        \\  argument, a second Enter sends the line as a waiting message.
+        \\- Enter runs `/verbose` and clears its command line. Enter on `/` or `/help` lists the
+        \\  commands that work during a turn and keeps the line. Other slash commands get a
+        \\  refusal. After the refusal of an unknown command, an unknown skill, or an argument, a
+        \\  second Enter sends the line as a waiting message.
         \\- Ctrl+N returns every waiting message to the editor before the draft.
         \\- After a `bash` command runs for {[command_seconds]d} seconds, the caption above the
         \\  editor names its main command. The caption also shows the time of the command and the
@@ -244,9 +231,9 @@ fn writeKeys(writer: *std.Io.Writer) !void {
         \\the picker. During a model fetch in a picker, each of these keys cancels only the fetch
         \\and keeps the step.
         \\
-        \\This section names the keys of the prompt, a sign-in, a key step, a model fetch, a turn,
-        \\and a picker. A full-window page states its own keys in its header, and the editor
-        \\carries the movement keys of a text field.
+        \\This section names the keys of the prompt, a sign-in, a key step, a turn, and a picker.
+        \\A full-window page states its own keys in its header, and the editor carries the
+        \\movement keys of a text field.
         \\
     , .{
         .repeat = reference.repeat_window_ms,
@@ -270,10 +257,6 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "The config key `" ++ config_keys.verbose ++ "` sets the initial state of " ++
             "`/verbose`. The /verbose command changes only the current session. " ++
             "A clear of the conversation keeps the current state.\n\n" ++
-            "The config key `" ++ config_keys.mcp_access ++ "` sets the initial MCP access. " ++
-            "The value true turns on access at startup. The value false keeps it off. " ++
-            "The /mcp command changes only the current session. " ++
-            "A clear of the conversation keeps the current access.\n\n" ++
             "The config key `" ++ config_keys.window_pages ++ "` sets the pages of the newest " ++
             "conversation that Drinky keeps on the screen. One page is one window height. " ++
             "A higher count keeps more of the conversation and costs more work per frame. " ++
@@ -415,37 +398,6 @@ fn writeHeadless(writer: *std.Io.Writer) !void {
     });
 }
 
-fn writeAccess(writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    try writer.print(
-        \\
-        \\## MCP access
-        \\
-        \\`/mcp` turns MCP access to this instance on or off. The command works while a turn runs
-        \\and changes no conversation. While access is on, the status line shows `MCP: on`. Each
-        \\start of access gives the instance a new id, so the end of access revokes every id that a
-        \\client knows. Accepted work continues after the end.
-        \\
-        \\Access starts off by default. The config key `{[mcp_access]s}` can turn it on at
-        \\startup. A successful start shows no notice. When access cannot start, the transcript
-        \\shows the failure. `/mcp` changes no config file.
-        \\
-        \\The command `drinky mcp` starts an MCP server on stdin and stdout for a client such as
-        \\Codex. It speaks the MCP protocol version 2026-07-28 alone. The server finds each instance
-        \\with MCP access, so the client needs one entry for all instances.
-        \\
-        \\A client can read the state and the prompts. It can send a message, load a skill, cancel
-        \\work, and try a failed turn again. It can also clear the conversation, fetch a model
-        \\list, and select a saved model and the effort. The terminal shows a notice when a client
-        \\clears the conversation. A client cannot rewind the conversation or remove a turn. It
-        \\cannot sign in or out. A remote request that changes the instance fails while the
-        \\terminal shows a picker, a page, or a sign-in.
-        \\
-        \\MCP access lets another agent submit work to this agent. Drinky has no permission gate, so
-        \\access is as powerful as the terminal.
-        \\
-    , .{ .mcp_access = config_keys.mcp_access });
-}
-
 fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.print(
         \\
@@ -468,13 +420,12 @@ fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\  `--resume` and without `{[retain_key]s}`, it then saves no session.
         \\- The file holds the model conversation, the transcript, the `/rewind` prompts, the
         \\  waiting messages, and the draft. It also holds the account, the model, the effort, the
-        \\  cost, the context tokens, the `/verbose` value, and the MCP access.
+        \\  cost, the context tokens, and the `/verbose` value.
         \\- Drinky saves the file after each reply, each tool call, and each change through a
         \\  command. It saves the draft one second after the last key press. The file holds no
         \\  reply that streams.
         \\- The file exists only while the session holds work: a conversation, a draft, or a waiting
-        \\  message. Without `{[retain_key]s}`, `/new` and a clear through MCP delete it when no
-        \\  draft stays.
+        \\  message. Without `{[retain_key]s}`, `/new` deletes it when no draft stays.
         \\- A quit with Ctrl+D or Ctrl+C tells the terminal to forget the command. Without
         \\  `{[retain_key]s}`, the quit also deletes the file. A signal or the loss of the terminal
         \\  keeps both.
@@ -515,9 +466,9 @@ fn writeResume(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\  `~/.drinky/sessions/`. It does so also while `{[resume_key]s}` is off or the terminal
         \\  sets no `OSC7577_TOKEN`. A `drinky run` saves no file.
         \\- A quit keeps the file of a conversation without the draft, because the quit discards
-        \\  the draft. `/new` and a clear through MCP keep the file of the old conversation and
-        \\  start a new file. While the resume is on and the terminal sets the token, Drinky then
-        \\  reports the new file to the terminal.
+        \\  the draft. `/new` keeps the file of the old conversation and starts a new file. While
+        \\  the resume is on and the terminal sets the token, Drinky then reports the new file to
+        \\  the terminal.
         \\- A clear reads the key again, and the new value decides about the old conversation. When
         \\  the key turns on, the old conversation gets a file. When the key turns off, the clear
         \\  deletes a file that only the key kept.
@@ -556,19 +507,15 @@ fn checkReference(gpa: std.mem.Allocator) !void {
     const preferences = std.mem.find(u8, text, "## Terminal preferences").?;
     const subagents = std.mem.find(u8, text, "## Subagents").?;
     const headless = std.mem.find(u8, text, "## Headless mode").?;
-    const access = std.mem.find(u8, text, "## MCP access").?;
     const resume_index = std.mem.find(u8, text, "## Program resume").?;
     try std.testing.expect(commands < keys and keys < preferences and preferences < subagents);
-    try std.testing.expect(subagents < headless and headless < access);
-    try std.testing.expect(access < resume_index);
+    try std.testing.expect(subagents < headless and headless < resume_index);
     const resume_text = text[resume_index..];
     try std.testing.expect(std.mem.find(u8, resume_text, "OSC7577_TOKEN") != null);
     try std.testing.expect(std.mem.find(u8, resume_text, config_keys.session_resume) != null);
     try std.testing.expect(
         std.mem.find(u8, resume_text, config_keys.session_retention_days) != null,
     );
-    try std.testing.expect(std.mem.find(u8, text[access..], "`drinky mcp`") != null);
-    try std.testing.expect(std.mem.find(u8, text[access..], config_keys.mcp_access) != null);
     for (reference.summaries) |summary| {
         const row = try gpa.print("- `/{s}` — {s}.", .{ summary.name, summary.summary });
         defer gpa.free(row);
@@ -580,9 +527,9 @@ fn checkReference(gpa: std.mem.Allocator) !void {
     defer gpa.free(repeat);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text[keys..preferences], repeat));
     for ([_][]const u8{
-        config_keys.verbose,             config_keys.mcp_access,
-        config_keys.window_pages,        config_keys.gauge_percent_warning,
-        config_keys.gauge_percent_error, config_keys.animation,
+        config_keys.verbose,               config_keys.window_pages,
+        config_keys.gauge_percent_warning, config_keys.gauge_percent_error,
+        config_keys.animation,
     }) |key| try std.testing.expect(std.mem.find(u8, text[preferences..subagents], key) != null);
     for ([_][]const u8{
         application.support.effort_levels,      application.support.environment.model,
@@ -592,5 +539,5 @@ fn checkReference(gpa: std.mem.Allocator) !void {
     for ([_][]const u8{
         application.support.effort_levels,    application.reference.nested,
         application.support.environment.bash,
-    }) |fact| try std.testing.expect(std.mem.find(u8, text[headless..access], fact) != null);
+    }) |fact| try std.testing.expect(std.mem.find(u8, text[headless..resume_index], fact) != null);
 }

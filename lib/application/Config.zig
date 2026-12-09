@@ -19,7 +19,6 @@ retry: core.Retry = .{},
 bash: tools.Context.Bash = .{},
 window_pages: usize = Settings.window_pages_default,
 verbose: bool = (Settings{}).verbose,
-mcp_access: bool = (Settings{}).mcp_access,
 gauge: Settings.Gauge = .{},
 animation: Settings.Animation = (Settings{}).animation,
 session_resume: bool = (File.Session{}).@"resume",
@@ -98,7 +97,6 @@ const File = struct {
     const Interface = struct {
         window_pages: usize = Settings.window_pages_default,
         verbose: bool = (Settings{}).verbose,
-        mcp_access: bool = (Settings{}).mcp_access,
         gauge_percent_warning: f64 = gauge_default.percent_warning,
         gauge_percent_error: f64 = gauge_default.percent_error,
         animation: JsonString = .{ .value = @tagName((Settings{}).animation) },
@@ -305,10 +303,6 @@ const keys = [_]Key{
     .{
         .path = "interface.verbose",
         .description = "The initial detail preference of the frontend.",
-    },
-    .{
-        .path = "interface.mcp_access",
-        .description = "The initial MCP access preference of the frontend.",
     },
     .{
         .path = "interface.window_pages",
@@ -627,9 +621,9 @@ pub fn document(
         \\change to that file applies at the next clear or start, and never to the conversation
         \\that runs now. Tell the user so. `session.retain` is the exception, because the value
         \\that a clear reads decides whether the clear keeps the old conversation. A clear keeps
-        \\the current detail and MCP access preferences of the frontend, so `interface.verbose`
-        \\and `interface.mcp_access` apply only at the next start. `session.resume`,
-        \\`session.retention_days`, and `default_effort` also apply only at the next start.
+        \\the current detail preference of the frontend, so `interface.verbose` applies only at
+        \\the next start. `session.resume`, `session.retention_days`, and `default_effort` also
+        \\apply only at the next start.
         \\
         \\The file is optional, so create it when it is absent. Any subset of the keys below is
         \\valid, and an absent key keeps its default. A dot shows a nested JSON object. Empty
@@ -886,7 +880,6 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         },
         .window_pages = window_pages,
         .verbose = interface.verbose,
-        .mcp_access = interface.mcp_access,
         .gauge = gauge,
         .animation = animation,
         .session_resume = session.@"resume",
@@ -1226,21 +1219,18 @@ test "load reads the interface section" {
     try std.testing.expect(empty.gauge_dropped == null);
 }
 
-test "verbosity and MCP access default to off and accept both boolean values" {
-    const cases = [_]struct { data: []const u8, verbose: bool = false, mcp_access: bool = false }{
+test "verbosity defaults to off and accepts both boolean values" {
+    const cases = [_]struct { data: []const u8, verbose: bool = false }{
         .{ .data = "{}" },
         .{ .data = "{\"interface\":{}}" },
         .{ .data = "{\"interface\":{\"window_pages\":3}}" },
         .{ .data = "{\"interface\":{\"verbose\":true}}", .verbose = true },
         .{ .data = "{\"interface\":{\"verbose\":false}}" },
-        .{ .data = "{\"interface\":{\"mcp_access\":true}}", .mcp_access = true },
-        .{ .data = "{\"interface\":{\"mcp_access\":false}}" },
     };
     for (cases) |case| {
         var config = try loadDataForTest(case.data);
         defer config.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.verbose, config.verbose);
-        try std.testing.expectEqual(case.mcp_access, config.mcp_access);
         try std.testing.expectEqual(@as(usize, 0), config.unknown_keys.len);
     }
 }

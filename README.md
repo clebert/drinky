@@ -88,9 +88,7 @@ reads a built-in reference and can change the config file for you.
   `write` and `edit` tools refuse a matching file until the conversation holds the skill.
 - **Subagents.** The `subagent` tool starts a second Drinky with a model of any signed-in account.
   For example, a GPT model can review the work of a Claude conversation.
-- **Headless mode and MCP.** The `drinky run` command answers one prompt from stdin. The
-  `drinky mcp` command lets a local MCP client send work to a running Drinky instance. For example,
-  you can control Drinky by voice through Codex. `/mcp` turns this access on or off.
+- **Headless mode.** The `drinky run` command answers one prompt from stdin.
 
 The optional `~/.drinky/config.json` file sets instruction files, required skills, limits, and
 interface settings. [`.agents/SYSTEM.md`](.agents/SYSTEM.md) is an example of an instruction file.
@@ -131,8 +129,7 @@ conversation with `/new`. The tools cannot change this file.
 ```
 
 The sandbox guards against mistakes of the agent, not against a hostile agent. Run Drinky in a
-container or a virtual machine for an untrusted repository. MCP access starts off unless the config
-file turns it on. While it is on, any process of the same user can submit work to the instance.
+container or a virtual machine for an untrusted repository.
 
 ## License
 

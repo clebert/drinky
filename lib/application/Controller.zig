@@ -51,7 +51,6 @@ surface: Surface,
 closing: std.atomic.Value(bool) = .init(false),
 work: Work = .idle,
 operation_next: u64 = 1,
-fetch_end: ?Event.FetchEnd = null,
 paste_pending: bool = false,
 response: Response = .{},
 recovered: ?[]const u8 = null,
@@ -81,7 +80,6 @@ returned: std.ArrayList([]const u8) = .empty,
 const Kept = struct {
     draft: std.ArrayList(u8) = .empty,
     verbose: bool = false,
-    mcp_access: bool = false,
 };
 
 const Scope = enum { session, conversation };
@@ -189,18 +187,6 @@ pub const Handle = opaque {
         const self = controllerOf(handle);
         return self.keyText(target) catch core.fatal.outOfMemory();
     }
-    pub fn state(handle: *Handle) State {
-        return controllerOf(handle).currentState();
-    }
-    pub fn operation(handle: *Handle, id: u64) query.Operation {
-        const self = controllerOf(handle);
-        if (self.work.view().operation() == id) return .running;
-        if (self.fetch_end) |ended| {
-            if (ended.operation == id) return .{ .fetch_ended = ended.outcome };
-        }
-        const index = self.turns.find(id) orelse return .unknown;
-        return .{ .turn_ended = self.turns.all()[index].end orelse return .unknown };
-    }
     pub fn sessionFile(handle: *Handle) ?[]const u8 {
         const file = if (controllerOf(handle).session_file) |*file| file else return null;
         return file.path;
@@ -278,7 +264,7 @@ pub const Command = union(enum) {
     end_session,
 
     pub const Waiting = struct { operation: u64, text: []const u8 };
-    pub const Interface = struct { draft: []const u8, verbose: bool, mcp_access: bool };
+    pub const Interface = struct { draft: []const u8, verbose: bool };
     pub const Skill = struct { name: []const u8, arguments: []const u8, line: []const u8 };
     pub const Callback = struct { operation: u64, line: []const u8 };
     pub const Target = struct { account: usize, server: ?[]const u8 = null };
@@ -417,11 +403,7 @@ const Work = union(enum) {
                 .server = sign_in.server,
                 .callback = sign_in.callback,
             } },
-            .fetch => |fetch| .{ .fetch = .{
-                .operation = fetch.id,
-                .account = fetch.account,
-                .server = fetch.server,
-            } },
+            .fetch => |fetch| .{ .fetch = fetch.id },
         };
     }
 };
@@ -479,12 +461,7 @@ pub const Event = union(enum) {
         server: ?accounts.Servers.Name = null,
         signed_in: bool,
     };
-    pub const FetchEnd = struct {
-        operation: u64,
-        account: usize,
-        server: ?accounts.Servers.Name = null,
-        outcome: query.FetchOutcome,
-    };
+    pub const FetchEnd = struct { operation: u64, listed: bool };
 
     pub fn dupe(self: *const Event, gpa: std.mem.Allocator) error{OutOfMemory}!Event {
         return switch (self.*) {
@@ -694,7 +671,6 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     self.settings = .{
         .window_pages = config.window_pages,
         .verbose = config.verbose,
-        .mcp_access = config.mcp_access,
         .gauge = config.gauge,
         .animation = config.animation,
     };
@@ -708,7 +684,6 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     errdefer self.surface.deinit();
     errdefer self.closing.store(true, .release);
     self.kept.verbose = self.settings.verbose;
-    self.kept.mcp_access = self.settings.mcp_access;
     errdefer self.releaseSession();
     errdefer self.dropOffer();
     if (options.startup == .session) try self.openSessionFile(options.saving);
@@ -1497,10 +1472,7 @@ fn changed(self: *Controller) void {
 }
 
 fn endTurn(self: *Controller, outcome: *const core.Session.Outcome) !void {
-    try self.turns.end(self.surface.transcript.entries().len, &.{
-        .outcome = outcome.*,
-        .answer = self.surface.answer.items,
-    });
+    self.turns.end(self.surface.transcript.entries().len);
     self.dropOffer();
     try self.refreshBranch();
     if (self.startup == .run) return;
@@ -1775,14 +1747,8 @@ fn finishCheck(self: *Controller, ended: *const accounts.Registry.Event.KeyEnd) 
     try self.completeSignIn(&sign_in, &checked.commit);
 }
 
-fn endFetch(self: *Controller, fetch: *const Work.Fetch, outcome: query.FetchOutcome) void {
-    self.fetch_end = .{
-        .operation = fetch.id,
-        .account = fetch.account,
-        .server = fetch.server,
-        .outcome = outcome,
-    };
-    self.emit(&.{ .fetch_ended = self.fetch_end.? });
+fn endFetch(self: *Controller, fetch: *const Work.Fetch, listed: bool) void {
+    self.emit(&.{ .fetch_ended = .{ .operation = fetch.id, .listed = listed } });
 }
 
 fn finishFetch(self: *Controller, ended: *const accounts.Registry.Event.FetchEnd) !void {
@@ -1794,12 +1760,12 @@ fn finishFetch(self: *Controller, ended: *const accounts.Registry.Event.FetchEnd
         self.clients.close();
         try self.sync();
     }
-    if (fetch.canceled) return self.endFetch(&fetch, .canceled);
+    if (fetch.canceled) return self.endFetch(&fetch, false);
     const refresh = &ended.refresh;
     if (refresh.models_error) |err| std.debug.assert(err != error.Canceled);
     if (Record.Event.fromRefresh(fetch.account, server, refresh)) |report|
         try self.recordEvent(&report);
-    self.endFetch(&fetch, if (refresh.models_error) |err| .{ .failed = err } else .listed);
+    self.endFetch(&fetch, refresh.models_error == null);
     const err = refresh.models_error orelse return;
     if (err != error.TokenGrantRejected and err != error.ModelListUnauthorized) return;
     const target: accounts.Registry.Target = .{ .account = fetch.account, .server = fetch.server };
@@ -2010,12 +1976,10 @@ fn keepInterface(self: *Controller, interface: *const Command.Interface) !void {
     if (self.returned.items.len > 0) self.persist_pending = true;
     self.releaseReturned();
     if (std.mem.eql(u8, self.kept.draft.items, interface.draft) and
-        self.kept.verbose == interface.verbose and
-        self.kept.mcp_access == interface.mcp_access) return;
+        self.kept.verbose == interface.verbose) return;
     self.kept.draft.clearRetainingCapacity();
     try self.kept.draft.appendSlice(self.gpa, interface.draft);
     self.kept.verbose = interface.verbose;
-    self.kept.mcp_access = interface.mcp_access;
     self.persist_pending = true;
 }
 
@@ -2194,11 +2158,9 @@ fn restoreSession(
     try self.returned.ensureTotalCapacity(self.gpa, content.waiting.len);
     for (content.waiting) |text| self.returned.appendAssumeCapacity(try self.gpa.dupe(u8, text));
     self.kept.verbose = content.verbose;
-    self.kept.mcp_access = content.mcp_access;
     self.settings.verbose = content.verbose;
-    self.settings.mcp_access = content.mcp_access;
     const last = if (content.turns.len > 0) &content.turns[content.turns.len - 1] else return;
-    if (last.end == null) try self.closeInterruptedTurn(content);
+    if (!last.ended) try self.closeInterruptedTurn(content);
 }
 
 fn validateSession(content: *const SessionFile.Content) error{InvalidSession}!void {
@@ -2209,7 +2171,7 @@ fn validateSession(content: *const SessionFile.Content) error{InvalidSession}!vo
         const range = turn.range;
         if (range.start < position or range.end < range.start) return error.InvalidSession;
         if (range.end > content.records.len) return error.InvalidSession;
-        if (turn.end == null and (index + 1 < turns.len or range.end != range.start or
+        if (!turn.ended and (index + 1 < turns.len or range.end != range.start or
             content.durable.items.len + content.durable.pending.len == 0))
             return error.InvalidSession;
         if (turn.prompt != null and !promptsTurn(content.durable.prompts, index))
@@ -2255,10 +2217,7 @@ fn closeInterruptedTurn(self: *Controller, content: *const SessionFile.Content) 
     const transcript = &self.surface.transcript;
     try transcript.append(&.{ .event = .{ .request_failed = .from(&failure) } }, .{});
     transcript.closeWork(&.{ .time_ms = content.awake_ms, .status = .failed });
-    try self.turns.end(transcript.entries().len, &.{
-        .outcome = .{ .failed = failure },
-        .answer = "",
-    });
+    self.turns.end(transcript.entries().len);
     self.dropOffer();
     try self.offerRetry(&failure);
 }
@@ -2368,7 +2327,6 @@ fn encodeSession(
         .waiting = waiting.items,
         .draft = draft,
         .verbose = self.kept.verbose,
-        .mcp_access = self.kept.mcp_access,
     };
     return SessionFile.encode(gpa, &content);
 }
@@ -2419,7 +2377,7 @@ test "controllers own frontend text and compose it with shared instructions and 
 test "session startup exposes validated settings and acknowledges unchanged project refreshes" {
     var rig: testing.Rig = undefined;
     try rig.init(
-        &.{ .config = "{\"interface\":{\"verbose\":true,\"mcp_access\":true,\"window_pages\":64," ++
+        &.{ .config = "{\"interface\":{\"verbose\":true,\"window_pages\":64," ++
             "\"gauge_percent_warning\":10,\"gauge_percent_error\":20,\"animation\":\"sweep\"}}" },
     );
     defer rig.deinit();
@@ -2427,7 +2385,6 @@ test "session startup exposes validated settings and acknowledges unchanged proj
     defer initial.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), initial.records.len);
     try std.testing.expect(initial.settings.verbose);
-    try std.testing.expect(initial.settings.mcp_access);
     try std.testing.expectEqual(@as(usize, 64), initial.settings.window_pages);
     try std.testing.expectEqual(@as(f64, 10), initial.settings.gauge.percent_warning);
     try std.testing.expectEqual(Settings.Animation.sweep, initial.settings.animation);
@@ -2440,11 +2397,11 @@ test "session startup exposes validated settings and acknowledges unchanged proj
     try std.testing.expectEqualStrings("changed", snapshot.state.branch.?);
 }
 
-test "a clear reads the files again, reports them, and keeps the verbose and MCP access values" {
+test "a clear reads the files again, reports them, and keeps the verbose value" {
     const gpa = std.testing.allocator;
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .config = "{\"interface\":{\"verbose\":true,\"mcp_access\":true}}",
+        .config = "{\"interface\":{\"verbose\":true}}",
         .files = &.{.{ "AGENTS.md", "Old project rule." }},
         .replies = &.{.{ .body = providers.testing.reply_stream }},
     });
@@ -2461,7 +2418,7 @@ test "a clear reads the files again, reports them, and keeps the verbose and MCP
         "{\"user_instructions\":[{\"path\":\"../rules.md\"}]," ++
             "\"required_skills\":[{\"glob\":\"**/*.zig\",\"skill\":\"fresh\"}]," ++
             "\"bash\":{\"timeout_ms\":300000}," ++
-            "\"interface\":{\"verbose\":false,\"mcp_access\":false,\"window_pages\":12," ++
+            "\"interface\":{\"verbose\":false,\"window_pages\":12," ++
             "\"animation\":\"sweep\"},\"mystery\":1}",
     );
     try std.testing.expect(rig.send(&.new_conversation).accepted());
@@ -2475,7 +2432,7 @@ test "a clear reads the files again, reports them, and keeps the verbose and MCP
     const cleared = try rig.snapshot();
     defer cleared.deinit(gpa);
     try std.testing.expectEqualDeep(adopted.display, cleared.settings.display());
-    try std.testing.expect(cleared.settings.verbose and cleared.settings.mcp_access);
+    try std.testing.expect(cleared.settings.verbose);
     try std.testing.expectEqualStrings(
         "mystery",
         testing.eventOf(cleared.records, .config_key_unknown).?.key,
@@ -2794,10 +2751,10 @@ test "a key of one server signs in that server, and its sign-out keeps the model
         .account = account,
         .server = "mlx",
     } }).accepted());
-    try std.testing.expect(rig.controller.state().choice.usesModel(account, "llama/qwen4"));
     try std.testing.expect(!rig.controller.listServers()[1].authenticated);
     const snapshot = try rig.snapshot();
     defer snapshot.deinit(std.testing.allocator);
+    try std.testing.expect(snapshot.state.choice.usesModel(account, "llama/qwen4"));
     const signed_out = testing.eventOf(snapshot.records, .signed_out).?;
     try std.testing.expectEqualStrings("mlx", signed_out.server.?);
     try std.testing.expect(signed_out.next == .unchanged);
@@ -2849,16 +2806,17 @@ test "a sign-out of the last server hands the choice to another account" {
     defer rig.deinit();
     const account = accounts.testing.server_key;
     try std.testing.expect(rig.send(&.{ .select_account = account }).accepted());
-    try std.testing.expect(rig.controller.state().choice.isActive(account));
+    const selected = try rig.snapshot();
+    defer selected.deinit(std.testing.allocator);
+    try std.testing.expect(selected.state.choice.isActive(account));
 
     try std.testing.expect(rig.send(&.{ .sign_out = .{
         .account = account,
         .server = "llama",
     } }).accepted());
-    const choice = rig.controller.state().choice;
-    try std.testing.expect(choice.isActive(accounts.testing.openai_api_key));
     const snapshot = try rig.snapshot();
     defer snapshot.deinit(std.testing.allocator);
+    try std.testing.expect(snapshot.state.choice.isActive(accounts.testing.openai_api_key));
     const signed_out = testing.eventOf(snapshot.records, .signed_out).?;
     try std.testing.expect(signed_out.next == .use);
 }
@@ -2886,11 +2844,10 @@ test "a sign-out of the active server keeps the account while another server has
         .account = account,
         .server = "llama",
     } }).accepted());
-    const choice = rig.controller.state().choice;
-    try std.testing.expect(choice.isActive(account));
-    try std.testing.expect(choice.modelName() == null);
     const snapshot = try rig.snapshot();
     defer snapshot.deinit(std.testing.allocator);
+    try std.testing.expect(snapshot.state.choice.isActive(account));
+    try std.testing.expect(snapshot.state.choice.modelName() == null);
     const signed_out = testing.eventOf(snapshot.records, .signed_out).?;
     try std.testing.expectEqualStrings("llama", signed_out.server.?);
     try std.testing.expect(signed_out.next == .use);
@@ -2966,9 +2923,12 @@ test "a turn refuses send_message, and a waiting message joins after tool result
     const next = rig.send(&.{ .send_message = "Next." }).operation.?;
     try stall.reached.wait(std.testing.io);
     try std.testing.expect(sendWaiting(&rig, next, "Later.").accepted());
+    rig.skip();
     try std.testing.expect(rig.send(&.{ .cancel = next }).accepted());
+    const canceling = try rig.state(.turn);
+    defer canceling.deinit(std.testing.allocator);
     const canceled: State.Work = .{ .turn = .{ .operation = next, .waiting = 0 } };
-    try std.testing.expectEqual(canceled, rig.controller.state().work);
+    try std.testing.expectEqual(canceled, canceling.work);
     try expectReturned(&rig, &.{"Later."});
     try expectRefusal(sendWaiting(&rig, next, "Blocked."), .busy);
     try rig.expectTurn(.canceled);
@@ -3370,37 +3330,6 @@ test "turn facts mark mutating work, and a rewind applies at once through a stab
     try std.testing.expect(std.mem.find(u8, request, "First task.") == null);
 }
 
-test "a turn keeps its outcome and answer under its operation id until a rewind drops it" {
-    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .stall = &stall },
-        .{ .body = providers.testing.reply_stream },
-    } });
-    defer rig.deinit();
-    try std.testing.expect(rig.controller.operation(1) == .unknown);
-    const started = rig.send(&.{ .send_message = "First task." });
-    const id = started.operation.?;
-    try stall.reached.wait(std.testing.io);
-    const running: State.Work = .{ .turn = .{ .operation = id, .waiting = 0 } };
-    try std.testing.expectEqual(running, rig.controller.state().work);
-    try std.testing.expect(rig.controller.operation(id) == .running);
-    _ = rig.send(&.{ .cancel = id });
-    try rig.expectTurn(.canceled);
-    try std.testing.expect(rig.controller.state().work == .idle);
-    try std.testing.expect(rig.controller.operation(id).turn_ended.outcome == .canceled);
-    const second = rig.send(&.{ .send_message = "Second task." }).operation.?;
-    try rig.expectTurn(.stopped);
-    try std.testing.expectEqual(id, rig.controller.listTurns()[0].id);
-    try std.testing.expectEqual(second, rig.controller.listTurns()[1].id);
-    const ended = rig.controller.operation(second).turn_ended;
-    try std.testing.expectEqual(core.Session.Outcome{ .stopped = .complete }, ended.outcome);
-    try std.testing.expectEqualStrings("done", ended.answer);
-    try std.testing.expect(rig.send(&.{ .rewind = second }).accepted());
-    try std.testing.expect(rig.controller.operation(second) == .unknown);
-    try std.testing.expect(rig.controller.operation(id) == .turn_ended);
-}
-
 test "a removed skill turn recovers the exact submitted line" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
@@ -3560,7 +3489,9 @@ test "the account and model lists take the saves of another instance after the w
 
     const selected = rig.send(&.{ .select_account = deepseek });
     try std.testing.expect(selected.accepted() and selected.operation == null);
-    try std.testing.expectEqual(@as(?usize, deepseek), rig.controller.state().choice.account);
+    const chosen = try rig.snapshot();
+    defer chosen.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, deepseek), chosen.state.choice.account);
     try std.testing.expectEqual(@as(usize, 1), rig.transport.requests.items.len);
 }
 
@@ -3750,16 +3681,10 @@ fn startPlanFetch(rig: *testing.Rig) !u64 {
     return response.operation.?;
 }
 
-fn expectFetchEnd(
-    rig: *testing.Rig,
-    operation: u64,
-    outcome: std.meta.Tag(query.FetchOutcome),
-) !void {
+fn expectFetchEnd(rig: *testing.Rig, operation: u64, listed: bool) !void {
     const ended = (try rig.eventOf(.fetch_ended)).fetch_ended;
     try std.testing.expectEqual(operation, ended.operation);
-    try std.testing.expectEqual(accounts.testing.openai_plan, ended.account);
-    try std.testing.expectEqual(outcome, std.meta.activeTag(ended.outcome));
-    try std.testing.expectEqual(ended.outcome, rig.controller.operation(operation).fetch_ended);
+    try std.testing.expectEqual(listed, ended.listed);
 }
 
 fn expectRequest(rig: *const testing.Rig, index: usize, text: []const u8) !void {
@@ -3838,7 +3763,7 @@ test "a rejected refresh during a model fetch reports no account and allows a si
     try rig.init(&options);
     defer rig.deinit();
     const operation = try startPlanFetch(&rig);
-    try expectFetchEnd(&rig, operation, .failed);
+    try expectFetchEnd(&rig, operation, false);
     const lost = try rig.eventOf(.no_account);
     lost.deinit(std.testing.allocator);
     const selection = rig.send(&.{ .select_account = accounts.testing.openai_plan });
@@ -3863,7 +3788,7 @@ test "a model fetch renews a rejected access token once and lists the models" {
     try rig.init(&options);
     defer rig.deinit();
     const operation = try startPlanFetch(&rig);
-    try expectFetchEnd(&rig, operation, .listed);
+    try expectFetchEnd(&rig, operation, true);
     const models = rig.controller.listModels(accounts.testing.openai_plan);
     try std.testing.expectEqualStrings("gpt-next", models[0].name);
     try std.testing.expectEqual(@as(usize, 4), rig.transport.requests.items.len);
@@ -3910,11 +3835,7 @@ test "a model fetch replacement updates the next turn after each outcome" {
             try std.testing.expect(rig.send(&.{ .cancel = operation }).accepted());
             try expectRefusal(rig.send(&.{ .send_message = "early" }), .busy);
         }
-        try expectFetchEnd(&rig, operation, switch (outcome) {
-            .complete => .listed,
-            .failed => .failed,
-            .canceled => .canceled,
-        });
+        try expectFetchEnd(&rig, operation, outcome == .complete);
         const snapshot = try rig.snapshot();
         defer snapshot.deinit(std.testing.allocator);
         switch (outcome) {
@@ -3963,7 +3884,7 @@ test "a model fetch that rejects the renewed token reports no account without an
     try rig.init(&options);
     defer rig.deinit();
     const operation = try startPlanFetch(&rig);
-    try expectFetchEnd(&rig, operation, .failed);
+    try expectFetchEnd(&rig, operation, false);
     const lost = try rig.eventOf(.no_account);
     lost.deinit(gpa);
     const ended = try rig.snapshot();
@@ -3990,7 +3911,7 @@ test "an uncertain model-fetch refresh failure keeps the account and a later fet
         try rig.init(&options);
         defer rig.deinit();
         const first = try startPlanFetch(&rig);
-        try expectFetchEnd(&rig, first, .failed);
+        try expectFetchEnd(&rig, first, false);
         const failed = try rig.snapshot();
         defer failed.deinit(gpa);
         try std.testing.expectEqual(
@@ -3999,8 +3920,7 @@ test "an uncertain model-fetch refresh failure keeps the account and a later fet
         );
         try std.testing.expect(testing.eventOf(failed.records, .models_unfetched) != null);
         const second = try startPlanFetch(&rig);
-        try expectFetchEnd(&rig, second, .listed);
-        try std.testing.expect(rig.controller.operation(first) == .unknown);
+        try expectFetchEnd(&rig, second, true);
         try std.testing.expectEqualStrings(
             "gpt-next",
             rig.controller.listModels(accounts.testing.openai_plan)[0].name,
@@ -4028,7 +3948,7 @@ test "a rejected model fetch of another account keeps the active account usable"
     try rig.init(&options);
     defer rig.deinit();
     const operation = try startPlanFetch(&rig);
-    try expectFetchEnd(&rig, operation, .failed);
+    try expectFetchEnd(&rig, operation, false);
     const ended = try rig.snapshot();
     defer ended.deinit(std.testing.allocator);
     try std.testing.expectEqual(
@@ -4061,7 +3981,7 @@ test "a rejected model fetch adopts a credential that another instance saved mea
     try hold.reached.wait(std.testing.io);
     try rig.tree.write(".drinky/auth.json", accounts.testing.planStore("second"));
     hold.released.set(std.testing.io);
-    try expectFetchEnd(&rig, operation, .failed);
+    try expectFetchEnd(&rig, operation, false);
     const ended = try rig.snapshot();
     defer ended.deinit(std.testing.allocator);
     try std.testing.expectEqual(
@@ -4084,7 +4004,7 @@ test "a cancel ends the credential renewal of a model fetch and keeps the accoun
     const operation = try startPlanFetch(&rig);
     try stall.reached.wait(std.testing.io);
     _ = rig.send(&.{ .cancel = operation });
-    try expectFetchEnd(&rig, operation, .canceled);
+    try expectFetchEnd(&rig, operation, false);
     try std.testing.expect(stall.canceled);
     const ended = try rig.snapshot();
     defer ended.deinit(std.testing.allocator);
@@ -4171,7 +4091,9 @@ test "a new key signs in after its check, and an unchanged key switches without 
     try std.testing.expect(rig.send(&.{ .select_account = other }).accepted());
     const switched = rig.send(&.{ .submit_key = .{ .account = key, .value = "xai-new" } });
     try std.testing.expect(switched.accepted() and switched.operation == null);
-    try std.testing.expectEqual(@as(?usize, key), rig.controller.state().choice.account);
+    const reused = try rig.snapshot();
+    defer reused.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, key), reused.state.choice.account);
     try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
 
     try std.testing.expect(rig.send(&.{ .sign_out = .{ .account = key } }).accepted());
@@ -4373,7 +4295,6 @@ test "a resume restores the conversation, the transcript, the choice, and the in
     _ = rig.send(&.{ .keep_interface = .{
         .draft = "Next step.",
         .verbose = true,
-        .mcp_access = true,
     } });
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
@@ -4394,7 +4315,7 @@ test "a resume restores the conversation, the transcript, the choice, and the in
     try testing.expectUsers(resumed.records, &.{"Fix the test."});
     try std.testing.expect(testing.eventOf(resumed.records, .session_resumed) != null);
     try std.testing.expectEqualStrings("Next step.", resumed.draft);
-    try std.testing.expect(resumed.settings.verbose and resumed.settings.mcp_access);
+    try std.testing.expect(resumed.settings.verbose);
     try std.testing.expectEqual(@as(?u64, 12), resumed.statistics.context_tokens);
     try std.testing.expectEqual(.high, resumed.state.choice.effort);
 
@@ -4432,7 +4353,6 @@ test "retain keeps each ended conversation without the draft, and only resume ma
     _ = rig.send(&.{ .keep_interface = .{
         .draft = "Unsent idea.",
         .verbose = false,
-        .mcp_access = false,
     } });
 
     try std.testing.expect(rig.send(&.new_conversation).accepted());
@@ -4576,7 +4496,6 @@ test "a new conversation deletes the session file, a draft keeps it, and an end 
     _ = rig.send(&.{ .keep_interface = .{
         .draft = "Idea.",
         .verbose = false,
-        .mcp_access = false,
     } });
     const bytes = for (0..16) |_| {
         const read = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
@@ -4627,7 +4546,7 @@ test "a resume of a turn that the restart stopped offers a retry that sends the 
             .prompt = "Write it.",
             .mutated = true,
             .joined = &.{},
-            .end = null,
+            .ended = false,
         }},
         .account = "openai-api-key",
         .model = "gpt-5.6-sol",
@@ -4638,7 +4557,6 @@ test "a resume of a turn that the restart stopped offers a retry that sends the 
         .waiting = &.{"Also this."},
         .draft = "",
         .verbose = false,
-        .mcp_access = false,
     };
     const bytes = try SessionFile.encode(gpa, &content);
     defer gpa.free(bytes);
@@ -4723,7 +4641,6 @@ test "a failed save warns once until a save succeeds again" {
         _ = rig.send(&.{ .keep_interface = .{
             .draft = draft.text,
             .verbose = false,
-            .mcp_access = false,
         } });
     }
     const snapshot = try rig.snapshot();
@@ -4758,7 +4675,6 @@ test "a resume restores a session file older than the retention" {
         .waiting = &.{},
         .draft = "Old draft.",
         .verbose = false,
-        .mcp_access = false,
     };
     const bytes = try SessionFile.encode(gpa, &content);
     defer gpa.free(bytes);
@@ -4868,7 +4784,7 @@ test "a resume refuses a prompted turn without a prompt in the model conversatio
             .prompt = "Fix it.",
             .mutated = false,
             .joined = &.{},
-            .end = .{ .outcome = .{ .stopped = .complete }, .answer = "" },
+            .ended = true,
         }},
         .account = null,
         .model = null,
@@ -4879,7 +4795,6 @@ test "a resume refuses a prompted turn without a prompt in the model conversatio
         .waiting = &.{},
         .draft = "",
         .verbose = false,
-        .mcp_access = false,
     };
     const bytes = try SessionFile.encode(gpa, &content);
     defer gpa.free(bytes);
@@ -4922,7 +4837,6 @@ test "a resume refuses a session file whose bytes changed after the save" {
         .waiting = &.{},
         .draft = "Draft.",
         .verbose = false,
-        .mcp_access = false,
     };
     const saved = try SessionFile.encode(gpa, &content);
     defer gpa.free(saved);

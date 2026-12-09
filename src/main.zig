@@ -8,7 +8,6 @@ const App = @import("App.zig");
 const command_line = @import("command_line.zig");
 const headless = @import("headless.zig");
 const Herdr = @import("Herdr.zig");
-const mcp = @import("mcp/root.zig");
 const program_resume = @import("program_resume.zig");
 
 const failure_exit_code = 1;
@@ -53,7 +52,6 @@ fn run(init: *const std.process.Init) !void {
             .environment = &environment,
             .resume_path = options.resume_path,
         }),
-        .mcp => return runGateway(init, home),
         .models, .run, .refused => {},
     }
 
@@ -68,7 +66,7 @@ fn run(init: *const std.process.Init) !void {
         .stderr = &stderr.interface,
     };
     const succeeded = switch (parsed) {
-        .terminal, .mcp => unreachable,
+        .terminal => unreachable,
         .models => try headless.models(gpa, io, &options),
         .run => |request| run: {
             catchStopSignal();
@@ -86,24 +84,6 @@ fn run(init: *const std.process.Init) !void {
     try stdout.interface.flush();
     try stderr.interface.flush();
     if (!succeeded) std.process.exit(failure_exit_code);
-}
-
-fn runGateway(init: *const std.process.Init, home: []const u8) !void {
-    const gpa = init.gpa;
-    const io = init.io;
-    const directory = try mcp.discovery.directory(gpa, home);
-    defer gpa.free(directory);
-    var stdin_buffer: [64 * 1024]u8 = undefined;
-    var stdin = std.Io.File.stdin().readerStreaming(io, &stdin_buffer);
-    var stdout_buffer: [64 * 1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writerStreaming(io, &stdout_buffer);
-    var gateway: mcp.Gateway = .{
-        .gpa = gpa,
-        .io = io,
-        .directory = directory,
-        .output = &stdout.interface,
-    };
-    try gateway.serve(&stdin.interface);
 }
 
 fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void {
@@ -136,13 +116,10 @@ fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void
     var tty: terminal.Tty = undefined;
     try tty.init(io);
     defer tty.deinit();
-    const mcp_directory = try mcp.discovery.directory(gpa, directories.home);
-    defer gpa.free(mcp_directory);
     var app: App = undefined;
     try app.init(gpa, io, &.{
         .working_directory = directories.working_directory,
         .home = directories.home,
-        .mcp_directory = mcp_directory,
         .device = tty.device(),
         .environment = start.environment,
         .environ = .{ .block = block },

@@ -1,13 +1,12 @@
 const std = @import("std");
 const application = @import("application");
 
-const usage = "Use drinky, drinky --resume path, drinky mcp, drinky models, or drinky run " ++
+const usage = "Use drinky, drinky --resume path, drinky models, or drinky run " ++
     "--model account/model --effort level.";
 pub const resume_flag = "--resume";
 
 pub const Parsed = union(enum) {
     terminal: Terminal,
-    mcp,
     models,
     run: Run,
     refused: Refusal,
@@ -78,10 +77,6 @@ pub fn parse(arguments: []const [:0]const u8) Parsed {
         if (rest.len > 0) return .{ .refused = .{ .unknown_argument = rest[0] } };
         return .models;
     }
-    if (std.mem.eql(u8, name, "mcp")) {
-        if (rest.len > 0) return .{ .refused = .{ .unknown_argument = rest[0] } };
-        return .mcp;
-    }
     if (std.mem.eql(u8, name, "run")) return parseRun(rest);
     return .{ .refused = .{ .unknown_argument = name } };
 }
@@ -108,7 +103,7 @@ fn parseRun(arguments: []const [:0]const u8) Parsed {
     return .{ .run = .{ .model = model, .effort = effort } };
 }
 
-test "the arguments select the terminal, a resume, the MCP server, the models, or a run" {
+test "the arguments select the terminal, a resume, the models, or a run" {
     const Case = struct { arguments: []const [:0]const u8, expected: Parsed };
     const cases = [_]Case{
         .{ .arguments = &.{}, .expected = .{ .terminal = .{} } },
@@ -129,11 +124,6 @@ test "the arguments select the terminal, a resume, the MCP server, the models, o
             .expected = .{ .refused = .{ .unknown_argument = "b.json" } },
         },
         .{ .arguments = &.{"models"}, .expected = .models },
-        .{ .arguments = &.{"mcp"}, .expected = .mcp },
-        .{
-            .arguments = &.{ "mcp", "--all" },
-            .expected = .{ .refused = .{ .unknown_argument = "--all" } },
-        },
         .{
             .arguments = &.{ "run", "--model", "openai-api-key/gpt-5.6-sol", "--effort", "max" },
             .expected = .{ .run = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .max } },

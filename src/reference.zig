@@ -17,7 +17,6 @@ pub const Command = enum {
     help,
     login,
     logout,
-    mcp,
     model,
     new,
     rewind,
@@ -28,7 +27,7 @@ pub const Command = enum {
 
     const Facts = struct {
         summary: []const u8,
-        during_work: bool = false,
+        during_turn: bool = false,
         alias: []const u8 = "",
     };
 };
@@ -38,7 +37,6 @@ pub const commands: std.enums.EnumArray(Command, Command.Facts) = .init(.{
     .help = .{ .summary = "List every command", .alias = "/" },
     .login = .{ .summary = "Sign in or switch the account" },
     .logout = .{ .summary = "Drop the credentials of an account" },
-    .mcp = .{ .summary = "Turn MCP access to this instance on or off", .during_work = true },
     .model = .{ .summary = "Switch the model" },
     .new = .{ .summary = "Clear the conversation" },
     .rewind = .{ .summary = "Return to an earlier prompt" },
@@ -47,7 +45,7 @@ pub const commands: std.enums.EnumArray(Command, Command.Facts) = .init(.{
     .system = .{ .summary = "Show the complete system prompt" },
     .verbose = .{
         .summary = "Toggle thinking text, tool rows, commands, and prompts",
-        .during_work = true,
+        .during_turn = true,
     },
 });
 

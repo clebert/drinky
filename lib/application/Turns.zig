@@ -15,7 +15,7 @@ pub const Turn = struct {
     prompt: ?[]const u8,
     mutated: bool,
     joined: std.ArrayList([]const u8) = .empty,
-    end: ?End = null,
+    ended: bool = false,
 
     pub fn saved(self: *const Turn) Saved {
         return .{
@@ -24,7 +24,7 @@ pub const Turn = struct {
             .prompt = self.prompt,
             .mutated = self.mutated,
             .joined = self.joined.items,
-            .end = self.end,
+            .ended = self.ended,
         };
     }
 };
@@ -35,12 +35,7 @@ pub const Saved = struct {
     prompt: ?[]const u8,
     mutated: bool,
     joined: []const []const u8,
-    end: ?End,
-};
-
-pub const End = struct {
-    outcome: core.Session.Outcome,
-    answer: []const u8,
+    ended: bool,
 };
 
 pub fn init(gpa: std.mem.Allocator) Turns {
@@ -83,22 +78,18 @@ pub fn restore(self: *Turns, saved: *const Saved) error{OutOfMemory}!void {
     const turn = self.last();
     turn.mutated = saved.mutated;
     for (saved.joined) |text| try self.join(text);
-    const ended = if (saved.end) |*ended| ended else return;
-    try self.end(saved.range.end, ended);
+    if (saved.ended) self.end(saved.range.end);
 }
 
 pub fn markMutated(self: *Turns) void {
     self.last().mutated = true;
 }
 
-pub fn end(self: *Turns, block_count: usize, ended: *const End) error{OutOfMemory}!void {
+pub fn end(self: *Turns, block_count: usize) void {
     const turn = self.last();
     std.debug.assert(block_count >= turn.range.start);
-    std.debug.assert(turn.end == null);
-    const answer = try self.gpa.dupe(u8, ended.answer);
-    errdefer self.gpa.free(answer);
-    const outcome = try ended.outcome.dupe(self.gpa);
-    turn.end = .{ .outcome = outcome, .answer = answer };
+    std.debug.assert(!turn.ended);
+    turn.ended = true;
     turn.range.end = block_count;
 }
 
@@ -131,9 +122,6 @@ pub fn truncate(self: *Turns, count: usize) void {
     for (self.list.items[count..]) |*turn| {
         if (turn.prompt) |prompt| self.gpa.free(prompt);
         releaseJoined(self.gpa, &turn.joined);
-        const ended = turn.end orelse continue;
-        ended.outcome.deinit(self.gpa);
-        self.gpa.free(ended.answer);
     }
     self.list.shrinkRetainingCapacity(count);
 }
@@ -161,19 +149,6 @@ fn checkJoinAllocations(gpa: std.mem.Allocator) error{OutOfMemory}!void {
     try turns.join("More.");
 }
 
-test "a failed end leaves the turn without an end" {
-    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
-    var turns: Turns = .init(failing.allocator());
-    defer turns.deinit();
-    try turns.begin(&.{ .id = 1, .start = 0, .prompt = null });
-    failing.fail_index = failing.alloc_index + 1;
-    try std.testing.expectError(error.OutOfMemory, turns.end(1, &.{
-        .outcome = .{ .failed = .{ .reason = .network, .message = "down" } },
-        .answer = "Done.",
-    }));
-    try std.testing.expect(turns.all()[0].end == null);
-}
-
 test "a restored turn keeps its prompt, joined messages, and end, and a failed copy leaks nothing" {
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
@@ -191,14 +166,11 @@ fn checkRestore(gpa: std.mem.Allocator) !void {
         .prompt = "Fix it.",
         .mutated = true,
         .joined = &.{ "Also.", "Then." },
-        .end = .{
-            .outcome = .{ .failed = .{ .reason = .network, .message = "down" } },
-            .answer = "",
-        },
+        .ended = true,
     });
     const turn = turns.all()[0];
     try std.testing.expectEqualStrings("Fix it.", turn.prompt.?);
     try std.testing.expectEqual(@as(usize, 4), turn.range.end);
     try std.testing.expectEqualStrings("Then.", turn.joined.items[1]);
-    try std.testing.expectEqualStrings("down", turn.end.?.outcome.failed.message);
+    try std.testing.expect(turn.ended);
 }

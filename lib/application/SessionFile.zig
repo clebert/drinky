@@ -40,7 +40,6 @@ pub const Content = struct {
     waiting: []const []const u8,
     draft: []const u8,
     verbose: bool,
-    mcp_access: bool,
 
     pub const Offer = union(enum) { retry: []const u8, removal };
 };
@@ -366,7 +365,6 @@ test "a session file keeps its content through a write and a load" {
         .waiting = &.{"Also."},
         .draft = "Next",
         .verbose = true,
-        .mcp_access = false,
     };
     const bytes = try encode(gpa, &content);
     defer gpa.free(bytes);

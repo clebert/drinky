@@ -16,14 +16,14 @@ pub const Work = union(enum) {
     idle,
     turn: Turn,
     sign_in: SignIn,
-    fetch: Fetch,
+    fetch: u64,
 
     pub fn operation(self: *const Work) ?u64 {
         return switch (self.*) {
             .idle => null,
             .turn => |turn| turn.operation,
             .sign_in => |sign_in| sign_in.operation,
-            .fetch => |fetch| fetch.operation,
+            .fetch => |id| id,
         };
     }
 };
@@ -34,7 +34,6 @@ pub const SignIn = struct {
     server: ?accounts.Servers.Name = null,
     callback: bool,
 };
-pub const Fetch = struct { operation: u64, account: usize, server: ?accounts.Servers.Name = null };
 pub const Offer = union(enum) {
     none,
     retry,
