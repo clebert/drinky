@@ -36,9 +36,7 @@ directory_shown: []const u8,
 branch_buffer: [application.branch_bytes_max]u8,
 branch_length: ?usize,
 window_pages: usize,
-gauge: application.Settings.Gauge,
-animation: ui.paint.Animation,
-seed: u64,
+animation: ui.paint.Animation = .{},
 display_roots: format.Roots,
 intro: []const u8 = "",
 startup_failures: std.ArrayList([]const u8) = .empty,
@@ -94,7 +92,6 @@ pub const Turn = struct {
         now_ms: i64,
         open: ?Transcript.Run,
         verbose: bool,
-        thresholds: application.Settings.Gauge,
     };
 
     const empty: Turn = .{
@@ -144,10 +141,7 @@ pub const Turn = struct {
             .thinking = self.thinking and !options.verbose,
         };
         const open: ui.Block.Work.Summary.Open = if (self.runningSubagent()) |subagent| .{
-            .actor = .{ .subagent = .{
-                .context = subagent.context,
-                .thresholds = options.thresholds,
-            } },
+            .actor = .{ .subagent = .{ .context = subagent.context } },
             .phase = subagent.phase,
         } else .{
             .actor = .agent,
@@ -183,7 +177,6 @@ pub fn init(
     gpa: std.mem.Allocator,
     writer: *std.Io.Writer,
     effort: application.Effort,
-    seed: u64,
 ) Screen {
     var self: Screen = .{
         .gpa = gpa,
@@ -201,9 +194,6 @@ pub fn init(
         .branch_buffer = undefined,
         .branch_length = null,
         .window_pages = application.Settings.window_pages_default,
-        .gauge = .{},
-        .animation = .init((application.Settings{}).animation, seed),
-        .seed = seed,
         .display_roots = .{},
     };
     self.page_view.preserveScrollback();
@@ -439,7 +429,6 @@ fn clearConversation(self: *Screen) !void {
     self.transcript.truncate(0);
     try self.appendIntro();
     self.view.resetScreen();
-    self.animation.reset();
 }
 
 pub fn addStartupFailure(self: *Screen, text: []const u8) error{OutOfMemory}!void {
@@ -584,13 +573,11 @@ pub fn branch(self: *const Screen) ?[]const u8 {
 
 fn adoptDisplay(self: *Screen, display: *const application.Settings.Display) void {
     self.window_pages = display.window_pages;
-    self.gauge = display.gauge;
-    self.animation.restyle(display.animation, self.seed);
 }
 
 pub fn restore(self: *Screen, snapshot: *const application.Snapshot) !void {
     const state = &snapshot.state;
-    var restored = Screen.init(self.gpa, self.view.writer, state.choice.effort, self.seed);
+    var restored = Screen.init(self.gpa, self.view.writer, state.choice.effort);
     errdefer restored.deinit();
     restored.intro = self.intro;
     restored.startup_failures = self.startup_failures;
@@ -679,25 +666,10 @@ pub fn paint(
         },
         .turn => |*turn| turn: {
             self.editor.reflow(size, layout.editorRows(size.rows));
-            const shown = self.editor.shownRows(size, layout.editorRows(size.rows));
-            self.animation.fit(&.{
-                .columns = size.columns,
-                .top_label_end = ui.paint.hiddenLabelEnd(&.{
-                    .edge = .top,
-                    .more = shown.hidden_above,
-                    .columns = size.columns,
-                }),
-                .bottom_label_end = ui.paint.hiddenLabelEnd(&.{
-                    .edge = .bottom,
-                    .more = shown.hidden_below,
-                    .columns = size.columns,
-                }),
-            });
             const work = try turn.work(self.gpa, &.{
                 .now_ms = time.awake_ms,
                 .open = self.transcript.openWork(),
                 .verbose = self.verbose,
-                .thresholds = self.gauge,
             });
             break :turn .{
                 .turn = .{
@@ -710,10 +682,10 @@ pub fn paint(
         },
         .picking => |*picker| picking: {
             try picker.reflow(size, layout.pickerRows(size.rows));
-            const activity: ?ui.paint.Activity = if (picker.waiting()) activity: {
-                self.animation.fit(&.{ .columns = size.columns });
-                break :activity self.animation.activity(&.{ .grows = false });
-            } else null;
+            const activity: ?ui.paint.Activity = if (picker.waiting())
+                self.animation.activity(&.{ .grows = false })
+            else
+                null;
             break :picking .{ .picking = .{ .picker = picker, .activity = activity } };
         },
         .page => unreachable,
@@ -752,7 +724,6 @@ fn statusInfo(self: *const Screen, boot_ms: i64) ui.status.Info {
             reading.value
         else
             null,
-        .gauge = self.gauge,
         .notice = self.notice,
         .confirmation = self.confirmation,
     };
@@ -888,7 +859,7 @@ const Rig = struct {
 
     fn initWith(self: *Rig, gpa: std.mem.Allocator, writer: ?*std.Io.Writer) void {
         self.out = .init(gpa);
-        self.screen = Screen.init(gpa, writer orelse &self.out.writer, .high, 1);
+        self.screen = Screen.init(gpa, writer orelse &self.out.writer, .high);
         const choice: application.Choice = .{
             .account = accounts.testing.anthropic_plan,
             .model = testModel(),
@@ -903,17 +874,6 @@ const Rig = struct {
         self.reduction.deinit();
         self.screen.deinit();
         self.out.deinit();
-    }
-
-    fn selectAnimation(self: *Rig, animation: application.Settings.Animation) !void {
-        try self.screen.restore(&.{
-            .records = &.{},
-            .statistics = .{},
-            .state = .{ .choice = self.screen.choice },
-            .settings = .{ .animation = animation },
-            .working_directory = "/work",
-            .home_directory = "/home",
-        });
     }
 
     fn forward(self: *Rig) error{OutOfMemory}!void {
@@ -1338,7 +1298,7 @@ fn checkToolAllocations(gpa: std.mem.Allocator) !void {
 
 test "a device write failure stays distinct from an allocation failure" {
     var writer: std.Io.Writer = .failing;
-    var screen = Screen.init(std.testing.allocator, &writer, .high, 1);
+    var screen = Screen.init(std.testing.allocator, &writer, .high);
     defer screen.deinit();
     try std.testing.expectError(
         error.WriteFailed,
@@ -3070,109 +3030,11 @@ fn expectWorkCommand(rig: *Rig, maybe_segment: ?[]const u8) !void {
     return error.TestExpectedWorkCommand;
 }
 
-test "new data during a turn neither delays nor resets the chomper" {
-    const gpa = std.testing.allocator;
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    try rig.selectAnimation(.chomp);
-    var emulator = try terminal.testing.Emulator.init(gpa, 80);
-    defer emulator.deinit();
-    const size: terminal.View.Size = .{ .columns = 80, .rows = 24 };
-    emulator.resize(size.rows);
-    try rig.start("prompt");
-    try rig.paintInto(&emulator, size);
-    try rig.apply(&.text_started);
-    for (0..8) |_| {
-        _ = rig.screen.advanceFrame();
-        try rig.apply(&.{ .text = "x" });
-    }
-    try rig.paintInto(&emulator, size);
-    try std.testing.expect(screenRowStarts(&emulator, "   ●─"));
-}
-
-fn screenRowStarts(emulator: *const terminal.testing.Emulator, prefix: []const u8) bool {
-    for (emulator.document.items[emulator.screen_top..]) |row| {
-        if (std.mem.startsWith(u8, row.items, prefix)) return true;
-    }
-    return false;
-}
-
-test "a waiting picker frame shows the chomper like the editor frame of a turn" {
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    try rig.selectAnimation(.chomp);
-    const options = [_]ui.Picker.Option{.{ .name = "row" }};
-    try rig.screen.openPicker(&.{ .title = "Step", .options = &options, .depth = 1 });
-    try rig.screen.beginPickerWait(Flow.fetch_wait_text);
-    try expectChomper(&rig);
-    try rig.start("prompt");
-    try expectChomper(&rig);
-}
-
-fn expectChomper(rig: *Rig) !void {
-    for (0..8) |_| {
-        _ = rig.screen.advanceFrame();
-        const painted = try rig.paintPlain(80);
-        defer std.testing.allocator.free(painted);
-        if (std.mem.find(u8, painted, "ᗧ") != null) return;
-    }
-    return error.TestExpectedChomper;
-}
-
-test "the game keeps its level from one turn to the next" {
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    try rig.selectAnimation(.chomp);
-    try rig.start("first");
-    std.testing.allocator.free(try rig.paintPlain(80));
-    for (0..6000) |_| _ = rig.screen.advanceFrame();
-    const first = try rig.paintPlain(80);
-    defer std.testing.allocator.free(first);
-    const label = try shownLevel(first);
-    try rig.apply(&.committed);
-    try rig.end(&.{ .stopped = .complete });
-    try rig.start("second");
-    const second = try rig.paintPlain(80);
-    defer std.testing.allocator.free(second);
-    try testing.expectContains(second, label);
-}
-
-fn shownLevel(painted: []const u8) ![]const u8 {
-    const start = std.mem.find(u8, painted, " Level ") orelse return error.TestExpectedLevel;
-    const end = std.mem.findPos(u8, painted, start, "─") orelse return error.TestExpectedLevel;
-    return painted[start..end];
-}
-
-test "a conversation clear starts a new game at level 1" {
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    try rig.selectAnimation(.chomp);
-    try rig.start("first");
-    std.testing.allocator.free(try rig.paintPlain(80));
-    for (0..6000) |_| _ = rig.screen.advanceFrame();
-    const first = try rig.paintPlain(80);
-    defer std.testing.allocator.free(first);
-    try std.testing.expect(!std.mem.eql(u8, try shownLevel(first), " Level 1 "));
-    try rig.apply(&.committed);
-    try rig.end(&.{ .stopped = .complete });
-    rig.reduction.surface.clearConversation();
-    try rig.forward();
-    try rig.start("second");
-    const second = try rig.paintPlain(80);
-    defer std.testing.allocator.free(second);
-    try std.testing.expectEqualStrings(" Level 1 ", try shownLevel(second));
-}
-
 test "a turn segment grows without an update and an update returns it to its base length" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
-    try rig.selectAnimation(.orbit);
     var emulator = try terminal.testing.Emulator.init(gpa, 40);
     defer emulator.deinit();
     const size: terminal.View.Size = .{ .columns = 40, .rows = 24 };
@@ -3703,19 +3565,13 @@ fn checkSnapshotRestore(gpa: std.mem.Allocator, snapshot: *const application.Sna
     try std.testing.expectEqual(snapshot.settings.window_pages, screen.window_pages);
 }
 
-test "a display change adopts the window pages, the gauge, and the animation" {
+test "a display change adopts the window pages" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
     const screen = &rig.screen;
-    try screen.applyChange(&.{ .display = .{
-        .window_pages = 12,
-        .gauge = .{ .percent_warning = 10, .percent_error = 20 },
-        .animation = .chomp,
-    } });
+    try screen.applyChange(&.{ .display = .{ .window_pages = 12 } });
     try std.testing.expectEqual(@as(usize, 12), screen.window_pages);
-    try std.testing.expectEqual(@as(f64, 10), screen.gauge.percent_warning);
-    try std.testing.expect(screen.animation == .chomp);
 }
 
 test "a snapshot keeps a local picker with its position and its wait" {

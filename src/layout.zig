@@ -430,7 +430,7 @@ const Rig = struct {
             .transcript = self.transcript.block_list.items,
             .tail = .{ .turn = .{
                 .work = options.work,
-                .activity = .{ .motion = .{ .segment = .{ .style = .sweep, .tick = 0 } } },
+                .activity = .{ .tick = 0 },
                 .caption = options.caption,
                 .editor = &self.editor,
             } },

@@ -671,8 +671,6 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     self.settings = .{
         .window_pages = config.window_pages,
         .verbose = config.verbose,
-        .gauge = config.gauge,
-        .animation = config.animation,
     };
     self.surface = .init(
         gpa,
@@ -857,8 +855,6 @@ fn adoptReload(self: *Controller) !void {
     try self.refreshBranch();
     const shown = self.settings.display();
     self.settings.window_pages = config.window_pages;
-    self.settings.gauge = config.gauge;
-    self.settings.animation = config.animation;
     const display = self.settings.display();
     if (!std.meta.eql(shown, display)) self.emit(&.{ .display = display });
     try self.reportLoad();
@@ -2377,8 +2373,7 @@ test "controllers own frontend text and compose it with shared instructions and 
 test "session startup exposes validated settings and acknowledges unchanged project refreshes" {
     var rig: testing.Rig = undefined;
     try rig.init(
-        &.{ .config = "{\"interface\":{\"verbose\":true,\"window_pages\":64," ++
-            "\"gauge_percent_warning\":10,\"gauge_percent_error\":20,\"animation\":\"sweep\"}}" },
+        &.{ .config = "{\"interface\":{\"verbose\":true,\"window_pages\":64}}" },
     );
     defer rig.deinit();
     const initial = try rig.snapshot();
@@ -2386,8 +2381,6 @@ test "session startup exposes validated settings and acknowledges unchanged proj
     try std.testing.expectEqual(@as(usize, 0), initial.records.len);
     try std.testing.expect(initial.settings.verbose);
     try std.testing.expectEqual(@as(usize, 64), initial.settings.window_pages);
-    try std.testing.expectEqual(@as(f64, 10), initial.settings.gauge.percent_warning);
-    try std.testing.expectEqual(Settings.Animation.sweep, initial.settings.animation);
     try std.testing.expectEqualStrings("main", initial.state.branch.?);
     for (0..2) |_| try std.testing.expect(rig.send(&.refresh_project).accepted());
     try rig.tree.write(".git/HEAD", "ref: refs/heads/changed\n");
@@ -2418,17 +2411,12 @@ test "a clear reads the files again, reports them, and keeps the verbose value" 
         "{\"user_instructions\":[{\"path\":\"../rules.md\"}]," ++
             "\"required_skills\":[{\"glob\":\"**/*.zig\",\"skill\":\"fresh\"}]," ++
             "\"bash\":{\"timeout_ms\":300000}," ++
-            "\"interface\":{\"verbose\":false,\"window_pages\":12," ++
-            "\"animation\":\"sweep\"},\"mystery\":1}",
+            "\"interface\":{\"verbose\":false,\"window_pages\":12},\"mystery\":1}",
     );
     try std.testing.expect(rig.send(&.new_conversation).accepted());
     const adopted = try rig.eventOf(.display);
     defer adopted.deinit(gpa);
-    try std.testing.expectEqualDeep(Settings.Display{
-        .window_pages = 12,
-        .gauge = .{},
-        .animation = .sweep,
-    }, adopted.display);
+    try std.testing.expectEqualDeep(Settings.Display{ .window_pages = 12 }, adopted.display);
     const cleared = try rig.snapshot();
     defer cleared.deinit(gpa);
     try std.testing.expectEqualDeep(adopted.display, cleared.settings.display());

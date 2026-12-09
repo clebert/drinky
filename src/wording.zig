@@ -127,10 +127,8 @@ fn prerequisite(
 fn fileReport(value: *const application.Record.Event) bool {
     return switch (value.*) {
         .effort_unknown,
-        .animation_unknown,
         .bash_timeout_ignored,
         .window_pages_ignored,
-        .gauge_ignored,
         .session_retention_ignored,
         .required_skills_capped,
         .config_unread,
@@ -223,10 +221,8 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .tool_rounds_exhausted,
         .request_failed,
         .effort_unknown,
-        .animation_unknown,
         .bash_timeout_ignored,
         .window_pages_ignored,
-        .gauge_ignored,
         .session_retention_ignored,
         .required_skills_capped,
         .config_unread,
@@ -480,11 +476,6 @@ fn writeEvent(
                 "not know that level. Drinky uses the effort level \"{t}\".",
             .{ unknown.value, unknown.used },
         ),
-        .animation_unknown => |unknown| try writer.print(
-            "Drinky ignored the configured animation \"{s}\" because Drinky does not know " ++
-                "that animation. Drinky uses the animation \"{t}\".",
-            .{ unknown.value, unknown.used },
-        ),
         .bash_timeout_ignored => |range| try writer.print(
             "Drinky ignored the configured command timeout {d} because the value must be from " ++
                 "{d} to {d} milliseconds. Drinky uses the default timeout of {d} milliseconds.",
@@ -494,19 +485,6 @@ fn writeEvent(
             "Drinky ignored the configured window page count {d} because the count must be " ++
                 "from {d} to {d}. Drinky uses the default count of {d} pages.",
             .{ range.value, range.min, range.max, range.used },
-        ),
-        .gauge_ignored => |shares| try writer.print(
-            "Drinky ignored the gauge shares {d} and {d}. A share must be from {d} to {d}, and " ++
-                "the warning share must not pass the error share. Drinky uses the shares {d} " ++
-                "and {d}.",
-            .{
-                shares.dropped.percent_warning,
-                shares.dropped.percent_error,
-                shares.min,
-                shares.max,
-                shares.used.percent_warning,
-                shares.used.percent_error,
-            },
         ),
         .session_retention_ignored => |range| try writer.print(
             "Drinky ignored the configured session retention of {d} days because the " ++

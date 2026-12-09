@@ -24,7 +24,6 @@ pub const Info = struct {
     account: ?[]const u8,
     quota: ?Quota,
     credits: ?application.Credits,
-    gauge: application.Settings.Gauge = .{},
     notice: ?Message = null,
     confirmation: ?Confirmation = null,
 };
@@ -275,8 +274,8 @@ fn writeLeft(line: *Line, info: *const Info, parts: *const Parts) !void {
     if (parts.cost) try writeCost(line, info);
     if (info.quota) |*quota| {
         const windows = orderedWindows(&quota.windows);
-        if (parts.quota_short) try writeQuotaPart(line, &windows[0], quota.age_ms, info, parts);
-        if (parts.quota_long) try writeQuotaPart(line, &windows[1], quota.age_ms, info, parts);
+        if (parts.quota_short) try writeQuotaPart(line, &windows[0], quota.age_ms, parts);
+        if (parts.quota_long) try writeQuotaPart(line, &windows[1], quota.age_ms, parts);
     }
     if (parts.credits) try writeCredits(line, info);
     if (parts.cache) try writeCache(line, info);
@@ -303,7 +302,6 @@ fn writeQuotaPart(
     line: *Line,
     maybe_window: *const ?application.Quota.Window,
     age_ms: i64,
-    info: *const Info,
     parts: *const Parts,
 ) !void {
     const window = maybe_window.* orelse return;
@@ -311,7 +309,7 @@ fn writeQuotaPart(
         waitSeconds(window.reset_seconds, age_ms)
     else
         null;
-    try writeQuotaWindow(line, &window, info.gauge, wait_seconds);
+    try writeQuotaWindow(line, &window, wait_seconds);
 }
 
 fn writePlace(line: *Line, info: *const Info, parts: *const Parts) !void {
@@ -353,7 +351,6 @@ fn writeContext(line: *Line, info: *const Info, form: gauge.Form) !void {
     const maybe_accent = try gauge.writeContext(&line.out, &.{
         .context = .{ .tokens = info.context_tokens, .window = info.context_window },
         .form = form,
-        .thresholds = info.gauge,
     });
     if (maybe_accent) |accent| line.mark(accent.start, accent.role);
 }
@@ -379,7 +376,6 @@ fn writeCache(line: *Line, info: *const Info) !void {
 fn writeQuotaWindow(
     line: *Line,
     window: *const application.Quota.Window,
-    thresholds: application.Settings.Gauge,
     wait_seconds: ?u64,
 ) !void {
     const used = @round(@max(0.0, @min(100.0, window.used_percent)));
@@ -393,7 +389,7 @@ fn writeQuotaWindow(
         try writeWait(&line.out, seconds);
         try line.out.writeByte(')');
     }
-    if (gauge.pressure(thresholds, used)) |name| line.mark(value_start, name);
+    if (gauge.pressure(used)) |name| line.mark(value_start, name);
 }
 
 fn waitSeconds(reset_seconds: ?u64, age_ms: i64) ?u64 {
@@ -730,27 +726,6 @@ test "a gauge takes a color when it fills past its threshold" {
         comptime attribute.sequence(.reset) ++ "5h:",
         comptime attribute.sequence(.reset) ++ "74%",
     });
-}
-
-test "a configured pair moves the shares at which a gauge takes a color" {
-    const gpa = std.testing.allocator;
-    var info = test_info;
-    info.gauge = .{ .percent_warning = 20, .percent_error = 50 };
-    info.quota = .{ .windows = .{
-        .primary = .{ .used_percent = 50, .window_minutes = 300 },
-        .secondary = .{ .used_percent = 19, .window_minutes = 10080 },
-    }, .age_ms = 0 };
-    var rig: testing.Rig = undefined;
-    rig.init(gpa);
-    defer rig.deinit();
-    try renderForTest(&rig, &info, 200);
-
-    const painted = try rig.painted();
-    try testing.expectShows(painted, &.{
-        comptime "Context: " ++ attribute.sequence(.reset) ++ role.sequence(.warning) ++ "21%",
-        comptime "5h: " ++ attribute.sequence(.reset) ++ role.sequence(.@"error") ++ "50%",
-    });
-    try testing.expectHides(painted, &.{comptime attribute.sequence(.reset) ++ "19%"});
 }
 
 test "the color follows the share that the line prints" {

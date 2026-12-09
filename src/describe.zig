@@ -16,11 +16,6 @@ pub const run_instructions =
 const config_keys = struct {
     const verbose = application.support.config.keyPath("interface.verbose");
     const window_pages = application.support.config.keyPath("interface.window_pages");
-    const gauge_percent_warning = application.support.config.keyPath(
-        "interface.gauge_percent_warning",
-    );
-    const gauge_percent_error = application.support.config.keyPath("interface.gauge_percent_error");
-    const animation = application.support.config.keyPath("interface.animation");
     const session_resume = application.support.config.keyPath("session.resume");
     const session_retain = application.support.config.keyPath("session.retain");
     const session_retention_days = application.support.config.keyPath("session.retention_days");
@@ -261,9 +256,6 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "conversation that Drinky keeps on the screen. One page is one window height. " ++
             "A higher count keeps more of the conversation and costs more work per frame. " ++
             "A verbosity toggle or terminal reset repaints the complete transcript.\n\n" ++
-            "The config keys `" ++ config_keys.gauge_percent_warning ++ "` and " ++
-            "`" ++ config_keys.gauge_percent_error ++ "` set the warning and error colors. " ++
-            "The context gauges and the quota windows use those thresholds.\n\n" ++
             "The status line shows the quota windows, the credits, and the cache rate of " ++
             "the last reply of a turn until a reading is " ++ reading_minutes ++ " minutes old. " ++
             "A new reading replaces the old one. " ++
@@ -275,15 +267,11 @@ fn writePreferences(writer: *std.Io.Writer) std.Io.Writer.Error!void {
             "An information notice also hides after " ++ information_seconds ++ " seconds, " ++
             "unless it asks for a second key press.\n\n" ++
             "The frame of the editor or a picker animates while Drinky works. " ++
-            "The config key `" ++ config_keys.animation ++ "` selects the animation. " ++
-            "`orbit` moves a segment around the frame. " ++
-            "`sweep` moves a segment across the top edge, then the bottom edge. " ++
-            "A segment grows while a turn reports no new data, " ++
+            "A segment moves around the frame. " ++
+            "The segment grows while a turn reports no new data, " ++
             "so a long segment shows a stalled turn. " ++
             "The time of a work row or a tool row is not new data. " ++
-            "The output of a running `bash` command and each report of a subagent are new data. " ++
-            "`chomp` is a small arcade game on the frame. " ++
-            "It does not show a stalled turn.\n",
+            "The output of a running `bash` command and each report of a subagent are new data.\n",
     );
 }
 
@@ -526,11 +514,8 @@ fn checkReference(gpa: std.mem.Allocator) !void {
     const repeat = try gpa.print("{d} milliseconds", .{reference.repeat_window_ms});
     defer gpa.free(repeat);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text[keys..preferences], repeat));
-    for ([_][]const u8{
-        config_keys.verbose,               config_keys.window_pages,
-        config_keys.gauge_percent_warning, config_keys.gauge_percent_error,
-        config_keys.animation,
-    }) |key| try std.testing.expect(std.mem.find(u8, text[preferences..subagents], key) != null);
+    for ([_][]const u8{ config_keys.verbose, config_keys.window_pages }) |key|
+        try std.testing.expect(std.mem.find(u8, text[preferences..subagents], key) != null);
     for ([_][]const u8{
         application.support.effort_levels,      application.support.environment.model,
         application.support.environment.effort, "available costs",

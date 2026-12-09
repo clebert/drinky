@@ -8,16 +8,18 @@ pub const Form = enum { full, short };
 
 pub const context_label = "Context: ";
 
-pub fn pressure(thresholds: application.Settings.Gauge, used_percent: f64) ?role.Name {
-    if (used_percent >= thresholds.percent_error) return .@"error";
-    if (used_percent >= thresholds.percent_warning) return .warning;
+const percent_warning: f64 = 75;
+const percent_error: f64 = 90;
+
+pub fn pressure(used_percent: f64) ?role.Name {
+    if (used_percent >= percent_error) return .@"error";
+    if (used_percent >= percent_warning) return .warning;
     return null;
 }
 
 pub fn writeContext(writer: *std.Io.Writer, options: *const struct {
     context: application.ToolProgress.Context,
     form: Form,
-    thresholds: application.Settings.Gauge,
 }) std.Io.Writer.Error!?paint.Metadata.Field.Accent {
     try writer.writeAll(context_label);
     const tokens = options.context.tokens orelse {
@@ -39,7 +41,7 @@ pub fn writeContext(writer: *std.Io.Writer, options: *const struct {
         try writeTokens(writer, window);
         try writer.writeByte(')');
     }
-    const name = pressure(options.thresholds, shown) orelse return null;
+    const name = pressure(shown) orelse return null;
     return .{ .start = start, .role = name };
 }
 

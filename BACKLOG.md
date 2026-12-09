@@ -90,12 +90,9 @@ when the user drops it.
   trigger must use the remaining tokens and not a share of the window. The notice must state facts
   and must not ask the model to stop, because an early countdown stops the work early
   ([Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)).
-- The context gauge colors its value by a share of the window through
-  `interface.gauge_percent_warning` and `interface.gauge_percent_error`. A share fits no window
-  size, so the gauge can use the remaining tokens, like the notice to the model. The quota windows
-  use the same keys. A change of what the keys control needs a decision of the user and a
-  compatibility assessment. A rename makes the change visible, because Drinky reports an unknown
-  key.
+- The context gauge colors its value by a fixed share of the window. A share fits no window size, so
+  the gauge can use the remaining tokens, like the notice to the model. The quota windows use the
+  same shares.
 
 ## Ideas
 

@@ -54,7 +54,6 @@ pub const Work = struct {
 
             pub const Subagent = struct {
                 context: ?application.ToolProgress.Context,
-                thresholds: application.Settings.Gauge,
             };
         };
 
@@ -92,7 +91,6 @@ pub const Work = struct {
                         const accent = try gauge.writeContext(writer, &.{
                             .context = context,
                             .form = .short,
-                            .thresholds = subagent.thresholds,
                         });
                         layout.appendField(.{ .end = writer.buffered().len, .accent = accent });
                     },
@@ -1214,7 +1212,7 @@ test "an open work summary words each phase with a verb and keeps the main comma
     };
     for (cases) |case| {
         const summary: Work.Summary = .{ .elapsed_ms = 0, .state = .{ .open = .{
-            .actor = .{ .subagent = .{ .context = null, .thresholds = .{} } },
+            .actor = .{ .subagent = .{ .context = null } },
             .phase = case.phase,
         } } };
         const row = summary.row();

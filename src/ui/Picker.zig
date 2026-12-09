@@ -543,7 +543,7 @@ fn renderAtTick(
     try picker.render(&placement, &.{
         .viewport_rows = size.rows,
         .activity = if (picker.waiting())
-            .{ .motion = .{ .segment = .{ .style = .sweep, .tick = tick } } }
+            .{ .tick = tick }
         else
             null,
     }, size.rows);

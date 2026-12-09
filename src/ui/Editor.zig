@@ -421,14 +421,6 @@ pub fn reflow(self: *Editor, size: terminal.View.Size, rows_max: usize) void {
     self.window.follow(self.extent(size, rows_max), caret_row);
 }
 
-pub fn shownRows(
-    self: *const Editor,
-    size: terminal.View.Size,
-    rows_max: usize,
-) paint.Window.Shown {
-    return self.window.shown(self.extent(size, rows_max));
-}
-
 pub fn rows(self: *const Editor, size: terminal.View.Size, rows_max: usize) usize {
     return self.extent(size, rows_max).rows();
 }
@@ -1178,12 +1170,12 @@ test "activity crosses the frame edges without changing the editor height" {
 
     const first = try renderedWithOptions(gpa, &editor, size, &.{
         .viewport_rows = size.rows,
-        .activity = .{ .motion = .{ .segment = .{ .style = .sweep, .tick = 0 } } },
+        .activity = .{ .tick = 0 },
     });
     defer gpa.free(first);
     const second = try renderedWithOptions(gpa, &editor, size, &.{
         .viewport_rows = size.rows,
-        .activity = .{ .motion = .{ .segment = .{ .style = .sweep, .tick = 3 } } },
+        .activity = .{ .tick = 3 },
     });
     defer gpa.free(second);
 

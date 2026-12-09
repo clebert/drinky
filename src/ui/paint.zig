@@ -5,7 +5,6 @@ const core = @import("core");
 const terminal = @import("terminal");
 
 const attribute = @import("attribute.zig");
-const Chomp = @import("Chomp.zig");
 const Message = @import("Message.zig");
 const role = @import("role.zig");
 const testing = @import("testing.zig");
@@ -232,84 +231,24 @@ const BoxWrap = struct {
 };
 
 pub const Activity = struct {
-    motion: Motion,
-
-    pub const Motion = union(enum) {
-        segment: Segment,
-        chomp: *const Chomp,
-    };
-
-    pub const Segment = struct {
-        style: Style,
-        tick: u64,
-        progress_age_ticks: ?u64 = null,
-
-        pub const Style = enum { orbit, sweep };
-    };
+    tick: u64,
+    progress_age_ticks: ?u64 = null,
 };
 
-pub const Animation = union(enum) {
-    segment: Segment,
-    chomp: Chomp,
-
-    pub const Segment = struct {
-        style: Activity.Segment.Style,
-        tick: u64 = 0,
-        progress_tick_last: u64 = 0,
-    };
-
-    pub fn init(style: application.Settings.Animation, seed: u64) Animation {
-        return switch (style) {
-            .orbit => .{ .segment = .{ .style = .orbit } },
-            .sweep => .{ .segment = .{ .style = .sweep } },
-            .chomp => .{ .chomp = .init(seed) },
-        };
-    }
-
-    pub fn restyle(self: *Animation, style: application.Settings.Animation, seed: u64) void {
-        const current: application.Settings.Animation = switch (self.*) {
-            .segment => |*segment| switch (segment.style) {
-                .orbit => .orbit,
-                .sweep => .sweep,
-            },
-            .chomp => .chomp,
-        };
-        if (current != style) self.* = .init(style, seed);
-    }
+pub const Animation = struct {
+    tick: u64 = 0,
+    progress_tick_last: u64 = 0,
 
     pub fn restart(self: *Animation) void {
-        switch (self.*) {
-            .segment => |*segment| segment.* = .{ .style = segment.style },
-            .chomp => {},
-        }
-    }
-
-    pub fn reset(self: *Animation) void {
-        switch (self.*) {
-            .segment => self.restart(),
-            .chomp => |*chomp| chomp.reset(),
-        }
-    }
-
-    pub fn fit(self: *Animation, layout: *const Chomp.Layout) void {
-        switch (self.*) {
-            .segment => {},
-            .chomp => |*chomp| chomp.fit(layout),
-        }
+        self.* = .{};
     }
 
     pub fn advance(self: *Animation) void {
-        switch (self.*) {
-            .segment => |*segment| segment.tick +%= 1,
-            .chomp => |*chomp| chomp.advance(),
-        }
+        self.tick +%= 1;
     }
 
     pub fn markProgress(self: *Animation) void {
-        switch (self.*) {
-            .segment => |*segment| segment.progress_tick_last = segment.tick,
-            .chomp => {},
-        }
+        self.progress_tick_last = self.tick;
     }
 
     pub fn activity(
@@ -317,17 +256,8 @@ pub const Animation = union(enum) {
         options: *const struct { grows: bool },
     ) Activity {
         return .{
-            .motion = switch (self.*) {
-                .segment => |*segment| .{ .segment = .{
-                    .style = segment.style,
-                    .tick = segment.tick,
-                    .progress_age_ticks = if (options.grows)
-                        segment.tick -% segment.progress_tick_last
-                    else
-                        null,
-                } },
-                .chomp => |*chomp| .{ .chomp = chomp },
-            },
+            .tick = self.tick,
+            .progress_age_ticks = if (options.grows) self.tick -% self.progress_tick_last else null,
         };
     }
 };
@@ -967,12 +897,6 @@ fn moreLabel(buffer: *[32]u8, options: *const LabelOptions) ?[]const u8 {
     return if (labelFits(options.columns, label)) label else null;
 }
 
-pub fn hiddenLabelEnd(options: *const LabelOptions) ?usize {
-    var buffer: [32]u8 = undefined;
-    const label = moreLabel(&buffer, options) orelse return null;
-    return labelColumns(label);
-}
-
 fn labelColumns(label: []const u8) usize {
     return label_lead_columns + 1 + terminal.width.ofText(label) + 1;
 }
@@ -987,19 +911,12 @@ fn drawFrameRange(
     options: *const FrameRange,
 ) !void {
     std.debug.assert(options.start <= options.end and options.end <= frame.columns);
-    const maybe_segment: ?*const Activity.Segment = if (frame.activity) |*activity|
-        switch (activity.motion) {
-            .segment => |*segment| segment,
-            .chomp => |chomp| return drawChompRange(sink, chomp, options),
-        }
-    else
-        null;
     var column = options.start;
     while (column < options.end) {
-        const active = activityAt(maybe_segment, frame, options.edge, column);
+        const active = activityAt(frame, options.edge, column);
         var run_end = column + 1;
         while (run_end < options.end and
-            activityAt(maybe_segment, frame, options.edge, run_end) == active) : (run_end += 1)
+            activityAt(frame, options.edge, run_end) == active) : (run_end += 1)
         {}
         const count = run_end - column;
         if (active) {
@@ -1013,72 +930,43 @@ fn drawFrameRange(
     }
 }
 
-fn drawChompRange(
-    sink: *terminal.View.Sink,
-    chomp: *const Chomp,
-    options: *const FrameRange,
-) !void {
-    const edge: Chomp.Edge = switch (options.edge) {
-        .top => .top,
-        .bottom => .bottom,
-    };
-    var maybe_role: ?role.Name = null;
-    for (options.start..options.end) |column| {
-        const cell = chomp.cell(edge, column);
-        if (maybe_role != cell.role) {
-            if (maybe_role != null) try attribute.apply(sink, .reset);
-            try role.apply(sink, cell.role);
-            maybe_role = cell.role;
-        }
-        try sink.text(cell.glyph);
-    }
-}
-
-fn activityAt(
-    maybe_segment: ?*const Activity.Segment,
-    frame: *const Frame,
-    edge: FrameEdge,
-    column: usize,
-) bool {
+fn activityAt(frame: *const Frame, edge: FrameEdge, column: usize) bool {
     std.debug.assert(column < frame.columns);
-    const segment = maybe_segment orelse return false;
-    return segmentCovers(segment, &.{
+    const activity = if (frame.activity) |*activity| activity else return false;
+    return segmentCovers(activity, &.{
         .columns = frame.columns,
         .edge = edge,
         .column = column,
     });
 }
 
-fn segmentCovers(segment: *const Activity.Segment, cell: *const struct {
+fn segmentCovers(activity: *const Activity, cell: *const struct {
     columns: usize,
     edge: FrameEdge,
     column: usize,
 }) bool {
-    return trackCovers(segment, &.{
+    return trackCovers(activity, &.{
         .columns = cell.columns,
         .position = switch (cell.edge) {
             .top => cell.column,
-            .bottom => switch (segment.style) {
-                .orbit => 2 * cell.columns - 1 - cell.column,
-                .sweep => cell.columns + cell.column,
-            },
+            .bottom => 2 * cell.columns - 1 - cell.column,
         },
     });
 }
 
-fn trackCovers(segment: *const Activity.Segment, track: *const struct {
+fn trackCovers(activity: *const Activity, track: *const struct {
     columns: usize,
     position: usize,
 }) bool {
     std.debug.assert(track.columns > 0);
     const track_columns = 2 * track.columns;
     const offset = trackLengthBase(track.columns) - 1;
-    const head: usize = @intCast((segment.tick +% offset) % track_columns);
+    const head: usize = @intCast((activity.tick +% offset) % track_columns);
     const distance = if (head >= track.position)
         head - track.position
     else
         track_columns - (track.position - head);
-    return distance < trackLength(segment.progress_age_ticks, track.columns);
+    return distance < trackLength(activity.progress_age_ticks, track.columns);
 }
 
 fn trackLengthBase(columns: usize) usize {
@@ -1265,7 +1153,7 @@ test "a segment paints heavy glyphs in the activity role and emits no unused fra
     const painted = try paintedFramed(gpa, 20, &.{
         .body = "x",
         .body_rows = 1,
-        .activity = .{ .motion = .{ .segment = .{ .style = .orbit, .tick = 0 } } },
+        .activity = .{ .tick = 0 },
     });
     defer gpa.free(painted);
 
@@ -1276,34 +1164,13 @@ test "a segment paints heavy glyphs in the activity role and emits no unused fra
     try testing.expectHides(painted, &.{unused});
 }
 
-test "a chomp frame paints the chomper in its role one line cell behind the hidden label" {
-    const gpa = std.testing.allocator;
-    var chomp: Chomp = .init(1);
-    chomp.fit(&.{
-        .columns = 30,
-        .bottom_label_end = hiddenLabelEnd(&.{ .edge = .bottom, .more = 5, .columns = 30 }),
-    });
-    for (0..2) |_| chomp.advance();
-    const painted = try paintedFramed(gpa, 30, &.{
-        .body = core.text.repeat("a\n", 5) ++ "x",
-        .body_rows = 1,
-        .hidden_below = 5,
-        .activity = .{ .motion = .{ .chomp = &chomp } },
-    });
-    defer gpa.free(painted);
-
-    const start = comptime role.sequence(.muted) ++ " ↓5 \x1b[0m" ++ role.sequence(.input_frame) ++
-        "─\x1b[0m" ++ role.sequence(.chomper) ++ "ᗧ";
-    try testing.expectShows(painted, &.{start});
-}
-
 test "a frame edge label resets faint before a segment that follows it" {
     const gpa = std.testing.allocator;
     const painted = try paintedFramed(gpa, 20, &.{
         .body = core.text.repeat("a\n", 3) ++ "x",
         .body_rows = 1,
         .hidden_above = 3,
-        .activity = .{ .motion = .{ .segment = .{ .style = .orbit, .tick = 7 } } },
+        .activity = .{ .tick = 7 },
     });
     defer gpa.free(painted);
 
@@ -1312,36 +1179,30 @@ test "a frame edge label resets faint before a segment that follows it" {
     try testing.expectShows(painted, &.{segment});
 }
 
-test "each style moves a segment one column per tick along its path over both frame edges" {
+test "a segment moves one column per tick around both frame edges" {
     const cases = [_]struct {
-        style: Activity.Segment.Style,
         tick: u64,
         columns: usize,
         edges: [2][]const u8,
     }{
-        .{ .style = .orbit, .tick = 0, .columns = 10, .edges = .{ "######----", "----------" } },
-        .{ .style = .orbit, .tick = 7, .columns = 10, .edges = .{ "-------###", "-------###" } },
-        .{ .style = .orbit, .tick = 17, .columns = 10, .edges = .{ "###-------", "###-------" } },
-        .{ .style = .sweep, .tick = 7, .columns = 10, .edges = .{ "-------###", "###-------" } },
-        .{ .style = .sweep, .tick = 17, .columns = 10, .edges = .{ "###-------", "-------###" } },
-        .{ .style = .orbit, .tick = 0, .columns = 1, .edges = .{ "#", "-" } },
-        .{ .style = .orbit, .tick = 1, .columns = 1, .edges = .{ "-", "#" } },
+        .{ .tick = 0, .columns = 10, .edges = .{ "######----", "----------" } },
+        .{ .tick = 7, .columns = 10, .edges = .{ "-------###", "-------###" } },
+        .{ .tick = 17, .columns = 10, .edges = .{ "###-------", "###-------" } },
+        .{ .tick = 0, .columns = 1, .edges = .{ "#", "-" } },
+        .{ .tick = 1, .columns = 1, .edges = .{ "-", "#" } },
     };
-    for (cases) |case| {
-        const segment: Activity.Segment = .{ .style = case.style, .tick = case.tick };
-        try expectCovered(&segment, case.columns, &case.edges);
-    }
+    for (cases) |case| try expectCovered(&.{ .tick = case.tick }, case.columns, &case.edges);
 }
 
 fn expectCovered(
-    segment: *const Activity.Segment,
+    activity: *const Activity,
     columns: usize,
     edges: *const [2][]const u8,
 ) !void {
     for ([_]FrameEdge{ .top, .bottom }, edges) |edge, expected| {
         var shown: [10]u8 = undefined;
         for (shown[0..columns], 0..) |*slot, column| {
-            const covered = segmentCovers(segment, &.{
+            const covered = segmentCovers(activity, &.{
                 .columns = columns,
                 .edge = edge,
                 .column = column,
@@ -1354,52 +1215,46 @@ fn expectCovered(
 
 test "a quiet segment grows at its back up to one frame edge" {
     const cases = [_]struct {
-        style: Activity.Segment.Style,
         tick: u64,
         age_ticks: ?u64,
         columns: usize,
         edges: [2][]const u8,
     }{
-        .{ .style = .orbit, .tick = 0, .age_ticks = null, .columns = 10, .edges = .{
+        .{ .tick = 0, .age_ticks = null, .columns = 10, .edges = .{
             "######----",
             "----------",
         } },
-        .{ .style = .orbit, .tick = 0, .age_ticks = 30, .columns = 10, .edges = .{
+        .{ .tick = 0, .age_ticks = 30, .columns = 10, .edges = .{
             "######----",
             "----------",
         } },
-        .{ .style = .orbit, .tick = 0, .age_ticks = 31, .columns = 10, .edges = .{
+        .{ .tick = 0, .age_ticks = 31, .columns = 10, .edges = .{
             "######----",
             "#---------",
         } },
-        .{ .style = .orbit, .tick = 0, .age_ticks = 36, .columns = 10, .edges = .{
+        .{ .tick = 0, .age_ticks = 36, .columns = 10, .edges = .{
             "######----",
             "#---------",
         } },
-        .{ .style = .orbit, .tick = 0, .age_ticks = 37, .columns = 10, .edges = .{
+        .{ .tick = 0, .age_ticks = 37, .columns = 10, .edges = .{
             "######----",
             "##--------",
         } },
-        .{ .style = .orbit, .tick = 7, .age_ticks = 37, .columns = 10, .edges = .{
+        .{ .tick = 7, .age_ticks = 37, .columns = 10, .edges = .{
             "-----#####",
             "-------###",
         } },
-        .{ .style = .orbit, .tick = 0, .age_ticks = 1000, .columns = 10, .edges = .{
+        .{ .tick = 0, .age_ticks = 1000, .columns = 10, .edges = .{
             "######----",
             "####------",
         } },
-        .{ .style = .sweep, .tick = 0, .age_ticks = 37, .columns = 10, .edges = .{
-            "######----",
-            "--------##",
-        } },
-        .{ .style = .orbit, .tick = 0, .age_ticks = 1000, .columns = 4, .edges = .{
+        .{ .tick = 0, .age_ticks = 1000, .columns = 4, .edges = .{
             "####",
             "----",
         } },
     };
     for (cases) |case| {
         try expectCovered(&.{
-            .style = case.style,
             .tick = case.tick,
             .progress_age_ticks = case.age_ticks,
         }, case.columns, &case.edges);

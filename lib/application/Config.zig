@@ -19,8 +19,6 @@ retry: core.Retry = .{},
 bash: tools.Context.Bash = .{},
 window_pages: usize = Settings.window_pages_default,
 verbose: bool = (Settings{}).verbose,
-gauge: Settings.Gauge = .{},
-animation: Settings.Animation = (Settings{}).animation,
 session_resume: bool = (File.Session{}).@"resume",
 session_retain: bool = (File.Session{}).retain,
 session_retention_days: usize = session_retention_days_default,
@@ -28,10 +26,8 @@ effort_default: ?core.Provider.Effort = null,
 user_instructions: discovery.instructions.Result,
 required_skills: []const RequiredSkill = &.{},
 effort_dropped: ?[]const u8 = null,
-animation_dropped: ?[]const u8 = null,
 bash_timeout_ms_dropped: ?u64 = null,
 window_pages_dropped: ?usize = null,
-gauge_dropped: ?Settings.Gauge = null,
 session_retention_days_dropped: ?usize = null,
 unknown_keys: []const []const u8 = &.{},
 unknown_keys_omitted: bool = false,
@@ -97,9 +93,6 @@ const File = struct {
     const Interface = struct {
         window_pages: usize = Settings.window_pages_default,
         verbose: bool = (Settings{}).verbose,
-        gauge_percent_warning: f64 = gauge_default.percent_warning,
-        gauge_percent_error: f64 = gauge_default.percent_error,
-        animation: JsonString = .{ .value = @tagName((Settings{}).animation) },
     };
 
     const Session = struct {
@@ -160,7 +153,6 @@ const SectionField = struct {
 const transport_timeouts_default: providers.Transport.Timeouts = .{};
 const retry_default: core.Retry = .{};
 const bash_default: tools.Context.Bash = .{};
-const gauge_default: Settings.Gauge = .{};
 const session_retention_days_default: usize = 7;
 const session_retention_days_min: usize = 1;
 const session_retention_days_max: usize = 365;
@@ -311,29 +303,6 @@ const keys = [_]Key{
                 "Drinky reports a value it cannot use and keeps the default.",
             .{ Settings.window_pages_min, Settings.window_pages_max },
         ),
-    },
-    .{
-        .path = "interface.gauge_percent_warning",
-        .description = std.fmt.comptimePrint(
-            "The warning threshold of the frontend gauge. The share must be from {d} to {d}. " ++
-                "It must not pass the error threshold. Drinky reports an invalid pair and " ++
-                "keeps both compiled shares.",
-            .{ Settings.Gauge.percent_min, Settings.Gauge.percent_max },
-        ),
-    },
-    .{
-        .path = "interface.gauge_percent_error",
-        .description = std.fmt.comptimePrint(
-            "The error threshold of the frontend gauge. The share must be from {d} to {d}. " ++
-                "Drinky reports an invalid pair and keeps both compiled shares.",
-            .{ Settings.Gauge.percent_min, Settings.Gauge.percent_max },
-        ),
-    },
-    .{
-        .path = "interface.animation",
-        .description = "The frame animation of the frontend while Drinky works. It takes one " ++
-            "of: " ++ animation_names ++ ". Drinky reports a name that it does not know and " ++
-            "keeps the default.",
     },
     .{
         .path = "session.resume",
@@ -585,7 +554,6 @@ fn joinNames(comptime list: []const []const u8) []const u8 {
 }
 
 const effort_levels = joinNames(@typeInfo(core.Provider.Effort).@"enum".field_names);
-const animation_names = joinNames(@typeInfo(Settings.Animation).@"enum".field_names);
 
 const settings_lines = lines: {
     var text: []const u8 = "";
@@ -680,7 +648,6 @@ pub fn deinit(self: *Config, gpa: std.mem.Allocator) void {
     }
     gpa.free(self.required_skills);
     if (self.effort_dropped) |name| gpa.free(name);
-    if (self.animation_dropped) |name| gpa.free(name);
     for (self.unknown_keys) |key| gpa.free(key);
     gpa.free(self.unknown_keys);
 }
@@ -696,10 +663,6 @@ pub fn reports(
         .value = dropped,
         .used = options.effort,
     } });
-    if (self.animation_dropped) |dropped| try result.add(gpa, &.{ .animation_unknown = .{
-        .value = dropped,
-        .used = self.animation,
-    } });
     if (self.bash_timeout_ms_dropped) |dropped| try result.add(gpa, &.{ .bash_timeout_ignored = .{
         .value = dropped,
         .min = tools.Context.Bash.timeout_ms_min,
@@ -711,12 +674,6 @@ pub fn reports(
         .min = Settings.window_pages_min,
         .max = Settings.window_pages_max,
         .used = self.window_pages,
-    } });
-    if (self.gauge_dropped) |dropped| try result.add(gpa, &.{ .gauge_ignored = .{
-        .dropped = dropped,
-        .used = self.gauge,
-        .min = Settings.Gauge.percent_min,
-        .max = Settings.Gauge.percent_max,
     } });
     if (self.session_retention_days_dropped) |dropped|
         try result.add(gpa, &.{ .session_retention_ignored = .{
@@ -829,20 +786,10 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         &effort_dropped,
         if (parsed.value.default_effort) |name| name.value else null,
     );
-    var animation_dropped: ?[]const u8 = null;
-    errdefer if (animation_dropped) |name| gpa.free(name);
-    const animation = try resolveEnum(
-        Settings.Animation,
-        gpa,
-        &animation_dropped,
-        interface.animation.value,
-    ) orelse (Settings{}).animation;
     var bash_timeout_ms_dropped: ?u64 = null;
     const bash_timeout_ms = resolveBashTimeout(&bash_timeout_ms_dropped, bash.timeout_ms);
     var window_pages_dropped: ?usize = null;
     const window_pages = resolveWindowPages(&window_pages_dropped, interface.window_pages);
-    var gauge_dropped: ?Settings.Gauge = null;
-    const gauge = resolveGauge(&gauge_dropped, &interface);
     var session_retention_days_dropped: ?usize = null;
     const session_retention_days = resolveRetentionDays(
         &session_retention_days_dropped,
@@ -880,8 +827,6 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         },
         .window_pages = window_pages,
         .verbose = interface.verbose,
-        .gauge = gauge,
-        .animation = animation,
         .session_resume = session.@"resume",
         .session_retain = session.retain,
         .session_retention_days = session_retention_days,
@@ -889,10 +834,8 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         .user_instructions = user_instructions,
         .required_skills = required_skills,
         .effort_dropped = effort_dropped,
-        .animation_dropped = animation_dropped,
         .bash_timeout_ms_dropped = bash_timeout_ms_dropped,
         .window_pages_dropped = window_pages_dropped,
-        .gauge_dropped = gauge_dropped,
         .session_retention_days_dropped = session_retention_days_dropped,
         .unknown_keys = unknown_keys,
         .unknown_keys_omitted = unknown_keys_omitted,
@@ -1121,21 +1064,6 @@ fn resolveRetentionDays(dropped: *?usize, configured: usize) usize {
     return session_retention_days_default;
 }
 
-fn resolveGauge(dropped: *?Settings.Gauge, configured: *const File.Interface) Settings.Gauge {
-    const gauge: Settings.Gauge = .{
-        .percent_warning = configured.gauge_percent_warning,
-        .percent_error = configured.gauge_percent_error,
-    };
-    if (isShare(gauge.percent_warning) and isShare(gauge.percent_error) and
-        gauge.percent_warning <= gauge.percent_error) return gauge;
-    dropped.* = gauge;
-    return gauge_default;
-}
-
-fn isShare(percent: f64) bool {
-    return percent >= Settings.Gauge.percent_min and percent <= Settings.Gauge.percent_max;
-}
-
 test "load reads the request section" {
     var config = try loadDataForTest(
         \\{ "request": { "connect_timeout_ms": 1000,
@@ -1200,23 +1128,16 @@ test "load reads the bash section" {
 
 test "load reads the interface section" {
     var config = try loadDataForTest(
-        \\{ "interface": { "window_pages": 3, "gauge_percent_warning": 60,
-        \\  "gauge_percent_error": 80 } }
+        \\{ "interface": { "window_pages": 3 } }
     );
     defer config.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 3), config.window_pages);
-    try std.testing.expectEqual(@as(f64, 60), config.gauge.percent_warning);
-    try std.testing.expectEqual(@as(f64, 80), config.gauge.percent_error);
     try std.testing.expect(config.window_pages_dropped == null);
-    try std.testing.expect(config.gauge_dropped == null);
 
     var empty = try loadDataForTest("{}");
     defer empty.deinit(std.testing.allocator);
     try std.testing.expectEqual(Settings.window_pages_default, empty.window_pages);
-    try std.testing.expectEqual(gauge_default.percent_warning, empty.gauge.percent_warning);
-    try std.testing.expectEqual(gauge_default.percent_error, empty.gauge.percent_error);
     try std.testing.expect(empty.window_pages_dropped == null);
-    try std.testing.expect(empty.gauge_dropped == null);
 }
 
 test "verbosity defaults to off and accepts both boolean values" {
@@ -1333,47 +1254,6 @@ test "a page count outside its range keeps the default and is reported" {
         try std.testing.expectEqual(@as(u64, case.configured), ignored.value);
         try std.testing.expectEqual(@as(u64, case.used), ignored.used);
     }
-}
-
-test "gauge shares Drinky cannot use fall back to the compiled pair and are reported" {
-    const cases = [_][]const u8{
-        \\{ "interface": { "gauge_percent_warning": -20, "gauge_percent_error": 90 } }
-        ,
-        \\{ "interface": { "gauge_percent_warning": 75, "gauge_percent_error": 250 } }
-        ,
-        \\{ "interface": { "gauge_percent_warning": 75, "gauge_percent_error": 1e999 } }
-        ,
-        \\{ "interface": { "gauge_percent_warning": "nan", "gauge_percent_error": 90 } }
-        ,
-        \\{ "interface": { "gauge_percent_warning": 90, "gauge_percent_error": 40 } }
-        ,
-    };
-    for (cases) |data| {
-        var config = try loadDataForTest(data);
-        defer config.deinit(std.testing.allocator);
-        try std.testing.expectEqual(gauge_default.percent_warning, config.gauge.percent_warning);
-        try std.testing.expectEqual(gauge_default.percent_error, config.gauge.percent_error);
-        try std.testing.expect(config.gauge_dropped != null);
-    }
-
-    var config = try loadDataForTest(
-        \\{ "interface": { "gauge_percent_warning": 90, "gauge_percent_error": 40 } }
-    );
-    defer config.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(f64, 90), config.gauge_dropped.?.percent_warning);
-    try std.testing.expectEqual(@as(f64, 40), config.gauge_dropped.?.percent_error);
-
-    var edges = try loadDataForTest(
-        \\{ "interface": { "gauge_percent_warning": 0, "gauge_percent_error": 100 } }
-    );
-    defer edges.deinit(std.testing.allocator);
-    try std.testing.expect(edges.gauge_dropped == null);
-    var equal = try loadDataForTest(
-        \\{ "interface": { "gauge_percent_warning": 50, "gauge_percent_error": 50 } }
-    );
-    defer equal.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(f64, 50), equal.gauge.percent_warning);
-    try std.testing.expect(equal.gauge_dropped == null);
 }
 
 test "a command timeout Drinky cannot use falls back to the default and is reported" {
@@ -1505,35 +1385,6 @@ test "load resolves default_effort, dropping an unknown level" {
     try std.testing.expect(empty.effort_dropped == null);
 }
 
-test "load resolves the animation, and an unknown name keeps the default and is reported" {
-    var config = try loadDataForTest(
-        \\{ "interface": { "animation": "sweep" } }
-    );
-    defer config.deinit(std.testing.allocator);
-    try std.testing.expectEqual(Settings.Animation.sweep, config.animation);
-    try std.testing.expect(config.animation_dropped == null);
-
-    var empty = try loadDataForTest("{}");
-    defer empty.deinit(std.testing.allocator);
-    try std.testing.expectEqual((Settings{}).animation, empty.animation);
-    try std.testing.expect(empty.animation_dropped == null);
-
-    var dropped = try loadDataForTest(
-        \\{ "interface": { "animation": "bounce" } }
-    );
-    defer dropped.deinit(std.testing.allocator);
-    try std.testing.expectEqual((Settings{}).animation, dropped.animation);
-    var report = try dropped.reports(std.testing.allocator, .{
-        .effort = .high,
-        .required_capped = false,
-    });
-    defer report.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), report.events().len);
-    const unknown = report.events()[0].animation_unknown;
-    try std.testing.expectEqualStrings("bounce", unknown.value);
-    try std.testing.expectEqual((Settings{}).animation, unknown.used);
-}
-
 test "a configured name must be a JSON string" {
     try expectLoadError(error.UnexpectedToken,
         \\{ "user_instructions": { "path": "instructions.md" } }
@@ -1662,7 +1513,6 @@ test "the config document names the file, each key, and each limit, and its exam
         ),
         "- `default_effort` — string, default: unset.",
         "- `interface.verbose` — boolean, default: false.",
-        "- `interface.animation` — string, default: orbit.",
         "- `session.resume` — boolean, default: false.",
         "- `session.retain` — boolean, default: false.",
         std.fmt.comptimePrint(
@@ -1813,7 +1663,6 @@ fn checkLoadAllocationFailure(gpa: std.mem.Allocator, io: std.Io, home: []const 
     try std.testing.expectEqual(@as(usize, 1), config.user_instructions.files().len);
     try std.testing.expectEqual(@as(usize, 1), config.user_instructions.reports.events().len);
     try std.testing.expect(config.effort_dropped != null);
-    try std.testing.expect(config.animation_dropped != null);
     try std.testing.expectEqual(@as(usize, 4), config.unknown_keys.len);
     try std.testing.expectEqualStrings("xhigh", config.servers[0].efforts.get(.high).?);
     var reports_result = try config.reports(gpa, .{ .effort = .xhigh, .required_capped = false });
@@ -1835,7 +1684,7 @@ test "the config load frees every partial allocation" {
         .data =
         \\{ "user_instructions": [{ "path": "first.md" }, { "path": "missing.md" }],
         \\  "future": { "openai-api-key": "nope" }, "default_effort": "nope",
-        \\  "unknown": 1, "interface": { "transcript_mode": "unknown", "animation": "nope" },
+        \\  "unknown": 1, "interface": { "transcript_mode": "unknown" },
         \\  "servers": { "llama": { "base_url": "http://studio:8080/v1/",
         \\    "efforts": { "low": "low", "high": "xhigh", "medum": "x" } } } }
         ,

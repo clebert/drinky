@@ -290,24 +290,13 @@ fn keep(self: *App, event: UiEvent) void {
     };
 }
 
-fn randomSeed(io: std.Io) u64 {
-    var bytes: [@sizeOf(u64)]u8 = undefined;
-    io.random(&bytes);
-    return std.mem.readInt(u64, &bytes, .little);
-}
-
 pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Options) !void {
     self.* = .{
         .gpa = gpa,
         .io = io,
         .device = options.device,
         .controller = undefined,
-        .screen = .init(
-            gpa,
-            options.device.writer(),
-            application.reference.effort_default,
-            randomSeed(io),
-        ),
+        .screen = .init(gpa, options.device.writer(), application.reference.effort_default),
         .input = .init(gpa),
         .queue = undefined,
         .herdr = .init(io),
@@ -1931,8 +1920,7 @@ const Rig = struct {
         var directory = try self.tmp.dir.createDirPathOpen(io, ".drinky", .{});
         defer directory.close(io);
         const data = options.config orelse
-            ("{\"request\":{\"attempts_max\":2,\"delay_ms_initial\":0,\"delay_ms_max\":0}," ++
-                "\"interface\":{\"animation\":\"orbit\"}}");
+            "{\"request\":{\"attempts_max\":2,\"delay_ms_initial\":0,\"delay_ms_max\":0}}";
         try directory.writeFile(io, .{ .sub_path = "config.json", .data = data });
     }
 
@@ -3076,15 +3064,9 @@ test "startup verbosity selects thinking text or summaries at the terminal bound
         "\"text\":\"visible thinking\"}],\"encrypted_content\":\"proof\"}}\n\n" ++
         providers.testing.reply_stream;
     const cases = [_]struct { config: []const u8, verbose: bool }{
-        .{ .config = "{\"interface\":{\"animation\":\"orbit\"}}", .verbose = false },
-        .{
-            .config = "{\"interface\":{\"verbose\":true,\"animation\":\"orbit\"}}",
-            .verbose = true,
-        },
-        .{
-            .config = "{\"interface\":{\"verbose\":false,\"animation\":\"orbit\"}}",
-            .verbose = false,
-        },
+        .{ .config = "{}", .verbose = false },
+        .{ .config = "{\"interface\":{\"verbose\":true}}", .verbose = true },
+        .{ .config = "{\"interface\":{\"verbose\":false}}", .verbose = false },
     };
     for (cases) |case| {
         var rig: Rig = undefined;
@@ -3128,7 +3110,7 @@ test "verbose uses the startup config and toggles during a turn without sending 
     var rig: Rig = undefined;
     try rig.init(&.{
         .keys = &.{.{ "openai-api-key", "sk-openai" }},
-        .config = "{\"interface\":{\"verbose\":false,\"animation\":\"orbit\"}}",
+        .config = "{\"interface\":{\"verbose\":false}}",
         .replies = &.{.{ .body = providers.testing.reply_stream, .hold = &hold }},
         .model = "gpt-5.6-sol",
     });
@@ -3162,7 +3144,7 @@ test "verbose uses the startup config and toggles during a turn without sending 
     );
     defer std.testing.allocator.free(configured);
     try std.testing.expectEqualStrings(
-        "{\"interface\":{\"verbose\":false,\"animation\":\"orbit\"}}",
+        "{\"interface\":{\"verbose\":false}}",
         configured,
     );
 }
@@ -3942,8 +3924,7 @@ test "the start reports each dropped config value and each notice" {
     try rig.init(&.{
         .keys = &.{.{ "openai-api-key", "sk-openai" }},
         .config = "{\"default_effort\":\"turbo\",\"bash\":{\"timeout_ms\":1}," ++
-            "\"interface\":{\"window_pages\":0,\"gauge_percent_warning\":90," ++
-            "\"gauge_percent_error\":10,\"animation\":\"bounce\"}," ++
+            "\"interface\":{\"window_pages\":0}," ++
             "\"session\":{\"retention_days\":0}," ++
             "\"user_instructions\":[{\"path\":\"missing.md\"}]," ++
             "\"required_skills\":[" ++ core.text.repeat(rule ++ ",", tools.SkillGuard.rules_max) ++
@@ -3963,12 +3944,9 @@ test "the start reports each dropped config value and each notice" {
         .{ .absent = "↑/↓: Move" },
         .{ .text = "Drinky ignored the configured default effort level \"turbo\" because Drinky " ++
             "does not know that level. Drinky uses the effort level \"xhigh\"." },
-        .{ .text = "Drinky ignored the configured animation \"bounce\" because Drinky does not " ++
-            "know that animation. Drinky uses the animation \"orbit\"." },
         .{ .text = "Drinky ignored the configured command timeout 1 because" },
         .{ .text = "Drinky ignored the configured window page count 0 because the count must " ++
             "be from 1 to 64. Drinky uses the default count of 8 pages." },
-        .{ .text = "Drinky ignored the gauge shares 90 and 10." },
         .{ .text = "Drinky ignored the configured session retention of 0 days because the " ++
             "retention must be from 1 to 365 days. Drinky uses the default retention of 7 days." },
         .{ .text = "Drinky ignored the unknown config key \"mystery\" in " },
