@@ -71,13 +71,15 @@ the terms of your provider allow this use.
 Type `/` to list the commands. Ask Drinky about its commands, key bindings, or config. The agent
 reads a built-in reference and can change the config file for you.
 
-| Command                       | Effect                                                         |
-| ----------------------------- | -------------------------------------------------------------- |
-| `/login`, `/model`, `/effort` | Select the account, the model, and the reasoning effort.       |
-| `/rewind`                     | Return to an earlier prompt. Tool changes stay.                |
-| `/verbose`                    | Show or hide each tool call and the thinking text.             |
-| `/system`, `/sources`         | Show the system prompt, the instruction files, and the skills. |
-| `/new`                        | Clear the conversation.                                        |
+| Command               | Effect                                                         |
+| --------------------- | -------------------------------------------------------------- |
+| `/login`, `/logout`   | Sign in, switch the account, or remove its credentials.        |
+| `/model`, `/effort`   | Select the model and the reasoning effort.                     |
+| `/skill`              | Load a skill and give it a task.                               |
+| `/rewind`             | Return to an earlier prompt. Tool changes stay.                |
+| `/verbose`            | Show or hide each tool call and the thinking text.             |
+| `/system`, `/sources` | Show the system prompt, the instruction files, and the skills. |
+| `/new`                | Clear the conversation.                                        |
 
 - **Terminal.** Drinky writes the conversation into the normal scrollback of the terminal. Search,
   selection, and copy work as in the shell. The layout adapts to a phone screen.
