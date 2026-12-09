@@ -52,12 +52,8 @@ pub const Directories = struct {
 
 pub const Name = enum { auth, config, metadata, models, sandbox, state };
 
-pub fn locate(
-    gpa: std.mem.Allocator,
-    directories: *const Directories,
-    name: Name,
-) error{OutOfMemory}![]u8 {
-    const file_name = switch (name) {
+pub fn fileName(name: Name) []const u8 {
+    return switch (name) {
         .auth => "auth.json",
         .config => "config.json",
         .metadata => "metadata.json",
@@ -65,9 +61,16 @@ pub fn locate(
         .sandbox => "sandbox.json",
         .state => "state.json",
     };
+}
+
+pub fn locate(
+    gpa: std.mem.Allocator,
+    directories: *const Directories,
+    name: Name,
+) error{OutOfMemory}![]u8 {
     return std.Io.Dir.path.resolve(
         gpa,
-        &.{ directories.working_directory, directories.home, ".drinky", file_name },
+        &.{ directories.working_directory, directories.home, ".drinky", fileName(name) },
     );
 }
 

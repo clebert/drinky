@@ -130,6 +130,87 @@ const sandbox_rules = std.fmt.comptimePrint(
     \\
 , .{sandbox.writable_directories_max});
 
+const accounts_head =
+    \\
+    \\## Accounts
+    \\
+    \\An account identifier reads `vendor-product`, as in `anthropic-plan`. A `plan` account uses a
+    \\consumer subscription, such as Claude Pro, ChatGPT, or SuperGrok. An `api` account uses the
+    \\developer API of the vendor, billed per token. A `cloud` account uses the cloud platform of
+    \\the vendor. A model under an account reads `<account>/<model>`. Each account signs in
+    \\through one method:
+    \\
+    \\
+;
+
+const accounts_tail =
+    \\
+    \\Drinky saves the tokens of each login and each key in `~/.drinky/auth.json`. Only the key
+    \\file account reads a credential from the environment. Drinky checks a new key with the
+    \\provider before it saves the key. A saved key that the provider later rejects stays saved
+    \\until a replacement or a sign-out. A sign-out removes the credentials and the saved model
+    \\list of the account. The key file account has no sign-out.
+    \\
+;
+
+const files_head =
+    \\
+    \\## Files
+    \\
+    \\Drinky keeps its files in `~/.drinky/`:
+    \\
+    \\
+;
+
+const files_tail =
+    \\- `sessions/`: The session files.
+    \\
+    \\The saved output of a cut `bash` command is in an owner-only file. The file is in `TMPDIR`
+    \\when that path is absolute, and otherwise in `/tmp`.
+    \\Drinky also reads the instruction files and the skills of the Discovery section.
+    \\
+;
+
+const session_files = std.fmt.comptimePrint(
+    \\
+    \\## Session files
+    \\
+    \\A session file in `~/.drinky/sessions/` holds one session. Only the owner can read a session
+    \\file. Drinky creates a missing directory with access for the owner only.
+    \\
+    \\- The file holds the model conversation, the transcript, the prompts of the turns, the waiting
+    \\  messages, and the draft. It also holds the account, the model, the effort, the cost, the
+    \\  context tokens, and the detail preference.
+    \\- Drinky saves the file after each reply, each tool call, and each change through a command.
+    \\  The file holds no reply that streams.
+    \\- The file exists only while the session holds work: a conversation, a draft, or a waiting
+    \\  message. Without `{[retain]s}`, a quit deletes the file. A signal or the loss of the
+    \\  terminal keeps it.
+    \\- With `{[retain]s}`, a quit or a clear keeps the file of the old conversation without the
+    \\  draft. A clear starts a new file. A `drinky run` saves no file.
+    \\- An instance locks its file through a lock file with the suffix `.lock`. Drinky does not
+    \\  resume a file that another instance uses, a damaged or edited file, or a file of another
+    \\  format version. It keeps such a file and starts a new session.
+    \\- A resume uses the account, the model, and the effort of the session while they are still
+    \\  available. It does not change the saved choices.
+    \\
+, .{ .retain = Config.keyPath("session.retain") });
+
+const tool_processes =
+    \\
+    \\## Tool processes
+    \\
+    \\- Drinky waits until the `bash` command ends and every process closes the combined output. A
+    \\  background process that keeps the output open holds the call.
+    \\- The time limit, the output limit, a stop for the user, and a cancel stop every process that
+    \\  Drinky finds in the process tree of a `bash` command. This also covers a process in another
+    \\  process group. A cancel also stops the process tree of a subagent.
+    \\- A process that leaves the process tree before the stop can escape, for example a daemon.
+    \\  When such a process keeps the output open, the call ends only at its time limit or at a
+    \\  cancel.
+    \\
+;
+
 const repository =
     \\
     \\## Repository
@@ -157,12 +238,62 @@ fn write(
     try writer.writeAll(std.mem.trimEnd(u8, options.frontend_reference, "\r\n"));
     try writer.writeAll("\n\n");
     try writer.writeAll(configuration);
+    try writeAccounts(writer);
     try writer.writeAll(servers);
+    try writeFiles(writer);
+    try writer.writeAll(session_files);
+    try writer.writeAll(tool_processes);
     try writer.writeAll(discovery);
     try writeSkillRules(writer);
     try writer.writeAll(sandbox_rules);
     try writeSystemHeaders(writer);
     try writer.writeAll(repository);
+}
+
+fn writeAccounts(writer: *std.Io.Writer) !void {
+    try writer.writeAll(accounts_head);
+    for (&accounts.Account.table) |*account| {
+        const method = switch (account.credential) {
+            .login => "an OAuth login in the browser",
+            .key => "a key that the user enters",
+            .key_file => "a key file",
+        };
+        try writer.print("- `{s}`: {s}.", .{ account.id, method });
+        if (account.setting()) |setting|
+            try writer.print(" It reads {s} from the environment.", .{setting});
+        try writer.writeByte('\n');
+    }
+    try writer.writeAll(accounts_tail);
+}
+
+fn writeFiles(writer: *std.Io.Writer) !void {
+    try writer.writeAll(files_head);
+    for (std.enums.values(accounts.json_store.Name)) |name| {
+        const purpose: []const u8, const saved: bool = switch (name) {
+            .auth => .{
+                "The credentials of the accounts, such as the tokens of a login and each key.",
+                true,
+            },
+            .config => .{ "The config file.", false },
+            .metadata => .{
+                "The public metadata of the models, such as prices and context windows.",
+                true,
+            },
+            .models => .{ "The saved model list of each account and each server.", true },
+            .sandbox => .{ "The sandbox file with the writable directories.", false },
+            .state => .{
+                "The saved choices of each project: the account, the model of each account, " ++
+                    "and the effort.",
+                true,
+            },
+        };
+        const file_name = accounts.json_store.fileName(name);
+        try writer.print("- `{s}`: {s}", .{ file_name, purpose });
+        if (saved)
+            try writer.print(" Drinky saves it under the lock file `{s}.lock`.", .{file_name});
+        try writer.writeByte('\n');
+    }
+    try writer.writeAll(files_tail);
 }
 
 fn writeSystemHeaders(writer: *std.Io.Writer) !void {
@@ -241,4 +372,20 @@ test "the fixed system block section names each account that sends the block" {
     try std.testing.expect(std.mem.find(u8, text, "- `anthropic-api" ++ line) != null);
     try std.testing.expect(std.mem.find(u8, text, "anthropic-api-key") == null);
     try std.testing.expect(std.mem.find(u8, text, "thinkingmachines") == null);
+}
+
+test "the account section names the sign-in method of each account and the key file settings" {
+    const gpa = std.testing.allocator;
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try writeAccounts(&output.writer);
+    const text = output.written();
+    const rows = [_][]const u8{
+        "- `anthropic-plan`: an OAuth login in the browser.\n",
+        "- `openai-api-key`: a key that the user enters.\n",
+        "- `google-cloud-key`: a key file. It reads GOOGLE_APPLICATION_CREDENTIALS and " ++
+            "GOOGLE_CLOUD_LOCATION from the environment.\n",
+        "- `server-key`: a key that the user enters.\n",
+    };
+    for (rows) |row| try std.testing.expect(std.mem.find(u8, text, row) != null);
 }

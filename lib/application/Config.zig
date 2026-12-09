@@ -299,7 +299,9 @@ const keys = [_]Key{
     .{
         .path = "interface.window_pages",
         .description = std.fmt.comptimePrint(
-            "The window page count of the frontend. The count must be from {d} to {d}. " ++
+            "The pages of the newest conversation that the frontend keeps on the screen. " ++
+                "One page is one window height. A higher count costs more work per frame. " ++
+                "The count must be from {d} to {d}. " ++
                 "Drinky reports a value it cannot use and keeps the default.",
             .{ Settings.window_pages_min, Settings.window_pages_max },
         ),
@@ -555,15 +557,6 @@ fn joinNames(comptime list: []const []const u8) []const u8 {
 
 const effort_levels = joinNames(@typeInfo(core.Provider.Effort).@"enum".field_names);
 
-const settings_lines = lines: {
-    var text: []const u8 = "";
-    for (&accounts.Account.table) |*row| {
-        const setting = row.setting() orelse continue;
-        text = text ++ "- `" ++ row.id ++ "`: " ++ setting ++ "\n";
-    }
-    break :lines text;
-};
-
 const example =
     \\{
     \\  "user_instructions": [{ "path": "instructions.md" }],
@@ -600,14 +593,12 @@ pub fn document(
         \\ignored key. A file that Drinky cannot parse also lets the start or the clear succeed.
         \\Drinky then uses the default value of each key and records an event that names the
         \\error. The file holds no secret.
-        \\Only the key file account reads its setting from the environment:
-        \\
-        \\{s}{s}
+        \\{s}
         \\### Models and effort
         \\
         \\- This file names no model. Drinky learns every model from the provider, and the user
         \\  fetches that list through the frontend. Drinky remembers the model of each
-        \\  account per project in a separate state file.
+        \\  account per project in the state file `~/.drinky/state.json`.
         \\- A linked Git worktree shares the project of its main checkout when the shared Git
         \\  directory is the `.git` directory of that checkout.
         \\- `default_effort` takes one of: {s}. Without the key, Drinky uses {s}.
@@ -623,7 +614,6 @@ pub fn document(
         \\
     , .{
         self.path,
-        settings_lines,
         keys_section,
         effort_levels,
         @tagName(effort_default),
@@ -1524,12 +1514,6 @@ test "the config document names the file, each key, and each limit, and its exam
     for (stated_keys) |line| try std.testing.expect(std.mem.find(u8, text, line) != null);
     try std.testing.expect(std.mem.find(u8, text, effort_levels) != null);
     try std.testing.expect(std.mem.find(u8, text, "uses xhigh.") != null);
-    for (&accounts.Account.table) |*row| {
-        const setting = row.setting() orelse continue;
-        const line = try gpa.print("- `{s}`: {s}\n", .{ row.id, setting });
-        defer gpa.free(line);
-        try std.testing.expect(std.mem.find(u8, text, line) != null);
-    }
     try std.testing.expect(std.mem.find(u8, text, std.fmt.comptimePrint(
         "count must be from {d} to {d}",
         .{ Settings.window_pages_min, Settings.window_pages_max },

@@ -163,14 +163,25 @@ error of a development tool. Everything else is not a finding.
 `README.md`, `BACKLOG.md`, this file, `.agents/SYSTEM.md`, and the skills under `.agents/skills/`
 are the documents. Prettier formats every document, and `.prettierrc.json` configures it.
 `README.md` states the stable product and stays concise. It states why Drinky exists, gives the
-onboarding facts, and presents the main features and integrations. It is no manual. The
-`describe_drinky` reference documents the commands, the config keys, the key bindings, and the
-behavior that an agent explains to the user. It states the facts that an agent needs to answer a
-user question or to change a config key. It states no colors, layout, width reductions, or render
-timings, because tests own those facts. In this repository, the running binary can be older than the
-working tree. Check each `describe_drinky` fact against the code. Ask the user before you document a
-new feature in `README.md`. `BACKLOG.md` holds the open direction, and a line leaves it when its
-work lands. `TODO.md` is its inbox, and Git ignores it.
+onboarding facts, and presents the main features and integrations. It is no manual. Ask the user
+before you document a new feature in `README.md`. `BACKLOG.md` holds the open direction, and a line
+leaves it when its work lands. `TODO.md` is its inbox, and Git ignores it.
+
+The `describe_drinky` reference helps an agent to set up Drinky and to answer a user question about
+Drinky. It states only these facts:
+
+- The commands, the config keys, the accounts, and the sign-in methods.
+- The files that Drinky reads or writes, and the purpose of each file.
+- The command-line commands, their flags, and the environment variables.
+- The exit keys, and each key effect that no control hint states.
+- Each effect on user work, files, the conversation, or the cost that no name, hint, or schema
+  states.
+
+The reference describes no presentation, such as rows, captions, status fields, notices, animations,
+colors, layout, or the timings of keys and the screen. It repeats no fact of a config key
+description or a tool schema. Generate each list from the table or the enum that owns it. Change the
+reference only when a change alters one of these facts. In this repository, the running binary can
+be older than the working tree. Check each `describe_drinky` fact against the code.
 
 `www/index.html` is the website of `drinky.dev`. Prettier formats it too. Its demo terminal copies
 the key hints, the transcript blocks, the work row, the input frame with its animation, and the
