@@ -69,11 +69,29 @@ when the user drops it.
   the parent. In the second design, a run saves its conversation in a session file after each reply
   and each tool call. The run deletes the file when it succeeds. After a failure, the result names
   the file, and a `continue` parameter of the `subagent` tool resumes the run. With the resume, a
-  continue also works after a restart of the parent. The parent must delete each kept file at a
-  quit, a clear of the conversation, and a gist apply. A file that a signal leaves stays until the
-  retention sweep. A kept file conflicts with the rule that Drinky keeps no history, unless its
-  lifetime ends with the parent conversation. A continue after a context overflow fails again, so
-  only the digest helps there.
+  continue also works after a restart of the parent. The parent must delete each kept file at a quit
+  and at a clear of the conversation. A file that a signal leaves stays until the retention sweep. A
+  kept file conflicts with the rule that Drinky keeps no history by default, unless its lifetime
+  ends with the parent conversation. Whether `session.retain` also keeps the file of a failed run is
+  an open decision. A continue after a context overflow fails again, so only the digest helps there.
+- Drinky has no measurement of how the models use the harness after commit `bef7c89`. The commit
+  follows [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/). For
+  each model, count these facts in the retained session files. Count the bash timeouts at the
+  default and the bash calls that set `timeout_seconds`. Count the `grep` and `rg` commands in bash
+  against the grep tool calls. Count the subagent calls and failures, the context overflows, and the
+  repeated skill reads. Use ratios, because the length of a session changes the counts. Trigger: one
+  week of retained session files.
+- The model sees no context usage, and Drinky has no compaction. A notice near the end of the
+  context window can state the last measured usage and an estimate of the remaining tokens. The
+  trigger must use the remaining tokens and not a share of the window. The notice must state facts
+  and must not ask the model to stop, because an early countdown stops the work early
+  ([Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)).
+- The context gauge colors its value by a share of the window through
+  `interface.gauge_percent_warning` and `interface.gauge_percent_error`. A share fits no window
+  size, so the gauge can use the remaining tokens, like the notice to the model. The quota windows
+  use the same keys. A change of what the keys control needs a decision of the user and a
+  compatibility assessment. A rename makes the change visible, because Drinky reports an unknown
+  key.
 
 ## Ideas
 
