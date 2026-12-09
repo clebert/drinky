@@ -158,7 +158,7 @@ pub fn build(b: *std.Build) void {
     );
     unicode_step.dependOn(&run_unicode.step);
 
-    b.default_step.dependOn(&unicode_generator.step);
+    b.getInstallStep().dependOn(&unicode_generator.step);
 
     const commonmark_generator = b.addExecutable(.{
         .name = "generate-commonmark-corpus",
@@ -179,5 +179,5 @@ pub fn build(b: *std.Build) void {
     );
     commonmark_step.dependOn(&run_commonmark.step);
 
-    b.default_step.dependOn(&commonmark_generator.step);
+    b.getInstallStep().dependOn(&commonmark_generator.step);
 }
