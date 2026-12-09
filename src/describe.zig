@@ -10,7 +10,8 @@ pub const run_instructions =
     "Write your answer as Markdown, and keep it short. " ++
     "No user can answer during the run. " ++
     "State each assumption, each open decision, and each command that needs more access " ++
-    "in the answer.";
+    "in the answer. State each problem with the task or the environment too. Examples are " ++
+    "a missing file, a credential that fails, and a tool that fails without an error.";
 
 const config_keys = struct {
     const verbose = application.support.config.keyPath("interface.verbose");

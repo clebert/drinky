@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const core = @import("core");
 const tools = @import("tools");
 
 const discovery = @import("discovery/root.zig");
@@ -11,8 +12,8 @@ const default_core =
     "You are a coding assistant. You run inside Drinky.\n\n" ++
     "Complete the user's request.\n" ++
     "Use the available tools according to their schemas.\n" ++
-    "Use the find tool and the grep tool to search files.\n" ++
-    "Run a search in bash only when these tools cannot express it.\n" ++
+    "Drinky runs adjacent read-only tool calls in parallel.\n" ++
+    "Drinky runs each call that can change files or run commands alone.\n" ++
     "Read a file before you change it, because an edit must match the current bytes.\n" ++
     "Answer a question about Drinky itself from the describe_drinky tool, and never from " ++
     "memory.";
@@ -24,6 +25,7 @@ const Options = struct {
     current_time: std.Io.Timestamp,
     frontend_instructions: []const u8,
     working_directory: []const u8,
+    bash_timeout_ms: u64,
     user_instructions: []const discovery.instructions.File,
     project_instructions: *const discovery.instructions.Result,
     skills: []const discovery.skills.Skill,
@@ -163,6 +165,10 @@ fn writeEnvironment(
     } else {
         try writer.writeAll("  <repository_root />\n");
     }
+    var timeout_buffer: [24]u8 = undefined;
+    try writer.print("  <default_bash_timeout>{s}</default_bash_timeout>\n", .{
+        core.text.duration(&timeout_buffer, @intCast(options.bash_timeout_ms)),
+    });
     try writer.writeAll("</environment>");
 }
 
@@ -234,9 +240,10 @@ fn writeRequiredSkills(
     try writer.writeAll("\n\n## Required skills\n\n");
     try writer.writeAll(
         "A rule below pairs a path pattern with a skill file.\n" ++
-            "Drinky sends you the whole skill file when a tool first touches a file that the " ++
-            "pattern matches.\n" ++
-            "Read that skill file, and follow it for every file of that pattern.\n" ++
+            "Drinky sends you the whole skill file after a read, write, or edit call first " ++
+            "names a file that the pattern matches.\n" ++
+            "Follow that skill file for every file of that pattern.\n" ++
+            "Read it yourself before you change such a file with bash.\n" ++
             "Drinky refuses the write tool and the edit tool for a file of that pattern until " ++
             "the whole skill file is in this conversation.\n\n" ++
             "<required_skills>\n",
@@ -289,6 +296,8 @@ test "UTC date formatting handles bounds and a leap day" {
 const test_core = default_core ++ "\n\n## Frontend\n\n" ++
     testing.frontend_default.instructions;
 
+const default_timeout = "  <default_bash_timeout>2m 0s</default_bash_timeout>\n";
+
 const no_sandbox = "\n\n## Sandbox\n\nDrinky runs the tools without a sandbox on this system.";
 
 const no_instructions: discovery.instructions.Result = .init(std.testing.allocator, .project);
@@ -298,6 +307,7 @@ fn emptyOptions() Options {
         .current_time = .zero,
         .frontend_instructions = testing.frontend_default.instructions,
         .working_directory = "/work",
+        .bash_timeout_ms = 120_000,
         .user_instructions = &.{},
         .project_instructions = &no_instructions,
         .skills = &.{},
@@ -337,7 +347,7 @@ test "a wall clock outside the supported years empties the date but composes" {
         test_core ++ "\n\n## Environment\n\n<environment>\n" ++
             "  <current_date />\n" ++
             "  <working_directory>/work</working_directory>\n" ++
-            "  <repository_root />\n</environment>" ++ no_sandbox,
+            "  <repository_root />\n" ++ default_timeout ++ "</environment>" ++ no_sandbox,
         prompt,
     );
 }
@@ -478,6 +488,7 @@ test "configured user instructions have their own section" {
             "  <current_date>2026-08-02</current_date>\n" ++
             "  <working_directory>/work</working_directory>\n" ++
             "  <repository_root />\n" ++
+            default_timeout ++
             "</environment>" ++ no_sandbox ++ "\n\n" ++
             "## Instruction precedence\n\n" ++
             "Drinky gives you instructions from the sources below. Where two conflict, obey " ++
@@ -622,7 +633,7 @@ test "a session lists a skill that its metadata hides from a run, and a run leav
         test_core ++ "\n\n## Environment\n\n<environment>\n" ++
             "  <current_date>1970-01-01</current_date>\n" ++
             "  <working_directory>/work</working_directory>\n" ++
-            "  <repository_root />\n</environment>" ++ no_sandbox,
+            "  <repository_root />\n" ++ default_timeout ++ "</environment>" ++ no_sandbox,
         run_prompt,
     );
 }
@@ -647,7 +658,7 @@ test "empty project and skill sections are omitted independently" {
         test_core ++ "\n\n## Environment\n\n<environment>\n" ++
             "  <current_date>1970-01-01</current_date>\n" ++
             "  <working_directory>/work&amp;space</working_directory>\n" ++
-            "  <repository_root />\n</environment>" ++ no_sandbox,
+            "  <repository_root />\n" ++ default_timeout ++ "</environment>" ++ no_sandbox,
         empty_prompt,
     );
 

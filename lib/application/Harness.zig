@@ -164,6 +164,7 @@ fn load(
         .current_time = std.Io.Clock.real.now(io),
         .frontend_instructions = self.frontend.instructions,
         .working_directory = cwd,
+        .bash_timeout_ms = config.bash.timeout_ms,
         .user_instructions = config.user_instructions.files(),
         .project_instructions = &project_instructions,
         .skills = skill_registry.items(),

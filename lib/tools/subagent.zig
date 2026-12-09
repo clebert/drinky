@@ -24,6 +24,9 @@ pub const spec: core.Tool = .{
         "conversation. The subagent sees no part of this conversation, so the prompt must hold " ++
         "the whole task. It uses the instructions, the skills, and the tools of this session, " ++
         "but it cannot start a subagent. The result holds the final reply of the subagent. " ++
+        "A subagent is worthwhile for an independent assessment, or for a large task whose " ++
+        "details this conversation does not need. A small lookup costs less without a " ++
+        "subagent. Drinky runs subagent calls one at a time. " ++
         "The call has no time limit. The user sees the current phase of the subagent.",
     .parameters = &.{
         .{

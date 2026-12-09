@@ -88,7 +88,7 @@ pub fn refusal(
         gpa,
         .skill_required,
         "Drinky refused this call because {s} needs the skill {s}. Drinky sends you the whole " ++
-            "skill file next, so read it and call the tool again.",
+            "skill file next. Follow it when you call the tool again.",
         .{ options.path, rule.skill },
     );
 }

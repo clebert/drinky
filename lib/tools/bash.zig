@@ -33,7 +33,6 @@ pub const spec: core.Tool = .{
         "The result names the path only when the save succeeds. " ++
         "The output states a non-zero exit code. A command that times out or writes too much " ++
         "output still returns the tail of its output. Give an optional timeout in seconds. " ++
-        "The default comes from the config file. " ++
         "A command runs without a terminal, so an interactive prompt fails. " ++
         "Drinky has no web tool, so a network request also runs through this tool. " ++
         "Use the find and grep tools for normal file discovery and literal content searches. " ++
@@ -50,8 +49,8 @@ pub const spec: core.Tool = .{
             .name = "timeout_seconds",
             .type = .integer,
             .description = std.fmt.comptimePrint(
-                "Seconds before Drinky stops the command (default: the configured limit). " ++
-                    "Drinky holds the value from {d} to {d}.",
+                "Seconds before Drinky stops the command (default: the default_bash_timeout " ++
+                    "of the system prompt). Drinky holds the value from {d} to {d}.",
                 .{
                     @divExact(Context.Bash.timeout_ms_min, std.time.ms_per_s),
                     @divExact(Context.Bash.timeout_ms_max, std.time.ms_per_s),

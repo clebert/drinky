@@ -2732,6 +2732,7 @@ test "a clear reads the files again, reports them, and keeps the verbose and MCP
         ".drinky/config.json",
         "{\"user_instructions\":[{\"path\":\"../rules.md\"}]," ++
             "\"required_skills\":[{\"glob\":\"**/*.zig\",\"skill\":\"fresh\"}]," ++
+            "\"bash\":{\"timeout_ms\":300000}," ++
             "\"interface\":{\"verbose\":false,\"mcp_access\":false,\"window_pages\":12," ++
             "\"animation\":\"sweep\"},\"mystery\":1}",
     );
@@ -2752,8 +2753,12 @@ test "a clear reads the files again, reports them, and keeps the verbose and MCP
         testing.eventOf(cleared.records, .config_key_unknown).?.key,
     );
     const system = rig.controller.documents().system_prompt;
-    for ([_][]const u8{ "New project rule.", "New user rule.", "<name>fresh</name>" }) |text|
-        try testing.expectContains(system, text);
+    for ([_][]const u8{
+        "New project rule.",
+        "New user rule.",
+        "<name>fresh</name>",
+        "<default_bash_timeout>5m 0s</default_bash_timeout>",
+    }) |text| try testing.expectContains(system, text);
     try std.testing.expect(std.mem.find(u8, system, "Old project rule.") == null);
     try std.testing.expectEqualStrings("fresh", rig.controller.listSkills()[0].name);
     const required = rig.controller.documents().required_skills;

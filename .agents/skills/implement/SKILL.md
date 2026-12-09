@@ -74,5 +74,9 @@ Keep the report short. Use these sections:
 - **Open findings:** each finding that you did not fix, with its reason. Name the fixes that no
   round reviewed.
 - **Checks:** the result, and the runtime of each test suite at the start and at the end.
+- **Environment problems:** each problem with the task or the environment that blocked a step or
+  cost a retry. Examples are a sandbox denial, a missing program, a failed credential, a tool that
+  fails without an error, and an environment problem that a reviewer reports. Write `None.` when no
+  problem occurred.
 - **Commit:** the hash and the title of the message, or the reason for no commit.
 - **Manual test:** the steps that show the feature to the user.
