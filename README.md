@@ -24,9 +24,11 @@ that you can read, build from source, and change.
 
 ## Build and run
 
-Drinky requires [Zig 0.17.1](https://ziglang.org/download/) and macOS or Linux. Drinky has no
-prebuilt binary. Read [Sandbox and security](#sandbox-and-security) before the first run, because
-Drinky asks for no approval before a tool call.
+Drinky requires the latest [Zig 0.18.0 nightly](https://ziglang.org/download/) and macOS or Linux.
+With [mise](https://mise.jdx.dev/), run `mise install` in the repository, and run `mise upgrade zig`
+for a newer nightly. Drinky has no prebuilt binary. Read
+[Sandbox and security](#sandbox-and-security) before the first run, because Drinky asks for no
+approval before a tool call.
 
 ```sh
 git clone https://github.com/clebert/drinky

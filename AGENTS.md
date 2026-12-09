@@ -196,10 +196,11 @@ environment variable.
 ## Checks
 
 Run `sh scripts/check.sh` before you report a change as done. CI runs the same script and nothing
-else. The check runs only with the Zig version that `minimum_zig_version` in `build.zig.zon` names.
-CI installs that version. The check runs the test suite in `debug` and `safe` modes. Its summary
-prints the runtime of each test binary. The script needs `npx`, which fetches Prettier once into its
-cache.
+else. Drinky builds with the latest Zig nightly, which `.mise.toml` and CI select.
+`minimum_zig_version` in `build.zig.zon` names the Zig series that Drinky tracks. The check requires
+`README.md` and `www/index.html` to name this series. The check runs the test suite in `safe` mode
+with error return traces. Its summary prints the runtime of each test binary. Run `zig build test`
+for `debug` mode. The script needs `npx`, which fetches Prettier once into its cache.
 
 `zig run scripts/comment_scan.zig -- --fix build.zig build.zig.zon src lib scripts` removes every
 comment, and `zig fmt build.zig build.zig.zon src lib scripts` formats the Zig code.

@@ -13,20 +13,10 @@ when the user drops it.
 
 ## Open items
 
-- A failed test shows no stack trace, because `build.zig` sets `strip = true` for each test module.
-  It also sets the strip for the generators of `zig build unicode` and `zig build commonmark`. Zig
-  0.17.1 fixes the MachO unwinder panic on macOS 27.0. That panic hung a generator without the
-  strip, so the generators no longer need it. A defect of Zig 0.17.1 blocks the removal of the strip
-  for the test modules. `std.debug.captureCurrentStackTrace` does not block cancellation. The
-  capture locks the mutex of `std.debug.SelfInfo`, and that lock can consume a pending cancel. The
-  stack iterator catches `error.Canceled` and continues with the frame pointers. The test allocator
-  records a stack at each allocation. The test runner builds `std.testing.io` on that allocator, so
-  a separate allocator in a test does not prevent the defect. Without the strip, two cancel tests of
-  `Session` fail in about one of three runs. A Debug build of Drinky records stacks through the same
-  allocator, so it can lose a cancel too. The pull request
-  [ziglang/zig#36010](https://codeberg.org/ziglang/zig/pulls/36010) adds the missing cancel
-  protection. It merged into the Zig main branch on 2026-11-14, after the 0.17.1 release. Zig 0.18.0
-  is the next release with the fix. Trigger: the Zig 0.18.0 release.
+- Drinky tracks the Zig nightly because the `std.debug.captureCurrentStackTrace` fix in
+  [ziglang/zig#36010](https://codeberg.org/ziglang/zig/pulls/36010) has no release yet. Without the
+  fix, a stack trace capture can consume a pending cancel in a Debug build of Drinky or its tests.
+  Move the toolchain and the version texts to Zig 0.18.0. Trigger: the Zig 0.18.0 release.
 - The start of Drinky reads the config file, the instruction files, and the sandbox file without a
   time limit. It also resolves the directories of the sandbox file and scans the skill directories
   without a time limit. Each clear of the conversation reads these files again without a time limit.
@@ -35,12 +25,11 @@ when the user drops it.
   not return stops the start or the clear. A pending macOS privacy prompt causes such a call. The
   tools and the skill file reads already stop such a call after their time limit when the call
   accepts a cancel. A time limit cannot end a call that ignores the cancel. After the time limit,
-  `core.timeout` cancels the task and waits for its end. Zig 0.17.1 sends `SIGIO` to the blocked
-  thread until the call returns. No test shows that a call behind a pending privacy prompt returns
-  `EINTR`. In the terminal client, Ctrl+C has no effect during such a stop. `Tty.init` turns off
-  `ISIG` before `App.init` creates the controller, and a clear blocks the terminal loop that reads
-  the keys. A `SIGHUP` or a `SIGTERM` ends such a stop only when the kernel interrupts the blocked
-  call.
+  `core.timeout` cancels the task and waits for its end. Zig sends `SIGIO` to the blocked thread
+  until the call returns. No test shows that a call behind a pending privacy prompt returns `EINTR`.
+  In the terminal client, Ctrl+C has no effect during such a stop. `Tty.init` turns off `ISIG`
+  before `App.init` creates the controller, and a clear blocks the terminal loop that reads the
+  keys. A `SIGHUP` or a `SIGTERM` ends such a stop only when the kernel interrupts the blocked call.
 - A rewind keeps the file changes of the turns that it drops. The removal of a canceled turn keeps
   them too. Drinky can save a snapshot of the work tree before each turn. A rewind can then offer a
   restore as a separate choice. A temporary index through `GIT_INDEX_FILE`, `git add -A`, and

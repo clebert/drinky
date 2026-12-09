@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = module.root_source_file,
             .target = module.resolved_target,
             .optimize = module.optimize,
-            .strip = true,
+            .error_tracing = true,
         });
         for (module.import_table.keys(), module.import_table.values()) |name, imported|
             test_module.addImport(name, imported);
@@ -145,7 +145,6 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("scripts/generate_unicode_data.zig"),
             .target = b.graph.host,
             .optimize = optimize,
-            .strip = true,
         }),
     });
 
@@ -167,7 +166,6 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("scripts/generate_commonmark_corpus.zig"),
             .target = b.graph.host,
             .optimize = optimize,
-            .strip = true,
         }),
     });
 

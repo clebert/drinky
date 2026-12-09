@@ -295,8 +295,7 @@ pub const Collector = struct {
         self.opened = true;
 
         var walker = try dir.walkSelectively(gpa);
-        defer walker.deinit();
-        defer while (walker.stack.items.len > 0) walker.leave(io);
+        defer walker.deinit(io);
 
         var visited: Visited = .{};
         defer visited.deinit(gpa);

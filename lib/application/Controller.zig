@@ -2406,10 +2406,10 @@ fn resumeSessionFile(self: *Controller, path: []const u8) !void {
         try self.recordEvent(&.{ .session_locked = absolute });
         return self.createSessionFile();
     };
-    const rejection = self.restoreFrom(&file, absolute) catch |err| {
+    const rejection = (self.restoreFrom(&file, absolute) catch |err| {
         file.close(self.io, .release);
         return err;
-    } orelse {
+    }) orelse {
         self.session_file = file;
         if (self.resumed) try self.recordEvent(&.session_resumed);
         return;

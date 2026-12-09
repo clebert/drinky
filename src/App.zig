@@ -2243,8 +2243,8 @@ const Rig = struct {
         var directory = try self.tmp.dir.createDirPathOpen(io, ".drinky", .{});
         defer directory.close(io);
         const data = options.config orelse
-            "{\"request\":{\"attempts_max\":2,\"delay_ms_initial\":0,\"delay_ms_max\":0}," ++
-                "\"interface\":{\"animation\":\"orbit\"}}";
+            ("{\"request\":{\"attempts_max\":2,\"delay_ms_initial\":0,\"delay_ms_max\":0}," ++
+                "\"interface\":{\"animation\":\"orbit\"}}");
         try directory.writeFile(io, .{ .sub_path = "config.json", .data = data });
     }
 
@@ -3007,9 +3007,16 @@ test "a reading that expires while a draft waits for its save leaves the idle sc
     rig.advanceTo(expiry_ms - @divExact(draft_delay_ms, 2));
     try rig.keys("x");
     try rig.waitFor(&.{ .{ .editor = "x" }, .{ .status = "Cache: 0%" } });
-    const painted = rig.device.frameCount();
+    var painted = rig.device.frameCount();
     rig.advanceTo(expiry_ms + draft_delay_ms);
-    try rig.device.waitFrame(painted);
+    for (0..Rig.change_frames_max) |_| {
+        rig.device.waitFrame(painted) catch |err| switch (err) {
+            error.TestDeviceTimeout => break,
+            error.TestDeviceStopped => return err,
+        };
+        painted = rig.device.frameCount();
+        if (try rig.seesAll(&.{ .{ .absent = "Cache:" }, .{ .editor = "x" } })) break;
+    }
     try rig.expectSees(&.{ .{ .absent = "Cache:" }, .{ .editor = "x" } });
 }
 

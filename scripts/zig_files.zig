@@ -25,7 +25,7 @@ fn collectRoot(
     var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walk(arena);
-    defer walker.deinit();
+    defer walker.deinit(io);
     for (0..entries_max) |_| {
         const entry = (try walker.next(io)) orelse return;
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;

@@ -59,7 +59,7 @@ pub fn sanitize(gpa: std.mem.Allocator, input: []const u8) ![]u8 {
             try output_writer.writer.writeByte(byte);
             index += 1;
         } else if (byte == 0x1b) {
-            index = controlSequenceEnd(input, index) orelse index + 1;
+            index = controlSequenceEnd(input, index) orelse (index + 1);
         } else if (byte < 0x20 or byte == 0x7f) {
             index += 1;
         } else if (byte < 0x80) {

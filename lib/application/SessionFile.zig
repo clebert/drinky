@@ -220,10 +220,10 @@ pub fn sweep(
     }
     var iterator = dir.iterate();
     for (0..names_scanned_max) |_| {
-        const entry = iterator.next(io) catch |err| switch (err) {
+        const entry = (iterator.next(io) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => break,
-        } orelse break;
+        }) orelse break;
         const name = sessionName(entry.name) orelse continue;
         const stat = dir.statFile(io, entry.name, .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
