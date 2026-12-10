@@ -37,14 +37,23 @@ const Anchor = struct {
     }
 };
 
-const Row = struct { offset: usize, len: usize, columns: usize, anchor: Anchor, hash: u64 };
+const Row = struct {
+    offset: usize,
+    len: usize,
+    columns: usize,
+    anchor: Anchor,
+    hash: u64,
+    continued: bool,
+};
 
 const Printed = struct {
     anchor: Anchor,
     hash: u64,
+    continued: bool,
 
     fn matches(self: *const Printed, row: *const Row) bool {
-        return self.anchor.eql(row.anchor) and self.hash == row.hash;
+        return self.anchor.eql(row.anchor) and self.hash == row.hash and
+            self.continued == row.continued;
     }
 };
 
@@ -52,7 +61,7 @@ pub const Lines = struct {
     blob: std.ArrayList(u8),
     spans: std.ArrayList(Span),
 
-    const Span = struct { offset: usize, len: usize, columns: usize };
+    const Span = struct { offset: usize, len: usize, columns: usize, continued: bool };
 
     pub const empty: Lines = .{ .blob = .empty, .spans = .empty };
 
@@ -75,11 +84,16 @@ pub const Lines = struct {
         return self.spans.items.len;
     }
 
-    fn append(self: *Lines, gpa: std.mem.Allocator, row: []const u8, columns: usize) !void {
+    fn append(self: *Lines, gpa: std.mem.Allocator, text: []const u8, row: *const Row) !void {
         const offset = self.blob.items.len;
-        try self.blob.appendSlice(gpa, row);
+        try self.blob.appendSlice(gpa, text);
         errdefer self.blob.shrinkRetainingCapacity(offset);
-        try self.spans.append(gpa, .{ .offset = offset, .len = row.len, .columns = columns });
+        try self.spans.append(gpa, .{
+            .offset = offset,
+            .len = text.len,
+            .columns = row.columns,
+            .continued = row.continued,
+        });
     }
 
     fn bytes(self: *const Lines, index: usize) []const u8 {
@@ -105,6 +119,8 @@ pub const Sink = struct {
     has_text: bool,
     tail_joining: bool,
     link_open: bool,
+    native: bool,
+    continued: bool,
 
     pub const url_bytes_max = 2048;
 
@@ -116,6 +132,8 @@ pub const Sink = struct {
         self.has_text = false;
         self.tail_joining = false;
         self.link_open = false;
+        self.native = false;
+        self.continued = false;
     }
 
     pub fn text(self: *Sink, bytes: []const u8) error{OutOfMemory}!void {
@@ -123,9 +141,18 @@ pub const Sink = struct {
         try self.guard(bytes);
         const available = self.columns -| self.columns_written;
         const start = self.frame.blob.writer.end;
-        self.columns_written += width.writeFitted(&self.frame.blob.writer, bytes, available) catch
-            return error.OutOfMemory;
+        self.columns_written += width.writeFitted(&self.frame.blob.writer, bytes, .{
+            .columns = available,
+            .at_margin = !self.has_text,
+            .tabs = if (self.native) .{ .stops = .{ .column = self.columns_written } } else .single,
+        }) catch return error.OutOfMemory;
         self.trackTail(start);
+    }
+
+    pub fn nativeRow(self: *Sink, continued: bool) void {
+        std.debug.assert(!self.has_text);
+        self.native = true;
+        self.continued = continued;
     }
 
     pub fn spaces(self: *Sink, count: usize) error{OutOfMemory}!void {
@@ -185,6 +212,7 @@ pub const Sink = struct {
             .columns = self.columns_written,
             .anchor = anchor,
             .hash = std.hash.Wyhash.hash(0, bytes),
+            .continued = self.continued,
         });
     }
 
@@ -199,7 +227,7 @@ pub const Sink = struct {
         lines: *Lines,
     ) error{OutOfMemory}!void {
         for (self.frame.rows.items[first..]) |row| {
-            try lines.append(gpa, self.frame.bytes(&row), row.columns);
+            try lines.append(gpa, self.frame.bytes(&row), &row);
         }
     }
 
@@ -209,6 +237,7 @@ pub const Sink = struct {
         std.debug.assert(span.columns <= self.columns);
         self.frame.blob.writer.writeAll(lines.bytes(index)) catch return error.OutOfMemory;
         self.columns_written = span.columns;
+        self.continued = span.continued;
         self.has_text = true;
         self.tail_joining = true;
     }
@@ -334,6 +363,8 @@ pub fn beginFrame(self: *View, size: Size, pages: usize) !*Sink {
         .has_text = false,
         .tail_joining = false,
         .link_open = false,
+        .native = false,
+        .continued = false,
     };
     return &self.sink;
 }
@@ -354,7 +385,6 @@ pub fn beginRepaint(
 pub fn repaintRequired(self: *const View) bool {
     if (self.force_reset or self.size_changed) return true;
     if (self.frame.rows.items.len == 0) return self.printed.items.len > 0;
-    if (self.printed.items.len == 0) return false;
     return self.changes().reset;
 }
 
@@ -401,15 +431,32 @@ fn changes(self: *const View) Changes {
     while (same < rows.len and start + same < printed.len and
         printed[start + same].matches(&rows[same])) : (same += 1)
     {}
+    const unchanged = same == rows.len and start + same == printed.len;
+    if (unchanged) return .{ .start = start, .same = same, .reset = false };
+    while (needsPrecedingRow(rows, printed, .{ .start = start, .same = same })) {
+        if (same == 0) return .{ .start = start, .same = same, .reset = true };
+        same -= 1;
+    }
     const changed = start + same;
     const screen_top = if (self.dropped.count() > 0)
         @max(self.screen_top_line, self.origin_line + printed.len - self.screenHeight())
     else
         self.screen_top_line;
-    const unchanged = same == rows.len and changed == printed.len;
-    const reset = !unchanged and
-        self.origin_line + changed - @intFromBool(same == rows.len) < screen_top;
+    const reset = self.origin_line + changed -| @intFromBool(same == rows.len) < screen_top;
     return .{ .start = start, .same = same, .reset = reset };
+}
+
+fn needsPrecedingRow(
+    rows: []const Row,
+    printed: []const Printed,
+    position: struct { start: usize, same: usize },
+) bool {
+    const same = position.same;
+    const index = position.start + same;
+    const continued = same < rows.len and rows[same].continued;
+    const was_continued = index < printed.len and printed[index].continued;
+    if (continued != was_continued) return true;
+    return continued and (same == 0 or !rows[same].anchor.eql(printed[index].anchor));
 }
 
 fn paintChanges(self: *View) !void {
@@ -444,28 +491,43 @@ fn paintRows(self: *View, options: struct {
 }) !void {
     const writer = self.writer;
     const frame = &self.frame;
+    const rows = frame.rows.items[options.row_index..];
     const start = options.printed_index;
     var separated = start > 0 and start == self.printed.items.len;
     if (separated) {
         try self.moveCursor(self.origin_line + start - 1);
     } else if (start < self.printed.items.len) {
         try self.moveCursor(self.origin_line + start);
-        try writer.writeAll("\r");
-        try writer.writeAll(escape.screen_clear_below);
+        try self.clearBelow(rows.len > 0 and rows[0].continued);
     }
     self.printed.shrinkRetainingCapacity(start);
-    const rows = frame.rows.items[options.row_index..];
     if (rows.len == 0) try self.moveCursor(self.origin_line + start - 1);
     try self.printed.ensureUnusedCapacity(self.gpa, rows.len);
     for (rows) |*row| {
         if (separated) {
-            try writer.writeAll("\r\n");
+            if (!row.continued) try writer.writeAll("\r\n");
             self.advanceLine();
         }
         separated = true;
         try writer.writeAll(frame.bytes(row));
-        self.printed.appendAssumeCapacity(.{ .anchor = row.anchor, .hash = row.hash });
+        self.printed.appendAssumeCapacity(.{
+            .anchor = row.anchor,
+            .hash = row.hash,
+            .continued = row.continued,
+        });
     }
+}
+
+fn clearBelow(self: *View, keep_wrap: bool) !void {
+    const writer = self.writer;
+    try writer.writeAll("\r");
+    if (!keep_wrap) return writer.writeAll(escape.screen_clear_below);
+    try escape.eraseCharacters(writer, self.columns);
+    const cursor_line = self.cursor_line;
+    if (!self.lineVisible(cursor_line + 1)) return;
+    try self.moveCursor(cursor_line + 1);
+    try writer.writeAll(escape.screen_clear_below);
+    try self.moveCursor(cursor_line);
 }
 
 fn writeReset(self: *View) !void {
@@ -490,9 +552,13 @@ fn shrinkHeight(self: *View, rows: usize) !void {
     const kept = self.screen_top_line + height - self.origin_line;
     if (kept >= self.printed.items.len) return;
     const frame = &self.frame;
-    for (frame.rows.items[kept - self.frame_start ..]) |*row| {
-        try self.dropped.append(self.gpa, frame.bytes(row), row.columns);
+    const dropped = frame.rows.items[kept - self.frame_start ..];
+    for (dropped) |row| {
+        if (!row.continued) continue;
+        self.resetScreen();
+        return;
     }
+    for (dropped) |*row| try self.dropped.append(self.gpa, frame.bytes(row), row);
 }
 
 fn reprintDropped(self: *View) !void {
@@ -635,6 +701,33 @@ const Harness = struct {
             if (item.caret) |column| sink.setCaret(column);
             sink.end(item.anchor);
         }
+        try self.renderFrame();
+    }
+
+    fn renderNative(self: *Harness, source: []const u8, rows: usize) !void {
+        self.last_from = self.consumed;
+        self.emulator.resize(rows);
+        const columns = self.emulator.columns;
+        const sink = try self.view.beginFrame(.{ .columns = columns, .rows = rows }, 2);
+        var native = width.NativeRows.init(source, columns);
+        var index: usize = 0;
+        while (native.next()) |row| : (index += 1) {
+            sink.begin();
+            sink.nativeRow(row.continued);
+            try sink.text(row.text);
+            sink.end(.{ .id = 0, .line = index });
+        }
+        sink.begin();
+        try sink.text("edit");
+        sink.setCaret(2);
+        sink.end(.{ .id = 1, .line = 0 });
+        sink.begin();
+        try sink.text("state");
+        sink.end(.{ .id = 2, .line = 0 });
+        try self.renderFrame();
+    }
+
+    fn renderFrame(self: *Harness) !void {
         try self.view.render();
         const bytes = self.out.written();
         try self.emulator.feed(bytes[self.consumed..]);
@@ -676,6 +769,146 @@ test "paints a fresh frame row for row" {
     try harness.render(&frame, .{ .columns = 80, .rows = 24 }, 4);
     try harness.emulator.expectVisible(&.{ "hello", "world" });
     try std.testing.expect(!harness.emulator.cursor_visible);
+}
+
+test "raw rows keep hard breaks across wide glyphs and control bytes" {
+    const gpa = std.testing.allocator;
+    const harness = try Harness.create(gpa, 5);
+    defer harness.destroy();
+    try harness.renderNative("abcd你\x1b\r\n\nnext", 6);
+    const plain = try testing.plainText(gpa, harness.lastBytes());
+    defer gpa.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "abcd你�\r\n\r\nnext") != null);
+}
+
+test "a raw tab copies as spaces to its tab stop without invisible characters" {
+    const harness = try Harness.create(std.testing.allocator, 20);
+    defer harness.destroy();
+    try harness.renderNative("a\tb\n\tc", 6);
+    try harness.emulator.expectVisible(&.{ "a       b", "        c", "edit", "state" });
+}
+
+test "a raw tab keeps its tab stop across separate sink writes" {
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var view: View = .init(gpa, &out.writer);
+    defer view.deinit();
+    const sink = try view.beginFrame(.{ .columns = 20, .rows = 2 }, 1);
+    sink.begin();
+    sink.nativeRow(false);
+    try sink.text("ab");
+    try sink.text("\tc");
+    sink.end(.{ .id = 0, .line = 0 });
+    try view.render();
+    const plain = try testing.plainText(gpa, out.written());
+    defer gpa.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "ab      c") != null);
+}
+
+test "a raw tab keeps a guard only before a character that would join a space" {
+    const harness = try Harness.create(std.testing.allocator, 10);
+    defer harness.destroy();
+    try harness.renderNative("\t\u{FE0F}ab", 6);
+    const row = "        " ++ width.grapheme_boundary ++ "\u{FE0F}ab";
+    try harness.emulator.expectVisible(&.{ row, "edit", "state" });
+    try harness.emulator.expectCaret(&.{ .frame_len = 3, .row = 1, .column = 2 });
+}
+
+test "zero-column prefixes at the terminal margin do not consume cells" {
+    inline for (.{ "\u{FE0F}\u{0301}", "\u{200B}" }) |prefix| {
+        const source = prefix ++ "abcde";
+        for ([_]bool{ false, true }) |raw| {
+            const harness = try Harness.create(std.testing.allocator, 5);
+            defer harness.destroy();
+            harness.emulator.zero_width_at_margin = .one_cell;
+            if (raw) {
+                try harness.renderNative(source, 6);
+            } else {
+                try harness.render(&.{
+                    line(source, 0),
+                    caretLine("edit", .{ .id = 1, .column = 2 }),
+                    line("state", 2),
+                }, .{ .columns = 5, .rows = 6 }, 2);
+            }
+            try harness.emulator.expectVisible(&.{ "abcde", "edit", "state" });
+            try harness.emulator.expectCaret(&.{ .frame_len = 3, .row = 1, .column = 2 });
+        }
+    }
+}
+
+test "a raw emoji keeps its attached selector" {
+    const harness = try Harness.create(std.testing.allocator, 5);
+    defer harness.destroy();
+    try harness.renderNative("❤\u{FE0F}abc", 6);
+    try harness.emulator.expectVisible(&.{ "❤\u{FE0F}abc", "edit", "state" });
+}
+
+test "a raw tab at the left margin does not duplicate text when the line grows" {
+    const gpa = std.testing.allocator;
+    const harness = try Harness.create(gpa, 10);
+    defer harness.destroy();
+    harness.emulator.zero_width_at_margin = .one_cell;
+    try harness.renderNative("\tab", 6);
+    try harness.renderNative("\tabc", 6);
+    const expected = [_][]const u8{ "        ab", "c", "edit", "state" };
+    try std.testing.expectEqual(expected.len, harness.emulator.document.items.len);
+    for (expected, harness.emulator.document.items) |text, row| {
+        const plain = try testing.plainText(gpa, row.items);
+        defer gpa.free(plain);
+        try std.testing.expectEqualStrings(text, plain);
+    }
+    try harness.emulator.expectCaret(&.{ .frame_len = expected.len, .row = 2, .column = 2 });
+}
+
+test "a long raw line keeps scrollback when its visible tail changes or wraps" {
+    const harness = try Harness.create(std.testing.allocator, 5);
+    defer harness.destroy();
+    const prefix = "0123456789abcdefghijk";
+    try harness.renderNative(prefix ++ "l", 4);
+    try std.testing.expect(harness.emulator.screen_top > 0);
+
+    try harness.renderNative(prefix ++ "lmno", 4);
+    try std.testing.expect(!harness.lastResets());
+    try harness.emulator.expectVisible(&.{ "fghij", "klmno", "edit", "state" });
+    try std.testing.expect(harness.emulator.continued.items[4]);
+
+    try harness.renderNative(prefix ++ "lmnop", 4);
+    try std.testing.expect(!harness.lastResets());
+    try harness.emulator.expectVisible(&.{ "klmno", "p", "edit", "state" });
+    for (harness.emulator.continued.items[1..6]) |continued| try std.testing.expect(continued);
+    try std.testing.expect(!harness.emulator.continued.items[6]);
+    try std.testing.expectEqualStrings("01234", harness.emulator.document.items[0].items);
+    const painted = try testing.plainText(std.testing.allocator, harness.lastBytes());
+    defer std.testing.allocator.free(painted);
+    try std.testing.expect(std.mem.find(u8, painted, "klmnop\r\nedit") != null);
+}
+
+test "a height reduction that drops a soft-wrapped row requests a full repaint" {
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var view: View = .init(gpa, &out.writer);
+    defer view.deinit();
+
+    const heights = [_]usize{ 4, 2 };
+    for (heights) |height| {
+        const sink = try view.beginFrame(.{ .columns = 5, .rows = height }, 2);
+        var rows = width.NativeRows.init("abcdefghijklmn", 5);
+        var index: usize = 0;
+        while (rows.next()) |row| : (index += 1) {
+            sink.begin();
+            if (index == 0) sink.setCaret(0);
+            sink.nativeRow(row.continued);
+            try sink.text(row.text);
+            sink.end(.{ .id = 0, .line = index });
+        }
+        if (height == heights[0]) {
+            try view.render();
+        } else {
+            try std.testing.expect(view.repaintRequired());
+        }
+    }
 }
 
 test "a sliding-window append repaints incrementally and keeps the caret synced" {
@@ -1575,10 +1808,12 @@ test "canonical text boundaries survive separate sink writes" {
     try harness.emulator.feed(harness.out.written());
 
     const rows = harness.emulator.document.items;
+    const output = harness.out.written();
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     for (rows) |row| try std.testing.expectEqual(@as(usize, 9), width.ofText(row.items));
-    try std.testing.expect(std.mem.find(u8, harness.out.written(), "\u{200D}👩") == null);
-    try std.testing.expect(std.mem.find(u8, harness.out.written(), "\x1b\u{FE0F}") == null);
+    try std.testing.expect(std.mem.find(u8, output, "\u{200D}👩") == null);
+    try std.testing.expect(std.mem.find(u8, output, "\x1b\u{FE0F}") == null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "\u{FE0F}"));
 }
 
 test "a fragment boundary takes a guard only where the two fragments can fuse" {

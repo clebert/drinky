@@ -88,17 +88,24 @@ const State = struct {
 pub fn stepAt(text: []const u8) Step {
     const first = decode(text) orelse return malformed;
     var columns = cellWidth(first.codepoint);
-    var previous = classOf(first.codepoint);
+    var previous_class = classOf(first.codepoint);
+    var previous_codepoint = first.codepoint;
     var offset = first.bytes;
 
-    var state: State = .init(previous);
+    var state: State = .init(previous_class);
     while (offset < text.len) {
         const next = decode(text[offset..]) orelse break;
         const class = classOf(next.codepoint);
-        if (state.breaks(previous, class)) break;
-        columns = @max(columns, cellWidth(next.codepoint));
+        if (state.breaks(previous_class, class)) break;
+        const emoji = next.codepoint == 0xFE0F and search(
+            unicode_data.EmojiVariationRange,
+            &unicode_data.emoji_variation_bases,
+            previous_codepoint,
+        ) != null;
+        columns = @max(columns, if (emoji) 2 else cellWidth(next.codepoint));
         offset += next.bytes;
-        previous = class;
+        previous_class = class;
+        previous_codepoint = next.codepoint;
         state.advance(class);
     }
     return .{ .bytes = offset, .columns = columns };
@@ -174,7 +181,6 @@ fn decode(text: []const u8) ?Decoded {
 
 fn cellWidth(codepoint: u21) usize {
     if (codepoint < 0x20 or codepoint == 0x7f) return 0;
-    if (codepoint == 0xFE0F) return 2;
     if (codepoint < unicode_data.width_ranges[0].first) return 1;
     const range = search(unicode_data.WidthRange, &unicode_data.width_ranges, codepoint) orelse
         return 1;

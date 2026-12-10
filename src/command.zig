@@ -4,17 +4,6 @@ const reference = @import("reference.zig");
 
 const ui = @import("ui/root.zig");
 
-const turn_commands = list: {
-    var text: []const u8 = "";
-    var separator: []const u8 = "";
-    for (std.enums.values(reference.Command)) |command| {
-        if (!reference.commands.get(command).during_turn) continue;
-        text = text ++ separator ++ reference.line(command);
-        separator = ", ";
-    }
-    break :list text;
-};
-
 pub fn name(line: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, line, "/")) return null;
     const body = line[1..];
@@ -87,7 +76,7 @@ pub fn checkDuringTurn(
         if (command == .help) return try ui.Message.print(
             gpa,
             .information,
-            "Commands during a turn: " ++ turn_commands ++ ".",
+            "Commands during a turn: " ++ comptime reference.turnCommands("") ++ ".",
             .{},
         );
     }
@@ -130,10 +119,12 @@ fn expectMessage(
     try std.testing.expectEqualStrings(text, message.content);
 }
 
-test "a command line during a turn gets a refusal, and a message line or verbose gets none" {
+test "a turn accepts a message and display toggles, and refuses other commands" {
     const gpa = std.testing.allocator;
     try std.testing.expect(try checkDuringTurn(gpa, "a message", no_skills) == null);
+    try std.testing.expect(try checkDuringTurn(gpa, "/raw", no_skills) == null);
     try std.testing.expect(try checkDuringTurn(gpa, "/verbose", no_skills) == null);
+    const notice = "Commands during a turn: /raw, /verbose.";
     const cases = [_]struct {
         line: []const u8,
         severity: ui.Message.Severity,
@@ -145,8 +136,8 @@ test "a command line during a turn gets a refusal, and a message line or verbose
             "while a turn runs." },
         .{ .line = "/nope", .severity = .warning, .text = "Drinky does not recognize the " ++
             "command /nope." },
-        .{ .line = "/", .severity = .information, .text = "Commands during a turn: /verbose." },
-        .{ .line = "/help", .severity = .information, .text = "Commands during a turn: /verbose." },
+        .{ .line = "/", .severity = .information, .text = notice },
+        .{ .line = "/help", .severity = .information, .text = notice },
     };
     for (cases) |case|
         try expectMessage(try checkDuringTurn(gpa, case.line, no_skills), case.severity, case.text);

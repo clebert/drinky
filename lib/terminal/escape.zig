@@ -46,6 +46,11 @@ pub fn cursorMove(writer: *std.Io.Writer, comptime final: u8, count: usize) !voi
     try writer.print("\x1b[{d}{c}", .{ count, final });
 }
 
+pub fn eraseCharacters(writer: *std.Io.Writer, count: usize) !void {
+    std.debug.assert(count > 0);
+    try writer.print("\x1b[{d}X", .{count});
+}
+
 test "cursor motion emits nothing at zero" {
     var buffer: [16]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);

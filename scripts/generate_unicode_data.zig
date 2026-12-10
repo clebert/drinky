@@ -80,6 +80,11 @@ pub fn main(init: std.process.Init) !void {
     );
     const east_asian = try download.bytes(arena, &client, base ++ "/EastAsianWidth.txt");
     const emoji = try download.bytes(arena, &client, base ++ "/emoji/emoji-data.txt");
+    const variations = try download.bytes(
+        arena,
+        &client,
+        base ++ "/emoji/emoji-variation-sequences.txt",
+    );
 
     const zero = try arena.alloc(bool, codepoint_max + 1);
     @memset(zero, false);
@@ -117,6 +122,7 @@ pub fn main(init: std.process.Init) !void {
 
     var out: std.Io.Writer.Allocating = .init(arena);
     try emit(&out.writer, width_ranges, class_ranges);
+    try emitEmojiVariationBases(&out.writer, variations);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output_path, .data = out.written() });
 
     const break_test = try download.bytes(
@@ -265,6 +271,41 @@ fn emit(
     try writer.writeAll("};\n");
 }
 
+fn emitEmojiVariationBases(writer: *std.Io.Writer, variations: []const u8) !void {
+    try writer.writeAll(emoji_variation_section);
+    var lines = std.mem.splitScalar(u8, variations, '\n');
+    var open: ?Bounds = null;
+    while (lines.next()) |raw| {
+        var fields = std.mem.splitScalar(u8, before(raw, '#'), ';');
+        const sequence = fields.first();
+        const style = std.mem.trim(u8, fields.next() orelse continue, " \t");
+        if (!std.mem.eql(u8, style, "emoji style")) continue;
+        var scalars = std.mem.tokenizeAny(u8, sequence, " \t");
+        const base_point = parseHex(scalars.next() orelse return error.InvalidVariation) orelse
+            return error.InvalidVariation;
+        const selector = scalars.next() orelse return error.InvalidVariation;
+        if (!std.mem.eql(u8, selector, "FE0F") or scalars.next() != null)
+            return error.InvalidVariation;
+        if (open) |*range| {
+            if (base_point <= range.last) return error.InvalidVariation;
+            if (base_point == range.last + 1) {
+                range.last = base_point;
+                continue;
+            }
+            try emitVariationRange(writer, range.*);
+        }
+        open = .{ .first = base_point, .last = base_point };
+    }
+    try emitVariationRange(writer, open orelse return error.InvalidVariation);
+    try writer.writeAll("};\n");
+}
+
+fn emitVariationRange(writer: *std.Io.Writer, range: Bounds) !void {
+    try writer.print("    .{{ .first = 0x{x:0>4}, .last = 0x{x:0>4} }},\n", .{
+        range.first, range.last,
+    });
+}
+
 fn before(text: []const u8, byte: u8) []const u8 {
     return text[0 .. std.mem.findScalar(u8, text, byte) orelse text.len];
 }
@@ -314,5 +355,13 @@ const class_range_section =
     \\pub const ClassRange = struct { first: u21, last: u21, class: Class };
     \\
     \\pub const class_ranges = [_]ClassRange{
+    \\
+;
+
+const emoji_variation_section =
+    \\
+    \\pub const EmojiVariationRange = struct { first: u21, last: u21 };
+    \\
+    \\pub const emoji_variation_bases = [_]EmojiVariationRange{
     \\
 ;

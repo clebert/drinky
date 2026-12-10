@@ -180,7 +180,7 @@ const session_files = std.fmt.comptimePrint(
     \\
     \\- The file holds the model conversation, the transcript, the prompts of the turns, the waiting
     \\  messages, and the draft. It also holds the account, the model, the effort, the cost, the
-    \\  context tokens, and the detail preference.
+    \\  context tokens, and the detail and raw text preferences.
     \\- Drinky saves the file after each reply, each tool call, and each change through a command.
     \\  The file holds no reply that streams.
     \\- The file exists only while the session holds work: a conversation, a draft, or a waiting
@@ -189,8 +189,8 @@ const session_files = std.fmt.comptimePrint(
     \\- With `{[retain]s}`, a quit or a clear keeps the file of the old conversation without the
     \\  draft. A clear starts a new file. A `drinky run` saves no file.
     \\- An instance locks its file through a lock file with the suffix `.lock`. Drinky does not
-    \\  resume a file that another instance uses, a damaged or edited file, or a file of another
-    \\  format version. It keeps such a file and starts a new session.
+    \\  resume a file that another instance uses, a damaged or edited file, or a file of an
+    \\  unsupported format version. It keeps such a file and starts a new session.
     \\- A resume uses the account, the model, and the effort of the session while they are still
     \\  available. It does not change the saved choices.
     \\

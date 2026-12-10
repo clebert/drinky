@@ -78,6 +78,7 @@ reads a built-in reference and can change the config file for you.
 | `/skill`              | Load a skill and give it a task.                               |
 | `/rewind`             | Return to an earlier prompt. Tool changes stay.                |
 | `/verbose`            | Show or hide each tool call and the thinking text.             |
+| `/raw`                | Show the source text, so a copy keeps its line breaks.         |
 | `/system`, `/sources` | Show the system prompt, the instruction files, and the skills. |
 | `/new`                | Clear the conversation.                                        |
 

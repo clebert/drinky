@@ -79,9 +79,9 @@ pub fn truncate(self: *Transcript, count: usize) void {
     self.block_list.shrinkRetainingCapacity(count);
 }
 
-pub fn present(self: *Transcript, verbose: bool) void {
-    for (self.block_list.items) |*block| block.present(verbose);
-    if (verbose) return;
+pub fn present(self: *Transcript, mode: ui.Block.Mode) void {
+    for (self.block_list.items) |*block| block.present(mode);
+    if (mode.verbose) return;
     const items = self.block_list.items;
     var index: usize = 0;
     while (index < items.len) {

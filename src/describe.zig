@@ -28,20 +28,22 @@ const head =
 
 const commands_tail = std.fmt.comptimePrint(
     \\
-    \\A command refuses text after its name unless its row names trailing text. The `{[verbose]s}`
-    \\command also works while a turn runs. During a turn, the line `/` or `{[help]s}` lists the
+    \\A command refuses text after its name unless its row names trailing text. These commands
+    \\also work while a turn runs: {[turn]s}. During a turn, the line `/` or `{[help]s}` lists the
     \\commands that work then. Drinky refuses other commands during a turn. The draft stays in both
     \\cases.
     \\
-    \\`{[verbose]s}` changes the displayed detail of the current session, and not the model
-    \\conversation. Each toggle clears the terminal scrollback and repaints the complete
-    \\transcript.
+    \\`{[raw]s}` lets the terminal wrap the source text of the transcript. In raw scrollback,
+    \\`{[verbose]s}` also shows the thinking text and tool calls. Each toggle clears the terminal
+    \\scrollback and repaints the transcript. Neither toggle changes the model conversation.
     \\
     \\`{[rewind]s}` drops the chosen turn and every later turn from the conversation. A message that
     \\joined a turn goes with that turn. The line of the chosen turn returns to the editor. Tool
     \\changes and the cost stay.
     \\
 , .{
+    .turn = reference.turnCommands("`"),
+    .raw = reference.line(.raw),
     .verbose = reference.line(.verbose),
     .help = reference.line(.help),
     .rewind = reference.line(.rewind),

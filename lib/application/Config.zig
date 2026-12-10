@@ -19,6 +19,7 @@ retry: core.Retry = .{},
 bash: tools.Context.Bash = .{},
 window_pages: usize = Settings.window_pages_default,
 verbose: bool = (Settings{}).verbose,
+raw: bool = (Settings{}).raw,
 session_resume: bool = (File.Session{}).@"resume",
 session_retain: bool = (File.Session{}).retain,
 session_retention_days: usize = session_retention_days_default,
@@ -93,6 +94,7 @@ const File = struct {
     const Interface = struct {
         window_pages: usize = Settings.window_pages_default,
         verbose: bool = (Settings{}).verbose,
+        raw: bool = (Settings{}).raw,
     };
 
     const Session = struct {
@@ -291,6 +293,10 @@ const keys = [_]Key{
                 "{d} to {d}. Drinky reports a value it cannot use and keeps the default.",
             .{ tools.Context.Bash.timeout_ms_min, tools.Context.Bash.timeout_ms_max },
         ),
+    },
+    .{
+        .path = "interface.raw",
+        .description = "The initial raw text preference of the frontend.",
     },
     .{
         .path = "interface.verbose",
@@ -582,9 +588,9 @@ pub fn document(
         \\change to that file applies at the next clear or start, and never to the conversation
         \\that runs now. Tell the user so. `session.retain` is the exception, because the value
         \\that a clear reads decides whether the clear keeps the old conversation. A clear keeps
-        \\the current detail preference of the frontend, so `interface.verbose` applies only at
-        \\the next start. `session.resume`, `session.retention_days`, and `default_effort` also
-        \\apply only at the next start.
+        \\the current detail and raw text preferences of the frontend, so `interface.verbose` and
+        \\`interface.raw` apply only at the next start. `session.resume`,
+        \\`session.retention_days`, and `default_effort` also apply only at the next start.
         \\
         \\The file is optional, so create it when it is absent. Any subset of the keys below is
         \\valid, and an absent key keeps its default. A dot shows a nested JSON object. Empty
@@ -817,6 +823,7 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         },
         .window_pages = window_pages,
         .verbose = interface.verbose,
+        .raw = interface.raw,
         .session_resume = session.@"resume",
         .session_retain = session.retain,
         .session_retention_days = session_retention_days,
@@ -1130,18 +1137,21 @@ test "load reads the interface section" {
     try std.testing.expect(empty.window_pages_dropped == null);
 }
 
-test "verbosity defaults to off and accepts both boolean values" {
-    const cases = [_]struct { data: []const u8, verbose: bool = false }{
+test "verbosity and raw text default to off and accept both boolean values" {
+    const cases = [_]struct { data: []const u8, verbose: bool = false, raw: bool = false }{
         .{ .data = "{}" },
         .{ .data = "{\"interface\":{}}" },
         .{ .data = "{\"interface\":{\"window_pages\":3}}" },
         .{ .data = "{\"interface\":{\"verbose\":true}}", .verbose = true },
         .{ .data = "{\"interface\":{\"verbose\":false}}" },
+        .{ .data = "{\"interface\":{\"raw\":true}}", .raw = true },
+        .{ .data = "{\"interface\":{\"raw\":false}}" },
     };
     for (cases) |case| {
         var config = try loadDataForTest(case.data);
         defer config.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.verbose, config.verbose);
+        try std.testing.expectEqual(case.raw, config.raw);
         try std.testing.expectEqual(@as(usize, 0), config.unknown_keys.len);
     }
 }
@@ -1502,6 +1512,7 @@ test "the config document names the file, each key, and each limit, and its exam
             .{bash_default.timeout_ms},
         ),
         "- `default_effort` — string, default: unset.",
+        "- `interface.raw` — boolean, default: false.",
         "- `interface.verbose` — boolean, default: false.",
         "- `session.resume` — boolean, default: false.",
         "- `session.retain` — boolean, default: false.",

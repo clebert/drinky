@@ -93,6 +93,7 @@ pub const Mark = struct {
     start: usize,
     end: usize,
     role: role.Name,
+    dim: bool = false,
     underline: bool = false,
 };
 
@@ -624,6 +625,63 @@ fn noticeBody(sink: *terminal.View.Sink, style: *const NoticeStyle, body: *const
     try sink.text(text[link_end..row.end]);
 }
 
+pub const Raw = struct {
+    text: []const u8,
+    role: role.Name = .text,
+    italic: bool = false,
+    marks: []const Mark = &.{},
+
+    pub fn rows(self: *const Raw, columns: usize) usize {
+        var iterator = terminal.width.NativeRows.init(self.text, columns);
+        var count: usize = 0;
+        while (iterator.next() != null) count += 1;
+        return count;
+    }
+
+    pub fn render(self: *const Raw, placement: *const Placement) !void {
+        var iterator = terminal.width.NativeRows.init(self.text, placement.columns);
+        const sink = placement.sink;
+        var line = placement.base;
+        while (iterator.next()) |row| : (line += 1) {
+            if (!placement.begin(line)) continue;
+            sink.nativeRow(row.continued);
+            if (row.text.len > 0) {
+                try role.apply(sink, self.role);
+                if (self.italic) try attribute.apply(sink, .italic);
+                try markedText(sink, row.text, &.{
+                    .offset = row.start,
+                    .role = self.role,
+                    .italic = self.italic,
+                    .marks = self.marks,
+                });
+                if (role.paints(self.role) or self.italic) try attribute.apply(sink, .reset);
+            }
+            placement.end(line);
+        }
+    }
+};
+
+pub fn metadataMarks(
+    gpa: std.mem.Allocator,
+    metadata: *const Metadata,
+) error{OutOfMemory}!std.ArrayList(Mark) {
+    var marks: std.ArrayList(Mark) = .empty;
+    errdefer marks.deinit(gpa);
+    const identity = &metadata.identity;
+    if (identity.role) |name|
+        try marks.append(gpa, .{ .start = 0, .end = identity.end, .role = name, .dim = true });
+    for (metadata.fields) |field| {
+        const accent = field.accent orelse continue;
+        try marks.append(gpa, .{
+            .start = accent.start,
+            .end = field.end,
+            .role = accent.role,
+            .dim = true,
+        });
+    }
+    return marks;
+}
+
 pub fn styled(sink: *terminal.View.Sink, look: *const Look, bytes: []const u8) !void {
     const name = look.role orelse .text;
     const emphasized = look.bold;
@@ -813,6 +871,7 @@ fn framedRow(
 fn markedText(sink: *terminal.View.Sink, text: []const u8, options: *const struct {
     offset: usize = 0,
     role: ?role.Name = null,
+    italic: bool = false,
     marks: []const Mark,
 }) !void {
     var position: usize = 0;
@@ -826,6 +885,7 @@ fn markedText(sink: *terminal.View.Sink, text: []const u8, options: *const struc
         try sink.text(text[start..end]);
         try attribute.apply(sink, .reset);
         if (options.role) |name| try role.apply(sink, name);
+        if (options.italic) try attribute.apply(sink, .italic);
         position = end;
     }
     try sink.text(text[position..]);
@@ -833,6 +893,7 @@ fn markedText(sink: *terminal.View.Sink, text: []const u8, options: *const struc
 
 fn markStyle(sink: *terminal.View.Sink, mark: *const Mark) !void {
     try role.apply(sink, mark.role);
+    if (mark.dim) try attribute.apply(sink, .dim);
     if (mark.underline) try attribute.apply(sink, .underline);
 }
 
@@ -1293,7 +1354,7 @@ test "a mark that wraps keeps its role on every row it crosses" {
         .marks = &.{.{ .start = 0, .end = marker.len, .role = .accent }},
     });
     defer gpa.free(painted);
-    const opened = comptime "\r\n" ++ role.sequence(.accent) ++ "\u{200B}[Paste #1:\x1b[0m\r\n";
+    const opened = comptime "\r\n" ++ role.sequence(.accent) ++ "[Paste #1:\x1b[0m\r\n";
     const carried = comptime "\r\n" ++ role.sequence(.accent) ++ "11 lines]\u{200B}\x1b[0m\r\n";
     try testing.expectShows(painted, &.{opened});
     try testing.expectShows(painted, &.{carried});

@@ -17,8 +17,10 @@ const Block = @This();
 content: Content,
 record_id: ?u64 = null,
 cache: Cache = .{},
-verbose: bool = true,
+mode: Mode = .{ .verbose = true },
 work: ?Work = null,
+
+pub const Mode = struct { verbose: bool, raw: bool = false };
 
 pub const Work = struct {
     started_ms: i64,
@@ -247,15 +249,54 @@ const UserNote = struct {
 
 const ToolResult = struct {
     text: std.ArrayList(u8),
+    raw: paint.Raw,
     metadata: paint.Metadata,
     input: ?paint.Box.Input,
 
     const Payload = struct {
         text: []const u8,
+        call: Call,
         metadata: paint.Metadata,
         input: ?paint.Box.Input = null,
         started_ms: i64 = 0,
+
+        const Call = struct { name: []const u8, arguments: []const u8 };
     };
+
+    fn composeRaw(gpa: std.mem.Allocator, payload: *const Payload) !paint.Raw {
+        const text = payload.text;
+        const head_end = std.mem.findScalar(u8, text, '\n') orelse text.len;
+        const input_lines: paint.Box.Range = if (payload.input) |input| .{
+            .start = input.start - 1,
+            .end = input.end,
+        } else .{ .start = text.len, .end = text.len };
+        std.debug.assert(input_lines.start >= head_end);
+        const call = &payload.call;
+        const raw_text = try std.mem.concat(gpa, u8, &.{
+            text[0..head_end],
+            "\n",
+            call.name,
+            " ",
+            call.arguments,
+            text[head_end..input_lines.start],
+            text[input_lines.end..],
+        });
+        errdefer gpa.free(raw_text);
+        var marks = try paint.metadataMarks(gpa, &payload.metadata);
+        errdefer marks.deinit(gpa);
+        const call_start = head_end + "\n".len;
+        try marks.append(gpa, .{
+            .start = call_start,
+            .end = call_start + call.name.len + " ".len + call.arguments.len,
+            .role = .accent,
+        });
+        return .{ .text = raw_text, .role = .muted, .marks = try marks.toOwnedSlice(gpa) };
+    }
+
+    fn eql(self: *const ToolResult, other: *const ToolResult) bool {
+        return std.mem.eql(u8, self.text.items, other.text.items) and
+            std.mem.eql(u8, self.raw.text, other.raw.text);
+    }
 };
 
 pub const Event = struct {
@@ -283,6 +324,7 @@ const Look = union(enum) {
     box: struct { role: role.Name, body: paint.Box },
     notice: struct { style: paint.NoticeStyle, text: []const u8 },
     markdown: struct { role: ?role.Name, text: []const u8 },
+    raw: paint.Raw,
 };
 
 const Cache = struct {
@@ -332,8 +374,14 @@ pub fn init(gpa: std.mem.Allocator, source: *const Source) !Block {
             .tool_result => |*result| tool_result: {
                 const metadata = try copyMetadata(gpa, &result.metadata);
                 errdefer gpa.free(metadata.fields);
+                const raw = try ToolResult.composeRaw(gpa, result);
+                errdefer {
+                    gpa.free(raw.text);
+                    gpa.free(raw.marks);
+                }
                 break :tool_result .{ .tool_result = .{
                     .text = try copy(gpa, result.text),
+                    .raw = raw,
                     .metadata = metadata,
                     .input = result.input,
                 } };
@@ -377,6 +425,8 @@ pub fn deinit(self: *Block, gpa: std.mem.Allocator) void {
         },
         .tool_result => |*result| {
             result.text.deinit(gpa);
+            gpa.free(result.raw.text);
+            gpa.free(result.raw.marks);
             gpa.free(result.metadata.fields);
         },
         .event => |*event| event.text.deinit(gpa),
@@ -395,11 +445,7 @@ pub fn appendText(self: *Block, gpa: std.mem.Allocator, delta: []const u8) !void
 pub fn sameContent(self: *const Block, other: *const Block) bool {
     if (std.meta.activeTag(self.content) != std.meta.activeTag(other.content)) return false;
     return switch (self.content) {
-        .tool_result => |*result| std.mem.eql(
-            u8,
-            result.text.items,
-            other.content.tool_result.text.items,
-        ),
+        .tool_result => |*result| result.eql(&other.content.tool_result),
         .user_note => |*note| std.mem.eql(
             u8,
             note.text.items,
@@ -434,9 +480,9 @@ pub fn stampEpoch(self: *Block, epoch: u64) void {
     self.cache.epoch = epoch;
 }
 
-pub fn present(self: *Block, verbose: bool) void {
-    if (self.verbose == verbose) return;
-    self.verbose = verbose;
+pub fn present(self: *Block, mode: Mode) void {
+    if (std.meta.eql(self.mode, mode)) return;
+    self.mode = mode;
     self.cache.forget();
 }
 
@@ -453,12 +499,23 @@ pub fn presentWork(self: *Block, maybe_summary: ?*const Work.Summary) void {
 }
 
 fn look(self: *const Block) Look {
-    if (!self.verbose) {
+    if (!self.mode.verbose) {
         if (self.work) |*work| return .{ .box = .{
             .role = .text,
             .body = work.summary.box(),
         } };
     }
+    if (self.mode.raw) switch (self.content) {
+        .user => |list| return .{ .raw = .{ .text = list.items, .role = .user_text } },
+        .model => |list| return .{ .raw = .{ .text = trimBlank(list.items) } },
+        .thinking => |list| return .{ .raw = .{
+            .text = trimBlank(list.items),
+            .role = .muted,
+            .italic = true,
+        } },
+        .tool_result => |*result| return .{ .raw = result.raw },
+        .intro, .user_note, .event => {},
+    };
     return switch (self.content) {
         .intro => |list| .{ .caption = .{
             .title = "Drinky",
@@ -496,7 +553,7 @@ fn look(self: *const Block) Look {
 }
 
 fn isHidden(self: *const Block) bool {
-    if (!self.verbose) return if (self.work) |*work| work.hidden else false;
+    if (!self.mode.verbose) return if (self.work) |*work| work.hidden else false;
     return self.content == .thinking and paint.isBlank(self.content.thinking.items);
 }
 
@@ -508,6 +565,7 @@ pub fn rows(self: *const Block, columns: usize) usize {
         .box => |*shown| paint.boxRows(&shown.body, columns),
         .notice => |*shown| paint.noticeRows(&shown.style, shown.text, columns),
         .markdown => |shown| markdown.rows(shown.text, columns),
+        .raw => |*shown| shown.rows(columns),
     };
 }
 
@@ -527,6 +585,7 @@ pub fn render(
         .box => |*shown| try paint.box(placement, shown.role, &shown.body),
         .notice => |*shown| try paint.notice(placement, &shown.style, shown.text),
         .markdown => |shown| try markdown.render(placement, shown.role, shown.text),
+        .raw => |*shown| try shown.render(placement),
     }
     self.cache.rewritten = false;
     if (placement.skip > 0) return;
@@ -577,10 +636,12 @@ test "each block variant renders exactly the rows it counts" {
         .{ .thinking = markdown_reply },
         .{ .tool_result = .{
             .text = "Tool: read (failed)\nError: Drinky could not read foo.zig.",
+            .call = .{ .name = "read", .arguments = "{}" },
             .metadata = .{ .identity = .{ .end = "Tool: read (failed)".len, .role = .@"error" } },
         } },
         .{ .tool_result = .{
             .text = bash_head ++ "\n" ++ bash_command,
+            .call = .{ .name = "bash", .arguments = "{}" },
             .metadata = .{
                 .identity = .{ .end = bash_identity.len, .role = .success },
                 .fields = &.{.{ .end = bash_head.len }},
@@ -592,6 +653,7 @@ test "each block variant renders exactly the rows it counts" {
         } },
         .{ .tool_result = .{
             .text = "Tool: describe_drinky",
+            .call = .{ .name = "describe_drinky", .arguments = "{}" },
             .metadata = .{ .identity = .{ .end = "Tool: describe_drinky".len } },
         } },
         .{ .user = "你好世界" },
@@ -606,6 +668,88 @@ test "each block variant renders exactly the rows it counts" {
         }
     }
 }
+
+test "a raw block renders the rows it counts" {
+    const gpa = std.testing.allocator;
+    const cases = [_]Block.Source{
+        .{ .user = "a\tprompt long enough to wrap\n\n你好世界" },
+        .{ .model = "**reply** long enough to wrap\n- item" },
+        .{ .thinking = "e\u{0301}\u{FE0F}x\u{200B}y" },
+        failed_command.source,
+    };
+    for (&cases) |*case| {
+        var block = try Block.init(gpa, case);
+        defer block.deinit(gpa);
+        block.present(.{ .verbose = true, .raw = true });
+        for ([_]usize{ 16, 3, 2, 1 }) |columns| {
+            const counted = block.rows(columns);
+            try std.testing.expectEqual(counted, try composedRows(gpa, &block, columns));
+        }
+    }
+}
+
+test "a raw tool block keeps its whole status line, its call, and its error, but no input" {
+    const gpa = std.testing.allocator;
+    var block = try Block.init(gpa, &failed_command.source);
+    defer block.deinit(gpa);
+    block.present(.{ .verbose = true, .raw = true });
+    try std.testing.expectEqual(@as(usize, 3), block.rows(80));
+    for ([_]usize{ 80, 12 }) |columns| {
+        const painted = try rendered(gpa, &block, columns, 0);
+        defer gpa.free(painted);
+        const plain = try terminal.testing.plainText(gpa, painted);
+        defer gpa.free(plain);
+        const lines = failed_command.head ++ "\r\nbash " ++ failed_command.arguments ++ "\r\n" ++
+            failed_command.detail;
+        try std.testing.expect(std.mem.find(u8, plain, lines) != null);
+    }
+    const painted = try rendered(gpa, &block, 80, 0);
+    defer gpa.free(painted);
+    const dim = "\x1b[2m";
+    try testing.expectShows(painted, comptime &.{
+        role.sequence(.muted) ++ role.sequence(.@"error") ++ dim ++ failed_command.identity,
+        role.sequence(.warning) ++ dim ++ "time limit",
+        role.sequence(.accent) ++ "bash {",
+        role.sequence(.muted) ++ failed_command.detail,
+    });
+}
+
+test "a tool block releases each partial allocation" {
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkToolAllocations,
+        .{},
+    );
+}
+
+fn checkToolAllocations(gpa: std.mem.Allocator) !void {
+    var block = try Block.init(gpa, &failed_command.source);
+    block.deinit(gpa);
+}
+
+const failed_command = struct {
+    const identity = "Tool: bash (failed)";
+    const exit_code = paint.separator ++ "Exit code: 1";
+    const head = identity ++ exit_code ++ paint.separator ++ "Stopped: time limit";
+    const command = "ls -la\n  next";
+    const detail = "Error: Drinky could not run the command.";
+    const arguments = "{\"command\":\"ls -la\\n  next\"}";
+    const source: Block.Source = .{ .tool_result = .{
+        .text = head ++ "\n" ++ command ++ "\n" ++ detail,
+        .call = .{ .name = "bash", .arguments = arguments },
+        .metadata = .{
+            .identity = .{ .end = identity.len, .role = .@"error" },
+            .fields = &.{
+                .{ .end = identity.len + exit_code.len },
+                .{
+                    .end = head.len,
+                    .accent = .{ .start = head.len - "time limit".len, .role = .warning },
+                },
+            },
+        },
+        .input = .{ .start = head.len + 1, .end = head.len + 1 + command.len },
+    } };
+};
 
 test "a render cache returns every allocation failure and releases each partial allocation" {
     try std.testing.checkAllAllocationFailures(
@@ -654,24 +798,35 @@ fn rendered(gpa: std.mem.Allocator, block: *Block, columns: usize, skip: usize) 
     return gpa.dupe(u8, try rig.painted());
 }
 
+fn composedRows(gpa: std.mem.Allocator, block: *Block, columns: usize) !usize {
+    var rig: testing.Rig = undefined;
+    rig.init(gpa);
+    defer rig.deinit();
+    const placement = try rig.begin(&.{ .columns = columns, .rows = 100, .pages = 8 });
+    try block.render(gpa, &placement);
+    return placement.sink.composed();
+}
+
 fn renderedRows(gpa: std.mem.Allocator, block: *Block, columns: usize, skip: usize) !usize {
     const painted = try rendered(gpa, block, columns, skip);
     defer gpa.free(painted);
     return testing.paintedRows(painted);
 }
 
-test "a streamed block drops the blank rows it ends on" {
+test "a streamed block drops the blank rows it ends on in the formatted and the raw view" {
     const gpa = std.testing.allocator;
     const columns = 20;
     const payloads = [_][2]Block.Source{
         .{ .{ .model = "the answer\n\n  \n" }, .{ .model = "the answer" } },
         .{ .{ .thinking = "the answer\n\n  \n" }, .{ .thinking = "the answer" } },
     };
-    for (&payloads) |*pair| {
+    for (&payloads) |*pair| for (streamed_modes) |mode| {
         var trailing = try Block.init(gpa, &pair[0]);
         defer trailing.deinit(gpa);
         var tight = try Block.init(gpa, &pair[1]);
         defer tight.deinit(gpa);
+        trailing.present(mode);
+        tight.present(mode);
 
         try std.testing.expectEqual(tight.rows(columns), trailing.rows(columns));
         const trailing_paint = try rendered(gpa, &trailing, columns, 0);
@@ -679,7 +834,7 @@ test "a streamed block drops the blank rows it ends on" {
         const tight_paint = try rendered(gpa, &tight, columns, 0);
         defer gpa.free(tight_paint);
         try std.testing.expectEqualStrings(tight_paint, trailing_paint);
-    }
+    };
 
     var blanks_only = try Block.init(gpa, &.{ .model = "\n\n" });
     defer blanks_only.deinit(gpa);
@@ -687,18 +842,20 @@ test "a streamed block drops the blank rows it ends on" {
     try std.testing.expectEqual(@as(usize, 1), try renderedRows(gpa, &blanks_only, columns, 0));
 }
 
-test "a streamed block drops the blank rows it starts on" {
+test "a streamed block drops the blank rows it starts on in the formatted and the raw view" {
     const gpa = std.testing.allocator;
     const columns = 20;
     const payloads = [_][2]Block.Source{
         .{ .{ .model = "\n\n  \nthe answer" }, .{ .model = "the answer" } },
         .{ .{ .thinking = "\n\n  \nthe answer" }, .{ .thinking = "the answer" } },
     };
-    for (&payloads) |*pair| {
+    for (&payloads) |*pair| for (streamed_modes) |mode| {
         var leading = try Block.init(gpa, &pair[0]);
         defer leading.deinit(gpa);
         var tight = try Block.init(gpa, &pair[1]);
         defer tight.deinit(gpa);
+        leading.present(mode);
+        tight.present(mode);
 
         try std.testing.expectEqual(tight.rows(columns), leading.rows(columns));
         const leading_paint = try rendered(gpa, &leading, columns, 0);
@@ -706,8 +863,10 @@ test "a streamed block drops the blank rows it starts on" {
         const tight_paint = try rendered(gpa, &tight, columns, 0);
         defer gpa.free(tight_paint);
         try std.testing.expectEqualStrings(tight_paint, leading_paint);
-    }
+    };
 }
+
+const streamed_modes = [_]Block.Mode{ .{ .verbose = true }, .{ .verbose = true, .raw = true } };
 
 test "a streamed block keeps the indentation of the first line it shows" {
     const gpa = std.testing.allocator;
@@ -725,7 +884,7 @@ test "user messages preserve blank lines and indentation in a padded purple box"
     for ([_]bool{ true, false }) |verbose| {
         var block = try Block.init(gpa, &.{ .user = "\n  first\n\n    last\n" });
         defer block.deinit(gpa);
-        block.present(verbose);
+        block.present(.{ .verbose = verbose });
         const painted = try rendered(gpa, &block, 20, 0);
         defer gpa.free(painted);
         const plain = try terminal.testing.plainText(gpa, painted);
@@ -751,6 +910,7 @@ test "command ranges keep the gutter and every detail through wrapping replay an
         defer gpa.free(text);
         const source: Block.Source = .{ .tool_result = .{
             .text = text,
+            .call = .{ .name = "bash", .arguments = "{}" },
             .metadata = .{
                 .identity = .{ .end = identity.len, .role = .success },
                 .fields = &.{.{ .end = head.len }},
@@ -844,6 +1004,7 @@ test "a tool box removes optional metadata and wraps its complete error" {
     const detail = "Error: Drinky found old_text more than once. Add more text around it.";
     var block = try Block.init(gpa, &.{ .tool_result = .{
         .text = head ++ "\n" ++ detail,
+        .call = .{ .name = "edit", .arguments = "{}" },
         .metadata = .{ .identity = .{ .end = identity.len }, .fields = &.{.{ .end = head.len }} },
     } });
     defer block.deinit(gpa);
@@ -866,6 +1027,7 @@ test "tool errors stay dim with red identities and complete text across terminal
         defer gpa.free(text);
         var block = try Block.init(gpa, &.{ .tool_result = .{
             .text = text,
+            .call = .{ .name = "read", .arguments = "{}" },
             .metadata = .{
                 .identity = .{ .end = identity.len, .role = .@"error" },
                 .fields = &.{.{ .end = head.len }},
@@ -993,6 +1155,7 @@ test "each block kind paints in the role of its kind" {
         .{
             .source = .{ .tool_result = .{
                 .text = "one line",
+                .call = .{ .name = "read", .arguments = "{}" },
                 .metadata = .{ .identity = .{ .end = "one line".len } },
             } },
             .role = .text,
@@ -1140,10 +1303,11 @@ test "a work summary reduces to one row and takes the color of its state" {
     const gpa = std.testing.allocator;
     var block = try Block.init(gpa, &.{ .tool_result = .{
         .text = "Tool: read (complete)",
+        .call = .{ .name = "read", .arguments = "{}" },
         .metadata = .{ .identity = .{ .end = "Tool: read (complete)".len } },
     } });
     defer block.deinit(gpa);
-    block.present(false);
+    block.present(.{ .verbose = false });
     block.presentWork(&.{
         .elapsed_ms = 3_000,
         .state = .{ .closed = .{ .status = .complete, .tool_call_count = 1 } },
@@ -1239,9 +1403,9 @@ test "user notes keep one row while session events can use multiple rows" {
     } });
     defer event.deinit(gpa);
     for ([_]bool{ true, false }) |verbose| {
-        note.present(verbose);
-        sentence.present(verbose);
-        event.present(verbose);
+        note.present(.{ .verbose = verbose });
+        sentence.present(.{ .verbose = verbose });
+        event.present(.{ .verbose = verbose });
         const painted = try rendered(gpa, &note, 40, 0);
         defer gpa.free(painted);
         const plain = try terminal.testing.plainText(gpa, painted);
@@ -1266,6 +1430,7 @@ test "metadata truncates only its mandatory segment across narrow Unicode widths
     const text = file ++ " · Lines: 3";
     var block = try Block.init(gpa, &.{ .tool_result = .{
         .text = text,
+        .call = .{ .name = "read", .arguments = "{}" },
         .metadata = .{
             .identity = .{ .end = identity.len },
             .fields = &.{ .{ .end = file.len }, .{ .end = text.len } },

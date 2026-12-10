@@ -19,6 +19,7 @@ pub const Command = enum {
     logout,
     model,
     new,
+    raw,
     rewind,
     skill,
     sources,
@@ -39,6 +40,7 @@ pub const commands: std.enums.EnumArray(Command, Command.Facts) = .init(.{
     .logout = .{ .summary = "Drop the credentials of an account" },
     .model = .{ .summary = "Switch the model" },
     .new = .{ .summary = "Clear the conversation" },
+    .raw = .{ .summary = "Toggle raw scrollback", .during_turn = true },
     .rewind = .{ .summary = "Return to an earlier prompt" },
     .skill = .{ .summary = "Pick a skill", .alias = "/" ++ skill_prefix },
     .sources = .{ .summary = "Show the loaded instruction files and skills" },
@@ -50,6 +52,17 @@ pub const commands: std.enums.EnumArray(Command, Command.Facts) = .init(.{
 });
 
 pub const skill_prefix = @tagName(Command.skill) ++ ":";
+
+pub fn turnCommands(comptime quote: []const u8) []const u8 {
+    comptime var text: []const u8 = "";
+    inline for (comptime std.enums.values(Command)) |command| {
+        if (comptime commands.get(command).during_turn) {
+            const separator = if (text.len == 0) "" else ", ";
+            text = text ++ separator ++ quote ++ line(command) ++ quote;
+        }
+    }
+    return text;
+}
 
 pub inline fn line(comptime command: Command) []const u8 {
     return "/" ++ @tagName(command);

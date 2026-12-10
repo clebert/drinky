@@ -46,6 +46,54 @@ pub const Wrapper = struct {
     }
 };
 
+pub const NativeRows = struct {
+    text: []const u8,
+    start: ?usize = 0,
+    columns: usize,
+    continued: bool = false,
+
+    pub const Row = struct { text: []const u8, start: usize, continued: bool };
+
+    pub fn init(text: []const u8, columns: usize) NativeRows {
+        std.debug.assert(columns > 0);
+        return .{ .text = text, .columns = columns };
+    }
+
+    pub fn next(self: *NativeRows) ?Row {
+        const start = self.start orelse return null;
+        const rest = self.text[start..];
+        const continued = self.continued;
+        var index: usize = 0;
+        var columns: usize = 0;
+        while (index < rest.len) {
+            const bytes = rest[index..];
+            const newline: usize = switch (bytes[0]) {
+                '\n' => 1,
+                '\r' => if (bytes.len > 1 and bytes[1] == '\n') 2 else 0,
+                else => 0,
+            };
+            if (newline > 0) {
+                self.start = start + index + newline;
+                self.continued = false;
+                return .{ .text = rest[0..index], .start = start, .continued = continued };
+            }
+            const unit = displayUnit(bytes);
+            columns += switch (unit.kind) {
+                .tab => if (columns == self.columns) 1 else tabColumns(columns, self.columns),
+                .text, .replacement, .line_break => fittedColumns(&unit, self.columns),
+            };
+            if (columns > self.columns) {
+                self.start = start + index;
+                self.continued = true;
+                return .{ .text = rest[0..index], .start = start, .continued = continued };
+            }
+            index += unit.bytes;
+        }
+        self.start = null;
+        return .{ .text = rest, .start = start, .continued = continued };
+    }
+};
+
 const Caret = struct {
     row: usize,
     column: usize,
@@ -54,6 +102,15 @@ const Caret = struct {
 };
 
 const Word = struct { bytes: usize, columns: usize, blank_columns: usize };
+const Fitting = struct {
+    columns: usize,
+    at_margin: bool = true,
+    tabs: Tabs = .single,
+
+    const Tabs = union(enum) { single, stops: struct { column: usize } };
+};
+
+const tab_stop_columns = 8;
 
 const UnitKind = enum { text, tab, replacement, line_break };
 
@@ -66,6 +123,7 @@ const DisplayUnit = struct {
 pub const grapheme_boundary = "\u{200B}";
 
 const replacement = grapheme_boundary ++ "�" ++ grapheme_boundary;
+const tab = grapheme_boundary ++ " " ++ grapheme_boundary;
 
 pub fn ofText(text: []const u8) usize {
     return fittedWidth(text, std.math.maxInt(usize));
@@ -85,26 +143,45 @@ pub fn truncate(text: []const u8, columns_max: usize) []const u8 {
     return text[0..index];
 }
 
-pub fn writeFitted(writer: *std.Io.Writer, text: []const u8, columns_max: usize) !usize {
+pub fn writeFitted(writer: *std.Io.Writer, text: []const u8, options: Fitting) !usize {
     var columns: usize = 0;
     var index: usize = 0;
+    var at_margin = options.at_margin;
     while (index < text.len) {
-        const unit = displayUnit(text[index..]);
-        const columns_available = columns_max -| columns;
+        const bytes = text[index..];
+        const unit = displayUnit(bytes);
+        index += unit.bytes;
+        if (at_margin and unit.columns == 0) continue;
+        const columns_available = options.columns -| columns;
         const unit_columns = fittedColumns(&unit, columns_available);
+        const skip = if (at_margin) grapheme_boundary.len else 0;
         switch (unit.kind) {
             .text => if (unit.columns == 0 or unit.columns <= columns_available) {
-                try writer.writeAll(text[index..][0..unit.bytes]);
+                try writer.writeAll(bytes[0..unit.bytes]);
             } else if (unit_columns > 0) {
-                try writer.writeAll(replacement);
+                try writer.writeAll(replacement[skip..]);
             },
-            .tab => if (unit_columns > 0)
-                try writer.writeAll(grapheme_boundary ++ " " ++ grapheme_boundary),
-            .replacement => if (unit_columns > 0) try writer.writeAll(replacement),
+            .tab => switch (options.tabs) {
+                .single => if (unit_columns > 0) try writer.writeAll(tab[skip..]),
+                .stops => |stops| {
+                    const column = stops.column + columns;
+                    const spaces = tabColumns(column, stops.column + options.columns);
+                    const before_tab = text[0 .. index - unit.bytes];
+                    if (!at_margin and grapheme.endsJoining(before_tab))
+                        try writer.writeAll(grapheme_boundary);
+                    try writer.splatBytesAll(" ", spaces);
+                    if (grapheme.startsJoining(text[index..]))
+                        try writer.writeAll(grapheme_boundary);
+                    at_margin = false;
+                    columns += spaces;
+                    continue;
+                },
+            },
+            .replacement => if (unit_columns > 0) try writer.writeAll(replacement[skip..]),
             .line_break => try writer.writeAll(grapheme_boundary),
         }
+        at_margin = false;
         columns += unit_columns;
-        index += unit.bytes;
     }
     return columns;
 }
@@ -204,6 +281,11 @@ pub fn boundaryAtOrAfter(text: []const u8, offset: usize) usize {
     return index;
 }
 
+fn tabColumns(column: usize, columns_max: usize) usize {
+    const stop = tab_stop_columns - column % tab_stop_columns;
+    return @min(stop, columns_max -| column);
+}
+
 fn displayUnit(text: []const u8) DisplayUnit {
     const lead = text[0];
     if (lead < 0x80) return switch (lead) {
@@ -279,7 +361,7 @@ test "ofText canonicalizes controls and malformed utf-8" {
 }
 
 test "writeFitted without a column limit writes each unit in its canonical form" {
-    const unlimited = std.math.maxInt(usize);
+    const unlimited: Fitting = .{ .columns = std.math.maxInt(usize) };
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
 
@@ -295,22 +377,22 @@ test "writeFitted without a column limit writes each unit in its canonical form"
     try std.testing.expectEqual(columns, ofText(out.written()));
 
     out.clearRetainingCapacity();
-    _ = try writeFitted(&out.writer, "\xd8\x80\xff", unlimited);
-    try std.testing.expectEqualStrings("\xd8\x80" ++ replacement, out.written());
+    _ = try writeFitted(&out.writer, "a\xd8\x80\xff", unlimited);
+    try std.testing.expectEqualStrings("a\xd8\x80" ++ replacement, out.written());
 
     out.clearRetainingCapacity();
     const separated_columns = try writeFitted(&out.writer, "\x1b\u{FE0F}", unlimited);
-    try std.testing.expectEqualStrings(replacement ++ "\u{FE0F}", out.written());
-    try std.testing.expectEqual(@as(usize, 3), separated_columns);
+    try std.testing.expectEqualStrings("�" ++ grapheme_boundary ++ "\u{FE0F}", out.written());
+    try std.testing.expectEqual(@as(usize, 1), separated_columns);
     try std.testing.expectEqual(separated_columns, ofText(out.written()));
 
     out.clearRetainingCapacity();
     const tab_columns = try writeFitted(&out.writer, "\t\u{FE0F}", unlimited);
     try std.testing.expectEqualStrings(
-        grapheme_boundary ++ " " ++ grapheme_boundary ++ "\u{FE0F}",
+        " " ++ grapheme_boundary ++ "\u{FE0F}",
         out.written(),
     );
-    try std.testing.expectEqual(@as(usize, 3), tab_columns);
+    try std.testing.expectEqual(@as(usize, 1), tab_columns);
     try std.testing.expectEqual(tab_columns, ofText(out.written()));
 
     out.clearRetainingCapacity();
@@ -327,12 +409,19 @@ test "writeFitted without a column limit writes each unit in its canonical form"
     try std.testing.expectEqual(line_break_columns, ofText(out.written()));
 }
 
+test "only a standardized emoji variation sequence widens a narrow character" {
+    try std.testing.expectEqual(@as(usize, 0), ofText("\u{FE0F}"));
+    try std.testing.expectEqual(@as(usize, 1), ofText("A\u{FE0F}"));
+    try std.testing.expectEqual(@as(usize, 2), ofText("#\u{FE0F}"));
+    try std.testing.expectEqual(@as(usize, 1), rows("\t\u{FE0F}abc", 5));
+}
+
 test "a grapheme wider than one column has a fitted replacement" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
 
-    const columns = try writeFitted(&out.writer, "你", 1);
-    try std.testing.expectEqualStrings(replacement, out.written());
+    const columns = try writeFitted(&out.writer, "你", .{ .columns = 1 });
+    try std.testing.expectEqualStrings("�" ++ grapheme_boundary, out.written());
     try std.testing.expectEqual(@as(usize, 1), columns);
     try std.testing.expectEqual(@as(usize, 1), rows("你", 1));
     try expectCaret(&.{ .text = "你", .offset = 3, .columns_max = 1, .row = 1 });

@@ -80,6 +80,7 @@ returned: std.ArrayList([]const u8) = .empty,
 const Kept = struct {
     draft: std.ArrayList(u8) = .empty,
     verbose: bool = false,
+    raw: bool = false,
 };
 
 const Scope = enum { session, conversation };
@@ -264,7 +265,7 @@ pub const Command = union(enum) {
     end_session,
 
     pub const Waiting = struct { operation: u64, text: []const u8 };
-    pub const Interface = struct { draft: []const u8, verbose: bool };
+    pub const Interface = struct { draft: []const u8, verbose: bool, raw: bool };
     pub const Skill = struct { name: []const u8, arguments: []const u8, line: []const u8 };
     pub const Callback = struct { operation: u64, line: []const u8 };
     pub const Target = struct { account: usize, server: ?[]const u8 = null };
@@ -671,6 +672,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     self.settings = .{
         .window_pages = config.window_pages,
         .verbose = config.verbose,
+        .raw = config.raw,
     };
     self.surface = .init(
         gpa,
@@ -682,6 +684,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     errdefer self.surface.deinit();
     errdefer self.closing.store(true, .release);
     self.kept.verbose = self.settings.verbose;
+    self.kept.raw = self.settings.raw;
     errdefer self.releaseSession();
     errdefer self.dropOffer();
     if (options.startup == .session) try self.openSessionFile(options.saving);
@@ -1972,10 +1975,11 @@ fn keepInterface(self: *Controller, interface: *const Command.Interface) !void {
     if (self.returned.items.len > 0) self.persist_pending = true;
     self.releaseReturned();
     if (std.mem.eql(u8, self.kept.draft.items, interface.draft) and
-        self.kept.verbose == interface.verbose) return;
+        self.kept.verbose == interface.verbose and self.kept.raw == interface.raw) return;
     self.kept.draft.clearRetainingCapacity();
     try self.kept.draft.appendSlice(self.gpa, interface.draft);
     self.kept.verbose = interface.verbose;
+    self.kept.raw = interface.raw;
     self.persist_pending = true;
 }
 
@@ -2155,6 +2159,8 @@ fn restoreSession(
     for (content.waiting) |text| self.returned.appendAssumeCapacity(try self.gpa.dupe(u8, text));
     self.kept.verbose = content.verbose;
     self.settings.verbose = content.verbose;
+    self.kept.raw = content.raw;
+    self.settings.raw = content.raw;
     const last = if (content.turns.len > 0) &content.turns[content.turns.len - 1] else return;
     if (!last.ended) try self.closeInterruptedTurn(content);
 }
@@ -2323,6 +2329,7 @@ fn encodeSession(
         .waiting = waiting.items,
         .draft = draft,
         .verbose = self.kept.verbose,
+        .raw = self.kept.raw,
     };
     return SessionFile.encode(gpa, &content);
 }
@@ -2373,13 +2380,14 @@ test "controllers own frontend text and compose it with shared instructions and 
 test "session startup exposes validated settings and acknowledges unchanged project refreshes" {
     var rig: testing.Rig = undefined;
     try rig.init(
-        &.{ .config = "{\"interface\":{\"verbose\":true,\"window_pages\":64}}" },
+        &.{ .config = "{\"interface\":{\"verbose\":true,\"raw\":true,\"window_pages\":64}}" },
     );
     defer rig.deinit();
     const initial = try rig.snapshot();
     defer initial.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), initial.records.len);
     try std.testing.expect(initial.settings.verbose);
+    try std.testing.expect(initial.settings.raw);
     try std.testing.expectEqual(@as(usize, 64), initial.settings.window_pages);
     try std.testing.expectEqualStrings("main", initial.state.branch.?);
     for (0..2) |_| try std.testing.expect(rig.send(&.refresh_project).accepted());
@@ -4283,6 +4291,7 @@ test "a resume restores the conversation, the transcript, the choice, and the in
     _ = rig.send(&.{ .keep_interface = .{
         .draft = "Next step.",
         .verbose = true,
+        .raw = true,
     } });
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
@@ -4304,6 +4313,7 @@ test "a resume restores the conversation, the transcript, the choice, and the in
     try std.testing.expect(testing.eventOf(resumed.records, .session_resumed) != null);
     try std.testing.expectEqualStrings("Next step.", resumed.draft);
     try std.testing.expect(resumed.settings.verbose);
+    try std.testing.expect(resumed.settings.raw);
     try std.testing.expectEqual(@as(?u64, 12), resumed.statistics.context_tokens);
     try std.testing.expectEqual(.high, resumed.state.choice.effort);
 
@@ -4341,6 +4351,7 @@ test "retain keeps each ended conversation without the draft, and only resume ma
     _ = rig.send(&.{ .keep_interface = .{
         .draft = "Unsent idea.",
         .verbose = false,
+        .raw = false,
     } });
 
     try std.testing.expect(rig.send(&.new_conversation).accepted());
@@ -4484,6 +4495,7 @@ test "a new conversation deletes the session file, a draft keeps it, and an end 
     _ = rig.send(&.{ .keep_interface = .{
         .draft = "Idea.",
         .verbose = false,
+        .raw = false,
     } });
     const bytes = for (0..16) |_| {
         const read = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
@@ -4545,6 +4557,7 @@ test "a resume of a turn that the restart stopped offers a retry that sends the 
         .waiting = &.{"Also this."},
         .draft = "",
         .verbose = false,
+        .raw = false,
     };
     const bytes = try SessionFile.encode(gpa, &content);
     defer gpa.free(bytes);
@@ -4629,6 +4642,7 @@ test "a failed save warns once until a save succeeds again" {
         _ = rig.send(&.{ .keep_interface = .{
             .draft = draft.text,
             .verbose = false,
+            .raw = false,
         } });
     }
     const snapshot = try rig.snapshot();
@@ -4663,6 +4677,7 @@ test "a resume restores a session file older than the retention" {
         .waiting = &.{},
         .draft = "Old draft.",
         .verbose = false,
+        .raw = false,
     };
     const bytes = try SessionFile.encode(gpa, &content);
     defer gpa.free(bytes);
@@ -4783,6 +4798,7 @@ test "a resume refuses a prompted turn without a prompt in the model conversatio
         .waiting = &.{},
         .draft = "",
         .verbose = false,
+        .raw = false,
     };
     const bytes = try SessionFile.encode(gpa, &content);
     defer gpa.free(bytes);
@@ -4825,6 +4841,7 @@ test "a resume refuses a session file whose bytes changed after the save" {
         .waiting = &.{},
         .draft = "Draft.",
         .verbose = false,
+        .raw = false,
     };
     const saved = try SessionFile.encode(gpa, &content);
     defer gpa.free(saved);

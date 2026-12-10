@@ -341,6 +341,7 @@ pub fn appendUnknownResult(
     defer description.deinit(self.gpa);
     try self.transcript.append(&.{ .tool_result = .{
         .name = result.call.name,
+        .arguments = result.call.argumentsJson(),
         .description = description,
         .output = result.output,
         .started_ms = now_ms,
@@ -356,6 +357,7 @@ pub fn appendCallResult(
     const index = self.transcript.entries().len;
     try self.transcript.append(&.{ .tool_result = .{
         .name = call.name,
+        .arguments = result.call.argumentsJson(),
         .description = call.description,
         .output = result.output,
         .elapsed_ms = switch (call.phase) {

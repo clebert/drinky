@@ -40,6 +40,7 @@ pub const Content = struct {
     waiting: []const []const u8,
     draft: []const u8,
     verbose: bool,
+    raw: bool,
 
     pub const Offer = union(enum) { retry: []const u8, removal };
 };
@@ -339,12 +340,27 @@ test "a session file keeps its content through a write and a load" {
     var loaded = try file.load(gpa, io);
     try std.testing.expect(loaded == .missing);
 
-    const records = [_]Transcript.Saved{.{
-        .id = 3,
-        .survives_discard = false,
-        .work = null,
-        .source = .{ .user = "Fix the test." },
-    }};
+    const arguments = "{\"path\":\"test.zig\"}";
+    const records = [_]Transcript.Saved{
+        .{
+            .id = 3,
+            .survives_discard = false,
+            .work = null,
+            .source = .{ .user = "Fix the test." },
+        },
+        .{
+            .id = 4,
+            .survives_discard = false,
+            .work = null,
+            .source = .{ .tool_result = .{
+                .name = "read",
+                .description = .{ .subject = null },
+                .arguments = arguments,
+                .output = .{},
+                .started_ms = 5,
+            } },
+        },
+    };
     const content: Content = .{
         .awake_ms = 5,
         .durable = .{
@@ -365,6 +381,7 @@ test "a session file keeps its content through a write and a load" {
         .waiting = &.{"Also."},
         .draft = "Next",
         .verbose = true,
+        .raw = true,
     };
     const bytes = try encode(gpa, &content);
     defer gpa.free(bytes);
@@ -373,6 +390,7 @@ test "a session file keeps its content through a write and a load" {
     defer loaded.content.deinit();
     const value = &loaded.content.value;
     try std.testing.expectEqualStrings("Fix the test.", value.records[0].source.user);
+    try std.testing.expectEqualStrings(arguments, value.records[1].source.tool_result.arguments);
     try std.testing.expectEqual(@as(f64, 0.25), value.cost);
     try std.testing.expectEqualStrings("Also.", value.waiting[0]);
     try std.testing.expect(value.offer.? == .removal);

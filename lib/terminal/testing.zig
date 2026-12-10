@@ -323,29 +323,33 @@ pub const Emulator = struct {
     columns: usize,
     rows: usize,
     document: std.ArrayList(std.ArrayList(u8)),
+    continued: std.ArrayList(bool) = .empty,
+    zero_width_at_margin: enum { zero_cells, one_cell } = .zero_cells,
     screen_top: usize,
     cursor_row: usize,
     cursor_column: usize,
     cursor_visible: bool,
 
     pub fn init(gpa: std.mem.Allocator, columns: usize) !Emulator {
-        var document: std.ArrayList(std.ArrayList(u8)) = .empty;
-        try document.append(gpa, .empty);
-        return .{
+        var self: Emulator = .{
             .gpa = gpa,
             .columns = columns,
             .rows = 0,
-            .document = document,
+            .document = .empty,
             .screen_top = 0,
             .cursor_row = 0,
             .cursor_column = 0,
             .cursor_visible = false,
         };
+        errdefer self.deinit();
+        try self.ensureRow(0);
+        return self;
     }
 
     pub fn deinit(self: *Emulator) void {
         for (self.document.items) |*row| row.deinit(self.gpa);
         self.document.deinit(self.gpa);
+        self.continued.deinit(self.gpa);
     }
 
     pub fn resize(self: *Emulator, rows: usize) void {
@@ -357,6 +361,7 @@ pub const Emulator = struct {
                 var row = self.document.pop().?;
                 row.deinit(self.gpa);
             }
+            self.continued.shrinkRetainingCapacity(self.document.items.len);
         }
         self.rows = rows;
     }
@@ -375,7 +380,7 @@ pub const Emulator = struct {
                 continue;
             }
             if (byte == '\n') {
-                try self.lineFeed();
+                try self.lineFeed(false);
                 index += 1;
                 continue;
             }
@@ -431,6 +436,11 @@ pub const Emulator = struct {
                 self.cursor_column = 0;
                 self.trimBlankTail();
             },
+            'X' => {
+                std.debug.assert(self.cursor_column == 0);
+                std.debug.assert(csiValue(parameters, 1) >= self.columns);
+                self.document.items[self.cursor_row].clearRetainingCapacity();
+            },
             'J' => switch (csiValue(parameters, 0)) {
                 0 => self.clearBelow(),
                 2 => self.clearScreen(),
@@ -456,6 +466,7 @@ pub const Emulator = struct {
         for (self.document.items[self.screen_top..screen_end]) |*row| {
             row.clearRetainingCapacity();
         }
+        @memset(self.continued.items[self.screen_top..screen_end], false);
     }
 
     fn clearScrollback(self: *Emulator) void {
@@ -470,6 +481,8 @@ pub const Emulator = struct {
             self.document.items[dropped..],
         );
         self.document.shrinkRetainingCapacity(kept);
+        std.mem.copyForwards(bool, self.continued.items[0..kept], self.continued.items[dropped..]);
+        self.continued.shrinkRetainingCapacity(kept);
         self.cursor_row -= dropped;
         self.screen_top = 0;
     }
@@ -481,14 +494,16 @@ pub const Emulator = struct {
             var row = self.document.pop().?;
             row.deinit(self.gpa);
         }
+        self.continued.shrinkRetainingCapacity(self.document.items.len);
     }
 
-    fn lineFeed(self: *Emulator) !void {
+    fn lineFeed(self: *Emulator, continued: bool) !void {
         if (self.rows > 0 and self.cursor_row + 1 >= self.screen_top + self.rows) {
             self.screen_top += 1;
         }
         self.cursor_row += 1;
         try self.ensureRow(self.cursor_row);
+        self.continued.items[self.cursor_row] = continued;
     }
 
     fn clearBelow(self: *Emulator) void {
@@ -497,20 +512,30 @@ pub const Emulator = struct {
             row.deinit(self.gpa);
         }
         self.document.items[self.cursor_row].clearRetainingCapacity();
+        self.continued.shrinkRetainingCapacity(self.document.items.len);
+        self.continued.items[self.cursor_row] = false;
     }
 
     fn ensureRow(self: *Emulator, row: usize) !void {
-        while (self.document.items.len <= row) try self.document.append(self.gpa, .empty);
+        const missing = row + 1 -| self.document.items.len;
+        try self.document.ensureUnusedCapacity(self.gpa, missing);
+        try self.continued.ensureUnusedCapacity(self.gpa, missing);
+        for (0..missing) |_| {
+            self.document.appendAssumeCapacity(.empty);
+            self.continued.appendAssumeCapacity(false);
+        }
     }
 
     fn put(self: *Emulator, bytes: []const u8, columns: usize) !void {
-        if (self.cursor_column + columns > self.columns and self.cursor_column > 0) {
-            try self.lineFeed();
+        const shown = if (self.zero_width_at_margin == .one_cell and
+            self.cursor_column == 0 and columns == 0) 1 else columns;
+        if (self.cursor_column + shown > self.columns and self.cursor_column > 0) {
+            try self.lineFeed(true);
             self.cursor_column = 0;
         }
         try self.ensureRow(self.cursor_row);
         try self.document.items[self.cursor_row].appendSlice(self.gpa, bytes);
-        self.cursor_column += columns;
+        self.cursor_column += shown;
     }
 
     fn csiValue(parameters: []const u8, default: usize) usize {

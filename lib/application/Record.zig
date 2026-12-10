@@ -48,6 +48,7 @@ pub const Result = struct {
     elapsed_ms: ?i64 = null,
     started_ms: i64,
     agent: ?core.Tool.Agent = null,
+    arguments: []const u8,
 };
 
 pub const Authorization = struct {
@@ -436,6 +437,8 @@ pub fn init(gpa: std.mem.Allocator, id: u64, source: *const Source) error{OutOfM
                 errdefer owned.description.deinit(gpa);
                 owned.output = try result.output.dupe(gpa);
                 errdefer owned.output.deinit(gpa);
+                owned.arguments = try gpa.dupe(u8, result.arguments);
+                errdefer gpa.free(owned.arguments);
                 owned.agent = if (result.agent) |*agent| try agent.dupe(gpa) else null;
                 break :result .{ .tool_result = owned };
             },
@@ -499,6 +502,7 @@ pub fn deinit(self: *Record, gpa: std.mem.Allocator) void {
             result.description.deinit(gpa);
             result.output.deinit(gpa);
             if (result.agent) |*agent| agent.deinit(gpa);
+            gpa.free(result.arguments);
         },
         inline else => |*list| list.deinit(gpa),
     }

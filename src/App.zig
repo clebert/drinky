@@ -445,6 +445,7 @@ fn keepInterface(self: *App, timing: KeepTiming) !void {
     var hasher: std.hash.Wyhash = .init(0);
     hasher.update(editor.visible());
     std.hash.autoHash(&hasher, self.screen.verbose);
+    std.hash.autoHash(&hasher, self.screen.raw);
     const hash = hasher.final();
     const typed = if (self.kept) |kept| typed: {
         if (kept.hash == hash) {
@@ -466,6 +467,7 @@ fn keepInterface(self: *App, timing: KeepTiming) !void {
     _ = self.controller.submit(&.{ .keep_interface = .{
         .draft = draft,
         .verbose = self.screen.verbose,
+        .raw = self.screen.raw,
     } });
     self.kept = .{ .hash = hash, .edits = self.edits };
     self.draft_due = null;
@@ -1053,7 +1055,10 @@ fn applySnapshot(self: *App, snapshot: *const application.Snapshot) !void {
     else
         self.directory_label;
     errdefer if (initialize_roots) self.gpa.free(label);
-    if (initialize_roots) self.screen.verbose = snapshot.settings.verbose;
+    if (initialize_roots) {
+        self.screen.verbose = snapshot.settings.verbose;
+        self.screen.raw = snapshot.settings.raw;
+    }
     try self.screen.restore(snapshot);
     if (initialize_roots) try self.restoreDraft(snapshot);
     self.home_directory = home;
@@ -1251,6 +1256,16 @@ fn runCommand(self: *App, value: reference.Command, origin: Origin) !void {
             self.closeFlow();
             const accepted = (try self.send(&.new_conversation)).accepted();
             if (accepted and origin == .line) self.clearDraft();
+        },
+        .raw => {
+            self.closeFlow();
+            self.screen.toggleRaw();
+            try self.reportNotice(
+                .information,
+                "Raw scrollback is {s}.",
+                .{if (self.screen.raw) "on" else "off"},
+            );
+            if (origin == .line) self.clearDraft();
         },
         .sources => {
             self.closeFlow();
@@ -1754,6 +1769,69 @@ test "startup keeps shell scrollback, and a verbosity toggle clears it" {
         .{ .status = "Verbose output is on." },
         .{ .absent = "Shell history line." },
     });
+}
+
+test "raw scrollback preserves source lines, shows the tool state, and keeps the work summary" {
+    const prompt = "How can a narrow terminal display this prompt without changing its text?";
+    const paragraph = "**This sentence must stay on one source line when the terminal wraps it.**";
+    const call = "read {\"path\":\"sample/file.md\",\"offset\":1}";
+    const thinking = "**Read the example**";
+    const stream = "data: {\"type\":\"response.reasoning_summary_text.delta\"," ++
+        "\"item_id\":\"rs_1\",\"summary_index\":0,\"delta\":\"" ++ thinking ++ "\"}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"item\":{" ++
+        "\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\"," ++
+        "\"call_id\":\"call_1\"," ++
+        "\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"sample/file.md\\\"," ++
+        "\\\"offset\\\":1}\"}}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai-api-key", "key" }},
+        .model = "gpt-5.6-sol",
+        .window = .{ .columns = 64, .rows = 30 },
+        .replies = &.{ .{ .body = stream }, .{
+            .body = providers.testing.replyStream(paragraph ++ "\\n\\n- final item"),
+        } },
+    });
+    defer rig.deinit();
+    try rig.waitFor(&.{.{ .status = "Model: gpt-5.6-sol" }});
+    try rig.keys(prompt ++ "\r");
+    const summary = "Work: complete · Time: 0s · Tool calls: 1";
+    try rig.waitFor(&.{ .{ .text = "final item" }, .{ .line = summary }, .{ .activity = false } });
+
+    try rig.keyFrame("/raw\r");
+    try rig.expectSees(&.{
+        .{ .status = "Raw scrollback is on." },
+        .{ .text = "**This sentence" },
+        .{ .line = summary },
+        .{ .absent = thinking },
+        .{ .absent = call },
+        .{ .editor = "" },
+    });
+    const quiet = try rig.device.outputBytes(gpa);
+    defer gpa.free(quiet);
+    const raw = quiet[std.mem.findLast(u8, quiet, terminal.escape.screen_reset).?..];
+    const plain = try terminal.testing.plainText(gpa, raw);
+    defer gpa.free(plain);
+    try std.testing.expect(std.mem.find(u8, raw, "\x1b[35mHow can") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "\r\n" ++ prompt ++ "\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, plain, paragraph ++ "\r\n\r\n- final item") != null);
+
+    try rig.keys("/verbose\r");
+    try rig.waitFor(&.{
+        .{ .line = thinking },
+        .{ .line = "Tool: read (failed) · File: sample/file.md" },
+        .{ .line = call },
+        .{ .text = "Error: Drinky could not read sample/file.md" },
+    });
+    const verbose = try rig.device.outputBytes(gpa);
+    defer gpa.free(verbose);
+    try std.testing.expect(std.mem.find(u8, verbose, "\x1b[2;39m\x1b[3m" ++ thinking) != null);
+
+    try rig.keys("/raw\r");
+    try rig.waitFor(&.{ .{ .status = "Raw scrollback is off." }, .{ .absent = call } });
+    try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
 }
 
 test "terminal turns use frontend instructions and append replies to the transcript" {
@@ -3175,11 +3253,17 @@ test "command lines during a turn get a notice, and a second Enter sends a refus
     });
     try rig.keys("\x03/\r");
     try rig.waitFor(&.{
-        .{ .status = "Commands during a turn: /verbose." },
+        .{ .status = "Commands during a turn: /raw, /verbose." },
         .{ .editor = "/" },
         .{ .activity = true },
     });
-    try rig.keys("\x03/nope\r");
+    try rig.keys("\x03/raw\r");
+    try rig.waitFor(&.{
+        .{ .status = "Raw scrollback is on." },
+        .{ .editor = "" },
+        .{ .activity = true },
+    });
+    try rig.keys("/nope\r");
     try rig.waitFor(&.{ .{ .status = refusal_offer }, .{ .editor = "/nope" } });
     try rig.keys("\r");
     try rig.waitFor(&.{ .{ .text = "Waiting message · " }, .{ .editor = "" } });
@@ -4557,7 +4641,7 @@ test "a retained session reports the new file after /new, and a quit clears it a
         try std.Io.Dir.cwd().access(std.testing.io, path, .{});
 }
 
-test "a closed input keeps the session and its draft, and a resume repaints and returns it" {
+test "a closed input keeps the session, its draft, and raw scrollback for a resume" {
     const gpa = std.testing.allocator;
     const sub_path = ".drinky/sessions/0123456789abcdef.json";
     const saved = saved: {
@@ -4573,6 +4657,8 @@ test "a closed input keeps the session and its draft, and a resume repaints and 
         defer rig.deinit();
         try rig.keys("Task.\r");
         try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
+        try rig.keys("/raw\r");
+        try rig.waitFor(&.{ .{ .status = "Raw scrollback is on." }, .{ .editor = "" } });
         try rig.keys("Draft.");
         try rig.waitFor(&.{.{ .editor = "Draft." }});
         rig.device.close();
@@ -4601,6 +4687,9 @@ test "a closed input keeps the session and its draft, and a resume repaints and 
         .{ .editor = "Draft." },
         .{ .absent = "Shell history line." },
     });
+    const output = try rig.device.outputBytes(gpa);
+    defer gpa.free(output);
+    try std.testing.expect(std.mem.find(u8, output, "\x1b[35mTask.") != null);
     var reports = try resumeReports(gpa, &rig);
     defer releaseReports(gpa, &reports);
     const path = try reportedArgument(gpa, reports.items[0], 2);

@@ -41,6 +41,7 @@ display_roots: format.Roots,
 intro: []const u8 = "",
 startup_failures: std.ArrayList([]const u8) = .empty,
 verbose: bool = true,
+raw: bool = false,
 repaint_transcript: bool = false,
 confirmation: ?ui.status.Confirmation = null,
 notice_id: u64 = 0,
@@ -213,6 +214,11 @@ pub fn deinit(self: *Screen) void {
 pub fn setVerbose(self: *Screen, verbose: bool) void {
     if (self.verbose == verbose) return;
     self.verbose = verbose;
+    self.repaint_transcript = true;
+}
+
+pub fn toggleRaw(self: *Screen) void {
+    self.raw = !self.raw;
     self.repaint_transcript = true;
 }
 
@@ -397,6 +403,7 @@ fn toolBlock(self: *Screen, result: *const application.Record.Result) !ui.Block 
     defer line.deinit(self.gpa);
     return .init(self.gpa, &.{ .tool_result = .{
         .text = line.text,
+        .call = .{ .name = result.name, .arguments = result.arguments },
         .metadata = line.metadata,
         .input = line.input,
         .started_ms = result.started_ms,
@@ -585,6 +592,7 @@ pub fn restore(self: *Screen, snapshot: *const application.Snapshot) !void {
     restored.repaint_transcript = self.repaint_transcript or
         self.transcript.block_list.items.len > 0;
     restored.verbose = self.verbose;
+    restored.raw = self.raw;
     restored.animation = self.animation;
     const display = snapshot.settings.display();
     restored.adoptDisplay(&display);
@@ -650,7 +658,7 @@ pub fn paint(
         .prompt, .turn, .picking => {},
     }
 
-    self.transcript.present(self.verbose);
+    self.transcript.present(.{ .verbose = self.verbose, .raw = self.raw });
     if (self.notice != null and self.notice_shown_ms == null) self.notice_shown_ms = time.boot_ms;
     const status = self.statusInfo(time.boot_ms);
 
