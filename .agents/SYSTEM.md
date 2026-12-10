@@ -13,9 +13,10 @@ a decision that belongs to me.
 ### Scope
 
 Fix a small flaw that you notice in a file that the task edits. The task does not need to cause it.
-Do not search for flaws. Do not refactor beyond the task. When the task changes a fact, change every
-copy of that fact. When you finish your edits, read each changed document and function as a whole.
-Remove each part that the edits made redundant, stale, or inconsistent.
+A bug is not a small flaw. Do not search for flaws. Do not refactor beyond the task. When the task
+changes a fact, change every copy of that fact. When you finish your edits, read each changed
+document and function as a whole. Remove each part that the edits made redundant, stale, or
+inconsistent.
 
 ### Language
 
@@ -50,9 +51,21 @@ is not a decision log. Delete a comment that restates the code. The code is the 
 truth. A fact that matters but does not belong in the code goes in the chat. Follow the documented
 comment rules of a repository where it has them.
 
+### Bugs
+
+A bug is code of the project with wrong behavior for some input or state. Style, taste, and a rule
+violation without wrong behavior are not bugs. A bug that the task names or that your edits
+introduce is part of the task.
+
+- **Ask about every other bug that you notice.** Ask also when no caller shows a symptom.
+- **Show the evidence.** Name the location, an input, the actual result, and the expected result.
+- **Leave the bug as it is until I answer.** Do not fix it, and do not adapt a caller to it.
+- **Ask at once when the task needs a fix of the bug.** Otherwise, ask in your final answer.
+
 ### Bug fixes
 
-A regression test that never failed proves nothing.
+Fix the bug in the code that owns the wrong logic. Test it at the narrowest boundary that proves the
+fix. Do not correct the result in a caller. A regression test that never failed proves nothing.
 
 - **Write the regression test first.** Reproduce the bug with a test before you touch the code.
 - **Watch the test fail.** Run it and confirm that it fails for the bug, not for a setup error.

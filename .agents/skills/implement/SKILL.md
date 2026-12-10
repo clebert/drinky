@@ -21,6 +21,8 @@ skill starts.
 - Ask no question. Decide each open point yourself.
 - Base each decision on the specification, the repository rules, and the existing code.
 - Prefer the smallest change that meets the specification.
+- Fix a bug only when the specification needs the fix or the work introduced the bug. Fix it in the
+  code that owns the wrong logic. Report under Bugs each other bug.
 - This request asks for the reviews of the `review` skill and for the commit.
 - You decide on each finding. These steps of the `review` skill do not apply:
   - The question for the model and the effort.
@@ -48,8 +50,9 @@ skill starts.
      is empty, skip the reviews and report the gap.
    - Validate each finding against the specification too.
    - Reject a finding that contradicts the specification. Name the decision that it contradicts.
-   - Fix a valid finding when its impact justifies the change. Record a reason for each finding that
-     you do not fix.
+   - Fix each bug that the work introduced. Fix another valid finding when its impact justifies the
+     change. Record a reason for each finding that you do not fix.
+   - Report under Bugs each bug that you must not fix. Do not list it as an open finding.
    - Record a deferral where the repository rules require it.
    - Run the checks again after the fixes.
 8. Start a new round after each round with fixes. Stop after a round without fixes, or after the
@@ -70,6 +73,8 @@ Keep the report short. Use these sections:
 
 - **Feature:** what the feature does now.
 - **Decisions:** each decision that the specification did not force, with its reason.
+- **Bugs:** each bug that the specification does not name and that the work did not introduce, with
+  its evidence. State whether you fixed it. Write `None.` when you noticed no such bug.
 - **Review:** each round with its findings, the verdicts, and the fixes.
 - **Open findings:** each finding that you did not fix, with its reason. Name the fixes that no
   round reviewed.
