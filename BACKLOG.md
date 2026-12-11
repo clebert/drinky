@@ -103,7 +103,14 @@ when the user drops it.
   preview or a test script in a separate Rex tab without a request. The rule fits a Rex-only
   instruction file from the idea above.
 - A `--readonly` flag can block every write of the tools. Drinky then also leaves out the `write`
-  and `edit` tools.
+  and `edit` tools. On macOS, the `bash` tool keeps the network and runs in a sandbox that denies
+  writes outside `TMPDIR` and `/tmp`. A subagent saves a refreshed sign-in and drops the models of a
+  rejected account, so the sandbox keeps `auth.json` and `models.json` writable. Drinky starts no
+  second sandbox in a subagent, so the parent must start a read-only subagent with the read-only
+  sandbox. On other systems, a read-only run has no `bash` tool, because Drinky has no sandbox
+  there. A read-only subagent can then run in parallel with other read-only calls. `Tool.mutating`
+  reads only the tool name, so a read-only subagent needs its own tool or a check of the call
+  arguments.
 - With a smaller model, the `second-opinion` skill often misses possible designs. In a new skill,
   the main agent starts several subagents in parallel and gives them no proposal. Each subagent
   proposes designs from a different point of view, such as the smallest change or a design from
