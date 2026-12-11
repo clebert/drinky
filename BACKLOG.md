@@ -104,3 +104,10 @@ when the user drops it.
   instruction file from the idea above.
 - A `--readonly` flag can block every write of the tools. Drinky then also leaves out the `write`
   and `edit` tools.
+- With a smaller model, the `second-opinion` skill often misses possible designs. In a new skill,
+  the main agent starts several subagents in parallel and gives them no proposal. Each subagent
+  proposes designs from a different point of view, such as the smallest change or a design from
+  scratch. The main agent merges the designs and compares them with the proposal. A discussion
+  between the subagents makes their designs converge
+  ([arXiv 2609.00683](https://arxiv.org/abs/2609.00683)). Parallel subagent calls need the
+  `--readonly` flag.
