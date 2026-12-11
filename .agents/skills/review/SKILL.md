@@ -24,31 +24,26 @@ For work that you did not implement, assess it directly without this skill.
 
 Start a review only at the request of the user. Do not start one automatically after implementation.
 
-## Inside a run
-
-Read the environment first:
-
-```sh
-printf 'DRINKY_RUN=%s\nDRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' \
-  "$DRINKY_RUN" "$DRINKY_MODEL" "$DRINKY_EFFORT"
-```
-
-When `DRINKY_RUN` is set, you are the reviewer. A run has no `subagent` tool. Do the review
-yourself, and ignore the rest of this skill.
-
 ## Steps
 
 1. Take the scope from the request of the user. Without an explicit scope, review only your
    implementation changes, including new files. Include other changes only when the user requests
    them. Identify the relevant files and changes before you start the reviewer. When a file contains
    unrelated changes, specify the changes to review.
-2. In the first round of the conversation, ask one question for the model and the effort. Offer
-   `DRINKY_MODEL` and `DRINKY_EFFORT` as the default in a yes-no question:
+2. In the first round of the conversation, ask one question for the model and the effort. Read the
+   default values with this command:
+
+   ```sh
+   printf 'DRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' "$DRINKY_MODEL" "$DRINKY_EFFORT"
+   ```
+
+   Offer `DRINKY_MODEL` and `DRINKY_EFFORT` as the default in a yes-no question:
    `Do you want the reviewer to use model <model> with effort <effort>?` Put the two values in place
    of the placeholders. A reply of `yes` confirms the default. The user can name other values
    instead. When a variable is empty, ask for that value without a default. Show the output of
    `drinky models` only on request. In a later round, use the model and the effort of the last round
    without a question. Use other values only when the user names them.
+
 3. Start the reviewer with the `subagent` tool. Put the model and the effort of step 2 into its
    `model` and `effort` arguments. Use this prompt:
 
