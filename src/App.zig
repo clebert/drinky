@@ -1789,7 +1789,7 @@ test "raw scrollback preserves source lines, shows the tool state, and keeps the
     const summary = "Work: complete · Time: 0s · Tool calls: 1";
     try rig.waitFor(&.{ .{ .text = "final item" }, .{ .line = summary }, .{ .activity = false } });
 
-    try rig.keyFrame("/raw\r");
+    try rig.keysUntilIdle("/raw\r");
     try rig.expectSees(&.{
         .{ .status = "Raw scrollback is on." },
         .{ .text = "**This sentence" },
@@ -1883,6 +1883,8 @@ const Rig = struct {
     app_live: bool,
     delivery_thread: std.atomic.Value(std.Thread.Id),
     queue_waiting: std.Io.Event,
+    loop_thread: std.atomic.Value(std.Thread.Id),
+    loop_waits: std.atomic.Value(u32),
 
     const RunResult = @typeInfo(@TypeOf(App.run)).@"fn".return_type.?;
 
@@ -1896,6 +1898,12 @@ const Rig = struct {
         alternate_screen: bool,
         mouse_report: bool,
         activity: bool,
+    };
+
+    const LoopState = union(enum) {
+        busy,
+        idle,
+        frame: i64,
     };
 
     const Options = struct {
@@ -1920,6 +1928,7 @@ const Rig = struct {
     const frame_interval_ms = @divExact(FrameGrid.interval_ns, std.time.ns_per_ms);
     const resize_frames_max = 1024;
     const change_frames_max = 32;
+    const idle_ms_max = 5_000;
 
     fn init(self: *Rig, options: *const Rig.Options) !void {
         const gpa = std.testing.allocator;
@@ -1927,7 +1936,10 @@ const Rig = struct {
         errdefer self.clock.deinit();
         self.delivery_thread = .init(0);
         self.queue_waiting = .unset;
+        self.loop_thread = .init(0);
+        self.loop_waits = .init(0);
         self.clock.vtable.futexWaitUncancelable = waitUncancelable;
+        self.clock.vtable.futexWait = waitCancelable;
         const io = self.clock.io();
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
@@ -1982,6 +1994,22 @@ const Rig = struct {
         threaded.io().futexWaitUncancelable(u32, pointer, expected);
     }
 
+    fn waitCancelable(
+        userdata: ?*anyopaque,
+        pointer: *const u32,
+        expected: u32,
+        timeout: std.Io.Timeout,
+    ) std.Io.Cancelable!void {
+        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+        const clock: *testing.Clock = @fieldParentPtr("threaded", threaded);
+        const self: *Rig = @alignCast(@fieldParentPtr("clock", clock));
+        if (self.loop_thread.load(.acquire) == std.Thread.getCurrentId()) {
+            _ = self.loop_waits.fetchAdd(1, .release);
+            threaded.io().futexWake(u32, &self.loop_waits.raw, std.math.maxInt(u32));
+        }
+        return threaded.io().futexWaitTimeout(u32, pointer, expected, timeout);
+    }
+
     fn writeConfig(self: *Rig, options: *const Rig.Options) !void {
         const io = std.testing.io;
         var directory = try self.tmp.dir.createDirPathOpen(io, ".drinky", .{});
@@ -2034,6 +2062,7 @@ const Rig = struct {
     }
 
     fn runThenStop(self: *Rig) RunResult {
+        self.loop_thread.store(std.Thread.getCurrentId(), .release);
         defer self.device.stop();
         return self.app.run();
     }
@@ -2048,12 +2077,35 @@ const Rig = struct {
         try self.device.press(bytes);
     }
 
-    fn keyFrame(self: *Rig, bytes: []const u8) !void {
-        const slept = self.clock.sleepCount();
-        const painted = self.device.frameCount();
+    fn keysUntilIdle(self: *Rig, bytes: []const u8) !void {
         try self.keys(bytes);
-        self.advanceTo(try self.clock.waitSleep(slept));
-        try self.device.waitFrame(painted);
+        try application.support.timeout(std.testing.io, idle_ms_max, waitIdle, .{self}, null);
+    }
+
+    fn waitIdle(self: *Rig) std.Io.Cancelable!void {
+        while (true) {
+            const observed = self.loop_waits.load(.acquire);
+            switch (self.loopState()) {
+                .busy => {},
+                .idle => return,
+                .frame => |deadline_ms| self.advanceTo(deadline_ms),
+            }
+            try std.testing.io.futexWait(u32, &self.loop_waits.raw, observed);
+        }
+    }
+
+    fn loopState(self: *Rig) LoopState {
+        const queue = &self.app.queue.type_erased;
+        const io = self.clock.io();
+        queue.mutex.lockUncancelable(io);
+        defer queue.mutex.unlock(io);
+        if (queue.getters.first == null) return .busy;
+        const tick = self.app.tick orelse return .idle;
+        const deadline_ns = self.app.frame_grid.deadline_ns;
+        return switch (tick.purpose) {
+            .wake => .idle,
+            .frame => .{ .frame = @intCast(@divFloor(deadline_ns, std.time.ns_per_ms)) },
+        };
     }
 
     fn advanceTo(self: *Rig, deadline_ms: i64) void {
@@ -2900,9 +2952,8 @@ test "a wheel step after the picker closes keeps the notice" {
     try rig.waitFor(&.{.{ .text = effort_picker }});
     try rig.keys("\x1b");
     try rig.waitFor(&.{.{ .status = "You canceled the effort selection." }});
-    _ = try rig.waitWake();
 
-    try rig.keyFrame("\x1b[<64;1;1M\x1b[<65;1;1M");
+    try rig.keysUntilIdle("\x1b[<64;1;1M\x1b[<65;1;1M");
     try rig.expectSees(&.{.{ .status = "You canceled the effort selection." }});
 }
 
@@ -2929,7 +2980,7 @@ test "a lone Esc waits 50 ms and repaints without a resize" {
         defer rig.deinit();
         try rig.keys("/effort\r");
         try rig.waitFor(&.{.{ .text = effort_picker }});
-        try rig.keyFrame("\x00");
+        try rig.keysUntilIdle("\x00");
 
         rig.clock.advance(@intCast(4 * Rig.frame_interval_ms - elapsed_ms));
         const started_ms = std.Io.Timestamp.now(rig.clock.io(), .awake).toMilliseconds();
@@ -2969,7 +3020,7 @@ test "an arrow sequence split within the Esc delay stays one key" {
     defer rig.deinit();
     try rig.keys("/effort\r");
     try rig.waitFor(&.{ .{ .text = effort_picker }, .{ .text = " > xhigh" } });
-    try rig.keyFrame("\x00");
+    try rig.keysUntilIdle("\x00");
 
     var slept = rig.clock.sleepCount();
     try rig.keys("\x1b");
@@ -2987,7 +3038,7 @@ test "an arrow sequence split within the Esc delay stays one key" {
     try rig.device.waitFrame(moved);
     try rig.expectSees(&.{ .{ .text = effort_picker }, .{ .text = " > high" } });
     rig.clock.advance(50);
-    try rig.keyFrame("\x00");
+    try rig.keysUntilIdle("\x00");
     try rig.expectSees(&.{ .{ .text = effort_picker }, .{ .text = " > high" } });
 }
 
@@ -4800,7 +4851,7 @@ test "a frame timer task failure withdraws the send as message confirmation" {
     try rig.device.resize(.{ .columns = 120, .rows = 30 });
     try rig.waitFor(&.{.{ .status = "Drinky could not start the frame timer" }});
     rig.clock.refuse_concurrency.store(false, .release);
-    try rig.keyFrame("\r");
+    try rig.keysUntilIdle("\r");
     try rig.waitFor(&.{ .{ .status = refusal_offer }, .{ .editor = "/nope" } });
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
