@@ -214,6 +214,23 @@ pub fn describe(
     return .{ .subject = .{ .kind = subject.kind, .text = try gpa.dupe(u8, text) } };
 }
 
+pub fn commandDescription(
+    gpa: std.mem.Allocator,
+    call: *const core.Tool.Call,
+) error{OutOfMemory}!?[]u8 {
+    const entry = entryNamed(&entries, call.name) orelse return null;
+    const subject = entry.subject orelse return null;
+    switch (subject.kind) {
+        .command => {},
+        .path, .pattern, .prompt => return null,
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const arguments = (try parseArguments(arena.allocator(), call.arguments)) orelse return null;
+    const text = stringArgument(&arguments, "description") orelse return null;
+    return try gpa.dupe(u8, text);
+}
+
 fn entryNamed(available: []const Entry, name: []const u8) ?*const Entry {
     for (available) |*entry| {
         if (std.mem.eql(u8, name, entry.tool.name)) return entry;
@@ -377,7 +394,8 @@ test "a command gets the variables of its call in place of the same names of the
         .id = "1",
         .name = "bash",
         .arguments =
-        \\{"command":"env | grep -E '^(SHARED|ADDED|KEPT)=' | sort"}
+        \\{"command":"env | grep -E '^(SHARED|ADDED|KEPT)=' | sort",
+        \\"description":"List the variables"}
         ,
     }, &.{}, &variables, testing.discard_sink);
     defer result.deinit(gpa);
@@ -584,5 +602,38 @@ test describe {
         const subject = description.subject.?;
         try std.testing.expectEqual(expected.kind, subject.kind);
         try std.testing.expectEqualStrings(expected.text, subject.text);
+    }
+}
+
+test "only a command call with a text description describes its command" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { name: []const u8, input: []const u8, expected: ?[]const u8 }{
+        .{
+            .name = "bash",
+            .input = "{\"command\":\"zig build test\",\"description\":\"Run the tests\"}",
+            .expected = "Run the tests",
+        },
+        .{ .name = "bash", .input = "{\"command\":\"zig build test\"}", .expected = null },
+        .{ .name = "bash", .input = "{\"description\":3}", .expected = null },
+        .{ .name = "bash", .input = "{\"description\":\"Run", .expected = null },
+        .{
+            .name = "subagent",
+            .input = "{\"prompt\":\"Review.\",\"description\":\"Review the changes\"}",
+            .expected = null,
+        },
+        .{ .name = "nonesuch", .input = "{\"description\":\"Run the tests\"}", .expected = null },
+    };
+    for (cases) |case| {
+        const shown = try commandDescription(gpa, &.{
+            .id = "",
+            .name = case.name,
+            .arguments = case.input,
+        });
+        defer if (shown) |text| gpa.free(text);
+        const expected = case.expected orelse {
+            try std.testing.expect(shown == null);
+            continue;
+        };
+        try std.testing.expectEqualStrings(expected, shown orelse return error.TestExpectedText);
     }
 }

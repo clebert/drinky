@@ -29,7 +29,7 @@ pub const Work = struct {
     summary: Row = .{},
 
     const identity_prefix = "Work: ";
-    const command_bytes_max = 128;
+    const description_marker = ": ";
 
     pub const End = struct {
         time_ms: i64,
@@ -69,7 +69,7 @@ pub const Work = struct {
             writer: *std.Io.Writer,
             layout: *Layout,
         ) std.Io.Writer.Error!void {
-            var detail: ?paint.Box.Range = null;
+            var detail: ?paint.Metadata.Identity.Detail = null;
             switch (self.state) {
                 .open => |*open| {
                     try writer.print("{s}{t} ", .{ identity_prefix, open.actor });
@@ -110,7 +110,7 @@ pub const Work = struct {
         fn writeActivity(
             writer: *std.Io.Writer,
             phase: *const application.ToolProgress.Phase,
-        ) std.Io.Writer.Error!?paint.Box.Range {
+        ) std.Io.Writer.Error!?paint.Metadata.Identity.Detail {
             try writer.writeAll(switch (phase.*) {
                 .starting => "starts",
                 .waiting => "waits for the model",
@@ -130,11 +130,19 @@ pub const Work = struct {
             };
             try writeNames(writer, tools.names);
             const command = tools.command orelse return null;
-            var buffer: [command_bytes_max]u8 = undefined;
-            const shown = format.mainCommand(&buffer, command.text) orelse return null;
             const start = writer.buffered().len;
-            try writer.print(" {s}{s}", .{ paint.command_marker, shown });
-            return .{ .start = start, .end = writer.buffered().len };
+            try writer.writeAll(description_marker);
+            const emphasis_start = writer.buffered().len;
+            try format.writeSingleLine(writer, command.description);
+            if (writer.buffered().len == emphasis_start) {
+                writer.undo(description_marker.len);
+                return null;
+            }
+            return .{
+                .start = start,
+                .emphasis_start = emphasis_start,
+                .end = writer.buffered().len,
+            };
         }
 
         fn writeNames(writer: *std.Io.Writer, names: []const []const u8) std.Io.Writer.Error!void {
@@ -162,7 +170,7 @@ pub const Work = struct {
 
     pub const Layout = struct {
         identity_end: usize = 0,
-        detail: ?paint.Box.Range = null,
+        detail: ?paint.Metadata.Identity.Detail = null,
         field_buffer: [2]paint.Metadata.Field = @splat(.{ .end = 0 }),
         field_count: usize = 0,
 
@@ -1354,7 +1362,7 @@ test "a work summary reduces to one row and takes the color of its state" {
     try testing.expectShows(running, &.{"\x1b[36m\x1b[2mWork: agent waits for the model"});
 }
 
-test "an open work summary words each phase with a verb and keeps the main command" {
+test "an open work summary words each phase with a verb and keeps a command description" {
     const time = " · Time: 0s";
     const cases = [_]struct { phase: application.ToolProgress.Phase, expected: []const u8 }{
         .{ .phase = .starting, .expected = "Work: subagent starts" ++ time },
@@ -1369,9 +1377,16 @@ test "an open work summary words each phase with a verb and keeps the main comma
         .{
             .phase = .{ .running = .{
                 .names = &.{"bash"},
-                .command = .{ .text = "cd lib && zig build test" },
+                .command = .{ .description = " Run the\n tests " },
             } },
-            .expected = "Work: subagent runs bash $ zig build test" ++ time,
+            .expected = "Work: subagent runs bash: Run the tests" ++ time,
+        },
+        .{
+            .phase = .{ .running = .{
+                .names = &.{"bash"},
+                .command = .{ .description = " \t\n" },
+            } },
+            .expected = "Work: subagent runs bash" ++ time,
         },
     };
     for (cases) |case| {

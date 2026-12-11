@@ -542,7 +542,7 @@ test "a run reports each change of its phase for the subagent tool" {
     try std.testing.expect(calling < running);
     try std.testing.expectEqual(.writing, phases[phases.len - 1]);
     try std.testing.expectEqualStrings("bash", reports.tool_name.items);
-    try std.testing.expect(std.mem.startsWith(u8, reports.command.items, "echo marker:"));
+    try std.testing.expectEqualStrings("Print the marker", reports.command_description.items);
     const timeout_ms: i64 = @intCast((tools.Context.Bash{}).timeout_ms);
     const timing = reports.timing orelse return error.TestExpectedTiming;
     try std.testing.expect(timing.started_ms >= started_ms);
@@ -644,7 +644,7 @@ const Reports = struct {
     credits: std.ArrayList(application.Credits) = .empty,
     contexts: std.ArrayList(application.ToolProgress.Context) = .empty,
     tool_name: std.ArrayList(u8) = .empty,
-    command: std.ArrayList(u8) = .empty,
+    command_description: std.ArrayList(u8) = .empty,
     timing: ?application.ToolProgress.Timing = null,
 
     const Tag = std.meta.Tag(application.ToolProgress.Phase);
@@ -662,7 +662,7 @@ const Reports = struct {
         self.credits.deinit(gpa);
         self.contexts.deinit(gpa);
         self.tool_name.deinit(gpa);
-        self.command.deinit(gpa);
+        self.command_description.deinit(gpa);
     }
 
     fn nextCost(self: *Reports) !f64 {
@@ -719,8 +719,8 @@ const Reports = struct {
                             self.tool_name.clearRetainingCapacity();
                             try self.tool_name.appendSlice(gpa, running.names[0]);
                             if (running.command) |command| {
-                                self.command.clearRetainingCapacity();
-                                try self.command.appendSlice(gpa, command.text);
+                                self.command_description.clearRetainingCapacity();
+                                try self.command_description.appendSlice(gpa, command.description);
                                 self.timing = command.timing orelse self.timing;
                             }
                         },
@@ -847,7 +847,8 @@ const marker_call_stream = frame(
 ) ++ frame(
     \\{"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call",
     \\"status":"completed","call_id":"call_1","name":"bash",
-    \\"arguments":"{\"command\":\"echo marker:$DRINKY_RUN:$DRINKY_MODEL:$DRINKY_EFFORT\"}"}}
+    \\"arguments":"{\"command\":\"echo marker:$DRINKY_RUN:$DRINKY_MODEL:$DRINKY_EFFORT\",
+    \\\"description\":\"Print the marker\"}"}}
 ) ++ frame(
     \\{"type":"response.completed","response":{"status":"completed"}}
 );

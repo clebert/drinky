@@ -4133,7 +4133,8 @@ const choice_call_stream =
     "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
     "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
     "\"name\":\"bash\",\"arguments\":" ++
-    "\"{\\\"command\\\":\\\"echo choice:$DRINKY_MODEL:$DRINKY_EFFORT\\\"}\"}}\n\n" ++
+    "\"{\\\"command\\\":\\\"echo choice:$DRINKY_MODEL:$DRINKY_EFFORT\\\"," ++
+    "\\\"description\\\":\\\"Print the choice\\\"}\"}}\n\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
 
 test "requests and tools use the selected model and effort across turns" {
@@ -4177,7 +4178,8 @@ const sleep_call_stream =
     "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
     "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
     "\"name\":\"bash\",\"arguments\":" ++
-    "\"{\\\"command\\\":\\\"echo armed; exec sleep 600\\\"}\"}}\n\n" ++
+    "\"{\\\"command\\\":\\\"echo armed; exec sleep 600\\\"," ++
+    "\\\"description\\\":\\\"Wait for a stop\\\"}\"}}\n\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
 
 test "a stop ends the running command alone, and the turn continues with its result" {

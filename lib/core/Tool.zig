@@ -221,7 +221,7 @@ pub const Progress = union(enum) {
     };
 
     pub const Command = struct {
-        text: []const u8,
+        description: []const u8,
         timing: ?Timing = null,
     };
 
@@ -261,8 +261,8 @@ pub const Progress = union(enum) {
                     try writeNames(writer, tools.names);
                     try writer.print(" for {s}.", .{time});
                     if (tools.command) |*command| try writer.print(
-                        " The command was `{s}`.",
-                        .{command.text},
+                        " The command had the description `{s}`.",
+                        .{command.description},
                     );
                 },
             }
@@ -308,7 +308,7 @@ pub const Progress = union(enum) {
             hashNames(hasher, tools.names);
             const command = if (tools.command) |*command| command else return;
             std.hash.autoHash(hasher, command.timing);
-            hasher.update(command.text);
+            hasher.update(command.description);
         }
 
         fn dupe(self: *const Phase, gpa: std.mem.Allocator) error{OutOfMemory}!Phase {
@@ -336,7 +336,7 @@ pub const Progress = union(enum) {
             if (!eqlNames(self.names, other.names)) return false;
             const command = self.command orelse return other.command == null;
             const other_command = other.command orelse return false;
-            return std.mem.eql(u8, command.text, other_command.text) and
+            return std.mem.eql(u8, command.description, other_command.description) and
                 std.meta.eql(command.timing, other_command.timing);
         }
 
@@ -344,15 +344,15 @@ pub const Progress = union(enum) {
             const names = try dupeNames(gpa, self.names);
             errdefer freeNames(gpa, names);
             const command = self.command orelse return .{ .names = names, .command = null };
-            return .{
-                .names = names,
-                .command = .{ .text = try gpa.dupe(u8, command.text), .timing = command.timing },
-            };
+            return .{ .names = names, .command = .{
+                .description = try gpa.dupe(u8, command.description),
+                .timing = command.timing,
+            } };
         }
 
         fn deinit(self: *const Tools, gpa: std.mem.Allocator) void {
             freeNames(gpa, self.names);
-            if (self.command) |*command| gpa.free(command.text);
+            if (self.command) |*command| gpa.free(command.description);
         }
     };
 
@@ -495,9 +495,10 @@ test "a subagent note names the last phase and its time" {
         .{
             .phase = .{ .running = .{
                 .names = &.{"bash"},
-                .command = .{ .text = "zig build test" },
+                .command = .{ .description = "Run the tests" },
             } },
-            .expected = "The subagent ran bash for 2m 5s. The command was `zig build test`.",
+            .expected = "The subagent ran bash for 2m 5s. " ++
+                "The command had the description `Run the tests`.",
         },
     };
     for (cases) |case| {
@@ -525,7 +526,10 @@ test "a progress copy releases every partial allocation" {
 fn checkProgressCopy(gpa: std.mem.Allocator) !void {
     const phases = [_]Progress.Phase{
         .{ .calling = &.{ "bash", "read" } },
-        .{ .running = .{ .names = &.{ "bash", "read" }, .command = .{ .text = "zig build" } } },
+        .{ .running = .{
+            .names = &.{ "bash", "read" },
+            .command = .{ .description = "Build the project" },
+        } },
     };
     for (&phases) |*phase| {
         const progress: Progress = .{ .subagent = .{

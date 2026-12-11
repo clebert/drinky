@@ -203,6 +203,10 @@
         color: var(--accent);
       }
 
+      .description {
+        text-decoration: underline;
+      }
+
       .success {
         color: var(--success);
       }
@@ -353,7 +357,7 @@
             <p class="row">
               <span class="dim accent"
                 ><span class="activity">Work: agent waits for the model</span
-                ><span class="command"></span></span
+                ><span class="work-detail" hidden>: <span class="description"></span></span></span
               ><span class="dim time"> · Time: <span class="elapsed">0s</span></span
               ><span class="dim work-context" hidden></span>
             </p>
@@ -415,7 +419,7 @@ zig build -Doptimize=safe
           ms: 500,
           readings: [{ charge: 0.06, subagentTokens: 10000 }],
         },
-        { text: "Work: subagent runs bash", command: "git diff", ms: 600, quiet: true },
+        { text: "Work: subagent runs bash", description: "Show the changes", ms: 600, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1200, quiet: true },
         { text: "Work: subagent thinks", ms: 4000 },
         {
@@ -431,7 +435,7 @@ zig build -Doptimize=safe
           ms: 500,
           readings: [{ charge: 0.04, subagentTokens: 23000 }],
         },
-        { text: "Work: subagent runs bash", command: "zig build test", ms: 4500, quiet: true },
+        { text: "Work: subagent runs bash", description: "Run the tests", ms: 4500, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
         { text: "Work: subagent thinks", ms: 4000 },
         { text: "Work: subagent writes text", ms: 5000, readings: [{ charge: 0.09 }] },
@@ -484,7 +488,8 @@ zig build -Doptimize=safe
         status.effort.textContent.length;
 
       const activity = document.querySelector(".activity");
-      const command = document.querySelector(".command");
+      const workDetail = document.querySelector(".work-detail");
+      const description = document.querySelector(".description");
       const elapsed = document.querySelector(".elapsed");
       const time = document.querySelector(".time");
       const workContext = document.querySelector(".work-context");
@@ -608,7 +613,7 @@ zig build -Doptimize=safe
       }
 
       function fitWork(phase, fields, columns) {
-        const detail = phase.command ? ` $ ${phase.command}` : "";
+        const detail = phase.description ? `: ${phase.description}` : "";
         const width = (count) => fields.slice(0, count).reduce((sum, text) => sum + text.length, 0);
         if (phase.text.length + detail.length + width(fields.length) <= columns) {
           return { detail, kept: fields.length };
@@ -641,7 +646,11 @@ zig build -Doptimize=safe
         const fields = workFields(phase, shownTime, state.subagentTokens);
         const fit = fitWork(phase, fields, columns);
         if (activity.textContent !== phase.text) activity.textContent = phase.text;
-        if (command.textContent !== fit.detail) command.textContent = fit.detail;
+        const shownDescription = fit.detail ? phase.description : "";
+        if (description.textContent !== shownDescription) {
+          description.textContent = shownDescription;
+        }
+        workDetail.hidden = !fit.detail;
         if (elapsed.textContent !== shownTime) elapsed.textContent = shownTime;
         time.hidden = fit.kept < 1;
         const contextText = fields[1] ?? "";

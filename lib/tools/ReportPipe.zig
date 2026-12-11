@@ -19,10 +19,10 @@ const atomic_bytes_max = 512;
 const payload_bytes_max = atomic_bytes_max - prefix_bytes;
 const system_attempts_max = 64;
 const name_bytes_max = 32;
-const command_bytes_max = 256;
+const description_bytes_max = 256;
 
 comptime {
-    const tools_bytes = 1 + 1 + names_max * (1 + name_bytes_max) + 1 + 2 + command_bytes_max +
+    const tools_bytes = 1 + 1 + names_max * (1 + name_bytes_max) + 1 + 2 + description_bytes_max +
         1 + 8 + 8;
     std.debug.assert(tools_bytes <= payload_bytes_max);
 }
@@ -232,9 +232,9 @@ pub const Decoder = struct {
         const names = try self.readNames(payload);
         if (!try readPresence(payload)) return .{ .running = .{ .names = names, .command = null } };
         const length = try payload.takeInt(u16, .little);
-        if (length > command_bytes_max) return error.InvalidReport;
-        const text = try payload.take(length);
-        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidReport;
+        if (length > description_bytes_max) return error.InvalidReport;
+        const description = try payload.take(length);
+        if (!std.unicode.utf8ValidateSlice(description)) return error.InvalidReport;
         const timing: ?core.Tool.Progress.Timing = if (try readPresence(payload)) timing: {
             const started_ms = try payload.takeInt(i64, .little);
             const deadline_ms = try payload.takeInt(i64, .little);
@@ -243,7 +243,7 @@ pub const Decoder = struct {
         } else null;
         return .{ .running = .{
             .names = names,
-            .command = .{ .text = text, .timing = timing },
+            .command = .{ .description = description, .timing = timing },
         } };
     }
 };
@@ -314,8 +314,10 @@ fn writePhase(
     };
     try writeNames(payload, tools.names);
     const command = if (tools.command) |*command| command else return payload.writeByte(0);
-    const text = command.text;
-    const shown = core.text.validPrefix(text[0..@min(text.len, command_bytes_max)]);
+    const description = command.description;
+    const shown = core.text.validPrefix(
+        description[0..@min(description.len, description_bytes_max)],
+    );
     try payload.writeByte(1);
     try payload.writeInt(u16, @intCast(shown.len), .little);
     try payload.writeAll(shown);
@@ -402,7 +404,7 @@ test "the report pipe carries costs, phases, quotas, credits, and contexts in sp
     defer pipe.deinit(io);
     const writer = try testing.reportWriter(&pipe);
     const long_name = core.text.repeat("n", name_bytes_max + 8);
-    const long_command = core.text.repeat("c", command_bytes_max + 8);
+    const long_description = core.text.repeat("d", description_bytes_max + 8);
     const quota: core.Provider.Quota = .{
         .primary = .{ .used_percent = 12.5, .window_minutes = 300, .reset_seconds = 3_180 },
         .secondary = .{ .used_percent = 100 },
@@ -415,11 +417,11 @@ test "the report pipe carries costs, phases, quotas, credits, and contexts in sp
     const timing: core.Tool.Progress.Timing = .{ .started_ms = 42_000, .deadline_ms = 162_000 };
     try writer.send(&.{ .phase = .{ .running = .{
         .names = &.{ "bash", long_name, "c", "d", "e" },
-        .command = .{ .text = long_command, .timing = timing },
+        .command = .{ .description = long_description, .timing = timing },
     } } });
     try writer.send(&.{ .phase = .{ .running = .{
         .names = &.{"bash"},
-        .command = .{ .text = "zig build" },
+        .command = .{ .description = "Build the project" },
     } } });
     try writer.send(&.{ .phase = .{ .running = .{ .names = &.{"read"}, .command = null } } });
     try writer.send(&.{ .phase = .{ .calling = &.{ "grep", long_name, "c", "d", "e" } } });
@@ -453,14 +455,14 @@ test "the report pipe carries costs, phases, quotas, credits, and contexts in sp
                     const cut_name = long_name[0..name_bytes_max];
                     try std.testing.expectEqualStrings(cut_name, tools.names[1]);
                     const command = tools.command.?;
-                    const cut_command = long_command[0..command_bytes_max];
-                    try std.testing.expectEqualStrings(cut_command, command.text);
+                    const cut_description = long_description[0..description_bytes_max];
+                    try std.testing.expectEqualStrings(cut_description, command.description);
                     const expected: ?core.Tool.Progress.Timing = timing;
                     try std.testing.expectEqual(expected, command.timing);
                 },
                 3 => {
                     const command = report.phase.running.command.?;
-                    try std.testing.expectEqualStrings("zig build", command.text);
+                    try std.testing.expectEqualStrings("Build the project", command.description);
                     try std.testing.expect(command.timing == null);
                 },
                 4 => {
@@ -613,7 +615,7 @@ test "the report pipe rejects a command timing before zero or with a deadline be
         var payload: std.Io.Writer = .fixed(&payload_buffer);
         try writePhase(&payload, &.{ .running = .{
             .names = &.{"bash"},
-            .command = .{ .text = "zig build", .timing = timing.* },
+            .command = .{ .description = "Build the project", .timing = timing.* },
         } });
         var decoder: Decoder = .{};
         const record = framed(&record_buffer, .phase, payload.buffered());

@@ -154,6 +154,7 @@ pub const Call = struct {
     bytes: usize = 0,
     opened_ms: i64,
     description: tools.Registry.Description = .{ .subject = null },
+    command_description: ?[]const u8 = null,
     progress: ?core.Tool.Progress = null,
 
     pub const Phase = union(enum) { streaming, queued, running: Running, done };
@@ -177,6 +178,7 @@ pub const Call = struct {
         gpa.free(self.name);
         gpa.free(self.id);
         self.description.deinit(gpa);
+        if (self.command_description) |text| gpa.free(text);
         if (self.progress) |*progress| progress.deinit(gpa);
     }
 
@@ -250,7 +252,7 @@ pub fn live(self: *Surface) Live {
         const phase: Live.Call.Phase = switch (call.phase) {
             .streaming, .queued => .pending,
             .running => .{ .running = .{
-                .subject = call.description.subject,
+                .command_description = call.command_description,
                 .progress = call.progress,
             } },
             .done => continue,
@@ -277,9 +279,9 @@ fn hashLive(state: *const Live) u64 {
         switch (call.phase) {
             .pending => {},
             .running => |running| {
-                if (running.subject) |subject| {
-                    std.hash.autoHash(&hasher, .{ subject.kind, subject.text.len });
-                    hasher.update(subject.text);
+                if (running.command_description) |text| {
+                    std.hash.autoHash(&hasher, text.len);
+                    hasher.update(text);
                 }
                 if (running.progress) |*progress| hashProgress(&hasher, progress);
             },
@@ -324,8 +326,14 @@ pub fn chosenModel(self: *const Surface) ?*const accounts.Model {
 
 pub fn describeCall(self: *Surface, call: *Call, tool_call: *const core.Tool.Call) !void {
     const description = try tools.Registry.describe(self.gpa, tool_call);
+    const command_description = tools.Registry.commandDescription(self.gpa, tool_call) catch |err| {
+        description.deinit(self.gpa);
+        return err;
+    };
     call.description.deinit(self.gpa);
     call.description = description;
+    if (call.command_description) |text| self.gpa.free(text);
+    call.command_description = command_description;
     if (!std.mem.eql(u8, call.name, tool_call.name)) {
         const name = try self.gpa.dupe(u8, tool_call.name);
         self.gpa.free(call.name);

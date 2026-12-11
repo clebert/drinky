@@ -1747,7 +1747,7 @@ test "a work row folds thinking and finished calls across steps until agent text
     const bash: core.Tool.Call = .{
         .id = "b1",
         .name = "bash",
-        .arguments = "{\"command\":\"zig build\"}",
+        .arguments = "{\"command\":\"zig build\",\"description\":\"Build the project\"}",
     };
     rig.time.awake_ms = 1_000;
     try rig.apply(&.{ .tool_call_started = "read" });
@@ -1765,7 +1765,7 @@ test "a work row folds thinking and finished calls across steps until agent text
     defer gpa.free(running);
     try expectSummary(
         running,
-        "Work: agent runs bash $ zig build · Time: 4s",
+        "Work: agent runs bash: Build the project · Time: 4s",
     );
     try std.testing.expect(std.mem.find(u8, running, "Tool:") == null);
 
@@ -2142,7 +2142,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
 
     try rig.apply(&.{ .tool_call_started = "bash" });
     try rig.apply(&.{ .tool_call_arguments = "{\"command\":" });
-    try rig.apply(&.{ .tool_call_arguments = "\"zig build\"}" });
+    try rig.apply(&.{ .tool_call_arguments = "\"zig build\",\"description\":\"Build it\"}" });
     const streamed = try rig.paintPlain(80);
     defer gpa.free(streamed);
     try expectSummary(
@@ -2154,13 +2154,13 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     try rig.apply(&.{ .tool_started = .{
         .id = "c1",
         .name = "bash",
-        .arguments = "{\"command\":\"zig build\"}",
+        .arguments = "{\"command\":\"zig build\",\"description\":\"Build it\"}",
     } });
     rig.time.awake_ms = 13_400;
     const running = try rig.paintPlain(80);
     defer gpa.free(running);
-    try expectSummary(running, "Work: agent runs bash $ zig build · Time: 13s");
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, running, "$ zig build"));
+    try expectSummary(running, "Work: agent runs bash: Build it · Time: 13s");
+    try std.testing.expect(std.mem.find(u8, running, "zig build") == null);
 
     var output: core.Tool.Output = .{ .content = "ok\n" };
     output.measures.put(.duration_ms, 1500);
@@ -2251,19 +2251,22 @@ test "a pending or completed call keeps the draft across verbosity toggles" {
     }
 }
 
-test "verbose off shows the main command in the work row, and verbose on shows the full command" {
+test "verbose off shows the command description in the work row, and verbose on the command" {
     const gpa = std.testing.allocator;
+    const description = "\"description\":\"Print the text\",";
     const cases = [_]struct { arguments: []const u8, hidden: []const u8 }{
         .{
-            .arguments = "{\"command\":\"echo abcdefghijklmnopqrstuvwxyz0123456789\"}",
+            .arguments = "{" ++ description ++
+                "\"command\":\"echo abcdefghijklmnopqrstuvwxyz0123456789\"}",
             .hidden = "rstuvwxyz0123456789",
         },
         .{
-            .arguments = "{\"command\":\"echo first\\nError: command text\\nlast-line\\n\"}",
+            .arguments = "{" ++ description ++
+                "\"command\":\"echo first\\nError: command text\\nlast-line\\n\"}",
             .hidden = "last-line",
         },
         .{
-            .arguments = "{\"command\":\"echo 你好\\r\\nlast-line\"}",
+            .arguments = "{" ++ description ++ "\"command\":\"echo 你好\\r\\nlast-line\"}",
             .hidden = "last-line",
         },
     };
@@ -2285,9 +2288,9 @@ test "verbose off shows the main command in the work row, and verbose on shows t
         defer gpa.free(running);
         try expectSummary(
             running,
-            "Work: agent runs bash $ echo · Time: 0s",
+            "Work: agent runs bash: Print the text · Time: 0s",
         );
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, running, "$ echo"));
+        try std.testing.expect(std.mem.find(u8, running, "echo") == null);
         try std.testing.expect(std.mem.find(u8, running, case.hidden) == null);
 
         var output: core.Tool.Output = .{ .content = sentence };
@@ -2298,6 +2301,7 @@ test "verbose off shows the main command in the work row, and verbose on shows t
         const complete = try rig.paintPlain(56);
         defer gpa.free(complete);
         try testing.expectContains(complete, "Work: complete");
+        try std.testing.expect(std.mem.find(u8, complete, "Print the text") == null);
         try std.testing.expect(std.mem.find(u8, complete, "$ echo") == null);
         try std.testing.expect(std.mem.find(u8, complete, "Error:") == null);
 
@@ -2961,7 +2965,7 @@ test "a conversation clear drops the blocks, the cost, and the cache and keeps q
     try std.testing.expectEqualStrings("claude-sonnet-4-6", cleared.model.?);
 }
 
-test "the work row names the main command of the running bash call alone" {
+test "the work row names the command description of the running bash call alone" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
@@ -2969,13 +2973,13 @@ test "the work row names the main command of the running bash call alone" {
     const call: core.Tool.Call = .{
         .id = "c1",
         .name = "bash",
-        .arguments = "{\"command\":\"cd lib && git push origin main\"}",
+        .arguments = "{\"command\":\"git push origin main\",\"description\":\"Push the branch\"}",
     };
     try rig.apply(&.{ .tool_call_started = call.name });
     try rig.apply(&.{ .tool_call_arguments = call.arguments });
-    try expectWorkCommand(&rig, null);
+    try expectWorkDescription(&rig, null);
     try rig.apply(&.{ .tool_started = call });
-    try expectWorkCommand(&rig, "Work: agent runs bash $ git push · Time: 0s");
+    try expectWorkDescription(&rig, "Work: agent runs bash: Push the branch · Time: 0s");
     try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{ .content = "ok" } } });
     const read: core.Tool.Call = .{
         .id = "c2",
@@ -2984,10 +2988,10 @@ test "the work row names the main command of the running bash call alone" {
     };
     try rig.apply(&.{ .tool_call_started = read.name });
     try rig.apply(&.{ .tool_started = read });
-    try expectWorkCommand(&rig, null);
+    try expectWorkDescription(&rig, null);
 }
 
-test "the work row drops the command, then the time as it narrows" {
+test "a work row underlines its command description and drops it before the time" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -2996,30 +3000,37 @@ test "the work row drops the command, then the time as it narrows" {
     const call: core.Tool.Call = .{
         .id = "c1",
         .name = "bash",
-        .arguments = "{\"command\":\"zig build test\"}",
+        .arguments = "{\"command\":\"zig build test\",\"description\":\"Run the tests\"}",
     };
     try rig.apply(&.{ .tool_call_started = call.name });
     try rig.apply(&.{ .tool_call_arguments = call.arguments });
     try rig.apply(&.{ .tool_started = call });
     rig.time.awake_ms = 30_000;
-    const head = "Work: agent runs bash $ zig build test · Time: 30s";
+    const head = "Work: agent runs bash: Run the tests · Time: 30s";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
         .{ .columns = 80, .expected = head },
-        .{ .columns = 50, .expected = head },
-        .{ .columns = 49, .expected = "Work: agent runs bash · Time: 30s" },
+        .{ .columns = 48, .expected = head },
+        .{ .columns = 47, .expected = "Work: agent runs bash · Time: 30s" },
         .{ .columns = 33, .expected = "Work: agent runs bash · Time: 30s" },
         .{ .columns = 32, .expected = "Work: agent runs bash" },
         .{ .columns = 21, .expected = "Work: agent runs bash" },
         .{ .columns = 20, .expected = "Work: agent runs ba…" },
     };
+    const label = "\x1b[36m\x1b[2mWork: agent runs bash: \x1b[0m";
+    const emphasized = "\x1b[36m\x1b[2m\x1b[4mRun the tests\x1b[0m";
     for (cases) |case| {
         const painted = try rig.paintPlain(case.columns);
         defer gpa.free(painted);
         try expectSummary(painted, case.expected);
+        if (std.mem.eql(u8, case.expected, head)) {
+            try testing.expectContains(rig.out.written(), label ++ "\x1b[2;39m" ++ emphasized);
+        } else {
+            try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[4m") == null);
+        }
     }
 }
 
-fn expectWorkCommand(rig: *Rig, maybe_segment: ?[]const u8) !void {
+fn expectWorkDescription(rig: *Rig, maybe_segment: ?[]const u8) !void {
     const painted = try rig.paintPlain(120);
     defer std.testing.allocator.free(painted);
     var lines = std.mem.splitScalar(u8, painted, '\n');
@@ -3029,13 +3040,16 @@ fn expectWorkCommand(rig: *Rig, maybe_segment: ?[]const u8) !void {
             std.mem.startsWith(u8, row, "Work: complete")) continue;
         if (maybe_segment) |segment| {
             if (std.mem.find(u8, row, segment) != null) return;
-        } else if (std.mem.find(u8, row, "$ ") == null) return;
+        } else {
+            const activity = row[0 .. std.mem.find(u8, row, ui.paint.separator) orelse row.len];
+            if (std.mem.count(u8, activity, ": ") == 1) return;
+        }
     }
     std.debug.print("expected a work row that ends with \"{?s}\" in:\n{s}\n", .{
         maybe_segment,
         painted,
     });
-    return error.TestExpectedWorkCommand;
+    return error.TestExpectedWorkDescription;
 }
 
 test "a turn segment grows without an update and an update returns it to its base length" {
@@ -3085,7 +3099,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 }
 
-test "a subagent work row drops the command, then the context, then the time as it narrows" {
+test "a subagent work row drops the command description, then the context, then the time" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3117,19 +3131,19 @@ test "a subagent work row drops the command, then the context, then the time as 
         .agent = agent,
         .phase = .{ .running = .{
             .names = &.{"bash"},
-            .command = .{ .text = "cd lib && zig build test --summary all" },
+            .command = .{ .description = "Run the tests" },
         } },
         .phase_started_ms = 184_000,
         .reports = 2,
         .context = .{ .tokens = 58_000, .window = 128_000 },
     } } } });
     rig.time.awake_ms = 904_000;
-    const identity = "Work: subagent runs bash $ zig build test · Time: 15m 4s · Context: 45%";
+    const identity = "Work: subagent runs bash: Run the tests · Time: 15m 4s · Context: 45%";
     const reduced = "Work: subagent runs bash";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
         .{ .columns = 80, .expected = identity },
-        .{ .columns = 71, .expected = identity },
-        .{ .columns = 70, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
+        .{ .columns = 69, .expected = identity },
+        .{ .columns = 68, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
         .{ .columns = 54, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
         .{ .columns = 53, .expected = reduced ++ " · Time: 15m 4s" },
         .{ .columns = 39, .expected = reduced ++ " · Time: 15m 4s" },

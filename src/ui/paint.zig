@@ -151,8 +151,14 @@ pub const Metadata = struct {
     pub const Identity = struct {
         end: usize,
         value: ?Box.Range = null,
-        detail: ?Box.Range = null,
+        detail: ?Detail = null,
         role: ?role.Name = null,
+
+        pub const Detail = struct {
+            start: usize,
+            emphasis_start: usize,
+            end: usize,
+        };
     };
 
     pub const Field = struct {
@@ -520,8 +526,7 @@ fn metadataCells(sink: *terminal.View.Sink, metadata: *const Metadata, options: 
         const shown = identityCut(identity.text, &identity.identity, options.columns);
         return dimCut(sink, &shown, &.{ .role = identity.identity.role, .base = options.role });
     };
-    const whole: Cut = .{ .kept = identity.text, .shortened = false };
-    try dimCut(sink, &whole, &.{ .role = identity.identity.role, .base = options.role });
+    try identityCells(sink, &identity, options.role);
     for (metadata.fields[0..kept], 0..) |field, index| {
         const start = metadata.fieldStart(index);
         const accent = field.accent orelse {
@@ -535,18 +540,42 @@ fn metadataCells(sink: *terminal.View.Sink, metadata: *const Metadata, options: 
     }
 }
 
+fn identityCells(sink: *terminal.View.Sink, shown: *const ShownIdentity, base: role.Name) !void {
+    const text = shown.text;
+    const name = shown.identity.role;
+    const detail = shown.identity.detail orelse return dimCut(
+        sink,
+        &.{ .kept = text, .shortened = false },
+        &.{ .role = name, .base = base },
+    );
+    const parts = [_]struct { start: usize, end: usize, emphasized: bool }{
+        .{ .start = 0, .end = detail.emphasis_start, .emphasized = false },
+        .{ .start = detail.emphasis_start, .end = detail.end, .emphasized = true },
+        .{ .start = detail.end, .end = text.len, .emphasized = false },
+    };
+    for (parts) |part| {
+        if (part.start == part.end) continue;
+        try dimCut(sink, &.{ .kept = text[part.start..part.end], .shortened = false }, &.{
+            .role = name,
+            .base = base,
+            .emphasized = part.emphasized,
+        });
+    }
+}
+
 fn dimCut(sink: *terminal.View.Sink, shown: *const Cut, options: *const struct {
     role: ?role.Name,
     base: role.Name,
+    emphasized: bool = false,
 }) !void {
-    const name = options.role orelse {
-        try sink.text(shown.kept);
-        return shown.writeEllipsis(sink);
-    };
-    try role.apply(sink, name);
-    try attribute.apply(sink, .dim);
+    if (options.role) |name| {
+        try role.apply(sink, name);
+        try attribute.apply(sink, .dim);
+    }
+    if (options.emphasized) try attribute.apply(sink, .underline);
     try sink.text(shown.kept);
     try shown.writeEllipsis(sink);
+    if (options.role == null and !options.emphasized) return;
     try attribute.apply(sink, .reset);
     try role.apply(sink, options.base);
 }

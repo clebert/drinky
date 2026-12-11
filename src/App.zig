@@ -40,13 +40,10 @@ const removal_caption: ui.Caption = .{
 const waiting_controls = "Ctrl+N: Edit · Esc: Cancel turn";
 const command_controls = "Ctrl+K: Stop · Esc: Cancel turn";
 const command_waiting_controls = "Ctrl+K: Stop · Ctrl+N: Edit · Esc: Cancel turn";
-const command_prefix = "Command: ";
-const command_fallback = "bash";
-const command_name_bytes_max = 128;
+const command_label = "Command: bash";
 const duration_bytes_max = 24;
-const command_title_bytes_max = command_prefix.len + command_name_bytes_max +
-    3 * ui.paint.separator.len + "Time: ".len + "Timeout: ".len + 2 * duration_bytes_max +
-    work_title_bytes_max;
+const command_title_bytes_max = command_label.len + 3 * ui.paint.separator.len + "Time: ".len +
+    "Timeout: ".len + 2 * duration_bytes_max + work_title_bytes_max;
 const intro_text = blk: {
     var line: []const u8 = "";
     for (reference.key_hints) |hint| line = line ++ hint ++ ui.paint.separator;
@@ -190,11 +187,6 @@ const Mode = union(enum) {
 };
 
 const KeyStep = struct { account: usize, server: ?application.ServerName, draft: ui.Editor };
-
-const ShownCommand = struct {
-    text: []const u8,
-    timing: application.ToolProgress.Timing,
-};
 
 const Origin = enum { line, help };
 
@@ -891,21 +883,21 @@ fn caption(self: *App, now_ms: i64) ?ui.Caption {
 fn turnCaption(self: *App, now_ms: i64) ?ui.Caption {
     const waiting = waitingOf(&self.work) > 0;
     const waiting_title = self.work_title[0..self.work_title_length];
-    const shown = self.shownCommand(now_ms) orelse return if (waiting) .{
+    const timing = self.shownCommandTiming(now_ms) orelse return if (waiting) .{
         .title = waiting_title,
         .controls = waiting_controls,
         .rows_max = Screen.editor_caption_rows_max,
     } else null;
     var writer: std.Io.Writer = .fixed(&self.command_title);
     if (waiting) writer.print("{s}{s}", .{ waiting_title, ui.paint.separator }) catch unreachable;
-    writeCommandTitle(&writer, &shown, now_ms) catch unreachable;
+    writeCommandTitle(&writer, timing, now_ms) catch unreachable;
     return .{
         .title = writer.buffered(),
         .controls = if (waiting) command_waiting_controls else command_controls,
         .rows_max = Screen.editor_caption_rows_max,
     };
 }
-fn shownCommand(self: *const App, now_ms: i64) ?ShownCommand {
+fn shownCommandTiming(self: *const App, now_ms: i64) ?application.ToolProgress.Timing {
     switch (self.mode()) {
         .turn => {},
         .prompt, .picker, .picker_fetch, .page, .sign_in, .key => return null,
@@ -913,24 +905,21 @@ fn shownCommand(self: *const App, now_ms: i64) ?ShownCommand {
     const running = self.screen.runningCommand() orelse return null;
     const timing = running.timing orelse return null;
     if (now_ms - timing.started_ms < reference.command_caption_delay_ms) return null;
-    return .{ .text = running.text, .timing = timing };
+    return timing;
 }
 fn writeCommandTitle(
     writer: *std.Io.Writer,
-    shown: *const ShownCommand,
+    timing: application.ToolProgress.Timing,
     now_ms: i64,
 ) std.Io.Writer.Error!void {
-    var name_buffer: [command_name_bytes_max]u8 = undefined;
-    const name = format.mainCommand(&name_buffer, shown.text) orelse command_fallback;
     var time_buffer: [duration_bytes_max]u8 = undefined;
-    const time = format.durationSeconds(&time_buffer, now_ms - shown.timing.started_ms);
-    const left_ms = @max(shown.timing.deadline_ms - now_ms, 0);
+    const time = format.durationSeconds(&time_buffer, now_ms - timing.started_ms);
+    const left_ms = @max(timing.deadline_ms - now_ms, 0);
     const left_seconds = @divCeil(left_ms, std.time.ms_per_s);
     var timeout_buffer: [duration_bytes_max]u8 = undefined;
     const timeout = format.durationSeconds(&timeout_buffer, left_seconds * std.time.ms_per_s);
-    try writer.print("{s}{s}{s}Time: {s}{s}Timeout: {s}", .{
-        command_prefix,
-        name,
+    try writer.print("{s}{s}Time: {s}{s}Timeout: {s}", .{
+        command_label,
         ui.paint.separator,
         time,
         ui.paint.separator,
@@ -1569,7 +1558,7 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
                         .picker, .picker_fetch, .page => unreachable,
                     },
                     'k' => switch (self.mode()) {
-                        .turn => |operation| if (self.shownCommand(self.nowMs()) != null) {
+                        .turn => |operation| if (self.shownCommandTiming(self.nowMs()) != null) {
                             _ = try self.send(&.{ .stop_command = operation });
                         },
                         .prompt, .sign_in, .key => {},
@@ -2828,7 +2817,8 @@ test "an information notice of the terminal or the controller hides after five s
 const sleep_call_stream =
     "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
     "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
-    "\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 600\\\"}\"}}\n\n" ++
+    "\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 600\\\"," ++
+    "\\\"description\\\":\\\"Wait ten minutes\\\"}\"}}\n\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
 
 test "the caption offers a stop of a long command, and Ctrl+K stops only the command" {
@@ -2843,11 +2833,11 @@ test "the caption offers a stop of a long command, and Ctrl+K stops only the com
     });
     defer rig.deinit();
     try rig.keys("check\r");
-    try rig.waitFor(&.{.{ .text = "Work: agent runs bash $ sleep" }});
+    try rig.waitFor(&.{.{ .text = "Work: agent runs bash: Wait ten minutes" }});
     try rig.keys("Also.\r");
     try rig.waitFor(&.{.{ .text = "Waiting message · " ++ waiting_controls }});
     rig.clock.advance(reference.command_caption_delay_ms - Rig.frame_interval_ms);
-    const title = "Waiting message · " ++ command_prefix ++ "sleep · Time: ";
+    const title = "Waiting message · " ++ command_label ++ " · Time: ";
     try rig.waitFor(&.{.{ .text = title }});
     try rig.expectSees(&.{.{ .text = " · " ++ command_waiting_controls }});
     try rig.device.resize(.{ .columns = 48, .rows = 30 });
@@ -2856,43 +2846,26 @@ test "the caption offers a stop of a long command, and Ctrl+K stops only the com
     try rig.waitFor(&.{
         .{ .text = "done" },
         .{ .activity = false },
-        .{ .absent = command_prefix },
+        .{ .absent = command_label },
     });
     try expectRequested(&rig, "The user stopped the command after ");
     try expectRequested(&rig, "Also.");
 }
 
-test "a command title names the main command, its time, and the rounded-up time to its limit" {
+test "a command title names its time and the rounded-up time to its limit" {
     const timing: application.ToolProgress.Timing = .{
         .started_ms = 1_000,
         .deadline_ms = 121_000,
     };
-    const cases = [_]struct { text: []const u8, now_ms: i64, expected: []const u8 }{
-        .{
-            .text = "cd lib && zig build test --summary all",
-            .now_ms = 43_400,
-            .expected = "Command: zig build test · Time: 42s · Timeout: 1m 18s",
-        },
-        .{
-            .text = "cd lib",
-            .now_ms = 6_000,
-            .expected = "Command: bash · Time: 5s · Timeout: 1m 55s",
-        },
-        .{
-            .text = "sleep 600",
-            .now_ms = 120_001,
-            .expected = "Command: sleep · Time: 1m 59s · Timeout: 1s",
-        },
-        .{
-            .text = "sleep 600",
-            .now_ms = 125_000,
-            .expected = "Command: sleep · Time: 2m 4s · Timeout: 0s",
-        },
+    const cases = [_]struct { now_ms: i64, expected: []const u8 }{
+        .{ .now_ms = 43_400, .expected = "Command: bash · Time: 42s · Timeout: 1m 18s" },
+        .{ .now_ms = 120_001, .expected = "Command: bash · Time: 1m 59s · Timeout: 1s" },
+        .{ .now_ms = 125_000, .expected = "Command: bash · Time: 2m 4s · Timeout: 0s" },
     };
     for (cases) |case| {
         var buffer: [command_title_bytes_max]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        try writeCommandTitle(&writer, &.{ .text = case.text, .timing = timing }, case.now_ms);
+        try writeCommandTitle(&writer, timing, case.now_ms);
         try std.testing.expectEqualStrings(case.expected, writer.buffered());
     }
 }

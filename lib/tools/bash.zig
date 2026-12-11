@@ -43,6 +43,13 @@ pub const spec: core.Tool = .{
             .description = "The bash command line to run",
         },
         .{
+            .name = "description",
+            .type = .string,
+            .required = true,
+            .description = "The purpose of the command in at most 8 words. Drinky shows it " ++
+                "to the user while the command runs.",
+        },
+        .{
             .name = "timeout_seconds",
             .type = .integer,
             .description = std.fmt.comptimePrint(
@@ -60,6 +67,7 @@ pub const spec: core.Tool = .{
 
 const Input = struct {
     command: []const u8,
+    description: []const u8,
     timeout_seconds: ?u64 = null,
 };
 
@@ -484,7 +492,7 @@ test "bash runs a command and returns its output" {
         .host = .{ .io = std.testing.io },
     };
     const result = try run(&context,
-        \\{"command":"echo hello"}
+        \\{"description":"Run the test command","command":"echo hello"}
     );
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
@@ -504,7 +512,8 @@ test "bash marks its command and reports its timing and the bytes of its output 
     const timeout_ms = 7 * std.time.ms_per_s;
     const started_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
     const result = try run(&context,
-        \\{"command":"printf %s \"$DRINKY_BASH\"","timeout_seconds":7}
+        \\{"description":"Run the test command",
+        \\"command":"printf %s \"$DRINKY_BASH\"","timeout_seconds":7}
     );
     defer result.deinit(gpa);
     const ended_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
@@ -527,7 +536,7 @@ test "a stop for the user ends the command and names the stop after the output" 
         &events,
         run,
         &context,
-        "{\"command\":\"echo armed; exec sleep 600\"}",
+        "{\"description\":\"Run the test command\",\"command\":\"echo armed; exec sleep 600\"}",
     });
     var joined = false;
     defer if (!joined) {
@@ -576,7 +585,10 @@ fn checkEscapeStop(stop: EscapeStop) !void {
         .{tmp.sub_path},
     );
     defer gpa.free(command);
-    const input = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
+    const input = try std.json.Stringify.valueAlloc(gpa, .{
+        .command = command,
+        .description = "Run the test command",
+    }, .{});
     defer gpa.free(input);
     var future = try io.concurrent(testing.Events.runTool, .{ &events, run, &context, input });
     var joined = false;
@@ -626,7 +638,8 @@ test "bash preserves stdout and stderr order" {
         .host = .{ .io = std.testing.io },
     };
     const result = try run(&context,
-        \\{"command":"printf out1; printf err1 >&2; printf out2; printf err2 >&2"}
+        \\{"description":"Run the test command",
+        \\"command":"printf out1; printf err1 >&2; printf out2; printf err2 >&2"}
     );
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
@@ -641,7 +654,8 @@ test "bash starts a command in a separate session" {
         .host = .{ .io = std.testing.io },
     };
     const result = try run(&context,
-        \\{"command":"/bin/sh -c 'kill -STOP $$' >/dev/null 2>&1 & echo $$ $!"}
+        \\{"description":"Run the test command",
+        \\"command":"/bin/sh -c 'kill -STOP $$' >/dev/null 2>&1 & echo $$ $!"}
     );
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
@@ -677,7 +691,7 @@ test "a command inside an inherited sandbox starts no second sandbox" {
         .host = .{ .io = std.testing.io, .sandbox = &sandbox },
     };
     const result = try run(&context,
-        \\{"command":"echo started"}
+        \\{"description":"Run the test command","command":"echo started"}
     );
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings("started\n", result.content);
@@ -764,7 +778,7 @@ test "bash hands the environment of its host to the command" {
         .host = .{ .io = std.testing.io, .environ = .{ .block = .{ .slice = &entries } } },
     };
     const result = try run(&context,
-        \\{"command":"printf %s \"$DRINKY_BASH_TEST\""}
+        \\{"description":"Run the test command","command":"printf %s \"$DRINKY_BASH_TEST\""}
     );
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
@@ -791,7 +805,7 @@ test "bash skips a directory with the executable name in PATH" {
         .host = .{ .io = io, .environ = .{ .block = .{ .slice = &entries } } },
     };
     const result = try run(&context,
-        \\{"command":"printf ok"}
+        \\{"description":"Run the test command","command":"printf ok"}
     );
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
@@ -818,7 +832,7 @@ test "bash reports an executable search failure as a tool error" {
         .host = .{ .io = io, .environ = .{ .block = .{ .slice = &entries } } },
     };
     const result = try run(&context,
-        \\{"command":"printf unreachable"}
+        \\{"description":"Run the test command","command":"printf unreachable"}
     );
     defer result.deinit(gpa);
     try std.testing.expect(result.hasFailure());
@@ -834,7 +848,7 @@ test "bash reports a non-zero exit as an error" {
         .host = .{ .io = std.testing.io },
     };
     const result = try run(&context,
-        \\{"command":"echo boom; exit 3"}
+        \\{"description":"Run the test command","command":"echo boom; exit 3"}
     );
     defer result.deinit(gpa);
     try std.testing.expect(result.hasFailure());
@@ -852,7 +866,7 @@ test "a command reads its standard input from an empty source" {
         .host = .{ .io = std.testing.io },
     };
     const result = try run(&context,
-        \\{"command":"cat"}
+        \\{"description":"Run the test command","command":"cat"}
     );
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
@@ -867,7 +881,7 @@ test "bash reports empty successful output" {
         .host = .{ .io = std.testing.io },
     };
     const result = try run(&context,
-        \\{"command":"true"}
+        \\{"description":"Run the test command","command":"true"}
     );
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
@@ -1232,7 +1246,8 @@ test "an oversized command keeps its output tail and states the stop" {
     var command_buffer: [160]u8 = undefined;
     const input = try std.mem.print(
         &command_buffer,
-        "{{\"command\":\"echo marker; yes x | head -c {d}\"}}",
+        "{{\"description\":\"Run the test command\"," ++
+            "\"command\":\"echo marker; yes x | head -c {d}\"}}",
         .{capture_bytes_max + (1 << 20)},
     );
     const result = try runSpillTest(io, root, &.{ .input = input, .limits = .{} });
@@ -1263,7 +1278,8 @@ test "bash saves the full sanitized output of a cut command and names the path" 
     defer gpa.free(root);
     const result = try runSpillTest(io, root, &.{
         .input =
-        \\{"command":"printf '\\033[31m1\\033[0m\\n2\\r\\n3\\n'"}
+        \\{"description":"Run the test command",
+        \\"command":"printf '\\033[31m1\\033[0m\\n2\\r\\n3\\n'"}
         ,
         .limits = spill_command.limits,
     });
@@ -1398,7 +1414,7 @@ const SpillTestCommand = struct {
 
 const spill_command: SpillTestCommand = .{
     .input =
-    \\{"command":"seq 3"}
+    \\{"description":"Run the test command","command":"seq 3"}
     ,
     .limits = .{ .lines_max = 2 },
 };
