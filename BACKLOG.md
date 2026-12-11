@@ -111,3 +111,7 @@ when the user drops it.
   between the subagents makes their designs converge
   ([arXiv 2609.00683](https://arxiv.org/abs/2609.00683)). Parallel subagent calls need the
   `--readonly` flag.
+- Drinky has no sandbox on Linux. [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
+  lets a process without special rights limit its own writes, and each child process inherits the
+  limit. Zig std has the syscall numbers but no wrappers. The kernel config decides whether Landlock
+  is available, so Drinky needs a fallback. With Landlock, Linux gets the write sandbox of macOS.
