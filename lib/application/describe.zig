@@ -97,8 +97,7 @@ const sandbox_rules = std.fmt.comptimePrint(
     \\  caches there.
     \\- `~/.cache/zig` and `~/.npm`.
     \\- The directories in the sandbox file `~/.drinky/sandbox.json`.
-    \\- `auth.json` and `models.json` in `~/.drinky/`, so that a subagent can save a refreshed
-    \\  sign-in and drop the models of a rejected account.
+    \\- `auth.json` and `models.json` in `~/.drinky/`.
     \\- `config.json` in `~/.drinky/`, so that the agent can change the config file for the user.
     \\
     \\A command fails with `Operation not permitted` when it writes elsewhere, and the `write` and

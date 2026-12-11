@@ -557,13 +557,12 @@ const TestRefresh = union(enum) {
     fail: wire.Error,
     grant,
     grant_rotated,
-    refuse_after_save,
+    reject_first_after_release,
     grant_after_cancel,
     hold,
 };
 
 var test_refresh: TestRefresh = .{ .fail = error.TokenGrantRejected };
-var test_race_path: []const u8 = "";
 var test_refresh_count: u32 = 0;
 var test_refresh_cancels: u32 = 0;
 var test_refresh_entered: std.Io.Event = .unset;
@@ -597,12 +596,9 @@ const TestFlow = struct {
             .grant_rotated => {
                 if (!std.mem.eql(u8, tokens.refresh, "rotated")) return error.TokenGrantRejected;
             },
-            .refuse_after_save => {
-                json_store.save(gpa, io, &.{ .path = test_race_path, .key = test_account }, .{
-                    .access = "winner_access",
-                    .refresh = "winner",
-                    .expires_ms = std.math.maxInt(i64),
-                }, .{}) catch return error.TokenRequestFailed;
+            .reject_first_after_release => if (test_refresh_count == 1) {
+                test_refresh_entered.set(io);
+                try test_refresh_release.wait(io);
                 return error.TokenGrantRejected;
             },
             .grant_after_cancel => {
@@ -1105,23 +1101,34 @@ test "a refresh that runs out of memory returns the failure before it adopts a s
     try std.testing.expectError(error.OutOfMemory, subject.accessToken(std.testing.allocator));
 }
 
-test "a renewal whose refresh fails takes the credential that landed meanwhile" {
+test "a rejected renewal adopts the credential that a concurrent instance refreshed" {
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var path_buffer: [128]u8 = undefined;
-    test_refresh = .refuse_after_save;
-    test_race_path = try storePath(&path_buffer, &tmp);
-    defer test_race_path = "";
-    var subject = try signedInSubject(std.testing.io, &tmp, &.{
+    test_refresh = .reject_first_after_release;
+    test_refresh_count = 0;
+    test_refresh_entered = .unset;
+    test_refresh_release = .unset;
+    var first = try signedInSubject(io, &tmp, &.{
         .access = "revoked",
         .refresh = "spent",
         .expires_ms = std.math.maxInt(i64),
     });
-    defer subject.deinit();
+    defer first.deinit();
+    var second = try testSubject(TestFlow, io, &tmp, .{});
+    defer second.deinit();
+    try std.testing.expect(try second.load());
 
-    try std.testing.expect(try subject.credential().renew());
-    try expectField("refresh", "winner", &subject);
-    try expectAccess("winner_access", &subject);
+    var renewal = try io.concurrent(providers.Credential.renew, .{first.credential()});
+    defer _ = renewal.cancel(io) catch {};
+    try test_refresh_entered.wait(io);
+    try std.testing.expect(try second.credential().renew());
+    test_refresh_release.set(io);
+    try std.testing.expect(try renewal.await(io));
+    try std.testing.expectEqual(@as(u32, 2), test_refresh_count);
+    try expectField("refresh", "next", &first);
+    try expectAccess("fresh", &first);
+    try expectStoredRefresh(io, &tmp, "next");
 }
 
 test "a rejected access token refreshes although its own clock reads live" {

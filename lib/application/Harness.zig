@@ -30,6 +30,7 @@ pub const Options = struct {
     surface: discovery.skills.Skill.Surface,
     frontend: Frontend,
     executable: ?[]const u8 = null,
+    read_only: bool = false,
 };
 
 pub const Frontend = struct {
@@ -73,11 +74,12 @@ pub fn init(self: *Harness, gpa: std.mem.Allocator, io: std.Io, options: *const 
     self.frontend = .{ .instructions = instructions, .reference = frontend_reference };
     self.executable = executable;
     self.skill_guard = .{ .working_directory = options.directories.working_directory };
-    self.loaded = try self.load(gpa, io, &self.skill_guard);
     self.tool_registry = .{
+        .read_only = options.read_only,
         .host = .{ .io = io, .environ = options.environ, .executable = executable },
         .skill_guard = &self.skill_guard,
     };
+    self.loaded = try self.load(gpa, io, &self.skill_guard);
     self.link();
 }
 
@@ -164,13 +166,15 @@ fn load(
         .current_time = std.Io.Clock.real.now(io),
         .frontend_instructions = self.frontend.instructions,
         .working_directory = cwd,
-        .bash_timeout_ms = config.bash.timeout_ms,
+        .commands = if (self.tool_registry.read_only) null else .{
+            .bash_timeout_ms = config.bash.timeout_ms,
+            .sandbox = if (setup.sandbox) |*policy| policy else null,
+        },
         .user_instructions = config.user_instructions.files(),
         .project_instructions = &project_instructions,
         .skills = skill_registry.items(),
         .required_skills = guard.rules(),
         .surface = self.surface,
-        .sandbox = if (setup.sandbox) |*policy| policy else null,
     });
     errdefer gpa.free(system);
     const document = try describe.compose(gpa, &.{

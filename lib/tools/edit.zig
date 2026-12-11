@@ -36,7 +36,7 @@ pub const spec: core.Tool = .{
                 "previous occurrence (default: false)",
         },
     },
-    .mutates = true,
+    .execution = .mutating,
 };
 
 const Input = struct {

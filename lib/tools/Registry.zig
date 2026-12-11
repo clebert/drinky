@@ -20,6 +20,7 @@ const write = @import("write.zig");
 const Registry = @This();
 
 host: Context.Host,
+read_only: bool = false,
 skill_guard: ?*SkillGuard = null,
 
 const Entry = struct {
@@ -49,22 +50,10 @@ pub const Description = struct {
     }
 };
 
-const entries = [_]Entry{
+const read_only_entries = [_]Entry{
     .{
         .tool = read.spec,
         .run = read.run,
-        .subject = .{ .argument = "path", .kind = .path },
-        .timeout_ms = fs.timeout_ms,
-    },
-    .{
-        .tool = write.spec,
-        .run = write.run,
-        .subject = .{ .argument = "path", .kind = .path },
-        .timeout_ms = fs.timeout_ms,
-    },
-    .{
-        .tool = edit.spec,
-        .run = edit.run,
         .subject = .{ .argument = "path", .kind = .path },
         .timeout_ms = fs.timeout_ms,
     },
@@ -80,26 +69,49 @@ const entries = [_]Entry{
         .subject = .{ .argument = "pattern", .kind = .pattern },
         .timeout_ms = search.timeout_ms,
     },
+    .{ .tool = describe_drinky.spec, .run = describe_drinky.run },
+};
+
+const run_entries = read_only_entries ++ [_]Entry{
+    .{
+        .tool = write.spec,
+        .run = write.run,
+        .subject = .{ .argument = "path", .kind = .path },
+        .timeout_ms = fs.timeout_ms,
+    },
+    .{
+        .tool = edit.spec,
+        .run = edit.run,
+        .subject = .{ .argument = "path", .kind = .path },
+        .timeout_ms = fs.timeout_ms,
+    },
     .{
         .tool = bash.spec,
         .run = bash.run,
         .subject = .{ .argument = "command", .kind = .command },
     },
-    .{ .tool = describe_drinky.spec, .run = describe_drinky.run },
+};
+
+const entries = run_entries ++ [_]Entry{
     .{
         .tool = subagent.spec,
         .run = subagent.run,
         .subject = .{ .argument = "prompt", .kind = .prompt },
     },
+    .{
+        .tool = subagent.read_only_spec,
+        .run = subagent.runReadOnly,
+        .subject = .{ .argument = "prompt", .kind = .prompt },
+    },
 };
 
-const subagent_index = entries.len - 1;
+pub const read_only_names = blk: {
+    var list: [read_only_entries.len][]const u8 = undefined;
+    for (read_only_entries, 0..) |entry, index| list[index] = entry.tool.name;
+    break :blk list;
+};
 
-comptime {
-    std.debug.assert(std.mem.eql(u8, entries[subagent_index].tool.name, subagent.spec.name));
-}
-
-pub const specs = blk: {
+const specs = blk: {
     var list: [entries.len]core.Tool = undefined;
     for (entries, 0..) |entry, index| list[index] = entry.tool;
     break :blk list;
@@ -116,7 +128,8 @@ pub fn offered(self: *const Registry) []const core.Tool {
 }
 
 fn offeredCount(self: *const Registry) usize {
-    return if (self.host.executable == null) subagent_index else entries.len;
+    if (self.read_only) return read_only_entries.len;
+    return if (self.host.executable == null) run_entries.len else entries.len;
 }
 
 fn run(
@@ -158,7 +171,7 @@ fn run(
         .path = path,
         .history = items,
     };
-    if (entry.tool.mutates) {
+    if (entry.tool.execution.mutates()) {
         if (try guard.refusal(&check)) |refused| return refused;
         return runEntry(&context, entry, call);
     }
@@ -275,41 +288,50 @@ fn stringArgument(arguments: *const std.json.ObjectMap, name: []const u8) ?[]con
     };
 }
 
-test "the specs mark the tools that change files or run commands" {
-    const expected = [_]struct { name: []const u8, mutates: bool }{
-        .{ .name = "read", .mutates = false },
-        .{ .name = "write", .mutates = true },
-        .{ .name = "edit", .mutates = true },
-        .{ .name = "find", .mutates = false },
-        .{ .name = "grep", .mutates = false },
-        .{ .name = "bash", .mutates = true },
-        .{ .name = "describe_drinky", .mutates = false },
-        .{ .name = "subagent", .mutates = true },
+test "the registry limits read-only subagents to four and keeps mutating tools exclusive" {
+    const expected = [_]struct { name: []const u8, execution: core.Tool.Execution }{
+        .{ .name = "read", .execution = .read_only },
+        .{ .name = "find", .execution = .read_only },
+        .{ .name = "grep", .execution = .read_only },
+        .{ .name = "describe_drinky", .execution = .read_only },
+        .{ .name = "write", .execution = .mutating },
+        .{ .name = "edit", .execution = .mutating },
+        .{ .name = "bash", .execution = .mutating },
+        .{ .name = "subagent", .execution = .mutating },
+        .{ .name = "readonly_subagent", .execution = .{ .limited_read_only = 4 } },
     };
-    try std.testing.expectEqual(expected.len, specs.len);
-    for (expected, specs) |want, spec| {
+    const registry: Registry = .{ .host = .{ .io = std.testing.io, .executable = "/drinky" } };
+    try std.testing.expectEqual(expected.len, registry.offered().len);
+    for (expected, registry.offered()) |want, spec| {
         try std.testing.expectEqualStrings(want.name, spec.name);
-        try std.testing.expectEqual(want.mutates, spec.mutates);
+        try std.testing.expectEqualDeep(want.execution, spec.execution);
     }
 }
 
-test "a host without an executable offers no subagent and refuses its call" {
+test "the runner refuses every tool outside the offer of a run or a read-only host" {
     const gpa = std.testing.allocator;
-    var registry: Registry = .{ .host = .{ .io = std.testing.io } };
-    try std.testing.expectEqual(specs.len - 1, registry.offered().len);
-    for (registry.offered()) |tool| try std.testing.expect(!std.mem.eql(u8, tool.name, "subagent"));
-    const refused = try registry.runner().run(
-        gpa,
-        &.{ .id = "1", .name = "subagent", .arguments = "{\"prompt\":\"Review.\"}" },
-        &.{},
-        &.{},
-        testing.discard_sink,
-    );
-    defer refused.deinit(gpa);
-    try testing.expectConditions(&refused, &.{.unknown_tool});
-
-    registry.host.executable = "/usr/local/bin/drinky";
-    try std.testing.expectEqual(specs.len, registry.offered().len);
+    const names = [_][]const u8{ "read", "find", "grep", "describe_drinky" };
+    for ([_]bool{ false, true }) |read_only| {
+        var registry: Registry = .{
+            .host = .{ .io = std.testing.io, .executable = if (read_only) "/drinky" else null },
+            .read_only = read_only,
+        };
+        const available = registry.offered();
+        try std.testing.expectEqual(if (read_only) names.len else 7, available.len);
+        for (names, available[0..names.len]) |name, spec|
+            try std.testing.expectEqualStrings(name, spec.name);
+        for (specs[available.len..]) |spec| {
+            const refused = try registry.runner().run(
+                gpa,
+                &.{ .id = "1", .name = spec.name, .arguments = "{}" },
+                &.{},
+                &.{},
+                testing.discard_sink,
+            );
+            defer refused.deinit(gpa);
+            try testing.expectConditions(&refused, &.{.unknown_tool});
+        }
+    }
 }
 
 test "an unknown tool and invalid arguments come back as failed outputs" {

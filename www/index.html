@@ -353,7 +353,9 @@
               </li>
               <li><b>Check:</b> <code>zig build test</code> passes.</li>
             </ul>
-            <p class="user">Get a review from Opus 5.5 before I commit.</p>
+            <p class="user">
+              Compare two test designs in parallel. Then get a review from Opus 5.5.
+            </p>
             <p class="row">
               <span class="dim accent"
                 ><span class="activity">Work: agent waits for the model</span
@@ -409,10 +411,22 @@ zig build -Doptimize=safe
         },
         { text: "Work: agent thinks", ms: 2500 },
         {
-          text: "Work: agent calls subagent",
+          text: "Work: agent calls readonly_subagent",
           ms: 2000,
           readings: [{ contextTokens: 36000, cache: 97, charge: 0.03 }],
         },
+        { text: "Work: 2 subagents", counts: "Waiting: 2", ms: 1200, quiet: true },
+        { text: "Work: 2 subagents", counts: "Thinking: 1 · Running tools: 1", ms: 800 },
+        { text: "Work: 2 subagents", counts: "Thinking: 2", ms: 3000 },
+        {
+          text: "Work: 2 subagents",
+          counts: "Writing text: 2",
+          ms: 2200,
+          readings: [{ charge: 0.08 }],
+        },
+        { text: "Work: agent waits for the model", ms: 1200, quiet: true },
+        { text: "Work: agent thinks", ms: 2000 },
+        { text: "Work: agent calls subagent", ms: 2000 },
         { text: "Work: subagent starts", ms: 1000, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
         { text: "Work: subagent thinks", ms: 3000 },
@@ -610,6 +624,7 @@ zig build -Doptimize=safe
 
       function workFields(phase, shownTime, subagentTokens) {
         const fields = [{ part: time, text: ` · Time: ${shownTime}` }];
+        if (phase.counts) fields.push({ part: workContext, text: ` · ${phase.counts}` });
         if (!phase.text.startsWith("Work: subagent")) {
           return { fields, outranking: fields.length };
         }

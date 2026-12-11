@@ -10,7 +10,12 @@ const Tool = @import("Tool.zig");
 
 const tools = [_]Tool{
     .{ .name = "read", .description = "Read a file.", .parameters = &.{} },
-    .{ .name = "write", .description = "Write a file.", .parameters = &.{}, .mutates = true },
+    .{
+        .name = "write",
+        .description = "Write a file.",
+        .parameters = &.{},
+        .execution = .mutating,
+    },
 };
 
 const lines_max = 1 << 16;
@@ -381,6 +386,7 @@ pub const Harness = struct {
     const Options = struct {
         retry: Retry = retry_once,
         restored: ?*const Session.Durable = null,
+        offered: []const Tool = &tools,
     };
 
     pub fn init(self: *Harness, gpa: std.mem.Allocator, io: std.Io, options: *const Options) !void {
@@ -394,7 +400,7 @@ pub const Harness = struct {
         self.session = .init(gpa, io, &.{
             .sink = self.recorder.sink(),
             .runner = self.runner.runner(),
-            .tools = &tools,
+            .tools = options.offered,
         });
         if (options.restored) |durable| try self.session.restore(durable);
         try self.session.start();

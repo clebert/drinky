@@ -9,7 +9,20 @@ const Tool = @This();
 name: []const u8,
 description: []const u8,
 parameters: []const Parameter,
-mutates: bool = false,
+execution: Execution = .read_only,
+
+pub const Execution = union(enum) {
+    mutating,
+    read_only,
+    limited_read_only: usize,
+
+    pub fn mutates(self: Execution) bool {
+        return switch (self) {
+            .mutating => true,
+            .read_only, .limited_read_only => false,
+        };
+    }
+};
 
 pub const Parameter = struct {
     name: []const u8,
@@ -428,11 +441,11 @@ pub const Progress = union(enum) {
     }
 };
 
-pub fn mutating(tools: []const Tool, name: []const u8) bool {
-    for (tools) |tool| {
-        if (std.mem.eql(u8, tool.name, name)) return tool.mutates;
+pub fn executionOf(tools: []const Tool, name: []const u8) Execution {
+    for (tools) |*tool| {
+        if (std.mem.eql(u8, tool.name, name)) return tool.execution;
     }
-    return false;
+    return .read_only;
 }
 
 test "an output fails on a failure condition and not on a note" {

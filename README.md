@@ -12,8 +12,8 @@ that you can read, build from source, and change.
   makes one binary.
 - **A visible prompt.** The [fixed core](lib/application/system_prompt.zig) of the system prompt has
   seven lines. `/system` shows the system prompt with your instructions.
-- **Eight tools.** The model gets `read`, `write`, `edit`, `find`, `grep`, `bash`, `subagent`, and
-  `describe_drinky`. Drinky has no plugin system and calls no MCP server.
+- **Nine tools.** The model gets `read`, `write`, `edit`, `find`, `grep`, `bash`, `describe_drinky`,
+  `subagent`, and `readonly_subagent`. Drinky has no plugin system and calls no MCP server.
 - **Fork it and own it.** The repository holds the instructions, the skills, and the check script
   that a coding agent needs. Let your agent change what you do not like.
 - **No history, no telemetry.** Old conversations are a privacy risk, so Drinky keeps none by
@@ -89,9 +89,11 @@ reads a built-in reference and can change the config file for you.
   on that path.
 - **Required skills.** The `required_skills` config key pairs a path pattern with a skill. The
   `write` and `edit` tools refuse a matching file until the conversation holds the skill.
-- **Subagents.** The `subagent` tool starts a second Drinky with a model of any signed-in account.
-  For example, a GPT model can review the work of a Claude conversation.
-- **Headless mode.** The `drinky run` command answers one prompt from stdin.
+- **Subagents.** A subagent can use a model of any signed-in account. The `subagent` tool runs alone
+  and can change files and run commands. The `readonly_subagent` tool can search and read local
+  files. Drinky can run up to four read-only subagents in parallel.
+- **Headless mode.** The `drinky run` command answers one prompt from stdin. Add `--readonly` to
+  limit the model to the tools of a read-only subagent.
 
 The optional `~/.drinky/config.json` file sets instruction files, required skills, limits, and
 interface settings. [`.agents/SYSTEM.md`](.agents/SYSTEM.md) is an example of an instruction file.

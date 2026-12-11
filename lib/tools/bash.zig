@@ -62,7 +62,7 @@ pub const spec: core.Tool = .{
             ),
         },
     },
-    .mutates = true,
+    .execution = .mutating,
 };
 
 const Input = struct {

@@ -43,6 +43,7 @@ pub const Work = struct {
 
         pub const State = union(enum) {
             open: Open,
+            parallel: Parallel,
             closed: Closed,
         };
 
@@ -61,10 +62,60 @@ pub const Work = struct {
             };
         };
 
+        const Parallel = struct {
+            count: usize = 0,
+            phases: std.enums.EnumArray(Phase, usize) = .initFill(0),
+
+            const Phase = std.meta.Tag(application.ToolProgress.Phase);
+
+            fn write(self: *const Parallel, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                for (std.enums.values(Phase)) |phase| {
+                    const count = self.phases.get(phase);
+                    if (count == 0) continue;
+                    const label = switch (phase) {
+                        .starting => "Starting",
+                        .waiting => "Waiting",
+                        .thinking => "Thinking",
+                        .writing => "Writing text",
+                        .retrying => "Retrying",
+                        .calling => "Calling tools",
+                        .running => "Running tools",
+                    };
+                    try writer.print("{s}{s}: {d}", .{ paint.separator, label, count });
+                }
+            }
+        };
+
         pub const Closed = struct {
             status: application.Record.Work.Status,
             tool_call_count: usize,
         };
+
+        pub fn active(live: *const application.Live, names: [][]const u8) State {
+            var parallel: Parallel = .{};
+            var single: ?*const application.ToolProgress.Subagent = null;
+            for (live.calls) |*call| {
+                const running = switch (call.phase) {
+                    .pending => continue,
+                    .running => |*running| running,
+                };
+                const progress = if (running.progress) |*progress| progress else continue;
+                switch (progress.*) {
+                    .bash => {},
+                    .subagent => |*subagent| {
+                        single = subagent;
+                        parallel.count += 1;
+                        parallel.phases.getPtr(std.meta.activeTag(subagent.phase)).* += 1;
+                    },
+                }
+            }
+            if (parallel.count > 1) return .{ .parallel = parallel };
+            if (single) |subagent| return .{ .open = .{
+                .actor = .{ .subagent = .{ .agent = subagent.agent, .context = subagent.context } },
+                .phase = subagent.phase,
+            } };
+            return .{ .open = .{ .actor = .agent, .phase = live.activity(names) orelse .waiting } };
+        }
 
         pub fn write(
             self: *const Summary,
@@ -77,6 +128,9 @@ pub const Work = struct {
                     try writer.print("{s}{t} ", .{ identity_prefix, open.actor });
                     maybe_detail = try writeActivity(writer, &open.phase);
                 },
+                .parallel => |*parallel| try writer.print("{s}{d} subagents", .{
+                    identity_prefix, parallel.count,
+                }),
                 .closed => |*closed| {
                     try writer.print("{s}{t}", .{ identity_prefix, closed.status });
                 },
@@ -102,6 +156,10 @@ pub const Work = struct {
                         for (fields) |field| layout.appendField(field);
                         if (layout.detail) |*detail| detail.fields_outranked = fields.len;
                     },
+                },
+                .parallel => |*parallel| {
+                    try parallel.write(writer);
+                    layout.appendField(.{ .end = writer.buffered().len });
                 },
                 .closed => |*closed| {
                     try writer.print(
@@ -160,7 +218,7 @@ pub const Work = struct {
 
         fn status(self: *const Summary) ?application.Record.Work.Status {
             return switch (self.state) {
-                .open => null,
+                .open, .parallel => null,
                 .closed => |*closed| closed.status,
             };
         }

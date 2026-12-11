@@ -18,16 +18,31 @@ const read_buffer_bytes = 4096;
 
 const drain_reads_max = 64;
 
+const read_only_calls_max = 4;
+
+const common_description = "The subagent answers one prompt in its own conversation. " ++
+    "It sees no part of this conversation, so the prompt must hold the whole task. " ++
+    "It loads the user and project instructions. It cannot start another subagent. " ++
+    "The result holds its final reply. " ++
+    "The call has no time limit. A small lookup costs less without a subagent.";
+
+pub const read_only_spec: core.Tool = .{
+    .name = "readonly_subagent",
+    .description = std.fmt.comptimePrint(
+        "Start a read-only subagent for independent analysis of local files. " ++
+            "It cannot change files, run commands, or access the web. " ++
+            "Drinky runs up to {d} of these calls in parallel. " ++ common_description,
+        .{read_only_calls_max},
+    ),
+    .parameters = spec.parameters,
+    .execution = .{ .limited_read_only = read_only_calls_max },
+};
+
 pub const spec: core.Tool = .{
     .name = "subagent",
-    .description = "Start a subagent: a second Drinky agent that answers one prompt in its own " ++
-        "conversation. The subagent sees no part of this conversation, so the prompt must hold " ++
-        "the whole task. It uses the instructions, the skills, and the tools of this session, " ++
-        "but it cannot start a subagent. The result holds the final reply of the subagent. " ++
-        "A subagent is worthwhile for an independent assessment, or for a large task whose " ++
-        "details this conversation does not need. A small lookup costs less without a " ++
-        "subagent. Drinky runs subagent calls one at a time. " ++
-        "The call has no time limit. The user sees the current phase of the subagent.",
+    .description = "Start a subagent that can change files and run commands. " ++
+        "It can use Git, run tests, and access the web. " ++
+        "Drinky runs this call alone. " ++ common_description,
     .parameters = &.{
         .{
             .name = "prompt",
@@ -47,7 +62,7 @@ pub const spec: core.Tool = .{
                 " (default: the effort of this session)",
         },
     },
-    .mutates = true,
+    .execution = .mutating,
 };
 
 const Input = struct {
@@ -63,6 +78,7 @@ comptime {
 const Request = struct {
     prompt: []const u8,
     agent: core.Tool.Agent,
+    read_only: bool,
 };
 
 const Captured = struct {
@@ -84,6 +100,18 @@ const CollectError = process.SpawnError || std.process.Child.WaitError ||
     ReportPipe.Error || error{ReadFailed};
 
 pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
+    return start(context, input_json, false);
+}
+
+pub fn runReadOnly(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
+    return start(context, input_json, true);
+}
+
+fn start(
+    context: *const Context,
+    input_json: []const u8,
+    read_only: bool,
+) Context.Error!core.Tool.Output {
     const gpa = context.gpa;
     const parsed = try parse.input(Input, gpa, input_json);
     defer parsed.deinit();
@@ -112,6 +140,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
         );
     const request: Request = .{
         .prompt = input.prompt,
+        .read_only = read_only,
         .agent = .{ .model = model, .effort = effort },
     };
     const io = context.host.io;
@@ -250,15 +279,17 @@ fn spawnRun(
         .set = &.{report},
         .dropped = &.{bash.marker_variable},
     });
+    const program = [_]?[*:0]const u8{
+        executable.ptr,
+        "run",
+        "--model",
+        model.ptr,
+        "--effort",
+        @tagName(request.agent.effort),
+        "--readonly",
+    };
     return process.spawn(context, &.{
-        .program = &.{
-            executable.ptr,
-            "run",
-            "--model",
-            model.ptr,
-            "--effort",
-            @tagName(request.agent.effort),
-        },
+        .program = if (request.read_only) &program else program[0 .. program.len - 1],
         .environ = environ.ptr,
         .files = files.*,
         .user_stop = .relay,
@@ -497,18 +528,6 @@ test "a reply keeps its head within the line and byte limits of a read and state
     try testing.expectConditions(&whole, &.{});
 }
 
-fn writeReadings(tmp: *std.testing.TmpDir, reports: []const ReportPipe.Report) !void {
-    const io = std.testing.io;
-    var pipe = try ReportPipe.init();
-    defer pipe.deinit(io);
-    const writer = try testing.reportWriter(&pipe);
-    for (reports) |*report| try writer.send(report);
-    var buffer: [1024]u8 = undefined;
-    const count = try pipe.readQueued(&buffer);
-    try std.testing.expectEqual(@as(usize, 0), try pipe.readQueued(buffer[count..]));
-    try tmp.dir.writeFile(io, .{ .sub_path = "readings", .data = buffer[0..count] });
-}
-
 test "a failed run keeps its partial reply and its failure, and a stop names the stop" {
     const gpa = std.testing.allocator;
     const cases = [_]struct {
@@ -689,7 +708,9 @@ test "the subagent forwards the quota and the credits of a run on the session ac
         .primary = .{ .used_percent = 42, .window_minutes = 300, .reset_seconds = 600 },
     };
     const credits: core.Provider.Credits = .{ .total = 10, .used = 4 };
-    try writeReadings(&tmp, &.{ .{ .quota = quota }, .{ .credits = credits }, .{ .cost = 0.5 } });
+    try testing.writeReadings(&tmp, &.{
+        .{ .quota = quota }, .{ .credits = credits }, .{ .cost = 0.5 },
+    });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
@@ -763,7 +784,7 @@ test "the subagent progress shows the last context reading of its run across pha
         .flags = .{ .permissions = .executable_file },
     });
     const reading: core.Tool.Progress.Context = .{ .tokens = 45_000, .window = 128_000 };
-    try writeReadings(&tmp, &.{
+    try testing.writeReadings(&tmp, &.{
         .{ .phase = .thinking },
         .{ .context = reading },
         .{ .phase = .writing },

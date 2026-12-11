@@ -60,6 +60,13 @@ when the user drops it.
 - Drinky has no account for the [Hetzner Inference API](https://www.hetzner.com/ai/inference-api/).
   The API serves open-weight models through OpenAI- and Anthropic-compatible endpoints. Source:
   <https://docs.hetzner.com/ai/inference-api/overview>.
+- Investigate concurrent refreshes of one sign-in. Two read-only subagents can send the same refresh
+  token. The test in `lib/accounts/oauth/store.zig` covers a rejection after the other instance
+  saves a replacement. Test the reverse order with a fake that delays the save. If the provider
+  rejects one request before the save, `refreshFromStore` can find only the old token. Check whether
+  the run then fails unnecessarily. `Controller.endTurn` skips credential removal for a run. With
+  two interactive sessions, check whether one can remove the old credential before the other saves
+  its replacement. The conditional save then has no matching credential.
 - A failed subagent run leaves only its failure to the parent. On a request failure, `drinky run`
   writes no reply text. The result then holds the error and `[The subagent failed.]`. The parent
   loses the texts, the findings, and the list of changed files of the subagent. A cancel keeps only
@@ -102,22 +109,12 @@ when the user drops it.
 - The instructions do not tell the agent to use Rex tabs. Inside Rex, the agent can open a visual
   preview or a test script in a separate Rex tab without a request. The rule fits a Rex-only
   instruction file from the idea above.
-- A `--readonly` flag can block every write of the tools. Drinky then also leaves out the `write`
-  and `edit` tools. On macOS, the `bash` tool keeps the network and runs in a sandbox that denies
-  writes outside `TMPDIR` and `/tmp`. A subagent saves a refreshed sign-in and drops the models of a
-  rejected account, so the sandbox keeps `auth.json` and `models.json` writable. Drinky starts no
-  second sandbox in a subagent, so the parent must start a read-only subagent with the read-only
-  sandbox. On other systems, a read-only run has no `bash` tool, because Drinky has no sandbox
-  there. A read-only subagent can then run in parallel with other read-only calls. `Tool.mutating`
-  reads only the tool name, so a read-only subagent needs its own tool or a check of the call
-  arguments.
 - With a smaller model, the `second-opinion` skill often misses possible designs. In a new skill,
-  the main agent starts several subagents in parallel and gives them no proposal. Each subagent
-  proposes designs from a different point of view, such as the smallest change or a design from
-  scratch. The main agent merges the designs and compares them with the proposal. A discussion
+  the main agent starts several read-only subagents in parallel and gives them no proposal. Each
+  subagent proposes designs from a different point of view, such as the smallest change or a design
+  from scratch. The main agent merges the designs and compares them with the proposal. A discussion
   between the subagents makes their designs converge
-  ([arXiv 2609.00683](https://arxiv.org/abs/2609.00683)). Parallel subagent calls need the
-  `--readonly` flag.
+  ([arXiv 2609.00683](https://arxiv.org/abs/2609.00683)).
 - Drinky has no sandbox on Linux. [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
   lets a process without special rights limit its own writes, and each child process inherits the
   limit. Zig std has the syscall numbers but no wrappers. The kernel config decides whether Landlock

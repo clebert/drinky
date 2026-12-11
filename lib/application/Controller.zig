@@ -223,7 +223,12 @@ pub const Handle = opaque {
 
 pub const Startup = union(enum) {
     session,
-    run: struct { model: []const u8, effort: core.Provider.Effort, prompt: []const u8 },
+    run: struct {
+        model: []const u8,
+        effort: core.Provider.Effort,
+        prompt: []const u8,
+        read_only: bool = false,
+    },
 };
 pub const Options = struct {
     directories: accounts.json_store.Directories,
@@ -631,6 +636,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
             .directories = directories.*,
             .environ = environ,
             .surface = if (options.startup == .run) .run else .session,
+            .read_only = options.startup == .run and options.startup.run.read_only,
             .frontend = options.frontend,
             .executable = if (options.startup == .run) null else options.executable,
         },
@@ -1389,8 +1395,9 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
     }
     switch (event.*) {
         .setup_dropped => unreachable,
-        .tool_started => |*call| if (core.Tool.mutating(&tools.Registry.specs, call.name)) {
-            self.turns.markMutated();
+        .tool_started => |*call| {
+            const offered = self.harness.tool_registry.offered();
+            if (core.Tool.executionOf(offered, call.name).mutates()) self.turns.markMutated();
         },
         .checkpoint => |revision| {
             self.revision_seen = revision;
@@ -4172,6 +4179,73 @@ test "requests and tools use the selected model and effort across turns" {
     try expectRequest(&rig, 3, "choice:openai-api-key/gpt-5.6-sol:max");
     try expectRequest(&rig, 3, "\"text\":\"check\"");
     try expectRequest(&rig, 3, "\"text\":\"again\"");
+}
+
+test "parallel read-only subagents keep a finished reply and every cost on cancel" {
+    const stream = comptime stream: {
+        var text: []const u8 = "";
+        for ([_][]const u8{ "wait", "finish", "hold" }) |name| {
+            text = text ++ "data: {\"type\":\"response.output_item.done\",\"item\":{" ++
+                "\"id\":\"fc_" ++ name ++ "\",\"type\":\"function_call\"," ++
+                "\"status\":\"completed\"," ++
+                "\"call_id\":\"" ++ name ++ "\",\"name\":\"readonly_subagent\"," ++
+                "\"arguments\":\"{\\\"prompt\\\":\\\"" ++ name ++ "\\\"}\"}}\n\n";
+        }
+        break :stream text ++
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+    };
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .replies = &.{.{ .body = stream }} });
+    defer rig.deinit();
+    try tools.testing.writeReadings(&rig.tree.tmp, &.{ .{ .cost = 0.5 }, .{ .phase = .thinking } });
+    const script =
+        \\#!/bin/sh
+        \\[ "$*" = "run --model openai-api-key/gpt-5.6-sol --effort high --readonly" ] || exit 1
+        \\cat "${0%/*}/readings" >"/dev/fd/$DRINKY_REPORT_FD"
+        \\if [ "$(cat)" = finish ]; then echo Done; else kill -STOP $$; fi
+        \\
+    ;
+    try rig.tree.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "drinky",
+        .data = script,
+        .flags = .{ .permissions = .executable_file },
+    });
+    rig.created.executable = try rig.tree.path("drinky");
+    try rig.restart(.unresumable);
+    const operation = rig.send(&.{ .send_message = "Compare designs." }).operation.?;
+    for (0..256) |_| {
+        const event = try rig.eventOf(.live);
+        defer event.deinit(std.testing.allocator);
+        if (event.live.calls.len != 2) continue;
+        for (event.live.calls) |call| {
+            if (call.phase != .running) break;
+            const progress = call.phase.running.progress orelse break;
+            if (progress.subagent.phase != .thinking) break;
+        } else break;
+    } else return error.TestExpectedSubagents;
+    try expectRefusal(rig.send(&.{ .stop_command = operation }), .stale);
+    try std.testing.expect(rig.send(&.{ .cancel = operation }).accepted());
+    try rig.expectTurn(.canceled);
+    const snapshot = try rig.snapshot();
+    defer snapshot.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(f64, 1.5), snapshot.statistics.cost);
+    try std.testing.expect(!rig.controller.listTurns()[0].drops_mutating_turn);
+    var canceled: usize = 0;
+    var completed: usize = 0;
+    for (snapshot.records) |*record| {
+        if (record.content != .tool_result) continue;
+        const result = &record.content.tool_result;
+        if (result.output.conditions.contains(.canceled)) {
+            try testing.expectContains(result.output.content, "The subagent thought for");
+            canceled += 1;
+        } else {
+            try std.testing.expectEqualStrings("finish", result.description.subject.?.text);
+            try std.testing.expectEqualStrings("Done", result.output.content);
+            completed += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), canceled);
+    try std.testing.expectEqual(@as(usize, 1), completed);
 }
 
 const sleep_call_stream =

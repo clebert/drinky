@@ -2,7 +2,7 @@ const std = @import("std");
 const application = @import("application");
 
 const usage = "Use drinky, drinky --resume path, drinky models, or drinky run " ++
-    "--model account/model --effort level.";
+    "--model account/model --effort level [--readonly].";
 pub const resume_flag = "--resume";
 
 pub const Parsed = union(enum) {
@@ -19,6 +19,7 @@ pub const Terminal = struct {
 pub const Run = struct {
     model: []const u8,
     effort: application.Effort,
+    read_only: bool = false,
 };
 
 pub const Refusal = union(enum) {
@@ -84,23 +85,30 @@ pub fn parse(arguments: []const [:0]const u8) Parsed {
 fn parseRun(arguments: []const [:0]const u8) Parsed {
     var maybe_model: ?[]const u8 = null;
     var maybe_level: ?[]const u8 = null;
+    var read_only = false;
     var index: usize = 0;
-    while (index < arguments.len) : (index += 2) {
+    while (index < arguments.len) : (index += 1) {
         const flag = arguments[index];
+        if (std.mem.eql(u8, flag, "--readonly")) {
+            read_only = true;
+            continue;
+        }
         const slot = if (std.mem.eql(u8, flag, "--model"))
             &maybe_model
         else if (std.mem.eql(u8, flag, "--effort"))
             &maybe_level
         else
             return .{ .refused = .{ .unknown_argument = flag } };
-        if (index + 1 == arguments.len) return .{ .refused = .{ .value_missing = flag } };
-        slot.* = arguments[index + 1];
+        index += 1;
+        if (index == arguments.len or std.mem.startsWith(u8, arguments[index], "--"))
+            return .{ .refused = .{ .value_missing = flag } };
+        slot.* = arguments[index];
     }
     const model = maybe_model orelse return .{ .refused = .model_missing };
     const level = maybe_level orelse return .{ .refused = .effort_missing };
     const effort = std.meta.stringToEnum(application.Effort, level) orelse
         return .{ .refused = .{ .effort_unknown = level } };
-    return .{ .run = .{ .model = model, .effort = effort } };
+    return .{ .run = .{ .model = model, .effort = effort, .read_only = read_only } };
 }
 
 test "the arguments select the terminal, a resume, the models, or a run" {
@@ -131,6 +139,22 @@ test "the arguments select the terminal, a resume, the models, or a run" {
         .{
             .arguments = &.{ "run", "--effort", "low", "--model", "openrouter-api/openai/o5" },
             .expected = .{ .run = .{ .model = "openrouter-api/openai/o5", .effort = .low } },
+        },
+        .{
+            .arguments = &.{ "run", "--readonly", "--model", "a/b", "--effort", "high" },
+            .expected = .{ .run = .{ .model = "a/b", .effort = .high, .read_only = true } },
+        },
+        .{
+            .arguments = &.{ "run", "--model", "a/b", "--effort", "high", "--readonly" },
+            .expected = .{ .run = .{ .model = "a/b", .effort = .high, .read_only = true } },
+        },
+        .{
+            .arguments = &.{ "run", "--model", "--readonly", "--effort", "high" },
+            .expected = .{ .refused = .{ .value_missing = "--model" } },
+        },
+        .{
+            .arguments = &.{"--readonly"},
+            .expected = .{ .refused = .{ .unknown_argument = "--readonly" } },
         },
         .{ .arguments = &.{"chat"}, .expected = .{ .refused = .{ .unknown_argument = "chat" } } },
         .{

@@ -131,6 +131,18 @@ pub fn reportWriter(pipe: *const ReportPipe) !ReportPipe.Writer {
     return ReportPipe.Writer.fromEnvironment(std.testing.io, value);
 }
 
+pub fn writeReadings(tmp: *std.testing.TmpDir, reports: []const ReportPipe.Report) !void {
+    const io = std.testing.io;
+    var pipe = try ReportPipe.init();
+    defer pipe.deinit(io);
+    const writer = try reportWriter(&pipe);
+    for (reports) |*report| try writer.send(report);
+    var buffer: [1024]u8 = undefined;
+    const count = try pipe.readQueued(&buffer);
+    try std.testing.expectEqual(@as(usize, 0), try pipe.readQueued(buffer[count..]));
+    try tmp.dir.writeFile(io, .{ .sub_path = "readings", .data = buffer[0..count] });
+}
+
 const Measured = struct { core.Tool.Measure, u64 };
 
 pub const CancelIo = struct {

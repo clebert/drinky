@@ -112,16 +112,25 @@ const subagents =
     \\
     \\## Subagents
     \\
-    \\The `subagent` tool starts `drinky run` with the executable of this Drinky, not with a
-    \\`drinky` from `PATH`. When Drinky cannot find the path of its executable, it offers no
-    \\`subagent` tool.
+    \\The `subagent` and `readonly_subagent` tools start `drinky run` with the executable of this
+    \\Drinky, not with a `drinky` from `PATH`. Drinky offers neither tool without that path.
     \\
+    \\- `readonly_subagent` adds `--readonly` to the run.
     \\- A subagent saves no choice and signs in to no account.
-    \\- Esc cancels the turn together with its subagent. Ctrl+K stops only the command of the
-    \\  subagent, and the subagent continues.
+    \\- Esc cancels the turn and all its subagents. Ctrl+K stops only a running `bash` command.
+    \\  The subagent continues.
     \\- The cost of the session includes the available costs of each subagent.
     \\
 ;
+
+const read_only_tools = blk: {
+    var list: []const u8 = "";
+    for (application.support.read_only_tool_names, 0..) |name, index| {
+        if (index != 0) list = list ++ ", ";
+        list = list ++ "`" ++ name ++ "`";
+    }
+    break :blk list;
+};
 
 const command_line_section = std.fmt.comptimePrint(
     \\
@@ -132,8 +141,11 @@ const command_line_section = std.fmt.comptimePrint(
     \\  or the terminal sets no `{[token]s}`.
     \\- `drinky models` lists the `account/model` values of each signed-in account with a saved
     \\  model list. The user fetches a list with `{[model_command]s}`.
-    \\- `drinky run --model <account/model> --effort <level>` answers one prompt without a
-    \\  terminal. Both flags are required.
+    \\- `drinky run --model <account/model> --effort <level> [--readonly]` answers one prompt
+    \\  without a terminal. The `--model` and `--effort` flags are required.
+    \\  With `--readonly`, the model can use only these tools: {[read_only_tools]s}.
+    \\  A run can save a refreshed sign-in.
+    \\  If the provider rejects a credential, the run keeps the saved model list.
     \\
     \\A run reads the prompt from stdin and writes the text of its final reply to stdout. The
     \\`--effort` flag takes {[levels]s}.
@@ -145,8 +157,8 @@ const command_line_section = std.fmt.comptimePrint(
     \\
     \\- `{[model]s}`: the `account/model` value of the session. It follows `{[model_command]s}`.
     \\- `{[effort]s}`: the effort level that the user chose. It follows `{[effort_command]s}`.
-    \\- `{[bash]s}`: Drinky refuses to start a run where it is set, so a subagent starts only
-    \\  through the `subagent` tool.
+    \\- `{[bash]s}`: Drinky refuses to start a run where it is set. Use one of the subagent
+    \\  tools to start a subagent.
     \\- `{[nested]s}`: only a run sets it. Drinky refuses to start a run where it is set, so a run
     \\  cannot start another run.
     \\
@@ -163,6 +175,7 @@ const command_line_section = std.fmt.comptimePrint(
     .model_command = reference.line(.model),
     .effort_command = reference.line(.effort),
     .levels = application.support.effort_levels,
+    .read_only_tools = read_only_tools,
     .stop_signal = "SIG" ++ @tagName(application.support.stop_signal),
     .model = application.support.environment.model,
     .effort = application.support.environment.effort,

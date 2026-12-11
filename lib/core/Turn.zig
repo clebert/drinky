@@ -85,8 +85,8 @@ const Read = union(enum) {
 };
 
 const Batch = struct {
-    start: usize,
-    end: usize,
+    ready: std.Io.Event = .unset,
+    finished: ?std.Io.Queue(usize) = null,
 };
 
 const AnswerError = Runner.Error || std.Io.ConcurrentError;
@@ -613,7 +613,7 @@ fn answer(self: *Turn, staging: *Staging) AnswerError!void {
     while (position < calls.len) {
         try self.io.checkCancel();
         const pending = staging.pendingAt(calls[position]);
-        if (Tool.mutating(self.options.tools, pending.call.name)) {
+        if (Tool.executionOf(self.options.tools, pending.call.name).mutates()) {
             pending.started = true;
             self.emit(&.{ .tool_started = pending.call });
             self.publishPending(staging);
@@ -629,62 +629,76 @@ fn answer(self: *Turn, staging: *Staging) AnswerError!void {
             position += 1;
             continue;
         }
-        var batch: Batch = .{ .start = position, .end = position + 1 };
-        while (batch.end < calls.len and batch.end - batch.start < read_only_calls_max and
-            !Tool.mutating(self.options.tools, staging.pendingAt(calls[batch.end]).call.name))
-            batch.end += 1;
-        position += try self.answerBatch(staging, calls, batch);
+        position += try self.answerBatch(staging, calls[position..]);
     }
 }
 
-fn answerBatch(
-    self: *Turn,
-    staging: *Staging,
-    calls: []const usize,
-    batch: Batch,
-) AnswerError!usize {
+fn answerBatch(self: *Turn, staging: *Staging, calls: []const usize) AnswerError!usize {
     var futures: [read_only_calls_max]std.Io.Future(Runner.Error!Tool.Output) = undefined;
     var sinks: [read_only_calls_max]CallSink = undefined;
+    var positions: [read_only_calls_max]usize = undefined;
+    var batch: Batch = .{};
     var spawned: usize = 0;
-    const items = self.history();
-    for (calls[batch.start..batch.end]) |index| {
+    for (calls[0..@min(calls.len, read_only_calls_max)]) |index| {
         const pending = staging.pendingAt(index);
         const call = &pending.call;
+        switch (Tool.executionOf(self.options.tools, call.name)) {
+            .mutating => break,
+            .read_only => {},
+            .limited_read_only => |limit| {
+                std.debug.assert(limit > 0);
+                var count: usize = 0;
+                for (sinks[0..spawned]) |*sink| {
+                    if (std.mem.eql(u8, sink.pending.call.name, call.name)) count += 1;
+                }
+                if (count == limit) break;
+                if (batch.finished == null) batch.finished = .init(&positions);
+            },
+        }
         sinks[spawned] = .{ .turn = self, .pending = pending };
-        const arguments = .{
-            self.options.runner, self.gpa, call, items, self.setup.variables, sinks[spawned].sink(),
-        };
-        futures[spawned] = self.io.concurrent(runCall, arguments) catch break;
+        futures[spawned] = self.io.concurrent(runCall, .{ &sinks[spawned], &batch, spawned }) catch
+            break;
         spawned += 1;
         pending.started = true;
         self.emit(&.{ .tool_started = call.* });
     }
     if (spawned == 0) return error.ConcurrencyUnavailable;
+    batch.ready.set(self.io);
     self.publishPending(staging);
-    var joined: usize = 0;
-    defer for (futures[joined..spawned], joined..) |*future, position| {
+    defer for (futures[0..spawned], 0..) |*future, position| {
+        if (sinks[position].pending.output != null) continue;
         const output = future.cancel(self.io) catch |err| switch (err) {
             error.Canceled => continue,
             error.OutOfMemory => fatal.outOfMemory(),
         };
-        self.settle(staging, calls[batch.start + position], output);
+        self.settle(staging, calls[position], output);
     };
-    while (joined < spawned) : (joined += 1) {
-        const output = try futures[joined].await(self.io);
-        self.settle(staging, calls[batch.start + joined], output);
+    for (0..spawned) |joined| {
+        const position = if (batch.finished) |*finished|
+            finished.getOne(self.io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Closed => unreachable,
+            }
+        else
+            joined;
+        const output = try futures[position].await(self.io);
+        self.settle(staging, calls[position], output);
     }
     return spawned;
 }
 
-fn runCall(
-    runner: Runner,
-    gpa: std.mem.Allocator,
-    call: *const Tool.Call,
-    items: []const Conversation.Item,
-    variables: []const Runner.Variable,
-    sink: Runner.Sink,
-) Runner.Error!Tool.Output {
-    return runner.run(gpa, call, items, variables, sink);
+fn runCall(sink: *CallSink, batch: *Batch, position: usize) Runner.Error!Tool.Output {
+    const turn = sink.turn;
+    try batch.ready.wait(turn.io);
+    defer if (batch.finished) |*finished|
+        finished.putOneUncancelable(turn.io, position) catch unreachable;
+    return turn.options.runner.run(
+        turn.gpa,
+        &sink.pending.call,
+        turn.history(),
+        turn.setup.variables,
+        sink.sink(),
+    );
 }
 
 fn history(self: *const Turn) []const Conversation.Item {

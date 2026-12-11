@@ -7,16 +7,23 @@ const discovery = @import("discovery/root.zig");
 const escape = @import("escape.zig");
 const testing = @import("testing.zig");
 
-const default_core =
+const core_start =
     "# System prompt\n\n" ++
     "You are a coding assistant. You run inside Drinky.\n\n" ++
     "Complete the user's request.\n" ++
     "Use the available tools according to their schemas.\n" ++
-    "Drinky runs adjacent read-only tool calls in parallel.\n" ++
-    "Drinky runs each call that can change files or run commands alone.\n" ++
-    "Read a file before you change it, because an edit must match the current bytes.\n" ++
+    "Drinky runs adjacent read-only tool calls in parallel.\n";
+
+const core_end =
     "Answer a question about Drinky itself from the describe_drinky tool, and never from " ++
     "memory.";
+
+const default_core = core_start ++
+    "Drinky runs each call that can change files or run commands alone.\n" ++
+    "Read a file before you change it, because an edit must match the current bytes.\n" ++ core_end;
+
+const read_only_core = core_start ++
+    "This run is read-only.\nYou cannot change files or run commands.\n" ++ core_end;
 
 const date_timestamp_nanoseconds_max: i96 =
     253_402_300_800 * std.time.ns_per_s - 1;
@@ -25,13 +32,15 @@ const Options = struct {
     current_time: std.Io.Timestamp,
     frontend_instructions: []const u8,
     working_directory: []const u8,
-    bash_timeout_ms: u64,
+    commands: ?struct {
+        bash_timeout_ms: u64,
+        sandbox: ?*const tools.Sandbox,
+    },
     user_instructions: []const discovery.instructions.File,
     project_instructions: *const discovery.instructions.Result,
     skills: []const discovery.skills.Skill,
     required_skills: []const tools.SkillGuard.Rule,
     surface: discovery.skills.Skill.Surface,
-    sandbox: ?*const tools.Sandbox,
 };
 
 const InstructionsOptions = struct {
@@ -52,11 +61,11 @@ fn write(
     writer: *std.Io.Writer,
     options: *const Options,
 ) (std.Io.Writer.Error || error{OutOfMemory})!void {
-    try writer.writeAll(default_core);
+    try writer.writeAll(if (options.commands == null) read_only_core else default_core);
     try writer.writeAll("\n\n## Frontend\n\n");
     try writer.writeAll(options.frontend_instructions);
     try writeEnvironment(gpa, writer, options);
-    try writeSandbox(gpa, writer, options.sandbox);
+    if (options.commands) |commands| try writeSandbox(gpa, writer, commands.sandbox);
     const project_files = options.project_instructions.files();
     try writePrecedence(writer, options);
     if (options.user_instructions.len > 0) try writeInstructions(gpa, writer, &.{
@@ -71,7 +80,7 @@ fn write(
     });
     if (anyAdvertised(options)) try writeSkills(gpa, writer, options);
     if (options.required_skills.len > 0)
-        try writeRequiredSkills(gpa, writer, options.required_skills);
+        try writeRequiredSkills(gpa, writer, options);
 }
 
 fn writePrecedence(writer: *std.Io.Writer, options: *const Options) !void {
@@ -165,10 +174,12 @@ fn writeEnvironment(
     } else {
         try writer.writeAll("  <repository_root />\n");
     }
-    var timeout_buffer: [24]u8 = undefined;
-    try writer.print("  <default_bash_timeout>{s}</default_bash_timeout>\n", .{
-        core.text.duration(&timeout_buffer, @intCast(options.bash_timeout_ms)),
-    });
+    if (options.commands) |commands| {
+        var timeout_buffer: [24]u8 = undefined;
+        try writer.print("  <default_bash_timeout>{s}</default_bash_timeout>\n", .{
+            core.text.duration(&timeout_buffer, @intCast(commands.bash_timeout_ms)),
+        });
+    }
     try writer.writeAll("</environment>");
 }
 
@@ -235,20 +246,25 @@ fn writeSkills(gpa: std.mem.Allocator, writer: *std.Io.Writer, options: *const O
 fn writeRequiredSkills(
     gpa: std.mem.Allocator,
     writer: *std.Io.Writer,
-    rules: []const tools.SkillGuard.Rule,
+    options: *const Options,
 ) !void {
     try writer.writeAll("\n\n## Required skills\n\n");
-    try writer.writeAll(
-        "A rule below pairs a path pattern with a skill file.\n" ++
-            "Drinky sends you the whole skill file after a read, write, or edit call first " ++
+    try writer.writeAll("A rule below pairs a path pattern with a skill file.\n");
+    if (options.commands == null) {
+        try writer.writeAll(
+            "Drinky sends you the whole skill file after you first read a file that matches " ++
+                "the pattern.\nFollow that skill file for every file of that pattern.\n\n",
+        );
+    } else try writer.writeAll(
+        "Drinky sends you the whole skill file after a read, write, or edit call first " ++
             "names a file that the pattern matches.\n" ++
             "Follow that skill file for every file of that pattern.\n" ++
             "Read it yourself before you change such a file with bash.\n" ++
             "Drinky refuses the write tool and the edit tool for a file of that pattern until " ++
-            "the whole skill file is in this conversation.\n\n" ++
-            "<required_skills>\n",
+            "the whole skill file is in this conversation.\n\n",
     );
-    for (rules) |rule| {
+    try writer.writeAll("<required_skills>\n");
+    for (options.required_skills) |rule| {
         try writer.writeAll("  <required_skill pattern=\"");
         try writeEscaped(writer, rule.glob);
         try writer.writeAll("\" skill=\"");
@@ -307,13 +323,12 @@ fn emptyOptions() Options {
         .current_time = .zero,
         .frontend_instructions = testing.frontend_default.instructions,
         .working_directory = "/work",
-        .bash_timeout_ms = 120_000,
+        .commands = .{ .bash_timeout_ms = 120_000, .sandbox = null },
         .user_instructions = &.{},
         .project_instructions = &no_instructions,
         .skills = &.{},
         .required_skills = &.{},
         .surface = .session,
-        .sandbox = null,
     };
 }
 
@@ -566,7 +581,7 @@ test "the sandbox section lists each writable directory after the environment" {
         .protected = &.{},
     };
     var options = emptyOptions();
-    options.sandbox = &sandbox;
+    options.commands.?.sandbox = &sandbox;
     const prompt = try compose(gpa, &options);
     defer gpa.free(prompt);
     try std.testing.expect(std.mem.endsWith(

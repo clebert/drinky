@@ -1664,6 +1664,41 @@ test "read-only calls of one reply run at once, and a mutating call is a barrier
     );
 }
 
+test "a tool limit counts only calls of that tool and keeps the model results in order" {
+    var harness: testing.Harness = undefined;
+    try harness.init(std.testing.allocator, std.testing.io, &.{ .offered = &.{
+        .{
+            .name = "inspect",
+            .description = "Inspect the files.",
+            .parameters = &.{},
+            .execution = .{ .limited_read_only = 2 },
+        },
+        .{ .name = "read", .description = "Read a file.", .parameters = &.{} },
+    } });
+    defer harness.deinit();
+    harness.runner.rendezvous = 3;
+    harness.provider.load(&.{
+        .{ .done = &.{
+            fixture.toolCall(.{ .id = "a", .name = "inspect", .arguments = "{}" }),
+            fixture.toolCall(.{ .id = "b", .name = "read", .arguments = "{}" }),
+            fixture.toolCall(.{ .id = "c", .name = "inspect", .arguments = "{}" }),
+            fixture.toolCall(.{ .id = "d", .name = "inspect", .arguments = "{}" }),
+            fixture.stop_complete,
+        } },
+        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+    });
+    const events = try harness.turn("hi");
+    try std.testing.expect(!harness.runner.timed_out);
+    try std.testing.expectEqual(@as(u32, 3), harness.runner.peak);
+    const last = std.mem.find(u8, events, "tool_started:d").?;
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, events[0..last], "tool_result:"));
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        harness.provider.requests.items[1],
+        "|result:a:done|result:b:done|result:c:done|result:d:done",
+    ));
+}
+
 test "a burst of read-only calls runs at most the bound at a time" {
     var harness: testing.Harness = undefined;
     try harness.init(std.testing.allocator, std.testing.io, &.{});

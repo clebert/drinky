@@ -10,8 +10,8 @@ const describe = @import("describe.zig");
 const testing = @import("testing.zig");
 const wording = @import("wording.zig");
 const nested_refusal = "Drinky cannot start drinky run inside another drinky run process.";
-const bash_refusal = "Drinky cannot start drinky run from the bash tool. Start a subagent with " ++
-    "the subagent tool.";
+const bash_refusal = "Drinky cannot start drinky run from the bash tool. " ++
+    "Use the subagent or readonly_subagent tool.";
 const prompt_missing = "Drinky received no prompt on stdin.";
 const prompt_not_utf8 = "Drinky cannot use the prompt because it is not valid UTF-8.";
 const models_missing = "No signed-in account has a saved model list. Sign in and fetch a " ++
@@ -302,6 +302,7 @@ pub fn run(
         .startup = .{ .run = .{
             .model = request.run.model,
             .effort = request.run.effort,
+            .read_only = request.run.read_only,
             .prompt = request.prompt,
         } },
         .sink = .{ .ptr = &listener, .vtable = &Listener.sink_vtable },
@@ -421,6 +422,56 @@ test "a run uses concise stdout instructions and tool variables and writes only 
     );
     try std.testing.expect(std.mem.find(u8, requests[0], "terminal coding-agent harness") == null);
     try testing.expectContains(requests[1], "marker:1:openai-api-key/gpt-5.6-sol:max");
+}
+
+test "a read-only run offers only inspection tools and refuses a bash call" {
+    var rig: Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = marker_call_stream },
+        .{ .body = providers.testing.reply_stream },
+    } });
+    defer rig.deinit();
+    try std.testing.expect(try run(std.testing.allocator, std.testing.io, &rig.setup(), &.{
+        .run = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high, .read_only = true },
+        .prompt = "Inspect the project.",
+    }));
+    const requests = rig.transport.requests.items;
+    try std.testing.expectEqual(@as(usize, 2), requests.len);
+    try testing.expectContains(requests[0], "This run is read-only.");
+    for (application.support.read_only_tool_names) |name| {
+        var buffer: [64]u8 = undefined;
+        const field = try std.mem.print(&buffer, "\"name\":\"{s}\"", .{name});
+        try testing.expectContains(requests[0], field);
+    }
+    for ([_][]const u8{
+        "default_bash_timeout",
+        "writable_directories",
+        "\"name\":\"bash\"",
+        "\"name\":\"write\"",
+        "\"name\":\"edit\"",
+        "\"name\":\"subagent\"",
+        "\"name\":\"readonly_subagent\"",
+    }) |text| try std.testing.expect(std.mem.find(u8, requests[0], text) == null);
+    try testing.expectContains(requests[1], "Drinky does not recognize the tool bash.");
+}
+
+test "the reference says that a run keeps the saved model list after a credential rejection" {
+    var rig: Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = application.testing.describe_call_stream },
+        .{ .body = providers.testing.reply_stream },
+    } });
+    defer rig.deinit();
+    try std.testing.expect(try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "Describe Drinky."));
+    const document = rig.transport.requests.items[1];
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(
+        u8,
+        document,
+        "the models of a rejected account",
+    ));
+    try testing.expectContains(document, "A run can save a refreshed sign-in.");
+    try testing.expectContains(document, "If the provider rejects a credential, the run keeps " ++
+        "the saved model list.");
 }
 
 test "a run reports its charge internally and keeps its answer output unchanged" {

@@ -141,36 +141,15 @@ pub const Turn = struct {
             .calls = self.calls.items,
             .thinking = self.thinking and !options.verbose,
         };
-        const open: ui.Block.Work.Summary.Open = if (self.runningSubagent()) |subagent| .{
-            .actor = .{ .subagent = .{ .agent = subagent.agent, .context = subagent.context } },
-            .phase = subagent.phase,
-        } else .{
-            .actor = .agent,
-            .phase = live.activity(names) orelse .waiting,
-        };
         const summary: ui.Block.Work.Summary = .{
             .elapsed_ms = elapsed_ms,
-            .state = .{ .open = open },
+            .state = ui.Block.Work.Summary.active(&live, names),
         };
         self.work_line.clearRetainingCapacity();
         var out: std.Io.Writer.Allocating = .fromArrayList(gpa, &self.work_line);
         defer self.work_line = out.toArrayList();
         summary.write(&out.writer, &self.work_layout) catch return error.OutOfMemory;
         return ui.Block.Work.box(out.written(), &self.work_layout, null);
-    }
-
-    fn runningSubagent(self: *const Turn) ?*const application.ToolProgress.Subagent {
-        for (self.calls.items) |*call| switch (call.phase) {
-            .pending => {},
-            .running => |*running| {
-                const progress = if (running.progress) |*progress| progress else continue;
-                switch (progress.*) {
-                    .subagent => |*subagent| return subagent,
-                    .bash => {},
-                }
-            },
-        };
-        return null;
     }
 };
 
@@ -3097,6 +3076,55 @@ test "a turn segment grows without an update and an update returns it to its bas
     } });
     try rig.paintInto(&emulator, size);
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
+}
+
+test "parallel subagents share phase counts until only one remains" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    try rig.start("Compare designs.");
+    const calls = [_]core.Tool.Call{
+        .{ .id = "a", .name = "readonly_subagent", .arguments = "{\"prompt\":\"First.\"}" },
+        .{ .id = "b", .name = "readonly_subagent", .arguments = "{\"prompt\":\"Second.\"}" },
+        .{ .id = "c", .name = "readonly_subagent", .arguments = "{\"prompt\":\"Third.\"}" },
+    };
+    for (calls) |call| try rig.apply(&.{ .tool_call_started = call.name });
+    for (calls) |call| try rig.apply(&.{ .tool_started = call });
+    for (calls, 0..) |call, index| {
+        try rig.apply(&.{ .tool_progress = .{ .call_id = call.id, .progress = .{ .subagent = .{
+            .agent = .{ .model = if (index == 0) "a/first" else "b/other", .effort = .high },
+            .phase = if (index == 0) .thinking else .waiting,
+            .phase_started_ms = 0,
+            .reports = 1,
+        } } } });
+    }
+    rig.time.awake_ms = 7_000;
+    const identity = "Work: 3 subagents";
+    const timed = identity ++ " · Time: 7s";
+    for ([_]bool{ true, false }) |verbose| {
+        rig.screen.setVerbose(verbose);
+        for ([_]struct { columns: usize, row: []const u8 }{
+            .{ .columns = 100, .row = timed ++ " · Waiting: 2 · Thinking: 1" },
+            .{ .columns = 40, .row = timed },
+            .{ .columns = 17, .row = identity },
+        }) |case| {
+            const painted = try rig.paintPlain(case.columns);
+            defer gpa.free(painted);
+            try expectSummary(painted, case.row);
+        }
+    }
+    for (calls[1..]) |call| try rig.apply(&.{ .tool_result = .{
+        .call = call,
+        .output = .{ .content = "Done." },
+    } });
+    rig.screen.setVerbose(true);
+    const single = try rig.paintPlain(100);
+    defer gpa.free(single);
+    try expectSummary(single, "Work: subagent thinks · Time: 7s · Model: a/first · Effort: high");
+    try testing.expectContains(single, "Tool: readonly_subagent (complete)");
+    try testing.expectContains(single, "Model: b/other");
+    try testing.expectContains(single, "Second.");
 }
 
 test "a subagent work row drops the effort, model, description, context, and time in order" {

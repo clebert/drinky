@@ -22,7 +22,7 @@ pub const spec: core.Tool = .{
             .description = "Complete content that replaces the file",
         },
     },
-    .mutates = true,
+    .execution = .mutating,
 };
 
 const Input = struct {
