@@ -142,7 +142,7 @@ pub const Turn = struct {
             .thinking = self.thinking and !options.verbose,
         };
         const open: ui.Block.Work.Summary.Open = if (self.runningSubagent()) |subagent| .{
-            .actor = .{ .subagent = .{ .context = subagent.context } },
+            .actor = .{ .subagent = .{ .agent = subagent.agent, .context = subagent.context } },
             .phase = subagent.phase,
         } else .{
             .actor = .agent,
@@ -3099,7 +3099,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 }
 
-test "a subagent work row drops the command description, then the context, then the time" {
+test "a subagent work row drops the effort, model, description, context, and time in order" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3124,26 +3124,32 @@ test "a subagent work row drops the command description, then the context, then 
     rig.time.awake_ms = 180_000;
     const thinking = try rig.paintPlain(120);
     defer gpa.free(thinking);
-    try expectSummary(thinking, "Work: subagent thinks · Time: 3m 0s");
+    const model = " · Model: openai-api-key/gpt-5.6-sol";
+    const effort = " · Effort: high";
+    try expectSummary(thinking, "Work: subagent thinks · Time: 3m 0s" ++ model ++ effort);
 
     rig.time.awake_ms = 184_000;
     try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
         .agent = agent,
         .phase = .{ .running = .{
             .names = &.{"bash"},
-            .command = .{ .description = "Run the tests" },
+            .command = .{ .description = "Run the complete test suite in safe mode" },
         } },
         .phase_started_ms = 184_000,
         .reports = 2,
         .context = .{ .tokens = 58_000, .window = 128_000 },
     } } } });
     rig.time.awake_ms = 904_000;
-    const identity = "Work: subagent runs bash: Run the tests · Time: 15m 4s · Context: 45%";
+    const identity = "Work: subagent runs bash: Run the complete test suite in safe mode · " ++
+        "Time: 15m 4s · Context: 45%";
     const reduced = "Work: subagent runs bash";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{ .columns = 80, .expected = identity },
-        .{ .columns = 69, .expected = identity },
-        .{ .columns = 68, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
+        .{ .columns = 147, .expected = identity ++ model ++ effort },
+        .{ .columns = 146, .expected = identity ++ model },
+        .{ .columns = 132, .expected = identity ++ model },
+        .{ .columns = 131, .expected = identity },
+        .{ .columns = 96, .expected = identity },
+        .{ .columns = 95, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
         .{ .columns = 54, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
         .{ .columns = 53, .expected = reduced ++ " · Time: 15m 4s" },
         .{ .columns = 39, .expected = reduced ++ " · Time: 15m 4s" },
@@ -3184,7 +3190,11 @@ test "the context gauge of a subagent work row takes the words and roles of the 
         } } } });
         const plain = try rig.paintPlain(120);
         defer gpa.free(plain);
-        const row = try gpa.print("Work: subagent thinks · Time: 0s · Context: {s}", .{case.shown});
+        const row = try gpa.print(
+            "Work: subagent thinks · Time: 0s · Context: {s} · " ++
+                "Model: openai-api-key/gpt-5.6-sol · Effort: high",
+            .{case.shown},
+        );
         defer gpa.free(row);
         try expectSummary(plain, row);
         const status = try gpa.print("Context: {s} (", .{case.shown});
@@ -3228,7 +3238,11 @@ test "a subagent phase shows each tool name on one row" {
     } } } });
     const painted = try rig.paintPlain(120);
     defer gpa.free(painted);
-    try expectSummary(painted, "Work: subagent runs read [31mfile, grep · Time: 0s");
+    try expectSummary(
+        painted,
+        "Work: subagent runs read [31mfile, grep · Time: 0s · " ++
+            "Model: openai-api-key/gpt-5.6-sol · Effort: high",
+    );
 }
 
 test "a turn keeps the caret of the editor visible on every frame" {

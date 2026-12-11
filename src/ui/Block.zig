@@ -4,6 +4,7 @@ const format = @import("../format.zig");
 
 const core = @import("core");
 const terminal = @import("terminal");
+const agent = @import("agent.zig");
 const Caption = @import("Caption.zig");
 const gauge = @import("gauge.zig");
 const markdown = @import("markdown.zig");
@@ -55,6 +56,7 @@ pub const Work = struct {
             };
 
             pub const Subagent = struct {
+                agent: application.ToolAgent,
                 context: ?application.ToolProgress.Context,
             };
         };
@@ -69,17 +71,17 @@ pub const Work = struct {
             writer: *std.Io.Writer,
             layout: *Layout,
         ) std.Io.Writer.Error!void {
-            var detail: ?paint.Metadata.Identity.Detail = null;
+            var maybe_detail: ?paint.Metadata.Identity.Detail = null;
             switch (self.state) {
                 .open => |*open| {
                     try writer.print("{s}{t} ", .{ identity_prefix, open.actor });
-                    detail = try writeActivity(writer, &open.phase);
+                    maybe_detail = try writeActivity(writer, &open.phase);
                 },
                 .closed => |*closed| {
                     try writer.print("{s}{t}", .{ identity_prefix, closed.status });
                 },
             }
-            layout.* = .{ .identity_end = writer.buffered().len, .detail = detail };
+            layout.* = .{ .identity_end = writer.buffered().len, .detail = maybe_detail };
             var time_buffer: [24]u8 = undefined;
             const time = format.durationSeconds(&time_buffer, self.elapsed_ms);
             try writer.print("{s}Time: {s}", .{ paint.separator, time });
@@ -88,13 +90,17 @@ pub const Work = struct {
                 .open => |*open| switch (open.actor) {
                     .agent => {},
                     .subagent => |*subagent| {
-                        const context = subagent.context orelse return;
-                        try writer.writeAll(paint.separator);
-                        const accent = try gauge.writeContext(writer, &.{
-                            .context = context,
-                            .form = .short,
-                        });
-                        layout.appendField(.{ .end = writer.buffered().len, .accent = accent });
+                        if (subagent.context) |context| {
+                            try writer.writeAll(paint.separator);
+                            const accent = try gauge.writeContext(writer, &.{
+                                .context = context,
+                                .form = .short,
+                            });
+                            layout.appendField(.{ .end = writer.buffered().len, .accent = accent });
+                        }
+                        const fields = try agent.write(writer, &subagent.agent);
+                        for (fields) |field| layout.appendField(field);
+                        if (layout.detail) |*detail| detail.fields_outranked = fields.len;
                     },
                 },
                 .closed => |*closed| {
@@ -171,7 +177,7 @@ pub const Work = struct {
     pub const Layout = struct {
         identity_end: usize = 0,
         detail: ?paint.Metadata.Identity.Detail = null,
-        field_buffer: [2]paint.Metadata.Field = @splat(.{ .end = 0 }),
+        field_buffer: [4]paint.Metadata.Field = @splat(.{ .end = 0 }),
         field_count: usize = 0,
 
         fn appendField(self: *Layout, field: paint.Metadata.Field) void {
@@ -1363,35 +1369,38 @@ test "a work summary reduces to one row and takes the color of its state" {
 }
 
 test "an open work summary words each phase with a verb and keeps a command description" {
-    const time = " · Time: 0s";
+    const fields = " · Time: 0s · Model: a/m · Effort: low";
     const cases = [_]struct { phase: application.ToolProgress.Phase, expected: []const u8 }{
-        .{ .phase = .starting, .expected = "Work: subagent starts" ++ time },
-        .{ .phase = .waiting, .expected = "Work: subagent waits for the model" ++ time },
-        .{ .phase = .thinking, .expected = "Work: subagent thinks" ++ time },
-        .{ .phase = .writing, .expected = "Work: subagent writes text" ++ time },
-        .{ .phase = .retrying, .expected = "Work: subagent retries the request" ++ time },
+        .{ .phase = .starting, .expected = "Work: subagent starts" ++ fields },
+        .{ .phase = .waiting, .expected = "Work: subagent waits for the model" ++ fields },
+        .{ .phase = .thinking, .expected = "Work: subagent thinks" ++ fields },
+        .{ .phase = .writing, .expected = "Work: subagent writes text" ++ fields },
+        .{ .phase = .retrying, .expected = "Work: subagent retries the request" ++ fields },
         .{
             .phase = .{ .calling = &.{ "read", "grep" } },
-            .expected = "Work: subagent calls read, grep" ++ time,
+            .expected = "Work: subagent calls read, grep" ++ fields,
         },
         .{
             .phase = .{ .running = .{
                 .names = &.{"bash"},
                 .command = .{ .description = " Run the\n tests " },
             } },
-            .expected = "Work: subagent runs bash: Run the tests" ++ time,
+            .expected = "Work: subagent runs bash: Run the tests" ++ fields,
         },
         .{
             .phase = .{ .running = .{
                 .names = &.{"bash"},
                 .command = .{ .description = " \t\n" },
             } },
-            .expected = "Work: subagent runs bash" ++ time,
+            .expected = "Work: subagent runs bash" ++ fields,
         },
     };
     for (cases) |case| {
         const summary: Work.Summary = .{ .elapsed_ms = 0, .state = .{ .open = .{
-            .actor = .{ .subagent = .{ .context = null } },
+            .actor = .{ .subagent = .{
+                .agent = .{ .model = "a/m", .effort = .low },
+                .context = null,
+            } },
             .phase = case.phase,
         } } };
         const row = summary.row();

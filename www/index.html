@@ -359,7 +359,9 @@
                 ><span class="activity">Work: agent waits for the model</span
                 ><span class="work-detail" hidden>: <span class="description"></span></span></span
               ><span class="dim time"> · Time: <span class="elapsed">0s</span></span
-              ><span class="dim work-context" hidden></span>
+              ><span class="dim work-context" hidden></span
+              ><span class="dim work-model" hidden> · Model: anthropic-plan/claude-opus-5-5</span
+              ><span class="dim work-effort" hidden> · Effort: high</span>
             </p>
             <div class="edge top"></div>
             <div class="editor"><span class="cursor"></span></div>
@@ -493,6 +495,9 @@ zig build -Doptimize=safe
       const elapsed = document.querySelector(".elapsed");
       const time = document.querySelector(".time");
       const workContext = document.querySelector(".work-context");
+      const workModel = document.querySelector(".work-model");
+      const workEffort = document.querySelector(".work-effort");
+      const workParts = [time, workContext, workModel, workEffort];
       const topEdge = document.querySelector(".top");
       const bottomEdge = document.querySelector(".bottom");
       const probe = document.createElement("span");
@@ -604,23 +609,31 @@ zig build -Doptimize=safe
       }
 
       function workFields(phase, shownTime, subagentTokens) {
-        const fields = [` · Time: ${shownTime}`];
-        if (phase.text.startsWith("Work: subagent") && subagentTokens !== undefined) {
-          const percent = Math.round((subagentTokens / subagentContextWindow) * 100);
-          fields.push(` · Context: ${percent}%`);
+        const fields = [{ part: time, text: ` · Time: ${shownTime}` }];
+        if (!phase.text.startsWith("Work: subagent")) {
+          return { fields, outranking: fields.length };
         }
-        return fields;
+        if (subagentTokens !== undefined) {
+          const percent = Math.round((subagentTokens / subagentContextWindow) * 100);
+          fields.push({ part: workContext, text: ` · Context: ${percent}%` });
+        }
+        const outranking = fields.length;
+        for (const part of [workModel, workEffort]) fields.push({ part, text: part.textContent });
+        return { fields, outranking };
       }
 
-      function fitWork(phase, fields, columns) {
+      function fitWork(phase, work, columns) {
         const detail = phase.description ? `: ${phase.description}` : "";
-        const width = (count) => fields.slice(0, count).reduce((sum, text) => sum + text.length, 0);
-        if (phase.text.length + detail.length + width(fields.length) <= columns) {
-          return { detail, kept: fields.length };
-        }
-        let kept = fields.length;
-        while (kept > 0 && phase.text.length + width(kept) > columns) kept -= 1;
-        return { detail: "", kept };
+        const width = (count) =>
+          work.fields.slice(0, count).reduce((sum, field) => sum + field.text.length, 0);
+        const keptFields = (identityColumns) => {
+          let kept = work.fields.length;
+          while (kept > 0 && identityColumns + width(kept) > columns) kept -= 1;
+          return kept;
+        };
+        const whole = keptFields(phase.text.length + detail.length);
+        if (whole >= work.outranking) return { detail, kept: whole };
+        return { detail: "", kept: Math.min(keptFields(phase.text.length), work.outranking) };
       }
 
       function drawSegment(columns, tick, quietTicks) {
@@ -643,8 +656,8 @@ zig build -Doptimize=safe
         const glyphWidth = probe.getBoundingClientRect().width / 10;
         const columns = Math.max(1, Math.floor(topEdge.clientWidth / glyphWidth));
         const state = statusAt(ms);
-        const fields = workFields(phase, shownTime, state.subagentTokens);
-        const fit = fitWork(phase, fields, columns);
+        const work = workFields(phase, shownTime, state.subagentTokens);
+        const fit = fitWork(phase, work, columns);
         if (activity.textContent !== phase.text) activity.textContent = phase.text;
         const shownDescription = fit.detail ? phase.description : "";
         if (description.textContent !== shownDescription) {
@@ -652,10 +665,10 @@ zig build -Doptimize=safe
         }
         workDetail.hidden = !fit.detail;
         if (elapsed.textContent !== shownTime) elapsed.textContent = shownTime;
-        time.hidden = fit.kept < 1;
-        const contextText = fields[1] ?? "";
+        const contextText = work.fields.find((field) => field.part === workContext)?.text ?? "";
         if (workContext.textContent !== contextText) workContext.textContent = contextText;
-        workContext.hidden = fit.kept < 2;
+        const shownParts = work.fields.slice(0, fit.kept).map((field) => field.part);
+        for (const part of workParts) part.hidden = !shownParts.includes(part);
         drawStatus(state, columns);
         const tick = still.matches ? 0 : Math.floor(runMs / frameMs);
         const phaseStartTick = Math.floor((runMs - (ms - startedMs)) / frameMs);

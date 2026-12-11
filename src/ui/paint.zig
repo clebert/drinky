@@ -158,6 +158,7 @@ pub const Metadata = struct {
             start: usize,
             emphasis_start: usize,
             end: usize,
+            fields_outranked: usize = 0,
         };
     };
 
@@ -445,12 +446,12 @@ const Fitted = struct { whole: bool, kept: ?usize };
 
 fn fitMetadata(text: []const u8, metadata: *const Metadata, columns: usize) Fitted {
     const whole = keptFields(text, metadata, .{ .columns = columns, .whole = true });
-    if (metadata.identity.detail == null) return .{ .whole = true, .kept = whole };
-    if (whole) |kept| if (kept == metadata.fields.len) return .{ .whole = true, .kept = kept };
-    return .{
-        .whole = false,
-        .kept = keptFields(text, metadata, .{ .columns = columns, .whole = false }),
-    };
+    const detail = metadata.identity.detail orelse return .{ .whole = true, .kept = whole };
+    const outranking = metadata.fields.len - detail.fields_outranked;
+    if (whole) |kept| if (kept >= outranking) return .{ .whole = true, .kept = kept };
+    const kept = keptFields(text, metadata, .{ .columns = columns, .whole = false }) orelse
+        return .{ .whole = false, .kept = null };
+    return .{ .whole = false, .kept = @min(kept, outranking) };
 }
 
 fn keptFields(text: []const u8, metadata: *const Metadata, options: struct {

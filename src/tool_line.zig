@@ -116,7 +116,10 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
         );
     }
     if (output.measures.get(.exit_code)) |code| try parts.print("Exit code: {d}", .{code});
-    if (options.agent) |*agent| try writeAgent(parts, agent);
+    if (options.agent) |*agent| {
+        const fields = try ui.agent.write(parts.writer, agent);
+        try parts.fields.appendSlice(parts.gpa, &fields);
+    }
     const input_kind: ?ui.paint.Box.Input.Kind = if (options.subject_kind) |kind| switch (kind) {
         .command => .command,
         .prompt => .prompt,
@@ -153,13 +156,6 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
         try parts.writer.print("\nError: {s}", .{output.content});
     }
     return identity;
-}
-
-fn writeAgent(parts: *Parts, agent: *const application.ToolAgent) !void {
-    const model = try parts.gpa.dupe(u8, agent.model);
-    defer parts.gpa.free(model);
-    try parts.print("Model: {s}", .{format.singleLine(model)});
-    try parts.print("Effort: {s}", .{@tagName(agent.effort)});
 }
 
 const stops = [_]struct { condition: application.ToolCondition, name: []const u8 }{

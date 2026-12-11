@@ -1,3 +1,4 @@
+pub const agent = @import("agent.zig");
 pub const Block = @import("Block.zig");
 pub const Caption = @import("Caption.zig");
 pub const Editor = @import("Editor.zig");
