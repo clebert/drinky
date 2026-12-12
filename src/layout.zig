@@ -358,11 +358,10 @@ const test_status: ui.status.Info = .{
     .branch = "main",
     .context_tokens = 0,
     .cache = null,
-    .cost = 0,
     .context_window = 1000,
     .model = "footerqq",
     .effort = "high",
-    .account = "anthropic-plan",
+    .account = "anthropic-claude",
     .quota = null,
     .credits = null,
 };
@@ -500,7 +499,7 @@ test "the prompt and turn tails show the editor caption above the editor" {
         defer gpa.free(painted);
 
         const failure = std.mem.find(u8, painted, "the turn failed").?;
-        const title = std.mem.find(u8, painted, "Sign in: anthropic-plan").?;
+        const title = std.mem.find(u8, painted, "Sign in: anthropic-claude").?;
         const control = std.mem.find(u8, painted, "Enter: Replay callback URL").?;
         const draft = std.mem.find(u8, painted, "draft text").?;
         const footer = std.mem.find(u8, painted, "footerqq").?;
@@ -520,7 +519,7 @@ test "the prompt and turn tails show the editor caption above the editor" {
 }
 
 const editor_caption: ui.Caption = .{
-    .title = "Sign in: anthropic-plan",
+    .title = "Sign in: anthropic-claude",
     .controls = "Enter: Replay callback URL · Esc: Cancel",
 };
 

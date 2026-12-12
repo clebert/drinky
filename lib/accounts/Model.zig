@@ -7,8 +7,6 @@ const testing = @import("testing.zig");
 
 const Model = @This();
 
-pub const tokens_per_million = 1_000_000.0;
-
 pub const name_bytes_max = 128;
 
 name_buffer: [name_bytes_max]u8,
@@ -18,37 +16,13 @@ served_length: ?u8,
 efforts: std.EnumSet(core.Provider.Effort),
 efforts_denied: bool,
 thinking: Thinking,
-tools: Tools,
 context_window: ?u64,
 tokens_max: ?u32,
-price: ?Price,
 
 pub const Thinking = enum {
     unknown,
     supported,
     unsupported,
-};
-
-pub const Tools = enum {
-    unknown,
-    supported,
-    unsupported,
-};
-
-pub const Price = struct {
-    input: f64,
-    output: f64,
-    cache_read: f64,
-    cache_write: f64,
-    long_context: ?LongContext = null,
-
-    pub const LongContext = struct {
-        prompt_tokens_min: u64,
-        input: f64,
-        output: f64,
-        cache_read: f64,
-        cache_write: f64,
-    };
 };
 
 pub fn init(id: []const u8) error{BadModelName}!Model {
@@ -61,10 +35,8 @@ pub fn init(id: []const u8) error{BadModelName}!Model {
         .efforts = .empty,
         .efforts_denied = false,
         .thinking = .unknown,
-        .tools = .unknown,
         .context_window = null,
         .tokens_max = null,
-        .price = null,
     };
     @memcpy(model.name_buffer[0..id.len], id);
     return model;
@@ -136,10 +108,8 @@ pub fn eql(self: *const Model, other: *const Model) bool {
         self.efforts.eql(other.efforts) and
         self.efforts_denied == other.efforts_denied and
         self.thinking == other.thinking and
-        self.tools == other.tools and
         std.meta.eql(self.context_window, other.context_window) and
-        std.meta.eql(self.tokens_max, other.tokens_max) and
-        std.meta.eql(self.price, other.price);
+        std.meta.eql(self.tokens_max, other.tokens_max);
 }
 
 pub fn takesEffort(self: *const Model) bool {
@@ -170,28 +140,14 @@ pub fn outputLimitUnknown(self: *const Model, account: *const Account) bool {
     return self.tokens_max == null and account.requiresOutputLimit();
 }
 
-pub fn cost(self: *const Model, usage: *const core.Provider.Usage) ?f64 {
-    const price = self.price orelse return null;
-    if (price.long_context) |tier| {
-        if (usage.prompt() >= tier.prompt_tokens_min) return charge(&.{
-            .input = tier.input,
-            .output = tier.output,
-            .cache_read = tier.cache_read,
-            .cache_write = tier.cache_write,
-        }, usage);
-    }
-    return charge(&price, usage);
+pub fn authorOf(model_name: []const u8) []const u8 {
+    const separator = std.mem.findScalar(u8, model_name, '/') orelse return model_name;
+    return model_name[0..separator];
 }
 
-fn charge(rates: *const Price, usage: *const core.Provider.Usage) f64 {
-    return (rates.input * asFloat(usage.input) +
-        rates.output * asFloat(usage.output) +
-        rates.cache_read * asFloat(usage.cache_read) +
-        rates.cache_write * asFloat(usage.cache_write)) / tokens_per_million;
-}
-
-fn asFloat(count: u64) f64 {
-    return @floatFromInt(count);
+pub fn withoutAuthor(model_name: []const u8) []const u8 {
+    const separator = std.mem.findScalar(u8, model_name, '/') orelse return model_name;
+    return model_name[separator + 1 ..];
 }
 
 test init {
@@ -202,9 +158,7 @@ test init {
     try std.testing.expectEqual(@as(?u64, null), model.context_window);
     try std.testing.expectEqual(@as(?u32, null), model.tokens_max);
     try std.testing.expectEqual(Thinking.unknown, model.thinking);
-    try std.testing.expectEqual(Tools.unknown, model.tools);
     try std.testing.expect(!model.efforts_denied);
-    try std.testing.expect(model.price == null);
 
     try std.testing.expectError(error.BadModelName, init(""));
     const over = core.text.repeat("x", name_bytes_max + 1);
@@ -255,19 +209,6 @@ test eql {
     other.addEffort(.high);
     try std.testing.expect(!twin.eql(&other));
 
-    var priced = init("claude-opus-5") catch unreachable;
-    priced.price = .{ .input = 3, .output = 15, .cache_read = 0.3, .cache_write = 3.75 };
-    try std.testing.expect(!fetched.eql(&priced));
-    var tiered = priced;
-    tiered.price.?.long_context = .{
-        .prompt_tokens_min = 200_000,
-        .input = 6,
-        .output = 30,
-        .cache_read = 0.6,
-        .cache_write = 7.5,
-    };
-    try std.testing.expect(!priced.eql(&tiered));
-
     var denied = init("claude-opus-5") catch unreachable;
     denied.efforts_denied = true;
     try std.testing.expect(!fetched.eql(&denied));
@@ -275,10 +216,6 @@ test eql {
     var thinks = init("claude-opus-5") catch unreachable;
     thinks.thinking = .supported;
     try std.testing.expect(!fetched.eql(&thinks));
-
-    var tool_state = init("claude-opus-5") catch unreachable;
-    tool_state.tools = .unsupported;
-    try std.testing.expect(!fetched.eql(&tool_state));
 
     var aliased = init("claude-opus-5") catch unreachable;
     aliased.serveAs("claude-opus-5-20260101") catch unreachable;
@@ -393,72 +330,9 @@ test takesEffort {
 
 test outputLimitUnknown {
     var model = try init("claude-opus-5");
-    try std.testing.expect(model.outputLimitUnknown(&Account.table[testing.anthropic_plan]));
-    try std.testing.expect(!model.outputLimitUnknown(&Account.table[testing.openai_plan]));
-    try std.testing.expect(!model.outputLimitUnknown(&Account.table[testing.google_cloud_key]));
+    try std.testing.expect(model.outputLimitUnknown(&Account.table[testing.anthropic_claude]));
+    try std.testing.expect(!model.outputLimitUnknown(&Account.table[testing.openai_codex]));
 
     model.tokens_max = 64_000;
     for (&Account.table) |*account| try std.testing.expect(!model.outputLimitUnknown(account));
-}
-
-test cost {
-    var model = try init("priced");
-    const usage: core.Provider.Usage = .{
-        .input = 1_000_000,
-        .output = 1_000_000,
-        .cache_read = 1_000_000,
-        .cache_write = 1_000_000,
-    };
-    try std.testing.expectEqual(@as(?f64, null), model.cost(&usage));
-
-    model.price = .{ .input = 3, .output = 15, .cache_read = 0.3, .cache_write = 3.75 };
-    try std.testing.expectApproxEqAbs(@as(f64, 22.05), model.cost(&usage).?, 1e-9);
-}
-
-test "a prompt at the threshold bills every token at the long-context rates" {
-    var model = try init("tiered");
-    model.price = .{
-        .input = 2,
-        .output = 10,
-        .cache_read = 0.2,
-        .cache_write = 2.5,
-        .long_context = .{
-            .prompt_tokens_min = 200_000,
-            .input = 4,
-            .output = 20,
-            .cache_read = 0.4,
-            .cache_write = 5,
-        },
-    };
-
-    const under: core.Provider.Usage = .{
-        .input = 100_000,
-        .cache_read = 50_000,
-        .cache_write = 49_999,
-        .output = 1_000_000,
-    };
-    try std.testing.expectApproxEqAbs(
-        (2 * 0.1 + 0.2 * 0.05 + 2.5 * 0.049999 + 10),
-        model.cost(&under).?,
-        1e-9,
-    );
-
-    const at: core.Provider.Usage = .{
-        .input = 100_000,
-        .cache_read = 50_000,
-        .cache_write = 50_000,
-        .output = 1_000_000,
-    };
-    try std.testing.expectApproxEqAbs(
-        (4 * 0.1 + 0.4 * 0.05 + 5 * 0.05 + 20),
-        model.cost(&at).?,
-        1e-9,
-    );
-
-    model.price.?.long_context = null;
-    try std.testing.expectApproxEqAbs(
-        (2 * 0.1 + 0.2 * 0.05 + 2.5 * 0.05 + 10),
-        model.cost(&at).?,
-        1e-9,
-    );
 }

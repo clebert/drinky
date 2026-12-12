@@ -28,8 +28,6 @@ pub const Options = struct {
     access: Access,
     timeouts: providers.Transport.Timeouts = .{},
     codex_account_id: []const u8 = "",
-    project: []const u8 = "",
-    location: providers.Gemini.Location = .global,
     transport: ?providers.Transport = null,
 };
 
@@ -56,7 +54,6 @@ const Route = struct {
 const Dialect = union(enum) {
     responses: providers.Responses,
     messages: providers.Messages,
-    gemini: providers.Gemini,
 
     fn dialect(self: *Dialect) providers.Dialect {
         return switch (self.*) {
@@ -156,11 +153,6 @@ fn initRoute(
             .endpoint = try arena.print("{s}/messages", .{messages.base_url}),
             .identity = messages.identity,
             .switches = messages.switches,
-        }) },
-        .gemini => .{ .gemini = .init(self.gpa, .{
-            .account = account.id,
-            .project = options.project,
-            .location = options.location,
         }) },
     };
     route.* = .{
@@ -300,7 +292,7 @@ fn settle(fetched: anytype) core.Provider.Error!@typeInfo(@TypeOf(fetched)).erro
 
 test "a client of a usage source reports the pool before the stop, and a failed read reports none" {
     const gpa = std.testing.allocator;
-    const account = &Account.table[testing.deepseek_api_key];
+    const account = &Account.table[testing.deepseek];
     var transport: providers.testing.FakeTransport = .{
         .gpa = gpa,
         .replies = &.{
@@ -398,7 +390,7 @@ test "a cancel during the usage read ends the reply without its stop" {
     var credential: HeldCredential = .{ .io = io };
     var client: Client = undefined;
     try client.init(gpa, io, &.{
-        .account = &Account.table[testing.deepseek_api_key],
+        .account = &Account.table[testing.deepseek],
         .access = .{ .credential = credential.credential() },
         .transport = transport.transport(),
     });
@@ -426,7 +418,7 @@ test "a client without a usage source passes the stream through" {
     var credential: providers.testing.FakeCredential = .{ .tokens = &.{"sk-openai"} };
     var client: Client = undefined;
     try client.init(gpa, std.testing.io, &.{
-        .account = &Account.table[testing.openai_api_key],
+        .account = &Account.table[testing.openai],
         .access = .{ .credential = credential.credential() },
         .transport = transport.transport(),
     });
@@ -463,7 +455,7 @@ test "a Thinking Machines client posts its key to Tinker and keeps unsigned thin
     var credential: providers.testing.FakeCredential = .{ .tokens = &.{"tml-key"} };
     var client: Client = undefined;
     try client.init(gpa, std.testing.io, &.{
-        .account = &Account.table[testing.thinkingmachines_api_key],
+        .account = &Account.table[testing.thinkingmachines],
         .access = .{ .credential = credential.credential() },
         .transport = transport.transport(),
     });
@@ -475,7 +467,7 @@ test "a Thinking Machines client posts its key to Tinker and keeps unsigned thin
         \\usage:0/0/0/0
         \\reasoning_started
         \\reasoning:hmm
-        \\proof:thinkingmachines-api-key:{"thinking":"hmm","signature":"","redacted":""}
+        \\proof:thinkingmachines:{"thinking":"hmm","signature":"","redacted":""}
         \\text:done
         \\message:done
         \\usage:0/3/2/5
@@ -503,7 +495,7 @@ test "a server client routes by the server of the model and names the served mod
     words.set(.max, "xhigh");
     var client: Client = undefined;
     try client.init(gpa, std.testing.io, &.{
-        .account = &Account.table[testing.server_key],
+        .account = &Account.table[testing.server],
         .access = .{ .servers = &.{
             .{
                 .name = "llama",
@@ -532,7 +524,7 @@ test "a server client routes by the server of the model and names the served mod
         \\reasoning:Go.
         \\tool_call_started:read
         \\tool_call_arguments:{"path":"notes.txt"}
-        \\proof:server-key:{"id":"rs_1","text":"","encrypted_content":"","raw_text":"Go."}
+        \\proof:server:{"id":"rs_1","text":"","encrypted_content":"","raw_text":"Go."}
         \\tool_call:call_1|read|{"path":"notes.txt"}
         \\usage:4/47/219/0
         \\stopped:complete|llama/qwen4
@@ -633,18 +625,18 @@ fn frame(comptime payload: []const u8) []const u8 {
     return "data: " ++ providers.testing.oneLine(payload) ++ "\n\n";
 }
 
-test "a Codex client names the account in its header and a Gemini client its project" {
+test "a Codex client names the account in its header" {
     const gpa = std.testing.allocator;
     var transport: providers.testing.FakeTransport = .{
         .gpa = gpa,
-        .replies = &.{ .{ .body = "data: [DONE]\n\n" }, .{ .body = "" } },
+        .replies = &.{.{ .body = "data: [DONE]\n\n" }},
     };
     defer transport.deinit();
     var credential: providers.testing.FakeCredential = .{ .tokens = &.{"token"} };
 
     var codex: Client = undefined;
     try codex.init(gpa, std.testing.io, &.{
-        .account = &Account.table[testing.openai_plan],
+        .account = &Account.table[testing.openai_codex],
         .access = .{ .credential = credential.credential() },
         .codex_account_id = "account-1",
         .transport = transport.transport(),
@@ -662,22 +654,4 @@ test "a Codex client names the account in its header and a Gemini client its pro
         transport.requests.items[0],
         "chatgpt-account-id: account-1\n",
     ) != null);
-
-    var gemini: Client = undefined;
-    try gemini.init(gpa, std.testing.io, &.{
-        .account = &Account.table[testing.google_cloud_key],
-        .access = .{ .credential = credential.credential() },
-        .project = "my-project",
-        .location = .eu,
-        .transport = transport.transport(),
-    });
-    defer gemini.deinit();
-    const gemini_trace = try traceReply(gpa, &gemini);
-    defer gpa.free(gemini_trace);
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        transport.requests.items[1],
-        "POST https://aiplatform.eu.rep.googleapis.com/v1/projects/my-project/locations/eu/" ++
-            "publishers/google/models/model-a:streamGenerateContent?alt=sse\n",
-    ));
 }

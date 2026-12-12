@@ -362,7 +362,7 @@
                 ><span class="work-detail" hidden>: <span class="description"></span></span></span
               ><span class="dim time"> · Time: <span class="elapsed">0s</span></span
               ><span class="dim work-context" hidden></span
-              ><span class="dim work-model" hidden> · Model: anthropic-plan/claude-opus-5-5</span
+              ><span class="dim work-model" hidden> · Model: anthropic-claude/claude-opus-5-5</span
               ><span class="dim work-effort" hidden> · Effort: high</span>
             </p>
             <div class="edge top"></div>
@@ -371,13 +371,12 @@
             <div class="status">
               <span class="dim"
                 ><span class="context">Context: 7%</span
-                ><span class="context-tokens"> (34k/500k)</span
-                ><span class="cost"> · Cost: ~$0.42</span><span class="quota"> · 5h: 8%</span
+                ><span class="context-tokens"> (34k/500k)</span><span class="quota"> · 5h: 8%</span
                 ><span class="quota-wait"> (4h)</span><span class="cache"> · Cache: 96%</span></span
               >
               <span class="model"
                 ><span class="dim">Model: </span
-                ><span class="account">openai-plan/</span>gpt-6.2-sol<span class="effort"
+                ><span class="account">openai-codex/</span>gpt-6.2-sol<span class="effort"
                   ><span class="dim"> · Effort: </span>xhigh</span
                 ></span
               >
@@ -413,7 +412,7 @@ zig build -Doptimize=safe
         {
           text: "Work: agent calls readonly_subagent",
           ms: 2000,
-          readings: [{ contextTokens: 36000, cache: 97, charge: 0.03 }],
+          readings: [{ contextTokens: 36000, cache: 97 }],
         },
         { text: "Work: 2 subagents", counts: "Waiting: 2", ms: 1200, quiet: true },
         { text: "Work: 2 subagents", counts: "Thinking: 1 · Running tools: 1", ms: 800 },
@@ -422,7 +421,6 @@ zig build -Doptimize=safe
           text: "Work: 2 subagents",
           counts: "Writing text: 2",
           ms: 2200,
-          readings: [{ charge: 0.08 }],
         },
         { text: "Work: agent waits for the model", ms: 1200, quiet: true },
         { text: "Work: agent thinks", ms: 2000 },
@@ -433,7 +431,7 @@ zig build -Doptimize=safe
         {
           text: "Work: subagent calls bash",
           ms: 500,
-          readings: [{ charge: 0.06, subagentTokens: 10000 }],
+          readings: [{ subagentTokens: 10000 }],
         },
         { text: "Work: subagent runs bash", description: "Show the changes", ms: 600, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1200, quiet: true },
@@ -441,7 +439,7 @@ zig build -Doptimize=safe
         {
           text: "Work: subagent calls read, grep",
           ms: 800,
-          readings: [{ charge: 0.04, subagentTokens: 16000 }],
+          readings: [{ subagentTokens: 16000 }],
         },
         { text: "Work: subagent runs read, grep", ms: 600, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1200, quiet: true },
@@ -449,18 +447,18 @@ zig build -Doptimize=safe
         {
           text: "Work: subagent calls bash",
           ms: 500,
-          readings: [{ charge: 0.04, subagentTokens: 23000 }],
+          readings: [{ subagentTokens: 23000 }],
         },
         { text: "Work: subagent runs bash", description: "Run the tests", ms: 4500, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
         { text: "Work: subagent thinks", ms: 4000 },
-        { text: "Work: subagent writes text", ms: 5000, readings: [{ charge: 0.09 }] },
+        { text: "Work: subagent writes text", ms: 5000 },
         { text: "Work: agent waits for the model", ms: 1500, quiet: true },
         { text: "Work: agent thinks", ms: 6000 },
         {
           text: "Work: agent calls read",
           ms: 500,
-          readings: [{ contextTokens: 41000, cache: 88, charge: 0.05 }],
+          readings: [{ contextTokens: 41000, cache: 88 }],
         },
         { text: "Work: agent runs read", ms: 400, quiet: true },
         { text: "Work: agent waits for the model", ms: 1200, quiet: true },
@@ -478,20 +476,11 @@ zig build -Doptimize=safe
       const contextWindow = 500000;
       const subagentContextWindow = 200000;
       const quotaWait = "4h";
-      const opening = { contextTokens: 34000, cost: 0.42, quota: 8, cache: 96 };
-      const reductions = [
-        "contextTokens",
-        "quotaWait",
-        "cache",
-        "quota",
-        "cost",
-        "account",
-        "effort",
-      ];
+      const opening = { contextTokens: 34000, quota: 8, cache: 96 };
+      const reductions = ["contextTokens", "quotaWait", "cache", "quota", "account", "effort"];
       const status = {
         context: document.querySelector(".context"),
         contextTokens: document.querySelector(".context-tokens"),
-        cost: document.querySelector(".cost"),
         quota: document.querySelector(".quota"),
         quotaWait: document.querySelector(".quota-wait"),
         cache: document.querySelector(".cache"),
@@ -539,7 +528,6 @@ zig build -Doptimize=safe
           state.subagentTokens = reading.subagentTokens ?? state.subagentTokens;
           state.quota = reading.quota ?? state.quota;
           state.cache = reading.cache ?? state.cache;
-          state.cost += reading.charge ?? 0;
         }
         return state;
       }
@@ -553,7 +541,6 @@ zig build -Doptimize=safe
         return {
           context: `Context: ${percent}%`,
           contextTokens: ` (${tokens(state.contextTokens)}/${tokens(contextWindow)})`,
-          cost: ` · Cost: ~$${state.cost.toFixed(2)}`,
           quota: ` · 5h: ${state.quota}%`,
           quotaWait: ` (${quotaWait})`,
           cache: ` · Cache: ${state.cache}%`,
@@ -563,7 +550,7 @@ zig build -Doptimize=safe
       function statusColumns(texts, shown) {
         const width = (name) => (shown.has(name) ? texts[name].length : 0);
         const quota = width("quota") + width("quotaWait");
-        const left = texts.context.length + width("contextTokens") + width("cost") + quota;
+        const left = texts.context.length + width("contextTokens") + quota;
         const account = shown.has("account") ? status.account.textContent.length : 0;
         const effort = shown.has("effort") ? status.effort.textContent.length : 0;
         return left + width("cache") + modelColumns + account + effort;

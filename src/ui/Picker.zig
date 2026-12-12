@@ -489,7 +489,7 @@ test "a current name is underlined, an extra is muted, and pressure is warning" 
         .{ .name = "high" },
         .{ .name = "medium", .extra = "The model folds this level to low." },
         .{ .name = "max", .extra = "The model drops this level.", .extra_pressure = true },
-        .{ .name = "google-cloud-key", .tag = "Not loaded", .tag_pressure = true },
+        .{ .name = "xai", .tag = "Not loaded", .tag_pressure = true },
     };
     var picker = try Picker.init(gpa, "Pick", &options, &.{ .current = 0, .preselected = 1 });
     defer picker.deinit();
@@ -510,7 +510,7 @@ test "option text is not extra or tag chrome" {
     const labels = [_][]const u8{
         "Fix the bug (Current)",
         "Notes · The output limit is unknown.",
-        "google-cloud-key (Not loaded)",
+        "xai (Not loaded)",
     };
     var options: [labels.len]Option = undefined;
     for (labels, &options) |label, *option| option.* = .{ .name = label };
@@ -685,7 +685,7 @@ test "the key hint states the step above a later step" {
 test "a row too wide for the window is cut and ends in an ellipsis" {
     const gpa = std.testing.allocator;
     var picker = try testPicker(gpa, &.{
-        "anthropic-plan/claude-sonnet-5",
+        "anthropic-claude/claude-sonnet-5",
         "two\nrows in one option",
     }, &.{ .current = 0 });
     defer picker.deinit();

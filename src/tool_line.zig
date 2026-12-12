@@ -478,11 +478,11 @@ test "a subagent row names its time, model, and effort and keeps its prompt as i
         .subject = "Review.",
         .subject_kind = .prompt,
         .output = &output,
-        .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+        .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
     });
     defer line.deinit(gpa);
     const head = "Tool: subagent (complete) · Time: 34m 10s · " ++
-        "Model: openai-api-key/gpt-5.6-sol · Effort: high";
+        "Model: openai/gpt-5.6-sol · Effort: high";
     try std.testing.expectEqualStrings(head ++ "\nReview.", line.text);
     const input = line.input.?;
     try std.testing.expectEqual(.prompt, input.kind);

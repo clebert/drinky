@@ -981,7 +981,6 @@ fn applyEvent(self: *App, event: *const application.Event) !void {
         .live,
         .statistics,
         .display,
-        .charge,
         .startup_refused,
         => {},
     }
@@ -1306,16 +1305,18 @@ fn openCheckedStep(self: *App, checked: CheckedStep, origin: Origin) !void {
 }
 fn missingTarget(self: *App, checked: CheckedStep) ?ui.Message {
     const facts = self.controller.listAccounts();
+    const signed_in = for (&facts) |*fact| {
+        if (fact.authenticated) break true;
+    } else false;
     return switch (checked) {
-        .model => for (&facts) |*fact| {
-            if (fact.authenticated) break null;
-        } else .{
+        .model => if (signed_in) null else .{
             .severity = .failure,
             .content = "Sign in to an account before you select a model.",
         },
-        .logout => for (&facts) |*fact| {
-            if (Flow.signsOut(fact)) break null;
-        } else .{ .severity = .failure, .content = "No accounts are signed in." },
+        .logout => if (signed_in)
+            null
+        else
+            .{ .severity = .failure, .content = "No accounts are signed in." },
         .rewind => if (self.controller.listTurns().len > 0)
             null
         else
@@ -1429,7 +1430,7 @@ fn selectRow(self: *App) !void {
                 .key => if (fact.servers_missing) {
                     _ = try self.send(&.{ .select_account = account });
                 } else try self.openKeyStep(account, null),
-                .login, .key_file => _ = try self.send(&.{ .select_account = account }),
+                .login => _ = try self.send(&.{ .select_account = account }),
             }
         },
         .sign_out => |account| {
@@ -1727,13 +1728,13 @@ test "the status line leaves out the project in a Herdr or Rex pane and shows it
     for (cases) |case| {
         var rig: Rig = undefined;
         try rig.init(&.{
-            .keys = &.{.{ "openai-api-key", "sk-openai" }},
+            .keys = &.{.{ "openai", "sk-openai" }},
             .variables = &.{.{ "TERM_PROGRAM", case[0] }},
             .model = "gpt-5.6-sol",
             .herdr = case[1],
         });
         defer rig.deinit();
-        try rig.waitFor(&.{.{ .status = "Model: openai-api-key/gpt-5.6-sol" }});
+        try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
         const place = "~" ++ ui.paint.separator;
         try std.testing.expectEqual(case[2], try rig.seesAll(&.{.{ .status = place }}));
     }
@@ -1742,12 +1743,12 @@ test "the status line leaves out the project in a Herdr or Rex pane and shows it
 test "startup keeps shell scrollback, and a verbosity toggle clears it" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "key" }},
+        .keys = &.{.{ "openai", "key" }},
         .model = "gpt-5.6-sol",
         .history = core.text.repeat("Shell history line.\r\n", 60),
     });
     defer rig.deinit();
-    try rig.waitFor(&.{.{ .status = "Model: openai-api-key/gpt-5.6-sol" }});
+    try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
     try rig.expectSees(&.{.{ .text = "Shell history line." }});
     const output = try rig.device.outputBytes(std.testing.allocator);
     defer std.testing.allocator.free(output);
@@ -1776,7 +1777,7 @@ test "raw scrollback preserves source lines, shows the tool state, and keeps the
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "key" }},
+        .keys = &.{.{ "openai", "key" }},
         .model = "gpt-5.6-sol",
         .window = .{ .columns = 64, .rows = 30 },
         .replies = &.{ .{ .body = stream }, .{
@@ -1784,7 +1785,7 @@ test "raw scrollback preserves source lines, shows the tool state, and keeps the
         } },
     });
     defer rig.deinit();
-    try rig.waitFor(&.{.{ .status = "Model: gpt-5.6-sol" }});
+    try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
     try rig.keys(prompt ++ "\r");
     const summary = "Work: complete · Time: 0s · Tool calls: 1";
     try rig.waitFor(&.{ .{ .text = "final item" }, .{ .line = summary }, .{ .activity = false } });
@@ -1826,7 +1827,7 @@ test "raw scrollback preserves source lines, shows the tool state, and keeps the
 test "terminal turns use frontend instructions and append replies to the transcript" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{
             .{ .body = providers.testing.reply_stream },
             .{ .body = providers.testing.reply_stream },
@@ -1834,7 +1835,7 @@ test "terminal turns use frontend instructions and append replies to the transcr
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
-    try rig.waitFor(&.{.{ .status = "Model: openai-api-key/gpt-5.6-sol" }});
+    try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
 
     try rig.keys("hello\r");
     try rig.waitFor(&.{
@@ -1918,7 +1919,7 @@ const Rig = struct {
         replies: []const providers.testing.FakeTransport.Reply = &.{},
         transport: ?providers.Transport = null,
         model: ?[]const u8 = null,
-        model_accounts: []const usize = &.{accounts.testing.openai_api_key},
+        model_accounts: []const usize = &.{accounts.testing.openai},
         window: terminal.View.Size = .{ .columns = 160, .rows = 40 },
         herdr: ?Herdr.Endpoint = null,
         saving: application.Saving = .unresumable,
@@ -2330,7 +2331,7 @@ const overloaded_event = "⚠ The provider is overloaded. Details: 500 Internal 
 test "a failed turn ends at the prompt with its event, and the message stays" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{ failed_reply, failed_reply },
         .model = "gpt-5.6-sol",
     });
@@ -2376,7 +2377,7 @@ const failed_reply: providers.testing.FakeTransport.Reply = .{
 test "a failed turn or retry offers a retry that Esc dismisses and Ctrl+N sends with the draft" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{
             failed_reply,
             failed_reply,
@@ -2428,7 +2429,7 @@ test "Ctrl+N removes a canceled turn, keeps the later events, and returns its li
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -2470,7 +2471,7 @@ test "Ctrl+N warns before it removes a mutating canceled turn, and returns each 
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -2520,7 +2521,7 @@ test "a canceled retry offers no removal, and a new turn and /new drop the offer
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -2568,7 +2569,7 @@ test "Ctrl+N returns the command line of a canceled skill turn" {
     const replies = [_]providers.testing.FakeTransport.Reply{.{ .stall = &stall }};
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .files = &.{.{
             ".agents/skills/demo/SKILL.md",
             "---\nname: demo\ndescription: Demo.\n---\nBody.\n",
@@ -2598,7 +2599,7 @@ test "/rewind returns the chosen prompt to the editor and drops its turn and eve
         @splat(.{ .body = providers.testing.reply_stream });
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -2651,7 +2652,7 @@ test "/rewind warns before it drops a turn that ran a mutating tool" {
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -2708,9 +2709,9 @@ test "a signed-out submit and a submit without a model are refused with a notice
     });
 
     var keyed: Rig = undefined;
-    try keyed.init(&.{ .keys = &.{.{ "openai-api-key", "sk-openai" }} });
+    try keyed.init(&.{ .keys = &.{.{ "openai", "sk-openai" }} });
     defer keyed.deinit();
-    try keyed.waitFor(&.{.{ .status = "Model: openai-api-key/none" }});
+    try keyed.waitFor(&.{.{ .status = "Model: openai/none" }});
     try keyed.keys("hello\r");
     try keyed.waitFor(&.{
         .{ .status = "Select a model with /model before you send a message." },
@@ -2723,7 +2724,7 @@ const effort_picker = "Effort · ↑/↓";
 test "a slash command opens its picker, a pick applies, and Esc leaves with a notice" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .model = "gpt-5.6-sol",
     });
@@ -2755,7 +2756,7 @@ test "a slash command opens its picker, a pick applies, and Esc leaves with a no
 test "an idle screen repaints each minute and hides the cache rate when its reading expires" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .model = "gpt-5.6-sol",
     });
@@ -2780,7 +2781,7 @@ test "an idle screen repaints each minute and hides the cache rate when its read
 test "a reading that expires while a draft waits for its save leaves the idle screen" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .model = "gpt-5.6-sol",
         .config = application.testing.config_resume,
@@ -2818,7 +2819,7 @@ test "a reading that expires while a draft waits for its save leaves the idle sc
 test "a tick of a timer that no longer runs does not hold back the next repaint" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .model = "gpt-5.6-sol",
     });
@@ -2844,7 +2845,7 @@ test "an information notice of the terminal or the controller hides after five s
     for (cases) |case| {
         var rig: Rig = undefined;
         try rig.init(&.{
-            .keys = &.{.{ "openai-api-key", "sk-openai" }},
+            .keys = &.{.{ "openai", "sk-openai" }},
             .model = "gpt-5.6-sol",
         });
         defer rig.deinit();
@@ -2876,7 +2877,7 @@ const sleep_call_stream =
 test "the caption offers a stop of a long command, and Ctrl+K stops only the command" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
         .replies = &.{
             .{ .body = sleep_call_stream },
@@ -2925,7 +2926,7 @@ test "a command title names its time and the rounded-up time to its limit" {
 test "a picker turns on mouse reports, rotates on a wheel step, and ends the reports on Esc" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
@@ -2944,7 +2945,7 @@ test "a picker turns on mouse reports, rotates on a wheel step, and ends the rep
 test "a wheel step after the picker closes keeps the notice" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
@@ -2961,10 +2962,10 @@ test "a pending callback submission cancels the active sign-in" {
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
-    try rig.startLoginOf(accounts.testing.anthropic_plan);
+    try rig.startLoginOf(accounts.testing.anthropic_claude);
     try rig.keys("not a callback\r\x04");
     try rig.waitFor(&.{
-        .{ .text = "You canceled the sign-in to anthropic-plan." },
+        .{ .text = "You canceled the sign-in to anthropic-claude." },
         .{ .editor = "not a callback" },
     });
     try std.testing.expectEqual(@as(?u16, null), rig.loopback.listening());
@@ -2974,7 +2975,7 @@ test "a lone Esc waits 50 ms and repaints without a resize" {
     for ([_]i64{ 49, 50 }) |elapsed_ms| {
         var rig: Rig = undefined;
         try rig.init(&.{
-            .keys = &.{.{ "openai-api-key", "sk-openai" }},
+            .keys = &.{.{ "openai", "sk-openai" }},
             .model = "gpt-5.6-sol",
         });
         defer rig.deinit();
@@ -3014,7 +3015,7 @@ test "a lone Esc waits 50 ms and repaints without a resize" {
 test "an arrow sequence split within the Esc delay stays one key" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
@@ -3045,7 +3046,7 @@ test "an arrow sequence split within the Esc delay stays one key" {
 test "Ctrl+C and Ctrl+D in a picker end its command with its notice" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
@@ -3067,7 +3068,7 @@ const refusal_offer = "Enter: Send as a message";
 test "a refused command line reaches the model on the next Enter" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .model = "gpt-5.6-sol",
     });
@@ -3086,7 +3087,7 @@ test "a refused command line reaches the model on the next Enter" {
 test "a dismissed command confirmation stays absent after a terminal snapshot" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "key" }},
+        .keys = &.{.{ "openai", "key" }},
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
@@ -3124,7 +3125,7 @@ test "a command that its state refuses keeps its line" {
 test "/new clears the conversation, and the next request starts fresh" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{
             .{ .body = providers.testing.reply_stream },
             .{ .body = providers.testing.reply_stream },
@@ -3173,7 +3174,7 @@ test "startup verbosity selects thinking text or summaries at the terminal bound
     for (cases) |case| {
         var rig: Rig = undefined;
         try rig.init(&.{
-            .keys = &.{.{ "openai-api-key", "sk-openai" }},
+            .keys = &.{.{ "openai", "sk-openai" }},
             .config = case.config,
             .replies = &.{.{ .body = body }},
             .model = "gpt-5.6-sol",
@@ -3211,7 +3212,7 @@ test "verbose uses the startup config and toggles during a turn without sending 
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .config = "{\"interface\":{\"verbose\":false}}",
         .replies = &.{.{ .body = providers.testing.reply_stream, .hold = &hold }},
         .model = "gpt-5.6-sol",
@@ -3255,7 +3256,7 @@ test "command lines during a turn get a notice, and a second Enter sends a refus
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .body = providers.testing.reply_stream, .hold = &hold }},
         .model = "gpt-5.6-sol",
     });
@@ -3297,7 +3298,7 @@ test "a refused line during a turn is not sent as a message after the turn ends"
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{
             .{ .body = providers.testing.reply_stream, .hold = &hold },
             .{ .body = providers.testing.reply_stream },
@@ -3328,7 +3329,7 @@ test "a waiting message returns on Ctrl+N or at the turn end, and Ctrl+D with th
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -3375,7 +3376,7 @@ test "a Ctrl+D that ends a turn or closes a page warns before the next Ctrl+D qu
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -3406,7 +3407,7 @@ test "a Ctrl+D that ends a turn or closes a page warns before the next Ctrl+D qu
 test "a notice that replaces the send offer of a refused command line withdraws the offer" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .model = "gpt-5.6-sol",
     });
@@ -3425,7 +3426,7 @@ test "a notice that replaces the send offer of a refused command line withdraws 
 
 const authorization_lead = "Open this URL to authorize the sign-in to ";
 const denied_login_event = "The provider did not authorize Drinky. Start the sign-in again.";
-const anthropic_plan_caption = "Sign in: anthropic-plan · ";
+const anthropic_plan_caption = "Sign in: anthropic-claude · ";
 
 fn urlParameter(url: []const u8, comptime name: []const u8) ![]const u8 {
     const start = (std.mem.find(u8, url, "&" ++ name ++ "=") orelse
@@ -3435,14 +3436,14 @@ fn urlParameter(url: []const u8, comptime name: []const u8) ![]const u8 {
 }
 
 test "a sign-in shows its URL, and a pasted callback line reaches its listener" {
-    const anthropic_plan = accounts.Account.index("anthropic-plan").?;
+    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
 
     try rig.startLoginOf(anthropic_plan);
     try rig.waitFor(&.{.{ .rows = &.{
-        "ℹ Open this URL to authorize the sign-in to anthropic-plan:",
+        "ℹ Open this URL to authorize the sign-in to anthropic-claude:",
         "https://claude.ai/oauth/authorize?",
         "paste the callback URL from its address bar and press Enter.",
     } }});
@@ -3468,46 +3469,8 @@ test "a sign-in shows its URL, and a pasted callback line reaches its listener" 
     });
 }
 
-test "a sign-in with a callback path takes a pasted line of that path alone" {
-    const openrouter_login = accounts.Account.index("openrouter-api").?;
-    var rig: Rig = undefined;
-    try rig.init(&.{});
-    defer rig.deinit();
-
-    try rig.startLoginOf(openrouter_login);
-    try rig.waitFor(&.{.{ .rows = &.{
-        "ℹ Open this URL to authorize the sign-in to openrouter-api:",
-        "https://openrouter.ai/auth?callback_url=",
-    } }});
-    const url = try rig.authorizationUrl();
-    defer std.testing.allocator.free(url);
-    const encoded_prefix = "localhost%3A53694%2F";
-    const path_start = std.mem.find(u8, url, encoded_prefix).? + encoded_prefix.len;
-    const after_prefix = url[path_start..];
-    const hex_end = std.mem.findNone(u8, after_prefix, "0123456789abcdef") orelse
-        after_prefix.len;
-    const callback_hex = after_prefix[0..hex_end];
-
-    try rig.keys("http://localhost:53694/elsewhere?error=access_denied\r");
-    try rig.waitFor(&.{
-        .{ .status = "The line is not the callback URL for the sign-in to openrouter-api." },
-        .{ .text = "Sign in: openrouter-api · " },
-    });
-
-    const line = try std.testing.allocator.print(
-        "\x03http://localhost:53694/{s}?error=access_denied\r",
-        .{callback_hex},
-    );
-    defer std.testing.allocator.free(line);
-    try rig.keys(line);
-    try rig.waitFor(&.{
-        .{ .text = denied_login_event },
-        .{ .absent = "Sign in: openrouter-api · " },
-    });
-}
-
 test "a completed sign-in reports a memory-only save and opens the model step" {
-    const anthropic_plan = accounts.Account.index("anthropic-plan").?;
+    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{
         .replies = &.{.{
@@ -3529,15 +3492,15 @@ test "a completed sign-in reports a memory-only save and opens the model step" {
     defer std.testing.allocator.free(line);
     try rig.keys(line);
     try rig.waitFor(&.{
-        .{ .text = "Drinky signed in to anthropic-plan." },
-        .{ .text = "Drinky could not save the credentials for anthropic-plan to " },
+        .{ .text = "Drinky signed in to anthropic-claude." },
+        .{ .text = "Drinky could not save the credentials for anthropic-claude to " },
         .{ .text = "The sign-in stays active until Drinky exits." },
-        .{ .text = "Model: anthropic-plan · ↑/↓" },
+        .{ .text = "Model: anthropic-claude · ↑/↓" },
     });
 }
 
 test "a paste after the listener closed clears the editor with a notice" {
-    const anthropic_plan = accounts.Account.index("anthropic-plan").?;
+    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
@@ -3546,14 +3509,14 @@ test "a paste after the listener closed clears the editor with a notice" {
     try rig.startLoginOf(anthropic_plan);
     try rig.keys("http://localhost:53692/callback?code=abc&state=any\r");
     try rig.waitFor(&.{
-        .{ .status = "Drinky already received the response for the sign-in to anthropic-plan." },
+        .{ .status = "Drinky already received the response for the sign-in to anthropic-claude." },
         .{ .editor = "" },
         .{ .text = anthropic_plan_caption },
     });
 }
 
 test "an edit after a pasted callback keeps the draft when the callback arrives" {
-    const anthropic_plan = accounts.Account.index("anthropic-plan").?;
+    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
@@ -3563,7 +3526,7 @@ test "an edit after a pasted callback keeps the draft when the callback arrives"
     const callback = "http://localhost:53692/callback?code=abc&state=any";
     try rig.keys(callback ++ "\rx");
     try rig.waitFor(&.{
-        .{ .status = "Drinky already received the response for the sign-in to anthropic-plan." },
+        .{ .status = "Drinky already received the response for the sign-in to anthropic-claude." },
         .{ .editor = callback ++ "x" },
     });
 }
@@ -3576,7 +3539,7 @@ test "Esc with a draft warns before it cancels the turn, and Ctrl+D cancels at o
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -3614,7 +3577,7 @@ test "Esc in a turn clears another notice first, and Ctrl+C clears a draft befor
     const replies = [_]providers.testing.FakeTransport.Reply{.{ .stall = &stall }};
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -3625,7 +3588,7 @@ test "Esc in a turn clears another notice first, and Ctrl+C clears a draft befor
     try rig.keys("/nope\r");
     try rig.waitFor(&.{.{ .status = refusal_offer }});
     try rig.keys("\x1b");
-    try rig.waitFor(&.{ .{ .status = "Model: openai-api-key/" }, .{ .activity = true } });
+    try rig.waitFor(&.{ .{ .status = "Model: openai/" }, .{ .activity = true } });
     try rig.keys("\x1b");
     try rig.waitFor(&.{.{ .status = turn_cancel_notice }});
     try rig.keys("x\x1b");
@@ -3645,7 +3608,7 @@ test "a cancel returns the waiting message, and Ctrl+N warns first right after t
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{ .{ .stall = &stalls[0] }, .{ .stall = &stalls[1] } },
         .model = "gpt-5.6-sol",
     });
@@ -3682,7 +3645,7 @@ test "Ctrl+N warns before it retries a failed turn right after the waiting capti
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{
             .{ .status = failed_reply.status, .body = failed_reply.body, .hold = &hold },
             failed_reply,
@@ -3719,7 +3682,7 @@ test "Ctrl+C warns before it clears messages that a cancel or the turn end just 
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{
             .{ .stall = &stall },
             .{ .body = providers.testing.reply_stream, .hold = &hold },
@@ -3752,7 +3715,7 @@ test "Ctrl+C warns before it clears messages that a cancel or the turn end just 
 }
 
 test "Esc and Ctrl+D cancel a sign-in and keep the draft" {
-    const anthropic_plan = accounts.Account.index("anthropic-plan").?;
+    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     for ([_][]const u8{ "\x1b", "\x04" }) |exit_key| {
         var rig: Rig = undefined;
         try rig.init(&.{});
@@ -3761,7 +3724,7 @@ test "Esc and Ctrl+D cancel a sign-in and keep the draft" {
         try rig.keys("draft");
         try rig.keys(exit_key);
         try rig.waitFor(&.{
-            .{ .text = "You canceled the sign-in to anthropic-plan." },
+            .{ .text = "You canceled the sign-in to anthropic-claude." },
             .{ .absent = anthropic_plan_caption },
             .{ .editor = "draft" },
         });
@@ -3769,7 +3732,7 @@ test "Esc and Ctrl+D cancel a sign-in and keep the draft" {
 }
 
 test "Ctrl+C in a sign-in clears the draft first and cancels at an empty editor" {
-    const anthropic_plan = accounts.Account.index("anthropic-plan").?;
+    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
@@ -3780,7 +3743,7 @@ test "Ctrl+C in a sign-in clears the draft first and cancels at an empty editor"
     try rig.waitFor(&.{ .{ .editor = "" }, .{ .text = anthropic_plan_caption } });
     try rig.keys("\x03");
     try rig.waitFor(&.{
-        .{ .text = "You canceled the sign-in to anthropic-plan." },
+        .{ .text = "You canceled the sign-in to anthropic-claude." },
         .{ .absent = anthropic_plan_caption },
     });
 }
@@ -3792,7 +3755,7 @@ test "exit keys during a slow cancel cannot block the end of the turn" {
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -3806,11 +3769,11 @@ test "exit keys during a slow cancel cannot block the end of the turn" {
     try rig.waitFor(&.{ .{ .activity = false }, .{ .editor = "x" } });
 }
 
-const xai_key_caption = "Sign in: xai-api-key · Enter: Save key · Esc: Cancel";
+const xai_key_caption = "Sign in: xai · Enter: Save key · Esc: Cancel";
 
 fn openXaiKeyStep(rig: *Rig) !void {
     try rig.keys("/login\r");
-    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai-api-key" } });
+    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai" } });
     try rig.keys("\x1b[B\x1b[B\r");
     try rig.waitFor(&.{ .{ .absent = "Sign in · ↑/↓" }, .{ .text = xai_key_caption } });
 }
@@ -3818,7 +3781,7 @@ fn openXaiKeyStep(rig: *Rig) !void {
 test "the login picker opens the key step with the saved key, and an unchanged key switches" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{ .{ "openai-api-key", "sk-openai" }, .{ "xai-api-key", "xai" } },
+        .keys = &.{ .{ "openai", "sk-openai" }, .{ "xai", "xai" } },
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
@@ -3828,9 +3791,9 @@ test "the login picker opens the key step with the saved key, and an unchanged k
     try rig.waitFor(&.{
         .{ .absent = xai_key_caption },
         .{ .editor = "" },
-        .{ .status = "Model: xai-api-key/none" },
-        .{ .text = "Drinky now uses xai-api-key. " ++
-            "Fetch the model list of xai-api-key with /model." },
+        .{ .status = "Model: xai/none" },
+        .{ .text = "Drinky now uses xai. " ++
+            "Fetch the model list of xai with /model." },
     });
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
@@ -3838,43 +3801,43 @@ test "the login picker opens the key step with the saved key, and an unchanged k
 test "a sign-in to a server opens the model list of that server" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}}}",
         .model = "gpt-5.6-sol",
         .replies = &.{.{ .body = "{\"data\":[{\"id\":\"qwen4\"}]}" }},
     });
     defer rig.deinit();
     try rig.keys("/login\r");
-    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai-api-key" } });
-    const steps = accounts.testing.server_key - accounts.testing.openai_api_key;
+    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai" } });
+    const steps = accounts.testing.server - accounts.testing.openai;
     try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
-    try rig.waitFor(&.{.{ .text = "Server: server-key · ↑/↓" }});
+    try rig.waitFor(&.{.{ .text = "Server: server · ↑/↓" }});
     try rig.keys("\r");
-    try rig.waitFor(&.{.{ .text = "Sign in: server-key/llama" }});
+    try rig.waitFor(&.{.{ .text = "Sign in: server/llama" }});
     try rig.keys("none\r");
     try rig.waitFor(&.{
-        .{ .text = "Model: server-key/llama · ↑/↓" },
+        .{ .text = "Model: server/llama · ↑/↓" },
         .{ .text = "llama/qwen4" },
     });
     try rig.keys("\x1b");
-    try rig.waitFor(&.{.{ .text = "Server: server-key · ↑/↓" }});
+    try rig.waitFor(&.{.{ .text = "Server: server · ↑/↓" }});
 }
 
 test "a pick of the server account without servers names the key until a key press" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{ .{ "openai-api-key", "sk-openai" }, .{ "server-key/llama", "none" } },
+        .keys = &.{ .{ "openai", "sk-openai" }, .{ "server/llama", "none" } },
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
     try rig.keys("/login\r");
-    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai-api-key" } });
-    const steps = accounts.testing.server_key - accounts.testing.openai_api_key;
+    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai" } });
+    const steps = accounts.testing.server - accounts.testing.openai;
     try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
-    const hint = "Set servers in ~/.drinky/config.json. Then run /new to use server-key.";
+    const hint = "Set servers in ~/.drinky/config.json. Then run /new to use server.";
     try rig.waitFor(&.{
         .{ .absent = "Sign in · ↑/↓" },
-        .{ .absent = "Sign in: server-key" },
+        .{ .absent = "Sign in: server" },
         .{ .text = hint },
     });
     rig.clock.advance(reference.information_age_ms_max);
@@ -3888,28 +3851,28 @@ test "a pick of the server account without servers names the key until a key pre
 test "a pick of the server account lists its servers and opens the key step of the picked one" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{ .{ "openai-api-key", "sk-openai" }, .{ "server-key/llama", "none" } },
+        .keys = &.{ .{ "openai", "sk-openai" }, .{ "server/llama", "none" } },
         .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
             "\"mlx\":{\"base_url\":\"http://b/v1\"}}}",
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
     try rig.keys("/login\r");
-    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai-api-key" } });
-    const steps = accounts.testing.server_key - accounts.testing.openai_api_key;
+    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai" } });
+    const steps = accounts.testing.server - accounts.testing.openai;
     try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
     try rig.waitFor(&.{
-        .{ .text = "Server: server-key · ↑/↓" },
+        .{ .text = "Server: server · ↑/↓" },
         .{ .text = " > llama" },
         .{ .text = "Signed in" },
         .{ .text = "mlx" },
     });
     try rig.keys("\x1b[B\r");
-    try rig.waitFor(&.{ .{ .text = "Sign in: server-key/mlx" }, .{ .editor = "" } });
+    try rig.waitFor(&.{ .{ .text = "Sign in: server/mlx" }, .{ .editor = "" } });
     try rig.keys("\x1b");
     try rig.waitFor(&.{
-        .{ .absent = "Sign in: server-key/mlx" },
-        .{ .status = "You canceled the sign-in to server-key/mlx." },
+        .{ .absent = "Sign in: server/mlx" },
+        .{ .status = "You canceled the sign-in to server/mlx." },
     });
 }
 
@@ -3919,7 +3882,7 @@ test "the key step keeps the draft aside and returns it when the step ends" {
     try rig.init(&.{
         .store = accounts.testing.planStore("first"),
         .model = "gpt-5.6-sol",
-        .model_accounts = &.{accounts.testing.openai_plan},
+        .model_accounts = &.{accounts.testing.openai_codex},
         .replies = &.{
             .{ .status = .unauthorized, .body = "{\"error\":{}}", .hold = &hold },
             .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
@@ -3927,13 +3890,13 @@ test "the key step keeps the draft aside and returns it when the step ends" {
     });
     defer rig.deinit();
     defer hold.released.set(std.testing.io);
-    try rig.waitFor(&.{.{ .status = "Model: openai-plan/gpt-5.6-sol" }});
+    try rig.waitFor(&.{.{ .status = "Model: openai-codex/gpt-5.6-sol" }});
     try rig.keys("hello\r");
     try hold.reached.wait(std.testing.io);
     try rig.keys("draft");
     hold.released.set(std.testing.io);
     try rig.waitFor(&.{.{ .text = "Sign in · ↑/↓" }});
-    try rig.keys(core.text.repeat("\x1b[B", accounts.testing.xai_api_key) ++ "\r");
+    try rig.keys(core.text.repeat("\x1b[B", accounts.testing.xai) ++ "\r");
     try rig.waitFor(&.{ .{ .text = xai_key_caption }, .{ .editor = "" } });
     try rig.keys("xai\x1b");
     try rig.waitFor(&.{ .{ .absent = xai_key_caption }, .{ .editor = "draft" } });
@@ -3943,7 +3906,7 @@ test "the key step checks a new key, keeps a refused key, and closes on Esc" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
         .replies = &.{ .{ .stall = &stall }, .{ .status = .unauthorized } },
     });
@@ -3954,7 +3917,7 @@ test "the key step checks a new key, keeps a refused key, and closes on Esc" {
     try rig.waitFor(&.{ .{ .text = xai_key_caption }, .{ .editor = "" } });
     try rig.keys("xai-bad\r");
     try stall.reached.wait(std.testing.io);
-    try rig.waitFor(&.{.{ .text = "Sign in: xai-api-key · Esc: Cancel" }});
+    try rig.waitFor(&.{.{ .text = "Sign in: xai · Esc: Cancel" }});
     try rig.keys("\x1b");
     try rig.waitFor(&.{
         .{ .status = "You canceled the key check." },
@@ -3975,7 +3938,7 @@ test "the key step checks a new key, keeps a refused key, and closes on Esc" {
     });
     try rig.keys("\x1b");
     try rig.waitFor(&.{
-        .{ .status = "You canceled the sign-in to xai-api-key." },
+        .{ .status = "You canceled the sign-in to xai." },
         .{ .absent = xai_key_caption },
         .{ .editor = "" },
     });
@@ -3986,11 +3949,11 @@ test "the key step checks a new key, keeps a refused key, and closes on Esc" {
 test "a checked key signs in and opens the model step" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
         .replies = &.{
             .{ .body = "{\"data\":[{\"id\":\"grok-4.6\"}]}" },
-            .{ .body = "{\"data\":[{\"id\":\"x-ai/grok-4.6\",\"context_length\":1}]}" },
+            .{ .body = accounts.testing.metadataDocument("grok-4.6", "responses") },
         },
     });
     defer rig.deinit();
@@ -3998,15 +3961,15 @@ test "a checked key signs in and opens the model step" {
     try rig.keys("xai-new\r");
     try rig.waitFor(&.{
         .{ .absent = xai_key_caption },
-        .{ .text = "Model: xai-api-key · ↑/↓" },
-        .{ .text = "Drinky signed in to xai-api-key." },
+        .{ .text = "Model: xai · ↑/↓" },
+        .{ .text = "Drinky signed in to xai." },
     });
 }
 
 test "an empty key step warns first and then removes the saved key" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{ .{ "openai-api-key", "sk-openai" }, .{ "xai-api-key", "xai" } },
+        .keys = &.{ .{ "openai", "sk-openai" }, .{ "xai", "xai" } },
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
@@ -4018,11 +3981,11 @@ test "an empty key step warns first and then removes the saved key" {
     try rig.waitFor(&.{.{ .status = "Press Enter again to remove the saved key." }});
     try rig.keys("\r");
     try rig.waitFor(&.{
-        .{ .text = "Drinky signed out of xai-api-key." },
+        .{ .text = "Drinky signed out of xai." },
         .{ .absent = xai_key_caption },
         .{ .editor = "" },
     });
-    try std.testing.expect(!rig.app.controller.listAccounts()[accounts.testing.xai_api_key]
+    try std.testing.expect(!rig.app.controller.listAccounts()[accounts.testing.xai]
         .authenticated);
 }
 
@@ -4030,7 +3993,7 @@ test "the start reports each dropped config value and each notice" {
     const rule = "{\"glob\":\"*.md\",\"skill\":\"docs\"}";
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .config = "{\"default_effort\":\"turbo\",\"bash\":{\"timeout_ms\":1}," ++
             "\"interface\":{\"window_pages\":0}," ++
             "\"session\":{\"retention_days\":0}," ++
@@ -4065,7 +4028,7 @@ test "the start reports each dropped config value and each notice" {
 
     var corrupt: Rig = undefined;
     try corrupt.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .config = "{ not json",
         .window = .{ .columns = 400, .rows = 40 },
     });
@@ -4079,7 +4042,7 @@ test "the start reports each dropped config value and each notice" {
 test "the start escapes a control character in an unknown config key" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .config = "{\"\\u001b[2J\":1}",
     });
     defer rig.deinit();
@@ -4090,7 +4053,7 @@ test "the start reports an unknown key and a skipped directory of the sandbox fi
     if (!tools.Sandbox.available) return error.SkipZigTest;
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .files = &.{.{
             ".drinky/sandbox.json",
             "{\"writable_directories\":[\"cargo\"],\"mystery\":1}",
@@ -4117,7 +4080,7 @@ test "a start without an account opens the sign-in picker with a notice" {
 
 test "an exit key that closes a page drops the rest of its read" {
     var rig: Rig = undefined;
-    try rig.init(&.{ .keys = &.{.{ "openai-api-key", "sk-openai" }} });
+    try rig.init(&.{ .keys = &.{.{ "openai", "sk-openai" }} });
     defer rig.deinit();
     try rig.keys("/system\r");
     try rig.waitFor(&.{.{ .alternate_screen = true }});
@@ -4129,7 +4092,7 @@ test "an exit key that closes a page drops the rest of its read" {
 
 test "Ctrl+C clears the draft, and a second Ctrl+C at once quits" {
     var rig: Rig = undefined;
-    try rig.init(&.{ .keys = &.{.{ "openai-api-key", "sk-openai" }} });
+    try rig.init(&.{ .keys = &.{.{ "openai", "sk-openai" }} });
     defer rig.deinit();
     try rig.keys("draft");
     try rig.waitFor(&.{.{ .editor = "draft" }});
@@ -4139,13 +4102,13 @@ test "Ctrl+C clears the draft, and a second Ctrl+C at once quits" {
     try rig.finish();
 }
 
-const model_picker = "Model: openai-api-key · ↑/↓";
+const model_picker = "Model: openai · ↑/↓";
 
 test "each exit ends a model fetch at its step, and an exit at the first step closes the picker" {
     var stalls: [3]providers.testing.FakeTransport.Stall = @splat(.{ .io = std.testing.io });
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{
             .{ .stall = &stalls[0] },
             .{ .stall = &stalls[1] },
@@ -4173,7 +4136,7 @@ test "each exit ends a model fetch at its step, and an exit at the first step cl
     }
     try rig.keys("\x04");
     try rig.waitFor(&.{
-        .{ .absent = "Model: openai-api-key · " },
+        .{ .absent = "Model: openai · " },
         .{ .status = "You canceled the model selection." },
     });
 }
@@ -4182,12 +4145,12 @@ test "help keeps its command position across nested steps and fetch cancellation
     var stalls: [2]providers.testing.FakeTransport.Stall = @splat(.{ .io = std.testing.io });
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{ .{ .stall = &stalls[0] }, .{ .stall = &stalls[1] } },
     });
     defer rig.deinit();
     const help_caption = "Command · ↑/↓: Move · Enter: Select · Esc: Cancel";
-    const model_caption = "Model: openai-api-key · ↑/↓: Move · Enter: Select · Esc: Back";
+    const model_caption = "Model: openai · ↑/↓: Move · Enter: Select · Esc: Back";
     try rig.keys("/help\r");
     try rig.waitFor(&.{.{ .text = help_caption }});
     try rig.keys(core.text.repeat("\x1b[B", 3));
@@ -4208,12 +4171,12 @@ test "help keeps its command position across nested steps and fetch cancellation
     try rig.keys("\x1b");
     try rig.waitFor(&.{ .{ .text = help_caption }, .{ .text = " > /model" } });
     try rig.keys("\r");
-    try rig.waitFor(&.{.{ .text = "Model: openai-api-key · ↑/↓" }});
+    try rig.waitFor(&.{.{ .text = "Model: openai · ↑/↓" }});
     for ([_][]const u8{ "\x03", "\x04" }) |exit| {
         try rig.keys(exit);
         try rig.waitFor(&.{ .{ .text = help_caption }, .{ .text = " > /model" } });
         try rig.keys("\r");
-        try rig.waitFor(&.{.{ .text = "Model: openai-api-key · ↑/↓" }});
+        try rig.waitFor(&.{.{ .text = "Model: openai · ↑/↓" }});
     }
 }
 
@@ -4227,22 +4190,22 @@ test "a completed model fetch reopens its step with the fetched models" {
         },
     });
     defer rig.deinit();
-    try rig.waitFor(&.{.{ .status = "Model: openai-plan/none" }});
+    try rig.waitFor(&.{.{ .status = "Model: openai-codex/none" }});
     try rig.keys("/model\r");
     try rig.waitFor(&.{
-        .{ .text = "Model: openai-plan · ↑/↓" },
+        .{ .text = "Model: openai-codex · ↑/↓" },
         .{ .line = " > Fetch the model list" },
     });
     try rig.keys("\r");
     try rig.waitFor(&.{
-        .{ .text = "Model: openai-plan · ↑/↓" },
+        .{ .text = "Model: openai-codex · ↑/↓" },
         .{ .rows = &.{ " > Refresh the model list", "   gpt-next" } },
     });
     try rig.keys("\x1b[B\r");
     try rig.waitFor(&.{
-        .{ .absent = "Model: openai-plan · ↑/↓" },
-        .{ .status = "Model: openai-plan/gpt-next" },
-        .{ .text = "Drinky now uses openai-plan/gpt-next." },
+        .{ .absent = "Model: openai-codex · ↑/↓" },
+        .{ .status = "Model: openai-codex/gpt-next" },
+        .{ .text = "Drinky now uses openai-codex/gpt-next." },
     });
 }
 
@@ -4260,11 +4223,11 @@ test "a model fetch that signs out the last account opens the sign-in picker" {
     });
     defer rig.deinit();
     try rig.keys("/model\r");
-    try rig.waitFor(&.{.{ .text = "Model: openai-plan · ↑/↓" }});
+    try rig.waitFor(&.{.{ .text = "Model: openai-codex · ↑/↓" }});
     try rig.keys("\r");
     try rig.waitFor(&.{
         .{ .text = "Sign in · ↑/↓" },
-        .{ .text = "Drinky signed out of openai-plan. Select an account to sign in." },
+        .{ .text = "Drinky signed out of openai-codex. Select an account to sign in." },
         .{ .status = "Model: signed out" },
     });
 }
@@ -4272,24 +4235,24 @@ test "a model fetch that signs out the last account opens the sign-in picker" {
 test "Esc on the models of an author returns to the author step at that author" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openrouter-api-key", "sk-or" }},
+        .keys = &.{.{ "openrouter", "sk-or" }},
         .files = &.{.{
-            ".drinky/metadata.json",
+            ".drinky/models.json",
             "{\"openrouter\":{\"models\":[" ++
-                "{\"name\":\"qwen/qwen-new\",\"context_window\":1,\"tools\":\"supported\"}," ++
-                "{\"name\":\"openai/gpt-new\",\"context_window\":1,\"tools\":\"supported\"}," ++
-                "{\"name\":\"openai/gpt-old\",\"context_window\":1,\"tools\":\"supported\"}]}}",
+                "{\"name\":\"qwen/qwen-new\",\"context_window\":1}," ++
+                "{\"name\":\"openai/gpt-new\",\"context_window\":1}," ++
+                "{\"name\":\"openai/gpt-old\",\"context_window\":1}]}}",
         }},
     });
     defer rig.deinit();
 
     try rig.keys("/model\r");
-    try rig.waitFor(&.{.{ .text = "Author: openrouter-api-key · " }});
+    try rig.waitFor(&.{.{ .text = "Author: openrouter · " }});
     try rig.keys("\x1b[B\r");
-    try rig.waitFor(&.{.{ .text = "Model: openrouter-api-key · " }});
+    try rig.waitFor(&.{.{ .text = "Model: openrouter · " }});
     try rig.keys("\x1b");
     try rig.waitFor(&.{
-        .{ .text = "Author: openrouter-api-key · " },
+        .{ .text = "Author: openrouter · " },
         .{ .text = " > openai · " },
     });
 }
@@ -4297,22 +4260,22 @@ test "Esc on the models of an author returns to the author step at that author" 
 test "/logout signs out of the chosen account and hands the session to the next one" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .store = accounts.testing.planStore("first"),
         .model = "gpt-5.6-sol",
-        .model_accounts = &.{ accounts.testing.openai_plan, accounts.testing.openai_api_key },
+        .model_accounts = &.{ accounts.testing.openai_codex, accounts.testing.openai },
     });
     defer rig.deinit();
-    try rig.waitFor(&.{.{ .status = "Model: openai-plan/gpt-5.6-sol" }});
+    try rig.waitFor(&.{.{ .status = "Model: openai-codex/gpt-5.6-sol" }});
 
     try rig.keys("/logout\r");
     try rig.waitFor(&.{.{ .text = "Sign out · ↑/↓" }});
     try rig.keys("\r");
     try rig.waitFor(&.{
         .{ .absent = "Sign out · ↑/↓" },
-        .{ .status = "Model: openai-api-key/gpt-5.6-sol" },
-        .{ .text = "Drinky signed out of openai-plan. " ++
-            "Drinky now uses openai-api-key/gpt-5.6-sol." },
+        .{ .status = "Model: openai/gpt-5.6-sol" },
+        .{ .text = "Drinky signed out of openai-codex. " ++
+            "Drinky now uses openai/gpt-5.6-sol." },
     });
 }
 
@@ -4321,7 +4284,7 @@ const system_lead = "You are a coding assistant.";
 test "a page on the alternate screen scrolls, toggles the source, and closes on Esc" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .config = "{\"user_instructions\":[{\"path\":\"long.md\"}]}",
         .files = &.{.{
             ".drinky/long.md",
@@ -4364,12 +4327,12 @@ test "a page on the alternate screen scrolls, toggles the source, and closes on 
 test "the system prompt page shows the fixed system block of the account above the prompt" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "anthropic-api", "sk-ant-api03" }},
+        .keys = &.{.{ "anthropic-console", "sk-ant-api03" }},
         .model = "claude-fable-5",
-        .model_accounts = &.{accounts.testing.anthropic_api},
+        .model_accounts = &.{accounts.testing.anthropic_console},
     });
     defer rig.deinit();
-    try rig.waitFor(&.{.{ .status = "Model: anthropic-api/claude-fable-5" }});
+    try rig.waitFor(&.{.{ .status = "Model: anthropic-console/claude-fable-5" }});
     try rig.keys("/system\r");
     try rig.waitFor(&.{
         .{ .text = "System prompt · Esc: Close" },
@@ -4390,7 +4353,7 @@ test "Herdr hears working during a turn, blocked at a retry offer, and idle afte
     const replies = [_]providers.testing.FakeTransport.Reply{ held_failure, failed_reply };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
         .herdr = herdr.endpoint(),
@@ -4429,7 +4392,7 @@ const working_status = "state=working:app=drinky";
 test "the terminal hears working during a turn, done until a key, and a clear at exit" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .model = "gpt-5.6-sol",
     });
@@ -4456,7 +4419,7 @@ test "the terminal hears error after a failed turn and idle after a key or a can
     };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -4481,7 +4444,7 @@ test "the terminal hears error after a failed turn and idle after a key or a can
 }
 
 test "the terminal hears a block on auth while a sign-in waits" {
-    const anthropic_plan = accounts.Account.index("anthropic-plan").?;
+    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
@@ -4500,7 +4463,7 @@ test "the terminal hears working while a model fetch runs" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .stall = &stall }},
     });
     defer rig.deinit();
@@ -4592,7 +4555,7 @@ test "a resume token reports the resume command, and an explicit quit clears it 
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
         .replies = &.{.{ .body = providers.testing.reply_stream }},
         .config = application.testing.config_resume,
@@ -4631,7 +4594,7 @@ test "a retained session reports the new file after /new, and a quit clears it a
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
         .replies = &.{
             .{ .body = providers.testing.reply_stream },
@@ -4671,7 +4634,7 @@ test "a closed input keeps the session, its draft, and raw scrollback for a resu
     const saved = saved: {
         var rig: Rig = undefined;
         try rig.init(&.{
-            .keys = &.{.{ "openai-api-key", "sk-openai" }},
+            .keys = &.{.{ "openai", "sk-openai" }},
             .model = "gpt-5.6-sol",
             .replies = &.{.{ .body = providers.testing.reply_stream }},
             .config = application.testing.config_resume,
@@ -4698,7 +4661,7 @@ test "a closed input keeps the session, its draft, and raw scrollback for a resu
 
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
         .history = "Shell history line.\r\n",
         .files = &.{.{ sub_path, saved }},
@@ -4731,7 +4694,7 @@ test "a typed draft is due one second after the last key press" {
 
 test "Ctrl+D at an empty prompt ends the run" {
     var rig: Rig = undefined;
-    try rig.init(&.{ .keys = &.{.{ "openai-api-key", "sk-openai" }} });
+    try rig.init(&.{ .keys = &.{.{ "openai", "sk-openai" }} });
     defer rig.deinit();
     try rig.waitFor(&.{.{ .text = "/help: Commands" }});
     try rig.keys("\x04");
@@ -4740,7 +4703,7 @@ test "Ctrl+D at an empty prompt ends the run" {
 
 test "a closed input ends the run and leaves the alternate screen" {
     var rig: Rig = undefined;
-    try rig.init(&.{ .keys = &.{.{ "openai-api-key", "sk-openai" }} });
+    try rig.init(&.{ .keys = &.{.{ "openai", "sk-openai" }} });
     defer rig.deinit();
     try rig.keys("/system\r");
     try rig.waitFor(&.{.{ .alternate_screen = true }});
@@ -4752,7 +4715,7 @@ test "a closed input ends the run and leaves the alternate screen" {
 test "a resize repaints the frame at the new width" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .window = .{ .columns = 80, .rows = 24 },
     });
     defer rig.deinit();
@@ -4764,12 +4727,12 @@ test "a resize repaints the frame at the new width" {
 test "paste labels keep their sequence across an immediate new draft" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "key" }},
+        .keys = &.{.{ "openai", "key" }},
         .model = "gpt-5.6-sol",
         .replies = &.{.{ .body = providers.testing.reply_stream }},
     });
     defer rig.deinit();
-    try rig.waitFor(&.{.{ .status = "Model: openai-api-key/gpt-5.6-sol" }});
+    try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
     const paste = terminal.escape.paste_begin ++ core.text.repeat("a", 1001) ++
         terminal.escape.paste_end;
     try rig.keys(paste ++ "\r" ++ paste);
@@ -4784,7 +4747,7 @@ test "Ctrl+D in the same input as a sign-in selection cancels it and guards the 
     try rig.keys("\r\x04");
     try rig.waitFor(&.{
         .{ .absent = anthropic_plan_caption },
-        .{ .text = "You canceled the sign-in to anthropic-plan." },
+        .{ .text = "You canceled the sign-in to anthropic-claude." },
         .{ .editor = "" },
     });
     try rig.keys("\x04");
@@ -4797,10 +4760,10 @@ test "Ctrl+D during a sign-in cancels it instead of the terminal" {
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
-    try rig.startLoginOf(accounts.testing.anthropic_plan);
+    try rig.startLoginOf(accounts.testing.anthropic_claude);
     try rig.keys("\x04");
     try rig.waitFor(&.{
-        .{ .text = "You canceled the sign-in to anthropic-plan." },
+        .{ .text = "You canceled the sign-in to anthropic-claude." },
         .{ .editor = "" },
     });
     try std.testing.expectEqual(@as(?u16, null), rig.loopback.listening());
@@ -4813,12 +4776,12 @@ test "exits after page and turn responses use the authoritative state" {
         var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
         var rig: Rig = undefined;
         try rig.init(&.{
-            .keys = &.{.{ "openai-api-key", "key" }},
+            .keys = &.{.{ "openai", "key" }},
             .model = "gpt-5.6-sol",
             .replies = &.{.{ .stall = &stall }},
         });
         defer rig.deinit();
-        try rig.waitFor(&.{.{ .status = "Model: openai-api-key/gpt-5.6-sol" }});
+        try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
         try rig.keys(if (turn) "Task.\r" else "/system\r");
         if (turn) {
             try stall.reached.wait(std.testing.io);
@@ -4839,12 +4802,12 @@ test "exits after page and turn responses use the authoritative state" {
 test "a frame timer task failure withdraws the send as message confirmation" {
     var rig: Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openai-api-key", "key" }},
+        .keys = &.{.{ "openai", "key" }},
         .model = "gpt-5.6-sol",
         .replies = &.{.{ .body = providers.testing.reply_stream }},
     });
     defer rig.deinit();
-    try rig.waitFor(&.{.{ .status = "Model: openai-api-key/gpt-5.6-sol" }});
+    try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
     try rig.keys("/nope\r");
     try rig.waitFor(&.{.{ .status = refusal_offer }});
     rig.clock.refuse_concurrency.store(true, .release);

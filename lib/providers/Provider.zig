@@ -4,7 +4,6 @@ const core = @import("core");
 
 const Credential = @import("Credential.zig");
 const Dialect = @import("Dialect.zig");
-const Gemini = @import("Gemini.zig");
 const Http = @import("Http.zig");
 const Messages = @import("Messages.zig");
 const Responses = @import("Responses.zig");
@@ -101,6 +100,7 @@ fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
     const frames_max = sse.budget.remaining() + 1;
     for (0..frames_max) |_| {
         self.clearFrame();
+        const arena = self.frame_arena.allocator();
         const maybe_payload = sse.next() catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             error.OutOfMemory => error.OutOfMemory,
@@ -111,17 +111,15 @@ fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
             error.ReadFailed,
             => self.end(.{
                 .reason = .network,
-                .message = try self.frame_arena.allocator().print(
+                .message = try arena.print(
                     "The stream failed because of error {s}.",
                     .{@errorName(err)},
                 ),
             }),
         };
-        const arena = self.frame_arena.allocator();
         const payload = maybe_payload orelse {
-            try self.dialect.finish(arena, &self.events);
             self.ended = true;
-            return self.take();
+            return null;
         };
         const decoded = try self.dialect.decode(arena, payload, &self.events);
         if (decoded == .progress) sse.renewIdleWindow();
@@ -154,16 +152,7 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
         });
         return .failed;
     }
-    var prepared = self.dialect.prepare(arena, request, token) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.OrphanToolResult => {
-            try self.fail(.{
-                .reason = .invalid_request,
-                .message = "The conversation holds a tool result without its call.",
-            });
-            return .failed;
-        },
-    };
+    var prepared = try self.dialect.prepare(arena, request, token);
     prepared.timeout_ms = self.timeouts.connect_ms;
     const reply = self.transport.open(&prepared) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -323,7 +312,7 @@ const complete_body =
 const complete_trace =
     \\reasoning_started
     \\reasoning:weigh
-    \\proof:openai-api-key:{"id":"rs_1","text":"weigh","encrypted_content":"enc","raw_text":""}
+    \\proof:openai:{"id":"rs_1","text":"weigh","encrypted_content":"enc","raw_text":""}
     \\tool_call_started:read
     \\tool_call_arguments:{}
     \\tool_call:call_1|read|{}
@@ -350,7 +339,7 @@ const Rig = struct {
     fn init(self: *Rig, io: std.Io, setup: *const Setup) void {
         const gpa = std.testing.allocator;
         self.responses = .init(gpa, .{
-            .account = "openai-api-key",
+            .account = "openai",
             .endpoint = "https://api.openai.com/v1/responses",
         });
         self.transport = .{ .gpa = gpa, .replies = setup.replies };
@@ -659,37 +648,6 @@ test "an account without a token fails before it opens the transport" {
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
-test "a request the dialect cannot build fails before it opens the transport" {
-    const gpa = std.testing.allocator;
-    var transport: testing.FakeTransport = .{ .gpa = gpa };
-    defer transport.deinit();
-
-    var gemini: Gemini = .init(gpa, .{
-        .account = "google-cloud-key",
-        .project = "p",
-        .location = .global,
-    });
-    defer gemini.deinit();
-    var credential: testing.FakeCredential = .{ .tokens = &.{"token"} };
-    var orphan_provider: Provider = .init(gpa, std.testing.io, &.{
-        .dialect = gemini.dialect(),
-        .transport = transport.transport(),
-        .credential = credential.credential(),
-    });
-    defer orphan_provider.deinit();
-    var orphan_request = testing.empty_request;
-    orphan_request.items = &.{
-        .{ .tool_result = .{ .call_id = "call_9", .output = .{ .content = "x" } } },
-    };
-    const orphan = try testing.trace(gpa, orphan_provider.provider(), &orphan_request);
-    defer gpa.free(orphan);
-    try std.testing.expectEqualStrings(
-        "failed:invalid_request|-|The conversation holds a tool result without its call.\n",
-        orphan,
-    );
-    try std.testing.expectEqual(@as(usize, 0), transport.requests.items.len);
-}
-
 const Hold = enum { head, stream };
 
 fn holdReply(
@@ -772,7 +730,7 @@ fn expectCanceledRead(hold: Hold, timeouts: Transport.Timeouts) !void {
         _ = serve.cancel(io) catch {};
     };
 
-    var responses: Responses = .init(gpa, .{ .account = "openai-api-key", .endpoint = endpoint });
+    var responses: Responses = .init(gpa, .{ .account = "openai", .endpoint = endpoint });
     defer responses.deinit();
     var http: Http = .init(gpa, io);
     defer http.deinit();
@@ -858,10 +816,6 @@ const failed_frames = failed_bodies ++ [_][]const u8{
     "{\"type\":\"message_stop\"}",
     "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"image\"}}",
     "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\"}}",
-    "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}",
-    "{\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}",
-    "{\"candidates\":[{\"finishReason\":\"RECITATION\"}]}",
-    "{\"candidates\":[\"not an object\"]}",
     "[DONE]",
 };
 
@@ -869,22 +823,16 @@ test "no dialect reports a reason that only the session produces" {
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var responses: Responses = .init(gpa, .{ .account = "openai-api-key", .endpoint = "e" });
+    var responses: Responses = .init(gpa, .{ .account = "openai", .endpoint = "e" });
     defer responses.deinit();
     var messages: Messages = .init(gpa, .{
-        .account = "anthropic-api-key",
+        .account = "anthropic",
         .endpoint = "e",
         .identity = .api_key,
     });
     defer messages.deinit();
-    var gemini: Gemini = .init(gpa, .{
-        .account = "google-cloud-key",
-        .project = "p",
-        .location = .global,
-    });
-    defer gemini.deinit();
 
-    for ([_]Dialect{ responses.dialect(), messages.dialect(), gemini.dialect() }) |dialect| {
+    for ([_]Dialect{ responses.dialect(), messages.dialect() }) |dialect| {
         var failures: usize = 0;
         for (failed_statuses) |status| {
             for (failed_bodies) |body| {
@@ -903,7 +851,6 @@ test "no dialect reports a reason that only the session produces" {
             dialect.reset();
             var events: Dialect.Events = .empty;
             _ = try dialect.decode(arena.allocator(), payload, &events);
-            try dialect.finish(arena.allocator(), &events);
             for (events.items) |event| {
                 if (event != .failed) continue;
                 failures += 1;

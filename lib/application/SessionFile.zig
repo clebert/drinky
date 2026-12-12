@@ -34,7 +34,6 @@ pub const Content = struct {
     account: ?[]const u8,
     model: ?[]const u8,
     effort: core.Provider.Effort,
-    cost: f64,
     context_tokens: ?u64,
     offer: ?Offer,
     waiting: []const []const u8,
@@ -372,10 +371,9 @@ test "a session file keeps its content through a write and a load" {
         },
         .records = &records,
         .turns = &.{},
-        .account = "openai-api-key",
+        .account = "openai",
         .model = null,
         .effort = .high,
-        .cost = 0.25,
         .context_tokens = null,
         .offer = .removal,
         .waiting = &.{"Also."},
@@ -391,7 +389,6 @@ test "a session file keeps its content through a write and a load" {
     const value = &loaded.content.value;
     try std.testing.expectEqualStrings("Fix the test.", value.records[0].source.user);
     try std.testing.expectEqualStrings(arguments, value.records[1].source.tool_result.arguments);
-    try std.testing.expectEqual(@as(f64, 0.25), value.cost);
     try std.testing.expectEqualStrings("Also.", value.waiting[0]);
     try std.testing.expect(value.offer.? == .removal);
 

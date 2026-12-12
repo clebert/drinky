@@ -10,8 +10,6 @@ const response_page = "Drinky received the authorization. Close this tab.";
 
 pub const paste_bytes_max = request_bytes_max - request_frame_bytes;
 
-pub const path_bytes_max = 64;
-
 pub const Redirect = struct {
     code: []const u8,
     state: ?[]const u8 = null,
@@ -20,16 +18,6 @@ pub const Redirect = struct {
         gpa.free(self.code);
         if (self.state) |state| gpa.free(state);
     }
-};
-
-pub const Binding = enum {
-    state,
-    path,
-};
-
-pub const Expected = union(Binding) {
-    state: []const u8,
-    path: []const u8,
 };
 
 pub const Loopback = struct {
@@ -52,7 +40,7 @@ pub const Loopback = struct {
         receive: *const fn (
             ptr: *anyopaque,
             gpa: std.mem.Allocator,
-            expected: *const Expected,
+            expected_state: []const u8,
         ) ReceiveError!Redirect,
         close: *const fn (ptr: *anyopaque) void,
         replay: *const fn (ptr: *anyopaque, port: u16, line: []const u8) ReplayError!void,
@@ -65,9 +53,9 @@ pub const Loopback = struct {
     pub fn receive(
         self: Loopback,
         gpa: std.mem.Allocator,
-        expected: *const Expected,
+        expected_state: []const u8,
     ) ReceiveError!Redirect {
-        return self.vtable.receive(self.ptr, gpa, expected);
+        return self.vtable.receive(self.ptr, gpa, expected_state);
     }
 
     pub fn close(self: Loopback) void {
@@ -116,12 +104,12 @@ pub const Socket = struct {
     fn receiveOn(
         ptr: *anyopaque,
         gpa: std.mem.Allocator,
-        expected: *const Expected,
+        expected_state: []const u8,
     ) Loopback.ReceiveError!Redirect {
         const self = of(ptr);
         std.debug.assert(self.server != null);
         const connections: Connections = .{ .ptr = self, .vtable = &connections_vtable };
-        return awaitRedirect(gpa, self.io, connections, expected);
+        return awaitRedirect(gpa, self.io, connections, expected_state);
     }
 
     fn closeOn(ptr: *anyopaque) void {
@@ -207,11 +195,6 @@ const Connections = struct {
     }
 };
 
-const PasteOptions = struct {
-    line: []const u8,
-    path: []const u8,
-};
-
 const Query = struct {
     request_line: []const u8,
     needle: []const u8,
@@ -224,14 +207,6 @@ pub fn holdsStateRedirect(line: []const u8) bool {
         std.mem.find(u8, line, "state=") != null;
 }
 
-pub fn holdsPathRedirect(options: *const PasteOptions) bool {
-    if (!fitsRequestLine(options.line)) return false;
-    if (std.mem.find(u8, options.line, "error=") == null and
-        std.mem.find(u8, options.line, "code=") == null) return false;
-    const found = targetPath(options.line) orelse return false;
-    return std.mem.eql(u8, found, options.path);
-}
-
 fn fitsRequestLine(line: []const u8) bool {
     if (line.len == 0 or line.len > paste_bytes_max) return false;
     for (line) |byte| if (byte <= ' ' or byte == 0x7f) return false;
@@ -242,13 +217,13 @@ fn awaitRedirect(
     gpa: std.mem.Allocator,
     io: std.Io,
     connections: Connections,
-    expected: *const Expected,
+    expected_state: []const u8,
 ) Loopback.ReceiveError!Redirect {
     return core.timeout.run(
         io,
         callback_timeout_ms,
         acceptRedirect,
-        .{ gpa, io, connections, expected },
+        .{ gpa, io, connections, expected_state },
         releaseRedirect,
     ) catch |err| switch (err) {
         error.Timeout => return error.CallbackTimeout,
@@ -262,7 +237,7 @@ fn acceptRedirect(
     gpa: std.mem.Allocator,
     io: std.Io,
     connections: Connections,
-    expected: *const Expected,
+    expected_state: []const u8,
 ) (std.Io.net.Server.AcceptError || error{
     OutOfMemory,
     AuthorizationFailed,
@@ -284,7 +259,10 @@ fn acceptRedirect(
             error.EndOfStream, error.ReadFailed, error.StrayProtocol, error.Timeout => continue,
             else => |other| return other,
         };
-        const redirect = try redirectOf(gpa, request_line, expected) orelse continue;
+        const redirect = try redirectOf(gpa, &.{
+            .request_line = request_line,
+            .expected_state = expected_state,
+        }) orelse continue;
         connections.respondAuthorized() catch {};
         return redirect;
     }
@@ -299,80 +277,27 @@ fn releaseRedirect(
 
 pub fn redirectOf(
     gpa: std.mem.Allocator,
-    request_line: []const u8,
-    expected: *const Expected,
+    options: *const struct { request_line: []const u8, expected_state: []const u8 },
 ) error{ OutOfMemory, AuthorizationFailed }!?Redirect {
-    switch (expected.*) {
-        .path => |wanted| {
-            const found = requestPath(request_line) orelse return null;
-            if (!std.mem.eql(u8, found, wanted)) return null;
-        },
-        .state => {},
-    }
-    const code = queryParameter(gpa, &.{
-        .request_line = request_line,
-        .needle = "code=",
-    }) catch |err| switch (err) {
-        error.MissingCallbackParam => {
-            if (std.mem.find(u8, request_line, "error=") == null) return null;
-            if (!endsSignIn(request_line, expected)) return null;
-            return error.AuthorizationFailed;
-        },
-        error.OutOfMemory => |known| return known,
+    const line = options.request_line;
+    const state = queryValue(&.{ .request_line = line, .needle = "state=" });
+    const code = queryValue(&.{ .request_line = line, .needle = "code=" }) orelse {
+        if (std.mem.find(u8, line, "error=") == null) return null;
+        if (!std.mem.eql(u8, state orelse return null, options.expected_state)) return null;
+        return error.AuthorizationFailed;
     };
-    errdefer gpa.free(code);
-    const state = queryParameter(gpa, &.{
-        .request_line = request_line,
-        .needle = "state=",
-    }) catch |err| switch (err) {
-        error.MissingCallbackParam => null,
-        error.OutOfMemory => |known| return known,
+    const owned = try gpa.dupe(u8, code);
+    errdefer gpa.free(owned);
+    return .{
+        .code = owned,
+        .state = if (state) |value| try gpa.dupe(u8, value) else null,
     };
-    return .{ .code = code, .state = state };
 }
 
 fn takeRequestLine(reader: *std.Io.Reader) Connections.ReadError![]const u8 {
     if (!std.ascii.isUpper(try reader.peekByte())) return error.StrayProtocol;
     const request_line = try reader.takeDelimiterInclusive('\n');
     return request_line[0 .. request_line.len - 1];
-}
-
-fn requestPath(request_line: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, request_line, "GET ")) return null;
-    const rest = request_line["GET ".len..];
-    const end = std.mem.findAny(u8, rest, " \r") orelse rest.len;
-    return targetPath(rest[0..end]);
-}
-
-fn targetPath(target: []const u8) ?[]const u8 {
-    if (target.len == 0) return null;
-    const after_host = if (std.mem.find(u8, target, "://")) |scheme| body: {
-        const host = target[scheme + 3 ..];
-        const path_start = std.mem.findScalar(u8, host, '/') orelse return "/";
-        break :body host[path_start..];
-    } else target;
-    if (after_host[0] != '/') return null;
-    const query = std.mem.findScalar(u8, after_host, '?') orelse after_host.len;
-    return after_host[0..query];
-}
-
-fn endsSignIn(request_line: []const u8, expected: *const Expected) bool {
-    return switch (expected.*) {
-        .path => true,
-        .state => |wanted| std.mem.eql(
-            u8,
-            queryValue(&.{ .request_line = request_line, .needle = "state=" }) orelse "",
-            wanted,
-        ),
-    };
-}
-
-fn queryParameter(
-    gpa: std.mem.Allocator,
-    query: *const Query,
-) error{ OutOfMemory, MissingCallbackParam }![]const u8 {
-    const value = queryValue(query) orelse return error.MissingCallbackParam;
-    return gpa.dupe(u8, value);
 }
 
 fn queryValue(query: *const Query) ?[]const u8 {
@@ -501,11 +426,7 @@ fn waitForCancel(io: std.Io, canceled: *bool) error{Canceled} {
 }
 
 fn receiveFake(fake: *Fake) !Redirect {
-    return receiveFakeExpecting(fake, &.{ .state = "state" });
-}
-
-fn receiveFakeExpecting(fake: *Fake, expected: *const Expected) !Redirect {
-    return awaitRedirect(std.testing.allocator, fake.io, fake.connections(), expected);
+    return awaitRedirect(std.testing.allocator, fake.io, fake.connections(), "state");
 }
 
 test "callback refuses to run without deadline concurrency" {
@@ -677,18 +598,6 @@ test "a grant without state still completes the redirect" {
     try std.testing.expectEqual(@as(usize, 1), fake.response_count);
 }
 
-test "a random callback path binds the redirect" {
-    var fake: Fake = .{ .requests = &.{
-        "GET /other?code=wrong HTTP/1.1\r\n",
-        "GET /deadbeef?code=code HTTP/1.1\r\n",
-    } };
-    const callback = try receiveFakeExpecting(&fake, &.{ .path = "/deadbeef" });
-    defer callback.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("code", callback.code);
-    try std.testing.expectEqual(@as(usize, 2), fake.accept_count);
-    try std.testing.expectEqual(@as(usize, 1), fake.response_count);
-}
-
 test "callback cancellation closes acquired connections" {
     var accepting: Fake = .{};
     var accept_future = try accepting.io.concurrent(receiveFake, .{&accepting});
@@ -704,28 +613,6 @@ test "callback cancellation closes acquired connections" {
     try std.testing.expectError(error.Canceled, read_future.cancel(reading.io));
     try std.testing.expect(reading.read_canceled);
     try std.testing.expectEqual(@as(usize, 1), reading.close_count);
-}
-
-test "a pasted line of another callback path cannot complete a sign-in" {
-    try std.testing.expect(!holdsPathRedirect(&.{
-        .line = "http://localhost:53694/other?code=only",
-        .path = "/deadbeef",
-    }));
-    try std.testing.expect(!holdsPathRedirect(&.{
-        .line = "http://localhost:53694/other?error=access_denied",
-        .path = "/deadbeef",
-    }));
-    try std.testing.expect(holdsPathRedirect(&.{
-        .line = "http://localhost:53694/deadbeef?code=only",
-        .path = "/deadbeef",
-    }));
-    try std.testing.expect(
-        holdsPathRedirect(&.{ .line = "/deadbeef?code=only", .path = "/deadbeef" }),
-    );
-    try std.testing.expect(holdsPathRedirect(&.{
-        .line = "/deadbeef?error=access_denied",
-        .path = "/deadbeef",
-    }));
 }
 
 test "a pasted state line must hold a callback outcome and fit the request line" {
@@ -754,27 +641,6 @@ test "a pasted state line must hold a callback outcome and fit the request line"
     try std.testing.expect(!holdsStateRedirect(&oversized));
 }
 
-test "a pasted path line must name the callback path and an outcome" {
-    try std.testing.expect(!holdsPathRedirect(&.{ .line = "code=only", .path = "/deadbeef" }));
-    try std.testing.expect(!holdsPathRedirect(&.{ .line = "code=a&state=b", .path = "/deadbeef" }));
-    try std.testing.expect(!holdsPathRedirect(&.{ .line = "", .path = "/deadbeef" }));
-    try std.testing.expect(!holdsPathRedirect(&.{ .line = "/deadbeef", .path = "/deadbeef" }));
-    try std.testing.expect(!holdsPathRedirect(&.{
-        .line = "http://localhost:53694",
-        .path = "/deadbeef",
-    }));
-    try std.testing.expect(!holdsPathRedirect(&.{
-        .line = "/deadbeef?code=a with a space",
-        .path = "/deadbeef",
-    }));
-    try std.testing.expect(
-        !holdsPathRedirect(&.{ .line = "/deadbeef?code=a\x1b", .path = "/deadbeef" }),
-    );
-    var oversized: [paste_bytes_max + 1]u8 = @splat('x');
-    @memcpy(oversized[0.."/deadbeef?code=".len], "/deadbeef?code=");
-    try std.testing.expect(!holdsPathRedirect(&.{ .line = &oversized, .path = "/deadbeef" }));
-}
-
 test "a maximal paste frames a request line at the wire byte limit" {
     var line: [paste_bytes_max]u8 = @splat('x');
     const prefix = "/callback?code=code&state=state&padding=";
@@ -801,8 +667,7 @@ test "a replayed paste line completes the redirect wait" {
     try loopback.listen(0);
     defer loopback.close();
     const port = socket.server.?.socket.address.getPort();
-    const expected: Expected = .{ .state = "paste-state" };
-    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
+    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, "paste-state" });
     errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
 
     try loopback.replay(
@@ -823,8 +688,7 @@ test "a replayed denial line ends the redirect wait with the listener's verdict"
     try loopback.listen(0);
     defer loopback.close();
     const port = socket.server.?.socket.address.getPort();
-    const expected: Expected = .{ .state = "paste-state" };
-    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
+    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, "paste-state" });
     errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
 
     try loopback.replay(
@@ -845,8 +709,7 @@ test "a silent connection cannot blind the listener to a replayed paste" {
     try loopback.listen(0);
     defer loopback.close();
     const port = socket.server.?.socket.address.getPort();
-    const expected: Expected = .{ .path = "/deadbeef" };
-    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
+    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, "paste-state" });
     errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
 
     var silent_address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
@@ -854,7 +717,7 @@ test "a silent connection cannot blind the listener to a replayed paste" {
     defer silent.close(io);
     try clock.fired.wait(io);
 
-    try loopback.replay(port, "http://localhost:53694/deadbeef?code=paste-code");
+    try loopback.replay(port, "http://localhost:53692/callback?code=paste-code&state=paste-state");
     const redirect = try future.await(io);
     defer redirect.deinit(gpa);
     try std.testing.expectEqualStrings("paste-code", redirect.code);

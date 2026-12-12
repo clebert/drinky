@@ -182,7 +182,7 @@ pub fn formBody(gpa: std.mem.Allocator, fields: []const Field) error{OutOfMemory
     return out.toOwnedSlice();
 }
 
-pub fn percentEncode(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
+fn percentEncode(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
     return std.Uri.Component.percentEncode(writer, value, isUnreserved);
 }
 

@@ -133,12 +133,12 @@ test "the arguments select the terminal, a resume, the models, or a run" {
         },
         .{ .arguments = &.{"models"}, .expected = .models },
         .{
-            .arguments = &.{ "run", "--model", "openai-api-key/gpt-5.6-sol", "--effort", "max" },
-            .expected = .{ .run = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .max } },
+            .arguments = &.{ "run", "--model", "openai/gpt-5.6-sol", "--effort", "max" },
+            .expected = .{ .run = .{ .model = "openai/gpt-5.6-sol", .effort = .max } },
         },
         .{
-            .arguments = &.{ "run", "--effort", "low", "--model", "openrouter-api/openai/o5" },
-            .expected = .{ .run = .{ .model = "openrouter-api/openai/o5", .effort = .low } },
+            .arguments = &.{ "run", "--effort", "low", "--model", "openrouter/openai/o5" },
+            .expected = .{ .run = .{ .model = "openrouter/openai/o5", .effort = .low } },
         },
         .{
             .arguments = &.{ "run", "--readonly", "--model", "a/b", "--effort", "high" },

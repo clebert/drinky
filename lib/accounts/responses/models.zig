@@ -132,7 +132,7 @@ test parse {
         \\  { "id": "gpt-5.6-sol", "object": "model", "created": 1, "owned_by": "openai" },
         \\  { "id": "text-embedding-3-large", "object": "model", "created": 2 },
         \\  { "id": "grok-imagine-image", "object": "model", "owned_by": "xai",
-        \\    "context_length": 1024, "image_price": 200000000 },
+        \\    "context_length": 1024 },
         \\  { "id": "grok-4.20-0309-reasoning", "object": "model", "owned_by": "xai",
         \\    "aliases": ["grok-4.20", "grok-4.20-0309-reasoning", 7, "bad name"] },
         \\  { "object": "model", "created": 3 },
@@ -144,7 +144,6 @@ test parse {
     try std.testing.expectEqual(@as(usize, 5), models.len);
     try std.testing.expectEqualStrings("gpt-5.6-sol", models[0].name());
     try std.testing.expectEqual(@as(?u64, null), models[0].context_window);
-    try std.testing.expect(models[0].price == null);
     try std.testing.expectEqual(Model.Thinking.unknown, models[0].thinking);
     try std.testing.expect(models[0].fold(.high) == null);
     try std.testing.expectEqual(@as(?u64, null), models[2].context_window);

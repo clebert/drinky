@@ -15,7 +15,7 @@ pub const VTable = struct {
         arena: std.mem.Allocator,
         request: *const core.Provider.Request,
         token: []const u8,
-    ) Error!Transport.Request,
+    ) error{OutOfMemory}!Transport.Request,
     failure: *const fn (
         ptr: *anyopaque,
         arena: std.mem.Allocator,
@@ -33,14 +33,7 @@ pub const VTable = struct {
         payload: []const u8,
         events: *Events,
     ) error{OutOfMemory}!Decoded,
-    finish: *const fn (
-        ptr: *anyopaque,
-        arena: std.mem.Allocator,
-        events: *Events,
-    ) error{OutOfMemory}!void,
 };
-
-pub const Error = error{ OutOfMemory, OrphanToolResult };
 
 pub const Events = std.ArrayList(core.Provider.Event);
 
@@ -147,7 +140,7 @@ pub fn prepare(
     arena: std.mem.Allocator,
     request: *const core.Provider.Request,
     token: []const u8,
-) Error!Transport.Request {
+) error{OutOfMemory}!Transport.Request {
     return self.vtable.prepare(self.ptr, arena, request, token);
 }
 
@@ -180,10 +173,6 @@ pub fn decode(
     return self.vtable.decode(self.ptr, arena, payload, events);
 }
 
-pub fn finish(self: Dialect, arena: std.mem.Allocator, events: *Events) error{OutOfMemory}!void {
-    return self.vtable.finish(self.ptr, arena, events);
-}
-
 pub fn encodeProof(
     comptime Stored: type,
     arena: std.mem.Allocator,
@@ -211,7 +200,7 @@ pub fn decodeProof(
     };
 }
 
-pub fn reason(status: std.http.Status) core.Provider.Failure.Reason {
+fn reason(status: std.http.Status) core.Provider.Failure.Reason {
     return switch (status) {
         .unauthorized => .unauthorized,
         .payment_required => .quota_exhausted,

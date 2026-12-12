@@ -2,7 +2,6 @@ const std = @import("std");
 
 pub const Credential = @import("Credential.zig");
 pub const Dialect = @import("Dialect.zig");
-pub const Gemini = @import("Gemini.zig");
 pub const Http = @import("Http.zig");
 pub const json = @import("json.zig");
 pub const Messages = @import("Messages.zig");

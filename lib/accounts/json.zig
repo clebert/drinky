@@ -12,7 +12,6 @@ const Envelope = struct {
     const Options = struct {
         field: []const u8,
         entries_max: usize,
-        field_optional: bool = false,
     };
 
     pub fn deinit(self: *const Envelope) void {
@@ -38,14 +37,10 @@ pub fn envelope(
         };
     errdefer parsed.deinit();
     const object = providers.json.object(&parsed.value) orelse return error.BadModelList;
-    const entries: []const std.json.Value = if (object.getPtr(options.field)) |value|
-        (providers.json.array(value) orelse return error.BadModelList).items
-    else if (options.field_optional)
-        &.{}
-    else
+    const entries = providers.json.array(object.getPtr(options.field)) orelse
         return error.BadModelList;
-    if (entries.len > options.entries_max) return error.BadModelList;
-    return .{ .parsed = parsed, .object = object.*, .entries = entries };
+    if (entries.items.len > options.entries_max) return error.BadModelList;
+    return .{ .parsed = parsed, .object = object.*, .entries = entries.items };
 }
 
 pub fn models(
@@ -95,17 +90,4 @@ test "an envelope bounds its entries and reports every malformed body as a bad m
     defer at_max.deinit();
     try std.testing.expectEqual(@as(usize, 2), at_max.entries.len);
     try std.testing.expect(at_max.object.get("has_more").?.bool);
-
-    const absent = try envelope(gpa, "{}", &.{
-        .field = "data",
-        .entries_max = 2,
-        .field_optional = true,
-    });
-    defer absent.deinit();
-    try std.testing.expectEqual(@as(usize, 0), absent.entries.len);
-    try std.testing.expectError(error.BadModelList, envelope(gpa, "{\"data\":7}", &.{
-        .field = "data",
-        .entries_max = 2,
-        .field_optional = true,
-    }));
 }

@@ -372,7 +372,6 @@ const CallSink = struct {
         const self: *CallSink = @ptrCast(@alignCast(ptr));
         const turn = self.turn;
         switch (event.*) {
-            .cost => |amount| turn.emit(&.{ .cost = amount }),
             .quota => |quota| turn.emit(&.{ .quota = quota }),
             .credits => |credits| turn.emit(&.{ .credits = credits }),
             .progress => |*progress| {

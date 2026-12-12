@@ -137,7 +137,6 @@ const vtable: Dialect.VTable = .{
     .quota = quota,
     .reset = reset,
     .decode = decode,
-    .finish = finish,
 };
 
 pub fn init(gpa: std.mem.Allocator, options: Options) Messages {
@@ -171,7 +170,7 @@ fn prepare(
     arena: std.mem.Allocator,
     request: *const core.Provider.Request,
     token: []const u8,
-) Dialect.Error!Transport.Request {
+) error{OutOfMemory}!Transport.Request {
     const self: *Messages = @ptrCast(@alignCast(ptr));
     var prepared: Transport.Request = .{
         .url = self.options.endpoint,
@@ -426,16 +425,6 @@ fn reset(ptr: *anyopaque) void {
     self.block_proof.clearRetainingCapacity();
     self.tool_call_id.clearRetainingCapacity();
     self.tool_name.clearRetainingCapacity();
-}
-
-fn finish(
-    ptr: *anyopaque,
-    arena: std.mem.Allocator,
-    events: *Dialect.Events,
-) error{OutOfMemory}!void {
-    _ = ptr;
-    _ = arena;
-    _ = events;
 }
 
 fn decode(
@@ -756,7 +745,7 @@ test "a request without a stated output limit sends the fallback cap" {
 const test_endpoint = "https://api.anthropic.com/v1/messages";
 
 const test_options: Options = .{
-    .account = "anthropic-plan",
+    .account = "anthropic-claude",
     .endpoint = test_endpoint,
     .identity = .subscription,
 };
@@ -777,12 +766,12 @@ fn testRequest(
 }
 
 const proof_weigh: core.Conversation.Item = .{ .reasoning = .{
-    .account = "anthropic-plan",
+    .account = "anthropic-claude",
     .payload = "{\"thinking\":\"weigh it\",\"signature\":\"sig\"}",
 } };
 
 const proof_redacted: core.Conversation.Item = .{ .reasoning = .{
-    .account = "anthropic-plan",
+    .account = "anthropic-claude",
     .payload = "{\"redacted\":\"secret\"}",
 } };
 
@@ -958,7 +947,7 @@ const golden_items = [_]core.Conversation.Item{
     .{ .message = .{ .role = .assistant, .text = "checking" } },
     .{ .tool_result = .{ .call_id = "t1", .output = .{ .content = "contents" } } },
     .{ .reasoning = .{
-        .account = "anthropic-plan",
+        .account = "anthropic-claude",
         .payload = "{\"thinking\":\"more\",\"signature\":\"sig2\"}",
     } },
     .{ .tool_call = .{ .id = "t2", .name = "write", .arguments = "{\"path\":\"b\"}" } },
@@ -1026,7 +1015,7 @@ test "the api-key identity omits the system header and keeps every other block" 
     const items = [_]core.Conversation.Item{
         .{ .message = .{ .role = .user, .text = "first" } },
         .{ .reasoning = .{
-            .account = "anthropic-api-key",
+            .account = "anthropic",
             .payload = "{\"thinking\":\"weigh it\",\"signature\":\"sig\"}",
         } },
         .{ .tool_call = .{ .id = "t1", .name = "read", .arguments = "{\"path\":\"a.zig\"}" } },
@@ -1035,7 +1024,7 @@ test "the api-key identity omits the system header and keeps every other block" 
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const messages: Messages = .init(std.testing.allocator, .{
-        .account = "anthropic-api-key",
+        .account = "anthropic",
         .endpoint = test_endpoint,
         .identity = .api_key,
     });
@@ -1047,13 +1036,13 @@ test "the console identity sends the system header and replays its own reasoning
     const items = [_]core.Conversation.Item{
         .{ .message = .{ .role = .user, .text = "first" } },
         .{ .reasoning = .{
-            .account = "anthropic-api",
+            .account = "anthropic-console",
             .payload = "{\"thinking\":\"weigh it\",\"signature\":\"sig\"}",
         } },
         .{ .message = .{ .role = .assistant, .text = "all set" } },
     };
     const parsed = try Rig.body(
-        .{ .account = "anthropic-api", .endpoint = test_endpoint, .identity = .console },
+        .{ .account = "anthropic-console", .endpoint = test_endpoint, .identity = .console },
         &testRequest(&items, .xhigh),
     );
     defer parsed.deinit();
@@ -1070,15 +1059,15 @@ test "a reasoning run of another account writes no block and opens no empty enve
     const items = [_]core.Conversation.Item{
         .{ .message = .{ .role = .user, .text = "hi" } },
         proof_weigh,
-        .{ .reasoning = .{ .account = "anthropic-api-key", .payload = "not json" } },
+        .{ .reasoning = .{ .account = "anthropic", .payload = "not json" } },
         .{ .reasoning = .{
-            .account = "anthropic-api-key",
+            .account = "anthropic",
             .payload = "{\"thinking\":\"no proof\"}",
         } },
         .{ .message = .{ .role = .user, .text = "again" } },
     };
     const parsed = try Rig.body(
-        .{ .account = "anthropic-api-key", .endpoint = test_endpoint, .identity = .api_key },
+        .{ .account = "anthropic", .endpoint = test_endpoint, .identity = .api_key },
         &testRequest(&items, .xhigh),
     );
     defer parsed.deinit();
@@ -1114,7 +1103,7 @@ test "prepare posts to its endpoint, forks the headers by identity, and streams 
     try std.testing.expectEqualStrings("cli", plan.headers[2].value);
 
     var keyed: Messages = .init(std.testing.allocator, .{
-        .account = "anthropic-api-key",
+        .account = "anthropic",
         .endpoint = "https://messages.example/v1/messages",
         .identity = .api_key,
     });
@@ -1166,19 +1155,19 @@ test "a thinking block streams its deltas and closes as one signed proof" {
     try rig.frames.expect(
         \\reasoning_started
         \\reasoning:hmm
-        \\proof:anthropic-plan:{"thinking":"hmm","signature":"sig","redacted":""}
+        \\proof:anthropic-claude:{"thinking":"hmm","signature":"sig","redacted":""}
         \\reasoning_started
         \\reasoning:[redacted thinking]
-        \\proof:anthropic-plan:{"thinking":"","signature":"","redacted":"enc"}
+        \\proof:anthropic-claude:{"thinking":"","signature":"","redacted":"enc"}
         \\reasoning_started
-        \\proof:anthropic-plan:{"thinking":"","signature":"only","redacted":""}
+        \\proof:anthropic-claude:{"thinking":"","signature":"only","redacted":""}
         \\
     );
 }
 
 test "an unsigned thinking block closes as a proof and replays only under its switch" {
     const unsigned: Options = .{
-        .account = "thinkingmachines-api-key",
+        .account = "thinkingmachines",
         .endpoint = test_endpoint,
         .identity = .api_key,
         .switches = .{ .unsigned_thinking = true },
@@ -1203,7 +1192,7 @@ test "an unsigned thinking block closes as a proof and replays only under its sw
     try rig.frames.expect(
         \\reasoning_started
         \\reasoning:hmm
-        \\proof:thinkingmachines-api-key:{"thinking":"hmm","signature":"","redacted":""}
+        \\proof:thinkingmachines:{"thinking":"hmm","signature":"","redacted":""}
         \\reasoning_started
         \\
     );
@@ -1211,7 +1200,7 @@ test "an unsigned thinking block closes as a proof and replays only under its sw
     const items = [_]core.Conversation.Item{
         .{ .message = .{ .role = .user, .text = "first" } },
         .{ .reasoning = .{
-            .account = "thinkingmachines-api-key",
+            .account = "thinkingmachines",
             .payload = "{\"thinking\":\"hmm\",\"signature\":\"\"}",
         } },
         .{ .message = .{ .role = .assistant, .text = "done" } },
@@ -1560,12 +1549,12 @@ test "thinking, answer text, and a second thinking block each start their own bl
     try rig.frames.expect(
         \\reasoning_started
         \\reasoning:**a**
-        \\proof:anthropic-plan:{"thinking":"**a**","signature":"sig","redacted":""}
+        \\proof:anthropic-claude:{"thinking":"**a**","signature":"sig","redacted":""}
         \\text:answer
         \\message:answer
         \\reasoning_started
         \\reasoning:**b**
-        \\proof:anthropic-plan:{"thinking":"**b**","signature":"sig","redacted":""}
+        \\proof:anthropic-claude:{"thinking":"**b**","signature":"sig","redacted":""}
         \\
     );
 }

@@ -21,8 +21,6 @@ pub const Events = struct {
     mutex: std.Io.Mutex = .init,
     events: [64]core.Runner.Event = undefined,
     count: usize = 0,
-    overflowed: bool = false,
-    arrivals: usize = 0,
     ended: bool = false,
     changed: std.Io.Condition = .init,
 
@@ -49,26 +47,10 @@ pub const Events = struct {
     pub fn waitFor(self: *Events, count: usize) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.arrivals < count) {
+        while (self.count < count) {
             if (self.ended) return error.TestExpectedEvents;
             try self.changed.wait(self.io, &self.mutex);
         }
-    }
-
-    pub fn expectCosts(self: *Events, expected: []const f64) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        try std.testing.expect(!self.overflowed);
-        var seen: usize = 0;
-        for (self.events[0..self.count]) |event| switch (event) {
-            .cost => |amount| {
-                try std.testing.expect(seen < expected.len);
-                try std.testing.expectApproxEqAbs(expected[seen], amount, 1e-9);
-                seen += 1;
-            },
-            .quota, .credits, .progress => {},
-        };
-        try std.testing.expectEqual(expected.len, seen);
     }
 
     pub fn expectBash(self: *Events, expected: *const struct {
@@ -96,7 +78,7 @@ pub const Events = struct {
                 },
                 .subagent => {},
             },
-            .cost, .quota, .credits => {},
+            .quota, .credits => {},
         };
         try std.testing.expectEqual(expected.output_bytes.len, seen);
     }
@@ -109,11 +91,9 @@ pub const Events = struct {
         const self: *Events = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.count < self.events.len) {
-            self.events[self.count] = event.dupe(self.gpa) catch core.fatal.outOfMemory();
-            self.count += 1;
-        } else self.overflowed = true;
-        self.arrivals += 1;
+        std.debug.assert(self.count < self.events.len);
+        self.events[self.count] = event.dupe(self.gpa) catch core.fatal.outOfMemory();
+        self.count += 1;
         self.changed.broadcast(self.io);
     }
 
@@ -137,9 +117,15 @@ pub fn writeReadings(tmp: *std.testing.TmpDir, reports: []const ReportPipe.Repor
     defer pipe.deinit(io);
     const writer = try reportWriter(&pipe);
     for (reports) |*report| try writer.send(report);
+    pipe.closeWriter(io);
     var buffer: [1024]u8 = undefined;
-    const count = try pipe.readQueued(&buffer);
-    try std.testing.expectEqual(@as(usize, 0), try pipe.readQueued(buffer[count..]));
+    var count: usize = 0;
+    while (count < buffer.len) {
+        count += pipe.reader.readStreaming(io, &.{buffer[count..]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+    } else return error.StreamTooLong;
     try tmp.dir.writeFile(io, .{ .sub_path = "readings", .data = buffer[0..count] });
 }
 

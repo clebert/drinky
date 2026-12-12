@@ -105,7 +105,7 @@ fn decodeSubscription(value: *const std.json.Value) ?Model {
 
 fn hidden(value: ?*const std.json.Value) bool {
     const visibility = providers.json.string(value) orelse return false;
-    return std.mem.eql(u8, visibility, "hide");
+    return !std.mem.eql(u8, visibility, "list");
 }
 
 test "an expired deadline refuses the list without a request" {
@@ -235,7 +235,6 @@ test parseSubscription {
     try std.testing.expect(sol.efforts.contains(.low));
     try std.testing.expect(sol.efforts.contains(.max));
     try std.testing.expectEqual(Model.Thinking.unknown, sol.thinking);
-    try std.testing.expect(sol.price == null);
     try std.testing.expectEqual(@as(?u32, null), sol.tokens_max);
 
     try std.testing.expectEqual(@as(?u64, 1_000_000), models[1].context_window);
@@ -252,4 +251,17 @@ test "a malformed entry is skipped" {
     try std.testing.expectEqual(@as(usize, 1), models.len);
     try std.testing.expectEqualStrings("kept", models[0].name());
     try std.testing.expectEqual(@as(?u64, null), models[0].context_window);
+}
+
+test "a row that the Codex picker hides stays out of the list" {
+    const gpa = std.testing.allocator;
+    const models = try parseSubscription(gpa,
+        \\{ "models": [ { "slug": "listed", "visibility": "list" },
+        \\  { "slug": "unlisted", "visibility": "none" },
+        \\  { "slug": "hidden", "visibility": "hide" }, { "slug": "unstated" } ] }
+    );
+    defer gpa.free(models);
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+    try std.testing.expectEqualStrings("listed", models[0].name());
+    try std.testing.expectEqualStrings("unstated", models[1].name());
 }

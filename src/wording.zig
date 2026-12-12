@@ -67,15 +67,6 @@ pub fn refusal(
                 "Fix it and restart Drinky.",
             .{ application.query.accountId(unloaded.account), unloaded.cause },
         ),
-        .credential_missing => |account| try ui.Message.print(
-            gpa,
-            .warning,
-            "Set {s} in the environment. Restart Drinky to use {s}.",
-            .{
-                application.query.accountSetting(account).?,
-                application.query.accountId(account),
-            },
-        ),
         .servers_missing => |account| try ui.Message.print(
             gpa,
             .warning,
@@ -921,8 +912,8 @@ fn failureSentence(reason: application.Failure.Reason) []const u8 {
 }
 
 test "every fetch report states the writes that failed and an empty list" {
-    const account = accounts.testing.anthropic_api_key;
-    const fetched = "Drinky fetched the model list of anthropic-api-key.";
+    const account = accounts.testing.anthropic;
+    const fetched = "Drinky fetched the model list of anthropic.";
     const cases = [_]struct {
         event: application.Record.Event,
         severity: ui.Message.Severity,
@@ -990,7 +981,7 @@ test "every fetch report states the writes that failed and an empty list" {
         .{
             .event = .{ .models_unfetched = .{ .account = account, .cause = "ConnectionRefused" } },
             .severity = .failure,
-            .text = "Drinky could not fetch the model list of anthropic-api-key because of " ++
+            .text = "Drinky could not fetch the model list of anthropic because of " ++
                 "error ConnectionRefused.",
         },
         .{
@@ -1000,7 +991,7 @@ test "every fetch report states the writes that failed and an empty list" {
                 .metadata_save_error = "StoreBusy",
             } },
             .severity = .failure,
-            .text = "Drinky could not fetch the model list of anthropic-api-key because of " ++
+            .text = "Drinky could not fetch the model list of anthropic because of " ++
                 "error ConnectionRefused. Drinky could not save the public metadata because of " ++
                 "error StoreBusy. The metadata serves this session.",
         },
@@ -1020,8 +1011,8 @@ fn expectEvent(
 }
 
 test "an account change names the model, the model selection, or the model fetch" {
-    const plan = accounts.testing.openai_plan;
-    const key = accounts.testing.openai_api_key;
+    const plan = accounts.testing.openai_codex;
+    const key = accounts.testing.openai;
     const with_model: application.Record.Event.Use = .{ .model = .{
         .account = key,
         .model = "gpt-5.6-sol",
@@ -1029,23 +1020,23 @@ test "an account change names the model, the model selection, or the model fetch
     const cases = [_]struct { event: application.Record.Event, text: []const u8 }{
         .{
             .event = .{ .use_changed = with_model },
-            .text = "Drinky now uses openai-api-key/gpt-5.6-sol.",
+            .text = "Drinky now uses openai/gpt-5.6-sol.",
         },
         .{
             .event = .{ .use_changed = .{ .account = .{ .account = key, .step = .select_model } } },
-            .text = "Drinky now uses openai-api-key. Select a model of openai-api-key with /model.",
+            .text = "Drinky now uses openai. Select a model of openai with /model.",
         },
         .{
             .event = .{ .signed_out = .{ .account = plan, .rejected = false, .next = .unchanged } },
-            .text = "Drinky signed out of openai-plan.",
+            .text = "Drinky signed out of openai-codex.",
         },
         .{
             .event = .{ .signed_out = .{ .account = plan, .rejected = true, .next = .unchanged } },
-            .text = "Drinky signed out of openai-plan. Use /login to sign in again.",
+            .text = "Drinky signed out of openai-codex. Use /login to sign in again.",
         },
         .{
             .event = .{ .signed_out = .{ .account = plan, .rejected = true, .next = .none } },
-            .text = "Drinky signed out of openai-plan. Select an account to sign in.",
+            .text = "Drinky signed out of openai-codex. Select an account to sign in.",
         },
         .{
             .event = .{ .signed_out = .{
@@ -1053,7 +1044,7 @@ test "an account change names the model, the model selection, or the model fetch
                 .rejected = false,
                 .next = .{ .use = with_model },
             } },
-            .text = "Drinky signed out of openai-plan. Drinky now uses openai-api-key/gpt-5.6-sol.",
+            .text = "Drinky signed out of openai-codex. Drinky now uses openai/gpt-5.6-sol.",
         },
         .{
             .event = .{ .signed_out = .{
@@ -1061,8 +1052,8 @@ test "an account change names the model, the model selection, or the model fetch
                 .rejected = true,
                 .next = .{ .use = .{ .account = .{ .account = key, .step = .fetch_models } } },
             } },
-            .text = "Drinky signed out of openai-plan. Drinky now uses openai-api-key. " ++
-                "Fetch the model list of openai-api-key with /model.",
+            .text = "Drinky signed out of openai-codex. Drinky now uses openai. " ++
+                "Fetch the model list of openai with /model.",
         },
         .{
             .event = .{ .credential_reloaded = .{ .account = plan, .next = .retry_turn } },
@@ -1073,7 +1064,7 @@ test "an account change names the model, the model selection, or the model fetch
                 .account = plan,
                 .next = .{ .step = .fetch_models },
             } },
-            .text = credential_reloaded ++ "Fetch the model list of openai-plan with /model.",
+            .text = credential_reloaded ++ "Fetch the model list of openai-codex with /model.",
         },
         .{
             .event = .{ .key_rejected = .{ .account = key, .key = .saved } },
@@ -1085,23 +1076,23 @@ test "an account change names the model, the model selection, or the model fetch
         },
         .{
             .event = .{ .signed_in = .{ .account = plan, .model = null } },
-            .text = "Drinky signed in to openai-plan.",
+            .text = "Drinky signed in to openai-codex.",
         },
     };
     for (&cases) |*case| try expectEvent(&case.event, .information, case.text);
 }
 
 test "a server event names the server after its account" {
-    const account = accounts.testing.server_key;
+    const account = accounts.testing.server;
     try expectEvent(
         &.{ .signed_in = .{ .account = account, .server = "llama", .model = null } },
         .information,
-        "Drinky signed in to server-key/llama.",
+        "Drinky signed in to server/llama.",
     );
     try expectEvent(
         &.{ .signed_in = .{ .account = account, .server = "llama", .model = "mlx/qwen4" } },
         .information,
-        "Drinky signed in to server-key/llama and now uses server-key/mlx/qwen4.",
+        "Drinky signed in to server/llama and now uses server/mlx/qwen4.",
     );
     try expectEvent(
         &.{ .signed_out = .{
@@ -1111,17 +1102,17 @@ test "a server event names the server after its account" {
             .next = .unchanged,
         } },
         .information,
-        "Drinky signed out of server-key/mlx.",
+        "Drinky signed out of server/mlx.",
     );
     try expectEvent(
         &.{ .key_unchecked = .{ .account = account, .server = "llama", .cause = "Timeout" } },
         .failure,
-        "Drinky could not check the key of server-key/llama because of error Timeout.",
+        "Drinky could not check the key of server/llama because of error Timeout.",
     );
 }
 
 test "a rejected or unchecked new key is a failure" {
-    const key = accounts.testing.xai_api_key;
+    const key = accounts.testing.xai;
     try expectEvent(
         &.{ .key_rejected = .{ .account = key, .key = .new } },
         .failure,
@@ -1130,17 +1121,17 @@ test "a rejected or unchecked new key is a failure" {
     try expectEvent(
         &.{ .key_unchecked = .{ .account = key, .cause = "ModelListRequestFailed" } },
         .failure,
-        "Drinky could not check the key of xai-api-key because of error ModelListRequestFailed.",
+        "Drinky could not check the key of xai because of error ModelListRequestFailed.",
     );
 }
 
 test "an unsaved credential names its path only when the store has one" {
-    const plan = accounts.testing.openai_plan;
+    const plan = accounts.testing.openai_codex;
     const tail = " because of error AccessDenied. The sign-in stays active until Drinky exits.";
     try expectEvent(
         &.{ .credentials_unsaved = .{ .account = plan, .path = null, .cause = "AccessDenied" } },
         .failure,
-        "Drinky could not save the credentials for openai-plan" ++ tail,
+        "Drinky could not save the credentials for openai-codex" ++ tail,
     );
     try expectEvent(
         &.{ .credentials_unsaved = .{
@@ -1149,12 +1140,12 @@ test "an unsaved credential names its path only when the store has one" {
             .cause = "AccessDenied",
         } },
         .failure,
-        "Drinky could not save the credentials for openai-plan to /auth.json" ++ tail,
+        "Drinky could not save the credentials for openai-codex to /auth.json" ++ tail,
     );
 }
 
 test "a sign-in failure names its cause, and a canceled sign-in is information" {
-    const plan = accounts.testing.anthropic_plan;
+    const plan = accounts.testing.anthropic_claude;
     const cases = [_]struct {
         failure: application.Record.Event.SignInFailure,
         severity: ui.Message.Severity,
@@ -1163,7 +1154,7 @@ test "a sign-in failure names its cause, and a canceled sign-in is information" 
         .{
             .failure = .{ .account = plan, .reason = .canceled, .cause = "Canceled" },
             .severity = .information,
-            .text = "You canceled the sign-in to anthropic-plan.",
+            .text = "You canceled the sign-in to anthropic-claude.",
         },
         .{
             .failure = .{
@@ -1329,35 +1320,29 @@ test "a refusal names the action of its command, and a silent refusal holds no t
             .text = "Drinky could not load the skill demo because of error FileNotFound.",
         },
         .{
-            .command = .{ .select_account = accounts.testing.google_cloud_key },
-            .refusal = .{ .credential_missing = accounts.testing.google_cloud_key },
-            .text = "Set GOOGLE_APPLICATION_CREDENTIALS and GOOGLE_CLOUD_LOCATION in the " ++
-                "environment. Restart Drinky to use google-cloud-key.",
-        },
-        .{
-            .command = .{ .select_account = accounts.testing.server_key },
-            .refusal = .{ .servers_missing = accounts.testing.server_key },
-            .text = "Set servers in ~/.drinky/config.json. Then run /new to use server-key.",
+            .command = .{ .select_account = accounts.testing.server },
+            .refusal = .{ .servers_missing = accounts.testing.server },
+            .text = "Set servers in ~/.drinky/config.json. Then run /new to use server.",
         },
         .{
             .command = .{ .submit_key = .{
-                .account = accounts.testing.xai_api_key,
+                .account = accounts.testing.xai,
                 .value = "a b",
             } },
             .refusal = .key_malformed,
             .text = "Remove the spaces, tabs, and line breaks from the key.",
         },
         .{
-            .command = .{ .select_account = accounts.testing.openai_plan },
+            .command = .{ .select_account = accounts.testing.openai_codex },
             .refusal = .{ .account_unloaded = .{
-                .account = accounts.testing.google_cloud_key,
-                .cause = error.FileNotFound,
+                .account = accounts.testing.openai_codex,
+                .cause = error.BadCredentials,
             } },
-            .text = "Drinky could not load the google-cloud-key account because of error " ++
-                "FileNotFound. Fix it and restart Drinky.",
+            .text = "Drinky could not load the openai-codex account because of error " ++
+                "BadCredentials. Fix it and restart Drinky.",
         },
         .{
-            .command = .{ .fetch_models = .{ .account = accounts.testing.openai_plan } },
+            .command = .{ .fetch_models = .{ .account = accounts.testing.openai_codex } },
             .refusal = .signed_out,
             .text = null,
         },

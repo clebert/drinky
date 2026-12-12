@@ -57,6 +57,15 @@ when the user drops it.
   [actions/deploy-pages#455](https://github.com/actions/deploy-pages/pull/455) adds a retry to the
   lookup, with waits of 15 s in total. The workflow can drop its retries when a release covers the
   longer delays. Trigger: a `deploy-pages` release that contains a lookup retry.
+- Drinky has no `openai-chatgpt` account that signs in with ChatGPT. The documents are at
+  <https://developers.openai.com/siwc/token-sharing-open-source>. The first login registers a client
+  with `client_id=dynamic_agent_client` and keeps the issued `oaiapp_` client id. Each host keeps
+  one `ext_agent_host_id`. The scopes are
+  `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`. Inference uses
+  `https://api.openai.com/v1/responses`. The model list is `https://api.openai.com/v1/models` with
+  `models[]`, `slug`, and `visibility`. Each request sets `store: false` and `stream: true`. The
+  preview rejects `system` role items and `max_output_tokens`. Function tools go into namespaces or
+  into `additional_tools` input items.
 - Drinky has no account for the [Hetzner Inference API](https://www.hetzner.com/ai/inference-api/).
   The API serves open-weight models through OpenAI- and Anthropic-compatible endpoints. Source:
   <https://docs.hetzner.com/ai/inference-api/overview>.

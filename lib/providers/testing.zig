@@ -143,18 +143,17 @@ pub const FakeCredential = struct {
 
 pub const TraceError = core.Provider.Error || std.Io.Writer.Error;
 
-pub const Frames = struct {
-    gpa: std.mem.Allocator,
+const Frames = struct {
     dialect: Dialect,
     arena: std.heap.ArenaAllocator,
     out: std.Io.Writer.Allocating,
 
-    pub fn init(gpa: std.mem.Allocator, dialect: Dialect) Frames {
+    fn init(gpa: std.mem.Allocator, dialect: Dialect) Frames {
         dialect.reset();
-        return .{ .gpa = gpa, .dialect = dialect, .arena = .init(gpa), .out = .init(gpa) };
+        return .{ .dialect = dialect, .arena = .init(gpa), .out = .init(gpa) };
     }
 
-    pub fn deinit(self: *Frames) void {
+    fn deinit(self: *Frames) void {
         self.arena.deinit();
         self.out.deinit();
     }
@@ -163,15 +162,11 @@ pub const Frames = struct {
         _ = self.arena.reset(.retain_capacity);
         var events: Dialect.Events = .empty;
         const decoded = try self.dialect.decode(self.arena.allocator(), payload, &events);
-        try self.record(events.items);
+        for (events.items) |*event| {
+            try writeEvent(&self.out.writer, event);
+            try self.out.writer.writeByte('\n');
+        }
         return decoded;
-    }
-
-    pub fn finish(self: *Frames) !void {
-        _ = self.arena.reset(.retain_capacity);
-        var events: Dialect.Events = .empty;
-        try self.dialect.finish(self.arena.allocator(), &events);
-        try self.record(events.items);
     }
 
     pub fn feed(self: *Frames, payloads: []const []const u8) !void {
@@ -181,13 +176,6 @@ pub const Frames = struct {
     pub fn expect(self: *Frames, expected: []const u8) !void {
         try std.testing.expectEqualStrings(expected, self.out.written());
         self.out.clearRetainingCapacity();
-    }
-
-    fn record(self: *Frames, events: []const core.Provider.Event) !void {
-        for (events) |*event| {
-            try writeEvent(&self.out.writer, event);
-            try self.out.writer.writeByte('\n');
-        }
     }
 };
 
@@ -225,15 +213,12 @@ fn writeEvent(writer: *std.Io.Writer, event: *const core.Provider.Event) !void {
                 call.arguments,
             }),
         },
-        .usage => |usage| {
-            try writer.print("usage:{d}/{d}/{d}/{d}", .{
-                usage.input,
-                usage.output,
-                usage.cache_read,
-                usage.cache_write,
-            });
-            if (usage.cost_usd) |cost| try writer.print("|{d}", .{cost});
-        },
+        .usage => |usage| try writer.print("usage:{d}/{d}/{d}/{d}", .{
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write,
+        }),
         .quota => |quota| {
             try writer.writeAll("quota:");
             try writeWindow(writer, &quota.primary);
@@ -353,9 +338,6 @@ pub fn DialectRig(comptime Wire: type) type {
                 var events: Dialect.Events = .empty;
                 _ = try dialect.decode(arena.allocator(), payload, &events);
             }
-            _ = arena.reset(.free_all);
-            var events: Dialect.Events = .empty;
-            try dialect.finish(arena.allocator(), &events);
         }
     };
 }

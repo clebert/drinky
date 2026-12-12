@@ -2,7 +2,6 @@ const std = @import("std");
 const accounts = @import("accounts");
 const core = @import("core");
 const tools = @import("tools");
-const billing = @import("billing.zig");
 const Choice = @import("Choice.zig");
 const Controller = @import("Controller.zig");
 const Live = @import("Live.zig");
@@ -28,7 +27,6 @@ live_hash: u64,
 
 pub const Time = struct { awake_ms: i64, boot_ms: i64 };
 pub const Statistics = struct {
-    cost: f64 = 0,
     context_tokens: ?u64 = 0,
     cache: ?Reading(core.Provider.Usage) = null,
     quota: ?Reading(core.Provider.Quota) = null,
@@ -38,33 +36,16 @@ pub const Statistics = struct {
         return struct { value: Value, seen_ms: i64 };
     }
 
-    fn charge(
-        self: *Statistics,
-        usage: *const core.Provider.Usage,
-        maybe_model: ?*const accounts.Model,
-    ) void {
-        const amount = billing.cost(usage, maybe_model) orelse return;
-        self.addCost(amount);
-    }
-
-    fn addCost(self: *Statistics, amount: f64) void {
-        std.debug.assert(std.math.isFinite(amount) and amount >= 0);
-        self.cost = @min(self.cost + amount, core.Provider.amount_usd_max);
-    }
-
     fn apply(self: *Statistics, event: *const core.Session.Event, options: *const struct {
         turn_active: bool,
         boot_ms: i64,
-        model: ?*const accounts.Model,
     }) void {
         const seen_ms = options.boot_ms;
         switch (event.*) {
             .context => |tokens| self.context_tokens = tokens,
             .usage => |usage| {
                 if (options.turn_active) self.cache = .{ .value = usage, .seen_ms = seen_ms };
-                self.charge(&usage, options.model);
             },
-            .cost => |amount| self.addCost(amount),
             .quota => |quota| self.quota = .{ .value = quota, .seen_ms = seen_ms },
             .credits => |credits| self.credits = .{ .value = credits, .seen_ms = seen_ms },
             .setup_dropped,
@@ -316,7 +297,6 @@ pub fn applyAccounting(self: *Surface, event: *const core.Session.Event, time: T
     self.statistics.apply(event, &.{
         .turn_active = self.turn != null,
         .boot_ms = time.boot_ms,
-        .model = self.chosenModel(),
     });
 }
 

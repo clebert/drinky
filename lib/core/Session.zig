@@ -238,7 +238,6 @@ pub const Event = union(enum) {
     checkpoint: u64,
     tail_discarded: usize,
     usage: Provider.Usage,
-    cost: f64,
     quota: Provider.Quota,
     credits: Provider.Credits,
     context: ?u64,
@@ -331,7 +330,6 @@ pub const Event = union(enum) {
             .checkpoint,
             .tail_discarded,
             .usage,
-            .cost,
             .quota,
             .credits,
             .context,
@@ -374,7 +372,6 @@ pub const Event = union(enum) {
             .checkpoint,
             .tail_discarded,
             .usage,
-            .cost,
             .quota,
             .credits,
             .context,
@@ -744,15 +741,13 @@ test "a turn streams the reply and keeps what the model completed" {
     );
 }
 
-test "tool charges, quota, and credits reach the client before the result and survive a cancel" {
+test "tool quota and credits reach the client before the result and survive a cancel" {
     var harness: testing.Harness = undefined;
     try harness.init(std.testing.allocator, std.testing.io, &.{});
     defer harness.deinit();
     harness.runner.reports = &.{
-        .{ .cost = 0.25 },
         .{ .quota = .{ .primary = .{ .used_percent = 42 } } },
         .{ .credits = .{ .total = 10, .used = 4 } },
-        .{ .cost = 0.5 },
     };
     harness.runner.hook = .{
         .session = &harness.session,
@@ -763,9 +758,8 @@ test "tool charges, quota, and credits reach the client before the result and su
         fixture.toolCall(fixture.write_call),
         fixture.stop_complete,
     } }});
-    const expected = "tool_call_started:write\ntool_started:w1\ncost:0.25\nquota:42\n" ++
-        "credits:10/4\ncost:0.5\ntool_result:w1:" ++ fixture.canceled_text ++
-        ":canceled\ncommitted\nturn_ended:canceled";
+    const expected = "tool_call_started:write\ntool_started:w1\nquota:42\ncredits:10/4\n" ++
+        "tool_result:w1:" ++ fixture.canceled_text ++ ":canceled\ncommitted\nturn_ended:canceled";
     try std.testing.expectEqualStrings(expected, try harness.turn("hi"));
 }
 
@@ -774,7 +768,7 @@ test "a canceled subagent call names its last phase for the model" {
     try harness.init(std.testing.allocator, std.testing.io, &.{});
     defer harness.deinit();
     harness.runner.progress = .{ .subagent = .{
-        .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+        .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
         .phase = .{ .running = .{
             .names = &.{"bash"},
             .command = .{ .description = "Run the tests" },
@@ -2452,7 +2446,7 @@ test "a copy of each event owns its bytes, and a failed copy leaks nothing" {
         .{ .tool_call_arguments = "{}" },
         .{ .tool_started = call },
         .{ .tool_progress = .{ .call_id = "c1", .progress = .{ .subagent = .{
-            .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+            .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
             .phase = .{ .running = .{
                 .names = &.{"bash"},
                 .command = .{ .description = "Build the project" },

@@ -44,7 +44,6 @@ pub const Transport = providers.Transport;
 pub const Browser = accounts.oauth.login.Browser;
 pub const Loopback = accounts.oauth.callback.Loopback;
 pub const ReportWriter = tools.ReportPipe.Writer;
-pub const ReportError = tools.ReportPipe.Error;
 pub const report_environment = tools.ReportPipe.environment;
 pub const report_names_max = tools.ReportPipe.names_max;
 pub const ToolProgress = core.Tool.Progress;

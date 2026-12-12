@@ -1,9 +1,10 @@
 ---
 name: architecture
 description:
-  Detailed architecture contracts for controller integration, actors, native clients, and billing,
-  and the design checks of a plan. Load before you plan, change, or review module ownership, public
-  contracts, actors, concurrency, timeouts, frontend behavior or text, or billing.
+  Detailed architecture contracts for controller integration, actors, native clients, and subagent
+  reports, and the design checks of a plan. Load before you plan, change, or review module
+  ownership, public contracts, actors, concurrency, timeouts, frontend behavior or text, or subagent
+  reports.
 ---
 
 # Architecture contracts
@@ -61,17 +62,16 @@ keeps the local pickers and pages. The presentation copy applies record changes 
 work runs for display. Routine repaints use the local copy without a snapshot. The UI fits and
 paints Markdown through one shared layout walk. `Herdr.Endpoint` stays terminal integration data.
 
-## Billing
+## Reports
 
-A turn reports the final available usage of each model attempt to the controller. The controller
-adds each cost to the session total. `lib/application/billing.zig` holds the charge rule. The runner
-reports tool costs, quota and credit readings, and tool progress through its own sink.
+A turn reports the final available usage of each model attempt to the controller. The runner reports
+quota and credit readings and tool progress through its own sink.
 
 Each call to `subagent` or `readonly_subagent` reads reports from its `drinky run` through a private
-pipe. The reports carry costs, phases, context readings, and quota and credit readings. Each tool
-forwards a quota or credit reading only when the run uses the account of the session. The pipe ends
-with the call. The pipe carries reports to the parent only. To stop a `bash` command, the parent
-sends `support.stop_signal` to the run of the `subagent` tool.
+pipe. The reports carry phases, context readings, and quota and credit readings. Each tool forwards
+a quota or credit reading only when the run uses the account of the session. The pipe ends with the
+call. The pipe carries reports to the parent only. To stop a `bash` command, the parent sends
+`support.stop_signal` to the run of the `subagent` tool.
 
 ## Design
 

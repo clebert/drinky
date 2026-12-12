@@ -144,7 +144,7 @@ fn checkCopyAllocations(gpa: std.mem.Allocator) !void {
         .{ .name = "subagent", .argument_bytes = 9, .opened_ms = 3, .phase = .{ .running = .{
             .command_description = null,
             .progress = .{ .subagent = .{
-                .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+                .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
                 .phase = .{ .running = .{
                     .names = &.{"bash"},
                     .command = .{ .description = "Build the project" },
@@ -210,7 +210,7 @@ test "a live activity puts thinking first and names only the running calls while
 
 test "the running command of the agent or of its subagent carries the timing of its bash call" {
     const timing: core.Tool.Progress.Timing = .{ .started_ms = 1_000, .deadline_ms = 9_000 };
-    const agent: core.Tool.Agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high };
+    const agent: core.Tool.Agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high };
     const read = liveCall("read", .{ .running = .{ .command_description = null } });
     const bash = liveCall("bash", .{ .running = .{
         .command_description = "Build the project",

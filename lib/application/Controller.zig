@@ -3,7 +3,6 @@ const accounts = @import("accounts");
 const core = @import("core");
 const providers = @import("providers");
 const tools = @import("tools");
-const billing = @import("billing.zig");
 const Choice = @import("Choice.zig");
 const Clients = @import("Clients.zig");
 const Config = @import("Config.zig");
@@ -296,12 +295,11 @@ pub const Refusal = union(enum) {
     unavailable,
     skill_unreadable: SkillUnreadable,
     account_unloaded: Unloaded,
-    credential_missing: usize,
     servers_missing: usize,
     key_malformed,
 
     pub const SkillUnreadable = struct { name: []const u8, cause: tools.skill_file.ReadError };
-    pub const Unloaded = struct { account: usize, cause: accounts.Registry.LoadError };
+    pub const Unloaded = struct { account: usize, cause: accounts.oauth.store.Error };
 };
 pub const StartupRefusal = union(enum) {
     nested,
@@ -311,7 +309,6 @@ pub const StartupRefusal = union(enum) {
     unknown_model: []const u8,
     account_unloaded: Refusal.Unloaded,
     signed_out: usize,
-    credential_missing: usize,
     servers_missing: usize,
 
     pub fn dupe(
@@ -326,7 +323,6 @@ pub const StartupRefusal = union(enum) {
             .prompt_not_utf8,
             .account_unloaded,
             .signed_out,
-            .credential_missing,
             .servers_missing,
             => self.*,
         };
@@ -341,7 +337,6 @@ pub const StartupRefusal = union(enum) {
             .prompt_not_utf8,
             .account_unloaded,
             .signed_out,
-            .credential_missing,
             .servers_missing,
             => {},
         }
@@ -454,7 +449,6 @@ pub const Event = union(enum) {
     sign_in_ended: SignInEnd,
     fetch_ended: FetchEnd,
     no_account,
-    charge: f64,
     display: Settings.Display,
     startup_refused: StartupRefusal,
     session_moved,
@@ -498,7 +492,6 @@ pub const Event = union(enum) {
             .sign_in_ended,
             .fetch_ended,
             .no_account,
-            .charge,
             .display,
             .session_moved,
             => self.*,
@@ -528,7 +521,6 @@ pub const Event = union(enum) {
             .sign_in_ended,
             .fetch_ended,
             .no_account,
-            .charge,
             .display,
             .session_moved,
             => {},
@@ -768,10 +760,8 @@ fn selectRun(self: *Controller, value: []const u8, effort: core.Provider.Effort)
             .{ .account_unloaded = .{ .account = account, .cause = err } }
         else if (self.account_registry.lacksServers(account))
             .{ .servers_missing = account }
-        else switch (accounts.Account.table[account].credential) {
-            .login, .key => .{ .signed_out = account },
-            .key_file => .{ .credential_missing = account },
-        };
+        else
+            .{ .signed_out = account };
         return;
     }
     const model = self.account_registry.findModel(account, value[slash + 1 ..]) orelse
@@ -1176,10 +1166,7 @@ fn selectAccount(self: *Controller, account: usize) !void {
         return self.refuse(.{ .account_unloaded = .{ .account = account, .cause = err } });
     if (self.account_registry.lacksServers(account))
         return self.refuse(.{ .servers_missing = account });
-    self.refuse(switch (row.credential) {
-        .login, .key => .signed_out,
-        .key_file => .{ .credential_missing = account },
-    });
+    self.refuse(.signed_out);
 }
 
 fn currentUse(self: *Controller) Record.Event.Use {
@@ -1197,13 +1184,9 @@ fn signOut(self: *Controller, target: *const Command.Target) !void {
     if (self.refuseBusy()) return;
     const account = target.account;
     if (account >= query.account_count) return self.refuse(.unknown_target);
-    const signs_out = switch (accounts.Account.table[account].credential) {
-        .login, .key => true,
-        .key_file => false,
-    };
     const resolved = self.registryTarget(account, target.server) orelse
         return self.refuse(.unknown_target);
-    if (!signs_out or !self.account_registry.signedIn(&resolved))
+    if (!self.account_registry.signedIn(&resolved))
         return self.refuse(.unknown_target);
     try self.logoutAccount(&resolved);
     try self.sync();
@@ -1214,7 +1197,7 @@ fn submitKey(self: *Controller, entry: *const Command.Key) !void {
     if (entry.account >= query.account_count) return self.refuse(.unknown_target);
     switch (accounts.Account.table[entry.account].credential) {
         .key => {},
-        .login, .key_file => return self.refuse(.unknown_target),
+        .login => return self.refuse(.unknown_target),
     }
     if (self.account_registry.lacksServers(entry.account))
         return self.refuse(.{ .servers_missing = entry.account });
@@ -1389,10 +1372,6 @@ fn cancelWork(self: *Controller, id: u64) !void {
 
 fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void {
     if (event.* == .setup_dropped) return self.clients.release(event.setup_dropped);
-    if (event.* == .usage) {
-        const model = if (self.choice.model) |*model| model else null;
-        if (billing.cost(&event.usage, model)) |amount| self.emit(&.{ .charge = amount });
-    }
     switch (event.*) {
         .setup_dropped => unreachable,
         .tool_started => |*call| {
@@ -1423,7 +1402,6 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
         .committed,
         .tail_discarded,
         .usage,
-        .cost,
         .quota,
         .credits,
         .context,
@@ -1524,7 +1502,6 @@ fn rejectCredential(self: *Controller, target: *const accounts.Registry.Target) 
     switch (accounts.Account.table[account].credential) {
         .login => {},
         .key => return self.rejectKey(target),
-        .key_file => return false,
     }
     var maybe_removal_error: ?accounts.oauth.store.Error = null;
     const recovered = self.account_registry.invalidate(account) catch |err| switch (err) {
@@ -2150,10 +2127,7 @@ fn restoreSession(
     }
     self.operation_next = id_max +| 1;
     self.restoreChoice(content);
-    const statistics = &self.surface.statistics;
-    if (std.math.isFinite(content.cost) and content.cost >= 0)
-        statistics.cost = @min(content.cost, core.Provider.amount_usd_max);
-    statistics.context_tokens = content.context_tokens;
+    self.surface.statistics.context_tokens = content.context_tokens;
     if (content.offer) |offer| {
         const restored: Offer = switch (offer) {
             .retry => |text| .{ .retry = try self.gpa.dupe(u8, text) },
@@ -2327,7 +2301,6 @@ fn encodeSession(
         .account = self.choice.accountId(),
         .model = self.choice.modelName(),
         .effort = self.choice.effort,
-        .cost = self.surface.statistics.cost,
         .context_tokens = self.surface.statistics.context_tokens,
         .offer = if (self.offer) |offer| switch (offer) {
             .retry => |text| .{ .retry = text },
@@ -2552,7 +2525,7 @@ test "native sign-in uses the supplied browser and loopback and ends before anot
     defer rig.deinit();
     const lost = try rig.eventOf(.no_account);
     lost.deinit(std.testing.allocator);
-    const started = rig.send(&.{ .select_account = accounts.testing.anthropic_plan });
+    const started = rig.send(&.{ .select_account = accounts.testing.anthropic_claude });
     try std.testing.expect(started.accepted());
     const operation = started.operation.?;
     const signing_in = try rig.snapshot();
@@ -2560,7 +2533,7 @@ test "native sign-in uses the supplied browser and loopback and ends before anot
     try std.testing.expectEqual(.sign_in, std.meta.activeTag(signing_in.state.work));
     const sign_in = signing_in.state.work.sign_in;
     try std.testing.expectEqual(operation, sign_in.operation);
-    try std.testing.expectEqual(accounts.testing.anthropic_plan, sign_in.account);
+    try std.testing.expectEqual(accounts.testing.anthropic_claude, sign_in.account);
     try std.testing.expect(sign_in.callback);
     try expectRefusal(rig.send(&.{ .send_message = "Task." }), .busy);
     try expectRefusal(rig.send(&.{ .cancel = operation + 1 }), .stale);
@@ -2579,7 +2552,7 @@ test "the authorization record keeps its typed content and its id through the si
     defer rig.deinit();
     const initial = try rig.snapshot();
     initial.deinit(std.testing.allocator);
-    _ = rig.send(&.{ .select_account = accounts.testing.anthropic_plan });
+    _ = rig.send(&.{ .select_account = accounts.testing.anthropic_claude });
     const callback = try rig.callbackUrl();
     defer std.testing.allocator.free(callback);
     const shown = try rig.snapshot();
@@ -2588,7 +2561,7 @@ test "the authorization record keeps its typed content and its id through the si
         if (record.content == .authorization) break record;
     } else return error.TestExpectedAuthorization;
     const authorization = record.content.authorization;
-    try std.testing.expectEqual(accounts.testing.anthropic_plan, authorization.account);
+    try std.testing.expectEqual(accounts.testing.anthropic_claude, authorization.account);
     try testing.expectContains(authorization.url, "https://claude.ai/oauth/authorize?");
     try std.testing.expect(authorization.code == null);
     _ = rig.send(&.{ .cancel = shown.state.work.operation().? });
@@ -2600,7 +2573,7 @@ test "the authorization record keeps its typed content and its id through the si
         if (entry.id == record.id) break entry;
     } else return error.TestExpectedRecord;
     try std.testing.expectEqualDeep(Record.Event{ .sign_in_failed = .{
-        .account = accounts.testing.anthropic_plan,
+        .account = accounts.testing.anthropic_claude,
         .reason = .canceled,
         .cause = "Canceled",
     } }, replaced.content.event);
@@ -2640,34 +2613,30 @@ test "state-dependent refusals name their reason and change nothing" {
     try expectRefusal(rig.send(&.{ .remove_canceled_turn = 1 }), .stale);
     try expectRefusal(rig.send(&.{ .cancel = 1 }), .stale);
     try expectRefusal(
-        rig.send(&.{ .sign_out = .{ .account = accounts.testing.google_cloud_key } }),
+        rig.send(&.{ .sign_out = .{ .account = accounts.testing.anthropic } }),
         .unknown_target,
     );
     try expectRefusal(rig.send(&.{ .submit_key = .{
-        .account = accounts.testing.openai_plan,
+        .account = accounts.testing.openai_codex,
         .value = "sk-plan",
     } }), .unknown_target);
     for ([_][]const u8{ " \n", "sk-a b", "sk-a\tb", "sk-a\nb" }) |value| try expectRefusal(
-        rig.send(&.{ .submit_key = .{ .account = accounts.testing.xai_api_key, .value = value } }),
+        rig.send(&.{ .submit_key = .{ .account = accounts.testing.xai, .value = value } }),
         .key_malformed,
     );
     try expectRefusal(rig.send(&.{ .select_model = .{
-        .account = accounts.testing.openai_api_key,
+        .account = accounts.testing.openai,
         .model = "unknown",
     } }), .unknown_target);
     try expectRefusal(rig.send(&.{ .select_model = .{
-        .account = accounts.testing.openai_plan,
+        .account = accounts.testing.openai_codex,
         .model = "gpt-5.6-sol",
     } }), .signed_out);
     try expectRefusal(
-        rig.send(&.{ .fetch_models = .{ .account = accounts.testing.openai_plan } }),
+        rig.send(&.{ .fetch_models = .{ .account = accounts.testing.openai_codex } }),
         .signed_out,
     );
-    try expectRefusal(rig.send(&.{ .select_account = accounts.testing.xai_api_key }), .signed_out);
-    try expectRefusal(
-        rig.send(&.{ .select_account = accounts.testing.google_cloud_key }),
-        .{ .credential_missing = accounts.testing.google_cloud_key },
-    );
+    try expectRefusal(rig.send(&.{ .select_account = accounts.testing.xai }), .signed_out);
     const unchanged = try rig.snapshot();
     defer unchanged.deinit(std.testing.allocator);
     try std.testing.expect(initial.state.choice.eql(&unchanged.state.choice));
@@ -2677,9 +2646,9 @@ test "state-dependent refusals name their reason and change nothing" {
 
 test "the server account refuses its selection without servers and opens after a clear names one" {
     var rig: testing.Rig = undefined;
-    try rig.init(&.{ .keys = &.{.{ "server-key/llama", "none" }} });
+    try rig.init(&.{ .keys = &.{.{ "server/llama", "none" }} });
     defer rig.deinit();
-    const account = accounts.testing.server_key;
+    const account = accounts.testing.server;
     try std.testing.expect(rig.controller.listAccounts()[account].servers_missing);
     try expectRefusal(
         rig.send(&.{ .select_account = account }),
@@ -2706,13 +2675,13 @@ test "the server account refuses its selection without servers and opens after a
 test "a key of one server signs in that server, and its sign-out keeps the model of another" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "server-key/mlx", "sk-mlx" }},
+        .keys = &.{.{ "server/mlx", "sk-mlx" }},
         .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
             "\"mlx\":{\"base_url\":\"http://b/v1\"}}}",
         .replies = &.{.{ .body = "{\"data\":[{\"id\":\"qwen4\"}]}" }},
     });
     defer rig.deinit();
-    const account = accounts.testing.server_key;
+    const account = accounts.testing.server;
     try expectRefusal(
         rig.send(&.{ .submit_key = .{ .account = account, .value = "none" } }),
         .unknown_target,
@@ -2766,16 +2735,16 @@ test "a key of one server signs in that server, and its sign-out keeps the model
 test "a clear looks up the active server model again and drops one that the new base URL lacks" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "server-key/llama", "none" }},
+        .keys = &.{.{ "server/llama", "none" }},
         .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}}}",
     });
     defer rig.deinit();
     try rig.tree.write(
         ".drinky/models.json",
-        "{\"server-key/llama\":{\"base_url\":\"http://a/v1\"," ++
+        "{\"server/llama\":{\"base_url\":\"http://a/v1\"," ++
             "\"models\":[{\"name\":\"llama/qwen4\"}]}}",
     );
-    const account = accounts.testing.server_key;
+    const account = accounts.testing.server;
     try std.testing.expectEqual(@as(usize, 1), rig.controller.listModels(account).len);
     try std.testing.expect(rig.send(&.{ .select_model = .{
         .account = account,
@@ -2803,11 +2772,11 @@ test "a clear looks up the active server model again and drops one that the new 
 test "a sign-out of the last server hands the choice to another account" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "server-key/llama", "none" }},
+        .keys = &.{.{ "server/llama", "none" }},
         .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}}}",
     });
     defer rig.deinit();
-    const account = accounts.testing.server_key;
+    const account = accounts.testing.server;
     try std.testing.expect(rig.send(&.{ .select_account = account }).accepted());
     const selected = try rig.snapshot();
     defer selected.deinit(std.testing.allocator);
@@ -2819,7 +2788,7 @@ test "a sign-out of the last server hands the choice to another account" {
     } }).accepted());
     const snapshot = try rig.snapshot();
     defer snapshot.deinit(std.testing.allocator);
-    try std.testing.expect(snapshot.state.choice.isActive(accounts.testing.openai_api_key));
+    try std.testing.expect(snapshot.state.choice.isActive(accounts.testing.openai));
     const signed_out = testing.eventOf(snapshot.records, .signed_out).?;
     try std.testing.expect(signed_out.next == .use);
 }
@@ -2827,17 +2796,17 @@ test "a sign-out of the last server hands the choice to another account" {
 test "a sign-out of the active server keeps the account while another server has a key" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{ .{ "server-key/llama", "none" }, .{ "server-key/mlx", "sk-mlx" } },
+        .keys = &.{ .{ "server/llama", "none" }, .{ "server/mlx", "sk-mlx" } },
         .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
             "\"mlx\":{\"base_url\":\"http://b/v1\"}}}",
         .files = &.{.{
             ".drinky/models.json",
-            "{\"server-key/llama\":{\"base_url\":\"http://a/v1\"," ++
+            "{\"server/llama\":{\"base_url\":\"http://a/v1\"," ++
                 "\"models\":[{\"name\":\"llama/qwen4\"}]}}",
         }},
     });
     defer rig.deinit();
-    const account = accounts.testing.server_key;
+    const account = accounts.testing.server;
     try std.testing.expect(rig.send(&.{ .select_model = .{
         .account = account,
         .model = "llama/qwen4",
@@ -2859,9 +2828,9 @@ test "a sign-out of the active server keeps the account while another server has
 test "a run on the server account without servers refuses its start" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "server-key/llama", "none" }},
+        .keys = &.{.{ "server/llama", "none" }},
         .startup = .{ .run = .{
-            .model = "server-key/llama/qwen4",
+            .model = "server/llama/qwen4",
             .effort = .high,
             .prompt = "Task.",
         } },
@@ -2870,7 +2839,7 @@ test "a run on the server account without servers refuses its start" {
     const refused = try rig.next();
     defer refused.deinit(std.testing.allocator);
     try std.testing.expectEqualDeep(
-        StartupRefusal{ .servers_missing = accounts.testing.server_key },
+        StartupRefusal{ .servers_missing = accounts.testing.server },
         refused.startup_refused,
     );
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
@@ -2878,16 +2847,13 @@ test "a run on the server account without servers refuses its start" {
 
 test "an account that failed to load refuses its selection and names the account and the error" {
     var rig: testing.Rig = undefined;
-    try rig.init(&.{ .variables = &.{
-        .{ "GOOGLE_APPLICATION_CREDENTIALS", "/missing/key.json" },
-        .{ "GOOGLE_CLOUD_LOCATION", "eu" },
-    } });
+    try rig.init(&.{ .store = "{\"xai\":{}}" });
     defer rig.deinit();
     try expectRefusal(
-        rig.send(&.{ .select_account = accounts.testing.google_cloud_key }),
+        rig.send(&.{ .select_account = accounts.testing.xai }),
         .{ .account_unloaded = .{
-            .account = accounts.testing.google_cloud_key,
-            .cause = error.FileNotFound,
+            .account = accounts.testing.xai,
+            .cause = error.BadCredentials,
         } },
     );
 }
@@ -2971,7 +2937,7 @@ test "model and effort changes during a turn are refused as busy and keep the ch
     try stall.reached.wait(std.testing.io);
     try expectRefusal(rig.send(&.{ .set_effort = .low }), .busy);
     try expectRefusal(rig.send(&.{ .select_model = .{
-        .account = accounts.testing.openai_api_key,
+        .account = accounts.testing.openai,
         .model = "gpt-5.6-sol",
     } }), .busy);
     const current = try rig.snapshot();
@@ -2999,17 +2965,17 @@ test "unchanged selections are accepted with a notice and change nothing" {
         .{ .command = .{ .set_effort = .high }, .notice = .{ .effort_active = .high } },
         .{
             .command = .{ .select_model = .{
-                .account = accounts.testing.openai_api_key,
+                .account = accounts.testing.openai,
                 .model = "gpt-5.6-sol",
             } },
             .notice = .{ .model_active = .{
-                .account = accounts.testing.openai_api_key,
+                .account = accounts.testing.openai,
                 .model = "gpt-5.6-sol",
             } },
         },
         .{
-            .command = .{ .select_account = accounts.testing.openai_api_key },
-            .notice = .{ .account_active = accounts.testing.openai_api_key },
+            .command = .{ .select_account = accounts.testing.openai },
+            .notice = .{ .account_active = accounts.testing.openai },
         },
     };
     for (cases) |case| {
@@ -3024,7 +2990,7 @@ test "unchanged selections are accepted with a notice and change nothing" {
 test "model prerequisites refuse skills and retry offers" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "xai-api-key", "xai-key" }},
+        .keys = &.{.{ "xai", "xai-key" }},
         .files = &.{.{
             ".agents/skills/demo/SKILL.md",
             "---\nname: demo\ndescription: Test skill.\n---\nFollow the skill.\n",
@@ -3039,7 +3005,7 @@ test "model prerequisites refuse skills and retry offers" {
     try rig.expectTurn(.stopped);
     _ = rig.send(&.{ .send_message = "Task." });
     try rig.expectTurn(.failed);
-    const selection = rig.send(&.{ .select_account = accounts.testing.xai_api_key });
+    const selection = rig.send(&.{ .select_account = accounts.testing.xai });
     try std.testing.expect(selection.accepted());
     const selected = try rig.snapshot();
     defer selected.deinit(std.testing.allocator);
@@ -3061,7 +3027,7 @@ test "model prerequisites refuse skills and retry offers" {
 test "a run refuses an empty prompt at its start, then refuses a snapshot, and sends no request" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .startup = .{ .run = .{
-        .model = "openai-api-key/gpt-5.6-sol",
+        .model = "openai/gpt-5.6-sol",
         .effort = .high,
         .prompt = "",
     } } });
@@ -3078,7 +3044,7 @@ test "a run accepts only a cancel and a snapshot" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
         .startup = .{ .run = .{
-            .model = "openai-api-key/gpt-5.6-sol",
+            .model = "openai/gpt-5.6-sol",
             .effort = .high,
             .prompt = "Task.",
         } },
@@ -3090,7 +3056,7 @@ test "a run accepts only a cancel and a snapshot" {
     defer running.deinit(std.testing.allocator);
     try expectRefusal(rig.send(&.{ .send_message = "More." }), .unavailable);
     try expectRefusal(
-        rig.send(&.{ .select_account = accounts.testing.openai_plan }),
+        rig.send(&.{ .select_account = accounts.testing.openai_codex }),
         .unavailable,
     );
     try std.testing.expect(rig.send(&.{ .cancel = running.state.work.operation().? }).accepted());
@@ -3386,7 +3352,8 @@ test "a callback paste answers at once, refuses a second paste, and reports the 
     defer rig.deinit();
     const initial = try rig.snapshot();
     initial.deinit(std.testing.allocator);
-    const operation = rig.send(&.{ .select_account = accounts.testing.anthropic_plan }).operation.?;
+    const account = accounts.testing.anthropic_claude;
+    const operation = rig.send(&.{ .select_account = account }).operation.?;
     const callback = try rig.callbackUrl();
     defer std.testing.allocator.free(callback);
     rig.loopback.refuses = true;
@@ -3410,7 +3377,8 @@ test "a callback refusal keeps the sign-in" {
     defer rig.deinit();
     const initial = try rig.snapshot();
     initial.deinit(std.testing.allocator);
-    const operation = rig.send(&.{ .select_account = accounts.testing.anthropic_plan }).operation.?;
+    const account = accounts.testing.anthropic_claude;
+    const operation = rig.send(&.{ .select_account = account }).operation.?;
     try std.testing.expect(rig.send(&.{ .submit_callback = .{
         .operation = operation,
         .line = "not a callback",
@@ -3431,30 +3399,30 @@ test "a callback refusal keeps the sign-in" {
 test "account facts expose remembered models and authors of inactive accounts" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openrouter-api-key", "sk-or" }},
+        .keys = &.{.{ "openrouter", "sk-or" }},
         .remembered = &.{.{
-            .account = accounts.testing.openrouter_api_key,
+            .account = accounts.testing.openrouter,
             .name = "openai/gpt-gone",
         }},
         .files = &.{.{
-            ".drinky/metadata.json",
+            ".drinky/models.json",
             "{\"openrouter\":{\"models\":[" ++
-                "{\"name\":\"qwen/qwen-new\",\"context_window\":1,\"tools\":\"supported\"}," ++
-                "{\"name\":\"openai/gpt-new\",\"context_window\":1,\"tools\":\"supported\"}]}}",
+                "{\"name\":\"qwen/qwen-new\",\"context_window\":1}," ++
+                "{\"name\":\"openai/gpt-new\",\"context_window\":1}]}}",
         }},
     });
     defer rig.deinit();
     const facts = rig.controller.listAccounts();
-    const router = facts[accounts.testing.openrouter_api_key];
-    try std.testing.expectEqualStrings("openrouter-api-key", router.id);
+    const router = facts[accounts.testing.openrouter];
+    try std.testing.expectEqualStrings("openrouter", router.id);
     try std.testing.expectEqualStrings("openrouter", router.vendor);
     try std.testing.expect(router.authenticated and router.credential == .key and router.authors);
     try std.testing.expectEqualStrings("openai/gpt-gone", router.remembered.?.model);
     try std.testing.expectEqualStrings("openai", router.remembered.?.author);
-    const plan = facts[accounts.testing.openai_plan];
+    const plan = facts[accounts.testing.openai_codex];
     try std.testing.expect(!plan.authenticated and plan.credential == .login);
     try std.testing.expect(plan.remembered == null);
-    const models = rig.controller.listModels(accounts.testing.openrouter_api_key);
+    const models = rig.controller.listModels(accounts.testing.openrouter);
     try std.testing.expectEqual(@as(usize, 2), models.len);
     try std.testing.expectEqualStrings("qwen/qwen-new", models[0].name);
     try std.testing.expectEqualStrings("qwen", models[0].author);
@@ -3465,7 +3433,7 @@ test "account facts expose remembered models and authors of inactive accounts" {
 test "the account and model lists take the saves of another instance after the work ends" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const deepseek = accounts.testing.deepseek_api_key;
+    const deepseek = accounts.testing.deepseek;
     var stall: providers.testing.FakeTransport.Stall = .{ .io = io };
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .replies = &.{.{ .stall = &stall }} });
@@ -3476,7 +3444,7 @@ test "the account and model lists take the saves of another instance after the w
     var other: accounts.testing.Rig = undefined;
     try other.init(gpa, io, &.{
         .home = rig.tree.root,
-        .keys = &.{.{ "deepseek-api-key", "sk-deepseek" }},
+        .keys = &.{.{ "deepseek", "sk-deepseek" }},
     });
     defer other.deinit();
     try other.seed(deepseek, &.{"deepseek-v4-pro"});
@@ -3533,16 +3501,16 @@ test "skill and document facts list complete descriptions, the system prompt, an
 test "document facts name the fixed system block that the selected account sends first" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "anthropic-api", "sk-ant-api03" }},
+        .keys = &.{.{ "anthropic-console", "sk-ant-api03" }},
         .models = &.{
-            .{ .account = accounts.testing.openai_api_key, .names = &.{"gpt-5.6-sol"} },
-            .{ .account = accounts.testing.anthropic_api, .names = &.{"claude-fable-5"} },
+            .{ .account = accounts.testing.openai, .names = &.{"gpt-5.6-sol"} },
+            .{ .account = accounts.testing.anthropic_console, .names = &.{"claude-fable-5"} },
         },
     });
     defer rig.deinit();
     try std.testing.expect(rig.controller.documents().system_header == null);
     try std.testing.expect(rig.send(&.{ .select_model = .{
-        .account = accounts.testing.anthropic_api,
+        .account = accounts.testing.anthropic_console,
         .model = "claude-fable-5",
     } }).accepted());
     try std.testing.expectEqualStrings(
@@ -3607,7 +3575,7 @@ test "run initialization releases refusal text when the session task cannot star
     var environment: std.process.Environ.Map = .init(std.testing.allocator);
     defer environment.deinit();
     var listener: InitializationListener = .{ .gpa = std.testing.allocator };
-    for ([_][]const u8{ "unknown/model", "openai-api-key/model" }) |model| {
+    for ([_][]const u8{ "unknown/model", "openai/model" }) |model| {
         try std.testing.expectError(error.ConcurrencyUnavailable, Handle.create(
             std.testing.allocator,
             threaded.io(),
@@ -3667,9 +3635,9 @@ const rejected_reply: providers.testing.FakeTransport.Reply = .{
 };
 const plan_options: testing.Rig.Options = .{
     .authenticated = false,
-    .selected_account = accounts.testing.openai_plan,
+    .selected_account = accounts.testing.openai_codex,
     .store = accounts.testing.planStore("first"),
-    .models = &.{.{ .account = accounts.testing.openai_plan, .names = &.{"gpt-5.6-sol"} }},
+    .models = &.{.{ .account = accounts.testing.openai_codex, .names = &.{"gpt-5.6-sol"} }},
 };
 
 fn planRefreshBody(gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
@@ -3679,7 +3647,7 @@ fn planRefreshBody(gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
 }
 
 fn startPlanFetch(rig: *testing.Rig) !u64 {
-    const response = rig.send(&.{ .fetch_models = .{ .account = accounts.testing.openai_plan } });
+    const response = rig.send(&.{ .fetch_models = .{ .account = accounts.testing.openai_codex } });
     try std.testing.expect(response.accepted());
     return response.operation.?;
 }
@@ -3695,7 +3663,7 @@ fn expectRequest(rig: *const testing.Rig, index: usize, text: []const u8) !void 
 }
 
 test "a rejected plan credential selects the next account or reports no account" {
-    const key = accounts.testing.openai_api_key;
+    const key = accounts.testing.openai;
     const cases = [_]struct {
         authenticated: bool,
         model: bool,
@@ -3718,8 +3686,8 @@ test "a rejected plan credential selects the next account or reports no account"
         options.authenticated = case.authenticated;
         options.replies = &.{ rejected_reply, rejected_reply };
         if (case.model) options.models = &.{
-            .{ .account = accounts.testing.openai_plan, .names = &.{"gpt-5.6-sol"} },
-            .{ .account = accounts.testing.openai_api_key, .names = &.{"gpt-5.6-sol"} },
+            .{ .account = accounts.testing.openai_codex, .names = &.{"gpt-5.6-sol"} },
+            .{ .account = accounts.testing.openai, .names = &.{"gpt-5.6-sol"} },
         };
         var rig: testing.Rig = undefined;
         try rig.init(&options);
@@ -3740,12 +3708,12 @@ test "a rejected plan credential selects the next account or reports no account"
         const ended = try rig.snapshot();
         defer ended.deinit(std.testing.allocator);
         try std.testing.expectEqualDeep(Record.Event.SignedOut{
-            .account = accounts.testing.openai_plan,
+            .account = accounts.testing.openai_codex,
             .rejected = true,
             .next = case.next,
         }, testing.eventOf(ended.records, .signed_out).?);
         try std.testing.expectEqual(
-            if (case.authenticated) @as(?usize, accounts.testing.openai_api_key) else null,
+            if (case.authenticated) @as(?usize, accounts.testing.openai) else null,
             ended.state.choice.account,
         );
         try std.testing.expect((ended.state.choice.model != null) == case.model);
@@ -3769,11 +3737,11 @@ test "a rejected refresh during a model fetch reports no account and allows a si
     try expectFetchEnd(&rig, operation, false);
     const lost = try rig.eventOf(.no_account);
     lost.deinit(std.testing.allocator);
-    const selection = rig.send(&.{ .select_account = accounts.testing.openai_plan });
+    const selection = rig.send(&.{ .select_account = accounts.testing.openai_codex });
     try std.testing.expect(selection.accepted());
     const signing_in = try rig.state(.sign_in);
     defer signing_in.deinit(std.testing.allocator);
-    try std.testing.expectEqual(accounts.testing.openai_plan, signing_in.work.sign_in.account);
+    try std.testing.expectEqual(accounts.testing.openai_codex, signing_in.work.sign_in.account);
 }
 
 test "a model fetch renews a rejected access token once and lists the models" {
@@ -3792,7 +3760,7 @@ test "a model fetch renews a rejected access token once and lists the models" {
     defer rig.deinit();
     const operation = try startPlanFetch(&rig);
     try expectFetchEnd(&rig, operation, true);
-    const models = rig.controller.listModels(accounts.testing.openai_plan);
+    const models = rig.controller.listModels(accounts.testing.openai_codex);
     try std.testing.expectEqualStrings("gpt-next", models[0].name);
     try std.testing.expectEqual(@as(usize, 4), rig.transport.requests.items.len);
     try expectRequest(&rig, 0, "authorization: Bearer access-first\n");
@@ -3807,7 +3775,7 @@ test "a model fetch renews a rejected access token once and lists the models" {
 
 test "a model fetch replacement updates the next turn after each outcome" {
     const replacement_store =
-        "{\"openai-plan\":{\"access\":\"access-second\",\"refresh\":\"refresh-second\"," ++
+        "{\"openai-codex\":{\"access\":\"access-second\",\"refresh\":\"refresh-second\"," ++
         "\"expires_ms\":4102444800000,\"account_id\":\"account-2\"}}";
     const Outcome = enum { complete, failed, canceled };
     for (std.enums.values(Outcome)) |outcome| {
@@ -3844,7 +3812,7 @@ test "a model fetch replacement updates the next turn after each outcome" {
         switch (outcome) {
             .complete => try std.testing.expectEqualStrings(
                 "gpt-next",
-                rig.controller.listModels(accounts.testing.openai_plan)[0].name,
+                rig.controller.listModels(accounts.testing.openai_codex)[0].name,
             ),
             .failed => try std.testing.expectEqualStrings(
                 "ModelListRequestFailed",
@@ -3918,7 +3886,7 @@ test "an uncertain model-fetch refresh failure keeps the account and a later fet
         const failed = try rig.snapshot();
         defer failed.deinit(gpa);
         try std.testing.expectEqual(
-            @as(?usize, accounts.testing.openai_plan),
+            @as(?usize, accounts.testing.openai_codex),
             failed.state.choice.account,
         );
         try std.testing.expect(testing.eventOf(failed.records, .models_unfetched) != null);
@@ -3926,7 +3894,7 @@ test "an uncertain model-fetch refresh failure keeps the account and a later fet
         try expectFetchEnd(&rig, second, true);
         try std.testing.expectEqualStrings(
             "gpt-next",
-            rig.controller.listModels(accounts.testing.openai_plan)[0].name,
+            rig.controller.listModels(accounts.testing.openai_codex)[0].name,
         );
         try std.testing.expectEqual(@as(usize, 5), rig.transport.requests.items.len);
     }
@@ -3935,12 +3903,12 @@ test "an uncertain model-fetch refresh failure keeps the account and a later fet
 test "a rejected model fetch of another account keeps the active account usable" {
     var options = plan_options;
     options.authenticated = true;
-    options.selected_account = accounts.testing.openai_api_key;
+    options.selected_account = accounts.testing.openai;
     options.store = testing.expired_plan_store;
-    options.keys = &.{.{ "openai-api-key", "sk-openai" }};
+    options.keys = &.{.{ "openai", "sk-openai" }};
     options.models = &.{
-        .{ .account = accounts.testing.openai_plan, .names = &.{"gpt-5.6-sol"} },
-        .{ .account = accounts.testing.openai_api_key, .names = &.{"gpt-5.6-sol"} },
+        .{ .account = accounts.testing.openai_codex, .names = &.{"gpt-5.6-sol"} },
+        .{ .account = accounts.testing.openai, .names = &.{"gpt-5.6-sol"} },
     };
     options.replies = &.{
         .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
@@ -3955,11 +3923,11 @@ test "a rejected model fetch of another account keeps the active account usable"
     const ended = try rig.snapshot();
     defer ended.deinit(std.testing.allocator);
     try std.testing.expectEqual(
-        @as(?usize, accounts.testing.openai_api_key),
+        @as(?usize, accounts.testing.openai),
         ended.state.choice.account,
     );
     try std.testing.expectEqualDeep(Record.Event.SignedOut{
-        .account = accounts.testing.openai_plan,
+        .account = accounts.testing.openai_codex,
         .rejected = true,
         .next = .unchanged,
     }, testing.eventOf(ended.records, .signed_out).?);
@@ -3988,11 +3956,11 @@ test "a rejected model fetch adopts a credential that another instance saved mea
     const ended = try rig.snapshot();
     defer ended.deinit(std.testing.allocator);
     try std.testing.expectEqual(
-        @as(?usize, accounts.testing.openai_plan),
+        @as(?usize, accounts.testing.openai_codex),
         ended.state.choice.account,
     );
     try std.testing.expectEqual(Record.Event.Reload{
-        .account = accounts.testing.openai_plan,
+        .account = accounts.testing.openai_codex,
         .next = .{ .step = .fetch_models },
     }, testing.eventOf(ended.records, .credential_reloaded).?);
 }
@@ -4012,14 +3980,14 @@ test "a cancel ends the credential renewal of a model fetch and keeps the accoun
     const ended = try rig.snapshot();
     defer ended.deinit(std.testing.allocator);
     try std.testing.expectEqual(
-        @as(?usize, accounts.testing.openai_plan),
+        @as(?usize, accounts.testing.openai_codex),
         ended.state.choice.account,
     );
     try expectRequest(&rig, 1, "https://auth.openai.com/oauth/token\n");
 }
 
 test "a rejected key keeps its account and yields to the key that another instance saved" {
-    const key = accounts.testing.openai_api_key;
+    const key = accounts.testing.openai;
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .replies = &.{
         rejected_reply,
@@ -4046,7 +4014,7 @@ test "a rejected key keeps its account and yields to the key that another instan
         std.testing.allocator,
         std.testing.io,
         rig.tree.root,
-        &.{.{ "openai-api-key", "key-new" }},
+        &.{.{ "openai", "key-new" }},
     );
     _ = rig.send(&.{ .send_message = "again" });
     try rig.expectTurn(.failed);
@@ -4063,11 +4031,11 @@ test "a rejected key keeps its account and yields to the key that another instan
 }
 
 test "a new key signs in after its check, and an unchanged key switches without a check" {
-    const key = accounts.testing.xai_api_key;
+    const key = accounts.testing.xai;
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .replies = &.{
         .{ .body = "{\"data\":[{\"id\":\"grok-4.6\"}]}" },
-        .{ .body = "{\"data\":[{\"id\":\"x-ai/grok-4.6\",\"context_length\":1}]}" },
+        .{ .body = accounts.testing.metadataDocument("grok-4.6", "responses") },
     } });
     defer rig.deinit();
     try std.testing.expect(rig.controller.readKey(&.{ .account = key }) == null);
@@ -4090,7 +4058,7 @@ test "a new key signs in after its check, and an unchanged key switches without 
     try std.testing.expectEqualStrings("xai-new", rig.controller.readKey(&.{ .account = key }).?);
     try expectRequest(&rig, 0, "authorization: Bearer xai-new\n");
 
-    const other = accounts.testing.openai_api_key;
+    const other = accounts.testing.openai;
     try std.testing.expect(rig.send(&.{ .select_account = other }).accepted());
     const switched = rig.send(&.{ .submit_key = .{ .account = key, .value = "xai-new" } });
     try std.testing.expect(switched.accepted() and switched.operation == null);
@@ -4105,7 +4073,7 @@ test "a new key signs in after its check, and an unchanged key switches without 
 }
 
 test "a failed key check keeps the account signed out and names the rejection or the error" {
-    const key = accounts.testing.deepseek_api_key;
+    const key = accounts.testing.deepseek;
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .replies = &.{
@@ -4175,13 +4143,13 @@ test "requests and tools use the selected model and effort across turns" {
     try expectRequest(&rig, 0, "\"effort\":\"low\"");
     try expectRequest(&rig, 2, "\"effort\":\"high\"");
     try expectRequest(&rig, 0, "You are a coding assistant. You run inside Drinky.");
-    try expectRequest(&rig, 1, "choice:openai-api-key/gpt-5.6-sol:low");
-    try expectRequest(&rig, 3, "choice:openai-api-key/gpt-5.6-sol:max");
+    try expectRequest(&rig, 1, "choice:openai/gpt-5.6-sol:low");
+    try expectRequest(&rig, 3, "choice:openai/gpt-5.6-sol:max");
     try expectRequest(&rig, 3, "\"text\":\"check\"");
     try expectRequest(&rig, 3, "\"text\":\"again\"");
 }
 
-test "parallel read-only subagents keep a finished reply and every cost on cancel" {
+test "parallel read-only subagents keep a finished reply on cancel" {
     const stream = comptime stream: {
         var text: []const u8 = "";
         for ([_][]const u8{ "wait", "finish", "hold" }) |name| {
@@ -4197,10 +4165,10 @@ test "parallel read-only subagents keep a finished reply and every cost on cance
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .replies = &.{.{ .body = stream }} });
     defer rig.deinit();
-    try tools.testing.writeReadings(&rig.tree.tmp, &.{ .{ .cost = 0.5 }, .{ .phase = .thinking } });
+    try tools.testing.writeReadings(&rig.tree.tmp, &.{.{ .phase = .thinking }});
     const script =
         \\#!/bin/sh
-        \\[ "$*" = "run --model openai-api-key/gpt-5.6-sol --effort high --readonly" ] || exit 1
+        \\[ "$*" = "run --model openai/gpt-5.6-sol --effort high --readonly" ] || exit 1
         \\cat "${0%/*}/readings" >"/dev/fd/$DRINKY_REPORT_FD"
         \\if [ "$(cat)" = finish ]; then echo Done; else kill -STOP $$; fi
         \\
@@ -4228,7 +4196,6 @@ test "parallel read-only subagents keep a finished reply and every cost on cance
     try rig.expectTurn(.canceled);
     const snapshot = try rig.snapshot();
     defer snapshot.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(f64, 1.5), snapshot.statistics.cost);
     try std.testing.expect(!rig.controller.listTurns()[0].drops_mutating_turn);
     var canceled: usize = 0;
     var completed: usize = 0;
@@ -4298,26 +4265,26 @@ fn waitCommandOutput(rig: *testing.Rig) !void {
 test "a model selection switches the account and the model without a picker" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "anthropic-api-key", "sk-ant" }},
+        .keys = &.{.{ "anthropic", "sk-ant" }},
         .models = &.{
-            .{ .account = accounts.testing.openai_api_key, .names = &.{"gpt-5.6-sol"} },
-            .{ .account = accounts.testing.anthropic_api_key, .names = &.{"claude-fable-5"} },
+            .{ .account = accounts.testing.openai, .names = &.{"gpt-5.6-sol"} },
+            .{ .account = accounts.testing.anthropic, .names = &.{"claude-fable-5"} },
         },
     });
     defer rig.deinit();
     try std.testing.expect(rig.send(&.{ .select_model = .{
-        .account = accounts.testing.anthropic_api_key,
+        .account = accounts.testing.anthropic,
         .model = "claude-fable-5",
     } }).accepted());
     const switched = try rig.snapshot();
     defer switched.deinit(std.testing.allocator);
     try std.testing.expectEqual(
-        @as(?usize, accounts.testing.anthropic_api_key),
+        @as(?usize, accounts.testing.anthropic),
         switched.state.choice.account,
     );
     try std.testing.expectEqualStrings("claude-fable-5", switched.state.choice.modelName().?);
     try std.testing.expectEqualDeep(Record.Event.Use{ .model = .{
-        .account = accounts.testing.anthropic_api_key,
+        .account = accounts.testing.anthropic,
         .model = "claude-fable-5",
     } }, testing.eventOf(switched.records, .use_changed).?);
 }
@@ -4341,11 +4308,11 @@ test "a rejected plan credential yields to the credential that another instance 
     const snapshot = try rig.snapshot();
     defer snapshot.deinit(std.testing.allocator);
     try std.testing.expectEqual(
-        @as(?usize, accounts.testing.openai_plan),
+        @as(?usize, accounts.testing.openai_codex),
         snapshot.state.choice.account,
     );
     try std.testing.expectEqual(Record.Event.Reload{
-        .account = accounts.testing.openai_plan,
+        .account = accounts.testing.openai_codex,
         .next = .retry_turn,
     }, testing.eventOf(snapshot.records, .credential_reloaded).?);
 }
@@ -4624,10 +4591,9 @@ test "a resume of a turn that the restart stopped offers a retry that sends the 
             .joined = &.{},
             .ended = false,
         }},
-        .account = "openai-api-key",
+        .account = "openai",
         .model = "gpt-5.6-sol",
         .effort = .low,
-        .cost = 0,
         .context_tokens = null,
         .offer = null,
         .waiting = &.{"Also this."},
@@ -4747,7 +4713,6 @@ test "a resume restores a session file older than the retention" {
         .account = null,
         .model = null,
         .effort = .high,
-        .cost = 0,
         .context_tokens = null,
         .offer = null,
         .waiting = &.{},
@@ -4868,7 +4833,6 @@ test "a resume refuses a prompted turn without a prompt in the model conversatio
         .account = null,
         .model = null,
         .effort = .high,
-        .cost = 0,
         .context_tokens = null,
         .offer = null,
         .waiting = &.{},
@@ -4911,7 +4875,6 @@ test "a resume refuses a session file whose bytes changed after the save" {
         .account = null,
         .model = null,
         .effort = .high,
-        .cost = 0,
         .context_tokens = null,
         .offer = null,
         .waiting = &.{},

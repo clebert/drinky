@@ -251,7 +251,6 @@ pub fn changeOf(event: *const application.Event) ?Change {
         .sign_in_ended,
         .fetch_ended,
         .no_account,
-        .charge,
         .startup_refused,
         .session_moved,
         => null,
@@ -698,7 +697,6 @@ fn statusInfo(self: *const Screen, boot_ms: i64) ui.status.Info {
             reading.value
         else
             null,
-        .cost = statistics.cost,
         .context_window = if (self.choice.model) |found| found.context_window else null,
         .model = if (self.choice.model) |*found| found.name() else null,
         .effort = @tagName(self.choice.effort),
@@ -805,15 +803,12 @@ test "a turn streams reasoning and text into blocks, commits them, and ends at t
     try rig.apply(&.text_started);
     try rig.apply(&.{ .text = "hel" });
     try rig.apply(&.{ .text = "lo" });
-    try rig.apply(&.{ .usage = .{ .input = 1_000_000, .output = 1_000_000 } });
     try rig.apply(&.{ .context = 2_000_000 });
     try rig.expectKinds(&.{ .user, .thinking, .model });
     try std.testing.expectEqualStrings("weigh it", rig.blocks()[1].content.thinking.items);
     try std.testing.expectEqualStrings("hello", rig.blocks()[2].content.model.items);
-    try std.testing.expectApproxEqAbs(@as(f64, 18), rig.screen.statusInfo(0).cost, 1e-9);
 
     try rig.apply(&.committed);
-    try std.testing.expectApproxEqAbs(@as(f64, 18), rig.screen.statusInfo(0).cost, 1e-9);
     try std.testing.expectEqual(@as(?u64, 2_000_000), rig.screen.statusInfo(0).context_tokens);
 
     try rig.end(&.{ .stopped = .complete });
@@ -830,7 +825,6 @@ fn testModel() accounts.Model {
     model.thinking = .supported;
     model.addEffort(.low);
     model.addEffort(.high);
-    model.price = .{ .input = 3, .output = 15, .cache_read = 0.3, .cache_write = 3.75 };
     return model;
 }
 
@@ -848,7 +842,7 @@ const Rig = struct {
         self.out = .init(gpa);
         self.screen = Screen.init(gpa, writer orelse &self.out.writer, .high);
         const choice: application.Choice = .{
-            .account = accounts.testing.anthropic_plan,
+            .account = accounts.testing.anthropic_claude,
             .model = testModel(),
             .effort = .high,
         };
@@ -2559,7 +2553,6 @@ test "a rejected attempt drops its tail, records the retry, and the retry surviv
     try rig.start("hi");
     try rig.apply(&.text_started);
     try rig.apply(&.{ .text = "partial" });
-    try rig.apply(&.{ .usage = .{ .input = 1_000_000 } });
     try rig.apply(&.{ .tail_discarded = 1 });
     try rig.apply(&.{ .attempt_failed = .{
         .attempt = 1,
@@ -2572,7 +2565,6 @@ test "a rejected attempt drops its tail, records the retry, and the retry surviv
             "Details: 529 Overloaded: busy",
         rig.eventText(1),
     );
-    try std.testing.expectApproxEqAbs(@as(f64, 3), rig.screen.statusInfo(0).cost, 1e-9);
 
     try rig.apply(&.text_started);
     try rig.apply(&.{ .text = "again" });
@@ -2657,7 +2649,7 @@ test "a reply under the served name of the chosen model records no warning" {
     var alias = testModel();
     try alias.serveAs("claude-sonnet-4-6-20260101");
     try rig.choose(&.{
-        .account = accounts.testing.anthropic_plan,
+        .account = accounts.testing.anthropic_claude,
         .model = alias,
         .effort = .high,
     });
@@ -2715,88 +2707,11 @@ test "a reading outlasts its turn until it is 5 minutes old, and a new choice dr
     try std.testing.expect(lowered.cache == null);
     try std.testing.expect(lowered.quota != null);
 
-    try rig.choose(&.{ .account = accounts.testing.openai_api_key, .effort = .low });
+    try rig.choose(&.{ .account = accounts.testing.openai, .effort = .low });
     try std.testing.expect(rig.screen.statusInfo(reference.reading_age_ms_max).quota == null);
 }
 
-test "the cost takes a reported charge over the estimate, skips an unpriced model, and caps" {
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    try rig.start("a");
-    try rig.apply(&.{ .usage = .{ .input = 1_000_000, .cost_usd = 0.42 } });
-    try rig.apply(&.committed);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.42), rig.screen.statusInfo(0).cost, 1e-9);
-    try rig.end(&.{ .stopped = .complete });
-
-    var unpriced = testModel();
-    unpriced.price = null;
-    try rig.choose(&.{
-        .account = accounts.testing.anthropic_plan,
-        .model = unpriced,
-        .effort = .high,
-    });
-    try rig.start("b");
-    try rig.apply(&.{ .usage = .{ .input = 1_000_000 } });
-    try rig.end(&.{ .stopped = .complete });
-    try std.testing.expectApproxEqAbs(@as(f64, 0.42), rig.screen.statusInfo(0).cost, 1e-9);
-
-    try rig.start("c");
-    try rig.apply(&.{ .usage = .{ .input = 1, .cost_usd = core.Provider.amount_usd_max - 1 } });
-    try rig.apply(&.committed);
-    try rig.apply(&.{ .usage = .{ .input = 1, .cost_usd = 5 } });
-    try rig.end(&.canceled);
-    try std.testing.expectEqual(core.Provider.amount_usd_max, rig.screen.statusInfo(0).cost);
-}
-
-test "a child charge changes only the session cost and adds no transcript block" {
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    try rig.start("hi");
-    try rig.apply(&.{ .context = 123 });
-    try rig.apply(&.{ .usage = .{ .input = 10, .cache_read = 90 } });
-    try rig.apply(&.text_started);
-    try rig.apply(&.{ .text = "answer" });
-    const before = rig.screen.statusInfo(0);
-    const count = rig.blocks().len;
-
-    try rig.apply(&.{ .cost = 2.5 });
-    const after = rig.screen.statusInfo(0);
-    try std.testing.expectApproxEqAbs(before.cost + 2.5, after.cost, 1e-9);
-    try std.testing.expectEqual(before.context_tokens, after.context_tokens);
-    try std.testing.expectEqualDeep(before.cache, after.cache);
-    try std.testing.expectEqualStrings(before.model.?, after.model.?);
-    try std.testing.expectEqual(count, rig.blocks().len);
-    try rig.apply(&.committed);
-    try rig.end(&.canceled);
-    try std.testing.expectApproxEqAbs(after.cost, rig.screen.statusInfo(0).cost, 1e-9);
-    try rig.apply(&.{ .cost = core.Provider.amount_usd_max });
-    try std.testing.expectEqual(core.Provider.amount_usd_max, rig.screen.statusInfo(0).cost);
-}
-
-test "a reported charge does not require model prices or a selected model" {
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    try rig.choose(&.{ .effort = .high });
-    try rig.apply(&.{ .usage = .{ .cost_usd = 0.42 } });
-    try std.testing.expectApproxEqAbs(@as(f64, 0.42), rig.screen.statusInfo(0).cost, 1e-9);
-}
-
-test "a finished attempt adds its cost before tools and charges it only once" {
-    var rig: Rig = undefined;
-    rig.init();
-    defer rig.deinit();
-    try rig.start("hi");
-    try rig.apply(&.{ .usage = .{ .input = 1_000_000 } });
-    try std.testing.expectApproxEqAbs(@as(f64, 3), rig.screen.statusInfo(0).cost, 1e-9);
-    try rig.apply(&.committed);
-    try rig.end(&.canceled);
-    try std.testing.expectApproxEqAbs(@as(f64, 3), rig.screen.statusInfo(0).cost, 1e-9);
-}
-
-test "a usage between turns adds its cost at once and keeps the cache figure of the last turn" {
+test "a usage between turns keeps the cache figure of the last turn" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
@@ -2804,11 +2719,9 @@ test "a usage between turns adds its cost at once and keeps the cache figure of 
     try rig.apply(&.{ .usage = .{ .input = 10, .cache_read = 90 } });
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
-    const cost = rig.screen.statusInfo(0).cost;
 
     try rig.apply(&.{ .usage = .{ .input = 1_000_000 } });
     const info = rig.screen.statusInfo(0);
-    try std.testing.expectApproxEqAbs(cost + 3, info.cost, 1e-9);
     try std.testing.expectEqual(@as(u64, 90), info.cache.?.cache_read);
 }
 
@@ -2829,7 +2742,7 @@ test "an account switch keeps every block and the scrollback" {
     defer gpa.free(own);
     try testing.expectContains(own, "weigh it");
 
-    try rig.choose(&.{ .account = accounts.testing.openai_api_key, .effort = .high });
+    try rig.choose(&.{ .account = accounts.testing.openai, .effort = .high });
     const switched = try rig.paintPlain(80);
     defer gpa.free(switched);
     try std.testing.expect(
@@ -2845,13 +2758,13 @@ test "the authorization record renders its URL with a device code or a callback 
     const cases = [_]struct { code: ?[]const u8, text: []const u8 }{
         .{
             .code = "ABCD-1234",
-            .text = "Open this URL to authorize the sign-in to openai-plan:\n\n" ++
+            .text = "Open this URL to authorize the sign-in to openai-codex:\n\n" ++
                 "https://auth.example/device\n\nEnter this code if the page asks for one: " ++
                 "ABCD-1234",
         },
         .{
             .code = null,
-            .text = "Open this URL to authorize the sign-in to openai-plan:\n\n" ++
+            .text = "Open this URL to authorize the sign-in to openai-codex:\n\n" ++
                 "https://auth.example/device\n\nIf the browser shows an error, paste the " ++
                 "callback URL from its address bar and press Enter.",
         },
@@ -2863,7 +2776,7 @@ test "the authorization record renders its URL with a device code or a callback 
         try rig.screen.applyChange(&.{ .append_record = &.{
             .id = 7,
             .content = .{ .authorization = .{
-                .account = accounts.testing.openai_plan,
+                .account = accounts.testing.openai_codex,
                 .url = "https://auth.example/device",
                 .code = case.code,
             } },
@@ -2877,15 +2790,15 @@ test "the authorization record renders its URL with a device code or a callback 
 
 test "the authorization URL links its complete address on each wrapped row" {
     const gpa = std.testing.allocator;
-    const url = "https://auth.example/auth?callback_url=http%3A%2F%2Flocalhost%3A53694" ++
-        "%2Fdeadbeef&code_challenge_method=S256";
+    const url = "https://auth.example/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost" ++
+        "%3A53692%2Fcallback&code_challenge_method=S256";
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
     try rig.screen.applyChange(&.{ .append_record = &.{
         .id = 7,
         .content = .{ .authorization = .{
-            .account = accounts.testing.openrouter_api,
+            .account = accounts.testing.anthropic_claude,
             .url = url,
             .code = null,
         } },
@@ -2919,7 +2832,7 @@ test "a notice replaces its predecessor, and a turn end drops it" {
     try std.testing.expect(rig.screen.notice == null);
 }
 
-test "a conversation clear drops the blocks, the cost, and the cache and keeps quota and credits" {
+test "a conversation clear drops the blocks and the cache and keeps quota and credits" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
@@ -2931,13 +2844,12 @@ test "a conversation clear drops the blocks, the cost, and the cache and keeps q
     try rig.apply(&.{ .credits = .{ .total = 10, .used = 2.86 } });
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
-    try std.testing.expectApproxEqAbs(@as(f64, 3), rig.screen.statusInfo(0).cost, 1e-9);
+    try std.testing.expect(rig.screen.statusInfo(0).cache != null);
 
     rig.reduction.surface.clearConversation();
     try rig.forward();
     try rig.expectKinds(&.{.intro});
     const cleared = rig.screen.statusInfo(0);
-    try std.testing.expectEqual(@as(f64, 0), cleared.cost);
     try std.testing.expect(cleared.cache == null);
     try std.testing.expect(cleared.quota != null);
     try std.testing.expect(cleared.credits != null);
@@ -3142,7 +3054,7 @@ test "a subagent work row drops the effort, model, description, context, and tim
     try rig.apply(&.{ .tool_call_started = call.name });
     try rig.apply(&.{ .tool_call_arguments = call.arguments });
     try rig.apply(&.{ .tool_started = call });
-    const agent: core.Tool.Agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high };
+    const agent: core.Tool.Agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high };
     try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
         .agent = agent,
         .phase = .thinking,
@@ -3152,7 +3064,7 @@ test "a subagent work row drops the effort, model, description, context, and tim
     rig.time.awake_ms = 180_000;
     const thinking = try rig.paintPlain(120);
     defer gpa.free(thinking);
-    const model = " · Model: openai-api-key/gpt-5.6-sol";
+    const model = " · Model: openai/gpt-5.6-sol";
     const effort = " · Effort: high";
     try expectSummary(thinking, "Work: subagent thinks · Time: 3m 0s" ++ model ++ effort);
 
@@ -3172,10 +3084,10 @@ test "a subagent work row drops the effort, model, description, context, and tim
         "Time: 15m 4s · Context: 45%";
     const reduced = "Work: subagent runs bash";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{ .columns = 147, .expected = identity ++ model ++ effort },
-        .{ .columns = 146, .expected = identity ++ model },
-        .{ .columns = 132, .expected = identity ++ model },
-        .{ .columns = 131, .expected = identity },
+        .{ .columns = 139, .expected = identity ++ model ++ effort },
+        .{ .columns = 138, .expected = identity ++ model },
+        .{ .columns = 124, .expected = identity ++ model },
+        .{ .columns = 123, .expected = identity },
         .{ .columns = 96, .expected = identity },
         .{ .columns = 95, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
         .{ .columns = 54, .expected = reduced ++ " · Time: 15m 4s · Context: 45%" },
@@ -3210,7 +3122,7 @@ test "the context gauge of a subagent work row takes the words and roles of the 
         try rig.apply(&.{ .tool_call_started = call.name });
         try rig.apply(&.{ .tool_started = call });
         try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
-            .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+            .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
             .phase = .thinking,
             .phase_started_ms = 0,
             .reports = 1,
@@ -3220,7 +3132,7 @@ test "the context gauge of a subagent work row takes the words and roles of the 
         defer gpa.free(plain);
         const row = try gpa.print(
             "Work: subagent thinks · Time: 0s · Context: {s} · " ++
-                "Model: openai-api-key/gpt-5.6-sol · Effort: high",
+                "Model: openai/gpt-5.6-sol · Effort: high",
             .{case.shown},
         );
         defer gpa.free(row);
@@ -3259,7 +3171,7 @@ test "a subagent phase shows each tool name on one row" {
     try rig.apply(&.{ .tool_call_arguments = call.arguments });
     try rig.apply(&.{ .tool_started = call });
     try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
-        .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+        .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
         .phase = .{ .running = .{ .names = &.{ "read\n\x1b[31mfile", "grep" }, .command = null } },
         .phase_started_ms = 0,
         .reports = 1,
@@ -3269,7 +3181,7 @@ test "a subagent phase shows each tool name on one row" {
     try expectSummary(
         painted,
         "Work: subagent runs read [31mfile, grep · Time: 0s · " ++
-            "Model: openai-api-key/gpt-5.6-sol · Effort: high",
+            "Model: openai/gpt-5.6-sol · Effort: high",
     );
 }
 

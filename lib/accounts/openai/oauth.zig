@@ -12,7 +12,7 @@ const client_id = "app_EMoamEEZ73f0CkXaXp7hrann";
 const authorize_url = "https://auth.openai.com/oauth/authorize";
 const token_url = "https://auth.openai.com/oauth/token";
 
-pub const sign_in: store.SignIn = .{ .callback = .state };
+pub const sign_in: store.SignIn = .callback;
 pub const secret: store.Secret = .access_token;
 pub const callback_port = 1455;
 

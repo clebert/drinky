@@ -52,7 +52,7 @@ test "model listing names the saved models and starts no request" {
         .transport = rig.transport.transport(),
     });
     defer std.testing.allocator.free(list);
-    try std.testing.expectEqualStrings("openai-api-key/gpt-5.6-sol\n", list);
+    try std.testing.expectEqualStrings("openai/gpt-5.6-sol\n", list);
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
@@ -65,18 +65,18 @@ test "model listing returns every allocation failure and releases every partial 
     );
     try tree.write(
         ".drinky/models.json",
-        "{\"server-key/llama\":{\"base_url\":\"http://a/v1\"," ++
+        "{\"server/llama\":{\"base_url\":\"http://a/v1\"," ++
             "\"models\":[{\"name\":\"llama/qwen4\"}]}}",
     );
     var catalog: accounts.testing.Rig = undefined;
     try catalog.init(std.testing.allocator, std.testing.io, &.{ .home = tree.root });
-    try catalog.seed(accounts.testing.openai_api_key, &.{ "gpt-5.6-sol", "gpt-5.6-luna" });
+    try catalog.seed(accounts.testing.openai, &.{ "gpt-5.6-sol", "gpt-5.6-luna" });
     catalog.deinit();
     try accounts.testing.saveKeys(
         std.testing.allocator,
         std.testing.io,
         tree.root,
-        &.{ .{ "openai-api-key", "key" }, .{ "server-key/llama", "none" } },
+        &.{ .{ "openai", "key" }, .{ "server/llama", "none" } },
     );
     var environment: std.process.Environ.Map = .init(std.testing.allocator);
     defer environment.deinit();
@@ -98,7 +98,7 @@ fn checkComposition(
     });
     defer gpa.free(list);
     try std.testing.expectEqualStrings(
-        "openai-api-key/gpt-5.6-sol\nopenai-api-key/gpt-5.6-luna\nserver-key/llama/qwen4\n",
+        "openai/gpt-5.6-sol\nopenai/gpt-5.6-luna\nserver/llama/qwen4\n",
         list,
     );
 }

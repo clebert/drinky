@@ -570,7 +570,6 @@ const Changes = struct {
             .sign_in_ended,
             .fetch_ended,
             .no_account,
-            .charge,
             .display,
             .startup_refused,
             .session_moved,

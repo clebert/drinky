@@ -39,7 +39,7 @@ const commands_tail = std.fmt.comptimePrint(
     \\
     \\`{[rewind]s}` drops the chosen turn and every later turn from the conversation. A message that
     \\joined a turn goes with that turn. The line of the chosen turn returns to the editor. Tool
-    \\changes and the cost stay.
+    \\changes stay.
     \\
 , .{
     .turn = reference.turnCommands("`"),
@@ -119,7 +119,6 @@ const subagents =
     \\- A subagent saves no choice and signs in to no account.
     \\- Esc cancels the turn and all its subagents. Ctrl+K stops only a running `bash` command.
     \\  The subagent continues.
-    \\- The cost of the session includes the available costs of each subagent.
     \\
 ;
 

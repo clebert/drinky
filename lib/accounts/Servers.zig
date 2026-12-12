@@ -262,7 +262,7 @@ test "a set keeps the key of a remaining server and loads the key of a new one" 
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{
         .sub_path = "auth.json",
-        .data = "{\"server-key/mlx\":{\"api_key\":\"sk-mlx\"}}",
+        .data = "{\"server/mlx\":{\"api_key\":\"sk-mlx\"}}",
     });
     var path_buffer: [128]u8 = undefined;
     const auth_path = try std.mem.print(

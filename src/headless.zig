@@ -30,7 +30,6 @@ const Listener = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     reporter: ?application.ReportWriter,
-    cost_error: ?application.ReportError = null,
     final: std.ArrayList(u8) = .empty,
     outcome: ?application.Outcome = null,
     refusal: ?application.StartupRefusal = null,
@@ -87,7 +86,6 @@ const Listener = struct {
     fn emit(ptr: *anyopaque, message: *const application.Event) void {
         const self: *Listener = @ptrCast(@alignCast(ptr));
         switch (message.*) {
-            .charge => |amount| self.charge(amount),
             .startup_refused => |*refusal| {
                 self.refusal = refusal.dupe(self.gpa) catch application.support.outOfMemory();
             },
@@ -133,13 +131,6 @@ const Listener = struct {
         self.mail.putOneUncancelable(self.io, mail) catch mail.deinit(self.gpa);
     }
 
-    fn charge(self: *Listener, amount: f64) void {
-        const reporter = self.reporter orelse return;
-        reporter.send(&.{ .cost = amount }) catch |err| {
-            self.cost_error = err;
-        };
-    }
-
     fn reportPhase(self: *Listener) void {
         const reporter = self.reporter orelse return;
         var names: [application.report_names_max][]const u8 = undefined;
@@ -178,27 +169,25 @@ const Listener = struct {
 
     fn report(self: *Listener, options: *const Options) !bool {
         if (self.refusal) |*refusal| return refuseStartup(self.gpa, options.stderr, refusal);
-        const succeeded = switch (self.outcome.?) {
-            .stopped => |reason| stopped: {
+        switch (self.outcome.?) {
+            .stopped => |reason| {
                 try self.writeFinal(options.stdout);
-                break :stopped switch (reason) {
+                return switch (reason) {
                     .complete => true,
-                    .truncated => try refuseEvent(self.gpa, options.stderr, &.reply_truncated),
+                    .truncated => refuseEvent(self.gpa, options.stderr, &.reply_truncated),
                 };
             },
-            .exhausted => exhausted: {
+            .exhausted => {
                 try self.writeFinal(options.stdout);
-                break :exhausted try refuseEvent(self.gpa, options.stderr, &.tool_rounds_exhausted);
+                return refuseEvent(self.gpa, options.stderr, &.tool_rounds_exhausted);
             },
-            .failed => |*failure| try refuseEvent(
+            .failed => |*failure| return refuseEvent(
                 self.gpa,
                 options.stderr,
                 &.{ .request_failed = .from(failure) },
             ),
             .canceled => unreachable,
-        };
-        if (self.cost_error) |err| return refuseCostReport(options.stderr, err);
-        return succeeded;
+        }
     }
 
     fn writeFinal(self: *const Listener, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -281,8 +270,13 @@ pub fn run(
     request: *const Request,
 ) !bool {
     const reporter = if (options.environment.get(application.report_environment)) |value|
-        application.ReportWriter.fromEnvironment(io, value) catch |err|
-            return refuseCostReport(options.stderr, err)
+        application.ReportWriter.fromEnvironment(io, value) catch |err| {
+            try options.stderr.print(
+                "Drinky could not open the report pipe because of error {s}.\n",
+                .{@errorName(err)},
+            );
+            return false;
+        }
     else
         null;
     var listener: Listener = undefined;
@@ -327,18 +321,9 @@ pub fn models(gpa: std.mem.Allocator, io: std.Io, options: *const Options) !bool
     try options.stdout.writeAll(list);
     return true;
 }
+
 fn refuse(writer: *std.Io.Writer, sentence: []const u8) std.Io.Writer.Error!bool {
     try writer.print("{s}\n", .{sentence});
-    return false;
-}
-
-fn refuseCostReport(
-    writer: *std.Io.Writer,
-    err: application.ReportError,
-) std.Io.Writer.Error!bool {
-    try writer.print("Drinky could not report the run cost because of error {s}.\n", .{
-        @errorName(err),
-    });
     return false;
 }
 
@@ -379,13 +364,6 @@ fn refuseStartup(
                 reference.line(.login) ++ " in Drinky.",
             .{application.query.accountId(account)},
         ),
-        .credential_missing => |account| try writer.print(
-            "Set {s} in the environment to use the account {s}.",
-            .{
-                application.query.accountSetting(account).?,
-                application.query.accountId(account),
-            },
-        ),
         .servers_missing => |account| try writer.print(
             "Set {s} in ~/.drinky/config.json to use the account {s}.",
             .{
@@ -406,7 +384,7 @@ test "a run uses concise stdout instructions and tool variables and writes only 
     } });
     defer rig.deinit();
 
-    try std.testing.expect(try rig.ask(.max, "openai-api-key/gpt-5.6-sol", "check"));
+    try std.testing.expect(try rig.ask(.max, "openai/gpt-5.6-sol", "check"));
     try std.testing.expectEqualStrings("done\n", rig.stdout.written());
     try std.testing.expectEqualStrings("", rig.stderr.written());
     const requests = rig.transport.requests.items;
@@ -421,7 +399,7 @@ test "a run uses concise stdout instructions and tool variables and writes only 
         "## Frontend\\n\\nDrinky writes your final answer to stdout without a terminal.",
     );
     try std.testing.expect(std.mem.find(u8, requests[0], "terminal coding-agent harness") == null);
-    try testing.expectContains(requests[1], "marker:1:openai-api-key/gpt-5.6-sol:max");
+    try testing.expectContains(requests[1], "marker:1:openai/gpt-5.6-sol:max");
 }
 
 test "a read-only run offers only inspection tools and refuses a bash call" {
@@ -432,7 +410,7 @@ test "a read-only run offers only inspection tools and refuses a bash call" {
     } });
     defer rig.deinit();
     try std.testing.expect(try run(std.testing.allocator, std.testing.io, &rig.setup(), &.{
-        .run = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high, .read_only = true },
+        .run = .{ .model = "openai/gpt-5.6-sol", .effort = .high, .read_only = true },
         .prompt = "Inspect the project.",
     }));
     const requests = rig.transport.requests.items;
@@ -462,7 +440,7 @@ test "the reference says that a run keeps the saved model list after a credentia
         .{ .body = providers.testing.reply_stream },
     } });
     defer rig.deinit();
-    try std.testing.expect(try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "Describe Drinky."));
+    try std.testing.expect(try rig.ask(.high, "openai/gpt-5.6-sol", "Describe Drinky."));
     const document = rig.transport.requests.items[1];
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(
         u8,
@@ -472,99 +450,6 @@ test "the reference says that a run keeps the saved model list after a credentia
     try testing.expectContains(document, "A run can save a refreshed sign-in.");
     try testing.expectContains(document, "If the provider rejects a credential, the run keeps " ++
         "the saved model list.");
-}
-
-test "a run reports its charge internally and keeps its answer output unchanged" {
-    var rig: Rig = undefined;
-    try rig.init(&.{ .replies = &.{.{ .body = charged_stream }} });
-    defer rig.deinit();
-    var reports: Reports = undefined;
-    try reports.init();
-    defer reports.deinit();
-    try rig.reportTo(&reports.pipe);
-
-    try std.testing.expect(try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
-    try std.testing.expectEqualStrings("done\n", rig.stdout.written());
-    try std.testing.expectEqualStrings("", rig.stderr.written());
-    try reports.expectCosts(&.{0.42});
-}
-
-test "a run reports a failed attempt before the next attempt ends" {
-    const io = std.testing.io;
-    var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
-    var rig: Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = charged_empty_stream },
-        .{ .body = charged_stream, .hold = &hold },
-    } });
-    defer rig.deinit();
-    var reports: Reports = undefined;
-    try reports.init();
-    defer reports.deinit();
-    try rig.reportTo(&reports.pipe);
-    var future = try io.concurrent(Rig.ask, .{
-        &rig, .high, "openai-api-key/gpt-5.6-sol", "check",
-    });
-    var joined = false;
-    defer if (!joined) {
-        hold.released.set(io);
-        _ = future.await(io) catch {};
-    };
-    try hold.reached.wait(io);
-    try std.testing.expectEqual(@as(f64, 0.1), try reports.nextCost());
-    try std.testing.expectEqualStrings("", rig.stdout.written());
-    hold.released.set(io);
-    const succeeded = future.await(io);
-    joined = true;
-    try std.testing.expect(try succeeded);
-    try reports.expectCosts(&.{0.42});
-    try std.testing.expectEqualStrings("done\n", rig.stdout.written());
-}
-
-test "a failed run keeps every reported attempt charge" {
-    var rig: Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = charged_empty_stream },
-        .{ .body = charged_empty_stream },
-    } });
-    defer rig.deinit();
-    var reports: Reports = undefined;
-    try reports.init();
-    defer reports.deinit();
-    try rig.reportTo(&reports.pipe);
-    try std.testing.expect(!try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
-    try reports.expectCosts(&.{ 0.1, 0.1 });
-    try std.testing.expectEqualStrings("", rig.stdout.written());
-    try std.testing.expect(rig.stderr.written().len > 0);
-}
-
-test "a run estimates each charge from its own model prices and skips unknown prices" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    for ([_]?accounts.Model.Price{
-        null,
-        .{ .input = 2, .output = 4, .cache_read = 0, .cache_write = 0 },
-        .{ .input = 8, .output = 6, .cache_read = 0, .cache_write = 0 },
-    }, [_]?f64{ null, 0.000028, 0.000092 }) |price, expected| {
-        var rig: Rig = undefined;
-        try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
-        defer rig.deinit();
-        var catalog: accounts.testing.Rig = undefined;
-        try catalog.init(gpa, io, &.{ .home = rig.directory });
-        defer catalog.deinit();
-        var model = try accounts.Model.init("priced-child");
-        model.context_window = 1000;
-        model.price = price;
-        try catalog.registry.catalog.setAccount(accounts.testing.openai_api_key, &.{model});
-        var reports: Reports = undefined;
-        try reports.init();
-        defer reports.deinit();
-        try rig.reportTo(&reports.pipe);
-        try std.testing.expect(try rig.ask(.high, "openai-api-key/priced-child", "check"));
-        if (expected) |amount| {
-            try reports.expectCosts(&.{amount});
-        } else try reports.expectCosts(&.{});
-    }
 }
 
 test "a run reports each change of its phase for the subagent tool" {
@@ -580,7 +465,7 @@ test "a run reports each change of its phase for the subagent tool" {
     try rig.reportTo(&reports.pipe);
 
     const started_ms = std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds();
-    try std.testing.expect(try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
+    try std.testing.expect(try rig.ask(.high, "openai/gpt-5.6-sol", "check"));
     const ended_ms = std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds();
     try reports.collect();
     const phases = reports.phases.items;
@@ -618,20 +503,20 @@ test "a run reports each new quota and credit reading once for the subagent tool
                 .headers = &quota_headers,
                 .body = providers.testing.reply_stream,
             }} },
-            .model = "openai-api-key/gpt-5.6-sol",
+            .model = "openai/gpt-5.6-sol",
             .quotas = &.{.{ .primary = .{ .used_percent = 42, .window_minutes = 300 } }},
             .credits = &.{},
         },
         .{
             .fixture = .{
-                .keys = &.{.{ "deepseek-api-key", "sk-deepseek" }},
+                .keys = &.{.{ "deepseek", "sk-deepseek" }},
                 .seeds = &.{.{
-                    .account = accounts.testing.deepseek_api_key,
+                    .account = accounts.testing.deepseek,
                     .names = &.{"deepseek-v4-pro"},
                 }},
                 .replies = &.{ .{ .body = providers.testing.reply_stream }, .{ .body = balance } },
             },
-            .model = "deepseek-api-key/deepseek-v4-pro",
+            .model = "deepseek/deepseek-v4-pro",
             .quotas = &.{},
             .credits = &.{.{ .total = 7.14, .used = 0 }},
         },
@@ -646,6 +531,8 @@ test "a run reports each new quota and credit reading once for the subagent tool
         try rig.reportTo(&reports.pipe);
         try std.testing.expect(try rig.ask(.high, case.model, "check"));
         try reports.collect();
+        try std.testing.expectEqualStrings("done\n", rig.stdout.written());
+        try std.testing.expectEqualStrings("", rig.stderr.written());
         try std.testing.expectEqualDeep(case.quotas, reports.quotas.items);
         try std.testing.expectEqualSlices(application.Credits, case.credits, reports.credits.items);
     }
@@ -661,13 +548,13 @@ test "a run reports its context with the window of its model for the subagent to
     defer catalog.deinit();
     var model = try accounts.Model.init("windowed-child");
     model.context_window = 128_000;
-    try catalog.registry.catalog.setAccount(accounts.testing.openai_api_key, &.{model});
+    try catalog.registry.catalog.setAccount(accounts.testing.openai, &.{model});
     var reports: Reports = undefined;
     try reports.init();
     defer reports.deinit();
     try rig.reportTo(&reports.pipe);
 
-    try std.testing.expect(try rig.ask(.high, "openai-api-key/windowed-child", "check"));
+    try std.testing.expect(try rig.ask(.high, "openai/windowed-child", "check"));
     try reports.collect();
     try std.testing.expectEqualSlices(
         application.ToolProgress.Context,
@@ -676,20 +563,22 @@ test "a run reports its context with the window of its model for the subagent to
     );
 }
 
-test "an invalid report channel refuses the run before it sends a request" {
+test "a run rejects an invalid report pipe before it sends a request" {
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
     try rig.environment.put(application.report_environment, "2");
-    try std.testing.expect(!try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
-    try testing.expectContains(rig.stderr.written(), "error InvalidReport.");
+    try std.testing.expect(!try rig.ask(.high, "openai/gpt-5.6-sol", "check"));
+    try std.testing.expectEqualStrings(
+        "Drinky could not open the report pipe because of error InvalidReport.\n",
+        rig.stderr.written(),
+    );
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
 const Reports = struct {
     pipe: tools.ReportPipe,
     decoder: tools.ReportPipe.Decoder = .{},
-    costs: std.ArrayList(f64) = .empty,
     phases: std.ArrayList(Tag) = .empty,
     quotas: std.ArrayList(application.Quota) = .empty,
     credits: std.ArrayList(application.Credits) = .empty,
@@ -707,27 +596,12 @@ const Reports = struct {
 
     fn deinit(self: *Reports) void {
         self.pipe.deinit(std.testing.io);
-        self.costs.deinit(gpa);
         self.phases.deinit(gpa);
         self.quotas.deinit(gpa);
         self.credits.deinit(gpa);
         self.contexts.deinit(gpa);
         self.tool_name.deinit(gpa);
         self.command_description.deinit(gpa);
-    }
-
-    fn nextCost(self: *Reports) !f64 {
-        const seen = self.costs.items.len;
-        for (0..64) |_| {
-            var buffer: [64]u8 = undefined;
-            const count = try core.timeout.run(std.testing.io, 5_000, readPipe, .{
-                &self.pipe,
-                &buffer,
-            }, null);
-            try self.feed(buffer[0..count]);
-            if (self.costs.items.len > seen) return self.costs.items[seen];
-        }
-        return error.TestUnexpectedResult;
     }
 
     fn collect(self: *Reports) !void {
@@ -744,14 +618,6 @@ const Reports = struct {
         try self.decoder.finish();
     }
 
-    fn expectCosts(self: *Reports, expected: []const f64) !void {
-        const seen = self.costs.items.len;
-        try self.collect();
-        const costs = self.costs.items[seen..];
-        try std.testing.expectEqual(expected.len, costs.len);
-        for (expected, costs) |amount, cost| try std.testing.expectApproxEqAbs(amount, cost, 1e-9);
-    }
-
     fn feed(self: *Reports, data: []const u8) !void {
         var offset: usize = 0;
         while (offset < data.len) {
@@ -759,7 +625,6 @@ const Reports = struct {
             offset += decoded.consumed;
             const report = decoded.report orelse continue;
             switch (report) {
-                .cost => |amount| try self.costs.append(gpa, amount),
                 .quota => |quota| try self.quotas.append(gpa, quota),
                 .credits => |credits| try self.credits.append(gpa, credits),
                 .context => |context| try self.contexts.append(gpa, context),
@@ -783,22 +648,6 @@ const Reports = struct {
     }
 };
 
-fn readPipe(pipe: *tools.ReportPipe, buffer: *[64]u8) std.Io.File.ReadStreamingError!usize {
-    return pipe.reader.readStreaming(std.testing.io, &.{buffer});
-}
-
-const charged_empty_stream = frame(
-    \\{"type":"response.completed","response":{"status":"completed","usage":{"cost":0.1}}}
-);
-
-const charged_stream = frame(
-    \\{"type":"response.output_item.done","item":{"id":"msg_1","type":"message",
-    \\"role":"assistant","content":[{"type":"output_text","text":"done"}]}}
-) ++ frame(
-    \\{"type":"response.completed","response":{"status":"completed","usage":{
-    \\"input_tokens":1000000,"output_tokens":1000000,"cost":0.42}}}
-);
-
 const Rig = struct {
     tmp: std.testing.TmpDir,
     directory: [:0]const u8,
@@ -815,10 +664,11 @@ const Rig = struct {
     };
 
     const Fixture = struct {
-        keys: []const [2][]const u8 = &.{.{ "openai-api-key", "sk-openai" }},
+        keys: []const [2][]const u8 = &.{.{ "openai", "sk-openai" }},
         variables: []const [2][]const u8 = &.{},
+        store: ?[]const u8 = null,
         seeds: []const Seed = &.{
-            .{ .account = accounts.testing.openai_api_key, .names = &.{"gpt-5.6-sol"} },
+            .{ .account = accounts.testing.openai, .names = &.{"gpt-5.6-sol"} },
         },
         replies: []const providers.testing.FakeTransport.Reply = &.{},
     };
@@ -832,6 +682,8 @@ const Rig = struct {
         var store = try self.tmp.dir.createDirPathOpen(io, ".drinky", .{});
         defer store.close(io);
         try store.writeFile(io, .{ .sub_path = "config.json", .data = config });
+        if (fixture.store) |data|
+            try store.writeFile(io, .{ .sub_path = "auth.json", .data = data });
         self.directory = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
         errdefer gpa.free(self.directory);
         for (fixture.seeds) |seed| {
@@ -931,7 +783,7 @@ test "a run leaves a skill out of its system prompt when the metadata hides it f
             "metadata:\n  drinky-run: hidden\n---\nbody\n",
     });
 
-    try std.testing.expect(try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "check"));
+    try std.testing.expect(try rig.ask(.high, "openai/gpt-5.6-sol", "check"));
     const request = rig.transport.requests.items[0];
     try testing.expectContains(request, "the listed skill");
     try std.testing.expect(std.mem.find(u8, request, "the review skill") == null);
@@ -942,7 +794,7 @@ test "a run asks for the effort level of the model that is nearest to the reques
     try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
     defer rig.deinit();
 
-    try std.testing.expect(try rig.ask(.max, "openai-api-key/gpt-5.6-sol", "check"));
+    try std.testing.expect(try rig.ask(.max, "openai/gpt-5.6-sol", "check"));
     try testing.expectContains(rig.transport.requests.items[0], "\"effort\":\"high\"");
 }
 
@@ -951,7 +803,7 @@ test "a truncated final reply reaches stdout, and its event reaches stderr as a 
     try rig.init(&.{ .replies = &.{.{ .body = truncated_stream }} });
     defer rig.deinit();
 
-    try std.testing.expect(!try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "review"));
+    try std.testing.expect(!try rig.ask(.high, "openai/gpt-5.6-sol", "review"));
     try std.testing.expectEqualStrings("partial\n", rig.stdout.written());
     try std.testing.expectEqualStrings(
         testing.truncated_text ++ "\n",
@@ -968,7 +820,7 @@ test "a failed turn writes its failure to stderr and nothing to stdout" {
     try rig.init(&.{ .replies = &.{ down, down } });
     defer rig.deinit();
 
-    try std.testing.expect(!try rig.ask(.high, "openai-api-key/gpt-5.6-sol", "review"));
+    try std.testing.expect(!try rig.ask(.high, "openai/gpt-5.6-sol", "review"));
     try std.testing.expectEqualStrings("", rig.stdout.written());
     try testing.expectContains(rig.stderr.written(), ": down\n");
 }
@@ -1000,7 +852,7 @@ test "a run refuses a nested start, a bash start, then a bad prompt, before it c
         var rig: Rig = undefined;
         try rig.init(&.{ .variables = case.variables });
         defer rig.deinit();
-        try std.testing.expect(!try rig.ask(.high, "openai-api-key/gpt-9", case.prompt));
+        try std.testing.expect(!try rig.ask(.high, "openai/gpt-9", case.prompt));
         try std.testing.expectEqualStrings("", rig.stdout.written());
         try std.testing.expectEqualStrings(case.refusal, std.mem.trimEnd(
             u8,
@@ -1013,14 +865,14 @@ test "a run refuses a nested start, a bash start, then a bad prompt, before it c
 
 test "a run refuses an unknown model and names why it cannot use an account" {
     const Case = struct {
-        variables: []const [2][]const u8 = &.{},
+        store: ?[]const u8 = null,
         model: []const u8,
         refusal: []const u8,
     };
     const cases = [_]Case{
         .{
-            .model = "openai-api-key/gpt-9",
-            .refusal = "Drinky does not know the model \"openai-api-key/gpt-9\". Run drinky " ++
+            .model = "openai/gpt-9",
+            .refusal = "Drinky does not know the model \"openai/gpt-9\". Run drinky " ++
                 "models for the valid values.\n",
         },
         .{
@@ -1029,38 +881,29 @@ test "a run refuses an unknown model and names why it cannot use an account" {
                 "the valid values.\n",
         },
         .{
-            .model = "anthropic-plan/claude-opus-5",
-            .refusal = "Drinky cannot use the account anthropic-plan because it is signed out. " ++
-                "Sign in with /login in Drinky.\n",
-        },
-        .{
-            .model = "anthropic-api-key/claude-opus-5",
-            .refusal = "Drinky cannot use the account anthropic-api-key because it is signed " ++
+            .model = "anthropic-claude/claude-opus-5",
+            .refusal = "Drinky cannot use the account anthropic-claude because it is signed " ++
                 "out. Sign in with /login in Drinky.\n",
         },
         .{
-            .variables = &.{.{ "GOOGLE_CLOUD_LOCATION", "eu" }},
-            .model = "google-cloud-key/gemini-3.5-pro",
-            .refusal = "Set GOOGLE_APPLICATION_CREDENTIALS and GOOGLE_CLOUD_LOCATION in the " ++
-                "environment to use the account google-cloud-key.\n",
+            .model = "anthropic/claude-opus-5",
+            .refusal = "Drinky cannot use the account anthropic because it is signed " ++
+                "out. Sign in with /login in Drinky.\n",
         },
         .{
-            .variables = &.{
-                .{ "GOOGLE_APPLICATION_CREDENTIALS", "/missing/key.json" },
-                .{ "GOOGLE_CLOUD_LOCATION", "eu" },
-            },
-            .model = "google-cloud-key/gemini-3.5-pro",
-            .refusal = "Drinky could not load the google-cloud-key account because of error " ++
-                "FileNotFound.\n",
+            .store = "{\"xai\":{}}",
+            .model = "xai/grok-5",
+            .refusal = "Drinky could not load the xai account because of error " ++
+                "BadCredentials.\n",
         },
         .{
-            .model = "server-key/llama/qwen4",
-            .refusal = "Set servers in ~/.drinky/config.json to use the account server-key.\n",
+            .model = "server/llama/qwen4",
+            .refusal = "Set servers in ~/.drinky/config.json to use the account server.\n",
         },
     };
     for (cases) |case| {
         var rig: Rig = undefined;
-        try rig.init(&.{ .variables = case.variables });
+        try rig.init(&.{ .store = case.store });
         defer rig.deinit();
         try std.testing.expect(!try rig.ask(.high, case.model, "review"));
         try std.testing.expectEqualStrings(case.refusal, rig.stderr.written());
@@ -1072,15 +915,15 @@ test "the model list names each saved model of a signed-in account and fails whe
     var rig: Rig = undefined;
     try rig.init(&.{ .seeds = &.{
         .{
-            .account = accounts.testing.openai_api_key,
+            .account = accounts.testing.openai,
             .names = &.{ "gpt-5.6-sol", "gpt-5.6-luna" },
         },
-        .{ .account = accounts.testing.anthropic_api_key, .names = &.{"claude-opus-5"} },
+        .{ .account = accounts.testing.anthropic, .names = &.{"claude-opus-5"} },
     } });
     defer rig.deinit();
     try std.testing.expect(try rig.listModels());
     try std.testing.expectEqualStrings(
-        "openai-api-key/gpt-5.6-sol\nopenai-api-key/gpt-5.6-luna\n",
+        "openai/gpt-5.6-sol\nopenai/gpt-5.6-luna\n",
         rig.stdout.written(),
     );
 

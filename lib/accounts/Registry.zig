@@ -7,7 +7,6 @@ const Account = @import("Account.zig");
 const anthropic = @import("anthropic/root.zig");
 const Catalog = @import("Catalog.zig");
 const Client = @import("Client.zig");
-const google = @import("google/root.zig");
 const json_store = @import("json_store.zig");
 const Key = @import("Key.zig");
 const Metadata = @import("Metadata.zig");
@@ -25,8 +24,6 @@ const xai = @import("xai/root.zig");
 const Registry = @This();
 
 const mail_capacity: usize = 16;
-const key_file_path_variable = "GOOGLE_APPLICATION_CREDENTIALS";
-const key_file_location_variable = "GOOGLE_CLOUD_LOCATION";
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -39,17 +36,14 @@ loopback: ?oauth.callback.Loopback,
 opener: oauth.login.Opener,
 socket: oauth.callback.Socket,
 slots: [Account.table.len]Slot,
-load_errors: [Account.table.len]?LoadError,
+load_errors: [Account.table.len]?oauth.store.Error,
 catalog: Catalog,
 sink: Sink,
 mailbox: core.actor.Mailbox(Mail, mail_capacity),
 loop: ?std.Io.Future(void),
 worker: ?Worker,
 
-pub const LoadError = oauth.store.Error || google.Auth.InitError;
-
 pub const FetchError = paging.Error ||
-    Metadata.FetchError ||
     oauth.store.TokenError ||
     error{SignedOut};
 
@@ -85,11 +79,6 @@ pub const waits: std.EnumArray(Account.Vendor, Wait) = .init(.{
         .idle_ms = 300_000,
         .idle_note = "The first reasoning event can take a long time to arrive, so the " ++
             "default matches the OpenAI wait.",
-    },
-    .google = .{
-        .idle_ms = 300_000,
-        .idle_note = "The stream can stay silent while the model thinks, so the default " ++
-            "matches the OpenAI wait.",
     },
     .thinkingmachines = .{
         .idle_note = "The stream sends the reasoning in small events, so the default " ++
@@ -179,7 +168,6 @@ pub const Event = union(enum) {
         account: usize,
         url: []const u8,
         code: ?[]const u8,
-        callback_path: ?[]const u8,
 
         fn dupe(
             self: *const Authorization,
@@ -187,21 +175,16 @@ pub const Event = union(enum) {
         ) error{OutOfMemory}!Authorization {
             const url = try gpa.dupe(u8, self.url);
             errdefer gpa.free(url);
-            const code = if (self.code) |code| try gpa.dupe(u8, code) else null;
-            errdefer if (code) |owned| gpa.free(owned);
-            const callback_path = if (self.callback_path) |path| try gpa.dupe(u8, path) else null;
             return .{
                 .account = self.account,
                 .url = url,
-                .code = code,
-                .callback_path = callback_path,
+                .code = if (self.code) |code| try gpa.dupe(u8, code) else null,
             };
         }
 
         fn deinit(self: *const Authorization, gpa: std.mem.Allocator) void {
             gpa.free(self.url);
             if (self.code) |code| gpa.free(code);
-            if (self.callback_path) |path| gpa.free(path);
         }
     };
 
@@ -300,26 +283,23 @@ pub const Refresh = struct {
     metadata_save_error: ?json_store.SaveError = null,
 };
 
-const Callback = struct {
-    port: u16,
-    binding: oauth.callback.Binding,
+const FetchedMetadata = struct {
+    provider: Metadata.Provider,
+    outcome: Metadata.FetchError!Metadata,
 };
 
 const Slot = union(enum) {
-    absent,
     key: Key,
     servers,
     login: Login,
-    google: google.Auth,
 
     fn deinit(self: *Slot) void {
         switch (self.*) {
-            .absent, .servers => {},
+            .servers => {},
             .key => |*key| key.deinit(),
             .login => |*login| switch (login.*) {
                 inline else => |*store| store.deinit(),
             },
-            .google => |*auth| auth.deinit(),
         }
     }
 };
@@ -329,7 +309,6 @@ const Login = union(Account.Login) {
     console: oauth.Store(anthropic.console),
     chatgpt: oauth.Store(openai.oauth),
     grok: oauth.Store(xai.oauth),
-    openrouter: oauth.Store(openrouter.oauth),
 };
 
 const Mail = union(enum) {
@@ -352,12 +331,6 @@ const Mail = union(enum) {
 const Worker = struct {
     kind: enum { login, fetch, check },
     target: Target,
-    path_buffer: [oauth.callback.path_bytes_max]u8,
-    path_length: usize,
-
-    fn path(self: *const Worker) ?[]const u8 {
-        return if (self.path_length == 0) null else self.path_buffer[0..self.path_length];
-    }
 };
 
 const Prompt = struct {
@@ -374,18 +347,9 @@ const Prompt = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    fn showAuthorization(
-        ptr: *anyopaque,
-        url: []const u8,
-        callback_path: ?[]const u8,
-    ) error{OutOfMemory}!void {
+    fn showAuthorization(ptr: *anyopaque, url: []const u8) error{OutOfMemory}!void {
         const self: *Prompt = @ptrCast(@alignCast(ptr));
-        try self.post(&.{
-            .account = self.account,
-            .url = url,
-            .code = null,
-            .callback_path = callback_path,
-        });
+        try self.post(&.{ .account = self.account, .url = url, .code = null });
     }
 
     fn showDeviceCode(
@@ -394,12 +358,7 @@ const Prompt = struct {
         code: []const u8,
     ) error{OutOfMemory}!void {
         const self: *Prompt = @ptrCast(@alignCast(ptr));
-        try self.post(&.{
-            .account = self.account,
-            .url = url,
-            .code = code,
-            .callback_path = null,
-        });
+        try self.post(&.{ .account = self.account, .url = url, .code = code });
     }
 
     fn showBrowserLaunchFailed(ptr: *anyopaque) void {
@@ -432,7 +391,7 @@ pub fn init(self: *Registry, gpa: std.mem.Allocator, io: std.Io, options: *const
     var loaded: usize = 0;
     errdefer for (self.slots[0..loaded]) |*slot| slot.deinit();
     for (&Account.table, &self.slots, &self.load_errors) |*row, *slot, *load_error| {
-        slot.* = try self.load(row, options, load_error);
+        slot.* = try self.load(row, &options.directories, load_error);
         loaded += 1;
     }
     self.catalog = try Catalog.init(gpa, io, &options.directories);
@@ -444,41 +403,25 @@ pub fn init(self: *Registry, gpa: std.mem.Allocator, io: std.Io, options: *const
 fn load(
     self: *Registry,
     row: *const Account,
-    options: *const Options,
-    load_error: *?LoadError,
+    directories: *const json_store.Directories,
+    load_error: *?oauth.store.Error,
 ) error{OutOfMemory}!Slot {
-    const environment = options.environment;
-    const link: oauth.wire.Link = .{
-        .transport = self.transport,
-        .timeouts = self.timeouts.get(row.vendor),
-    };
     if (row.hostsServers()) return .servers;
-    switch (row.credential) {
-        .key => return .{ .key = try self.openKey(row, load_error) },
-        .key_file => {
-            const key_path = environment.get(key_file_path_variable) orelse return .absent;
-            const location = environment.get(key_file_location_variable) orelse return .absent;
-            const auth = google.Auth.init(self.gpa, self.io, link, &.{
-                .key_path = key_path,
-                .location = location,
-            }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    load_error.* = err;
-                    return .absent;
-                },
-            };
-            return .{ .google = auth };
-        },
-        .login => |flow| return .{ .login = try self.openLogin(flow, &.{
-            .directories = options.directories,
+    return switch (row.credential) {
+        .key => .{ .key = try self.openKey(row, load_error) },
+        .login => |flow| .{ .login = try self.openLogin(flow, &.{
+            .directories = directories.*,
             .account = row.id,
-            .link = link,
+            .link = .{ .transport = self.transport, .timeouts = self.timeouts.get(row.vendor) },
         }, load_error) },
-    }
+    };
 }
 
-fn openKey(self: *Registry, row: *const Account, load_error: *?LoadError) error{OutOfMemory}!Key {
+fn openKey(
+    self: *Registry,
+    row: *const Account,
+    load_error: *?oauth.store.Error,
+) error{OutOfMemory}!Key {
     var key = try Key.init(self.gpa, self.io, &.{ .path = self.auth_path, .account = row.id });
     key.load() catch |err| switch (err) {
         error.OutOfMemory => {
@@ -494,7 +437,7 @@ fn openLogin(
     self: *Registry,
     flow: Account.Login,
     options: *const oauth.store.Options,
-    load_error: *?LoadError,
+    load_error: *?oauth.store.Error,
 ) error{OutOfMemory}!Login {
     switch (flow) {
         inline else => |tag| {
@@ -534,12 +477,10 @@ pub fn send(self: *Registry, command: *const Command) error{OutOfMemory}!void {
 pub fn setTimeouts(self: *Registry, timeouts: *const Timeouts) void {
     self.timeouts = timeouts.*;
     for (&Account.table, &self.slots) |*row, *slot| {
-        const vendor_timeouts = timeouts.get(row.vendor);
         switch (slot.*) {
-            .absent, .key, .servers => {},
-            .google => |*auth| auth.link.timeouts = vendor_timeouts,
+            .key, .servers => {},
             .login => |*login| switch (login.*) {
-                inline else => |*store| store.link.timeouts = vendor_timeouts,
+                inline else => |*store| store.link.timeouts = timeouts.get(row.vendor),
             },
         }
     }
@@ -561,28 +502,26 @@ pub fn hostsServers(self: *const Registry, index: usize) bool {
 pub fn lacksServers(self: *const Registry, index: usize) bool {
     return switch (self.slots[index]) {
         .servers => self.servers.entries.items.len == 0,
-        .absent, .key, .login, .google => false,
+        .key, .login => false,
     };
 }
 
 pub fn isAuthenticated(self: *Registry, index: usize) bool {
     return switch (self.slots[index]) {
-        .absent => false,
         .key => |*key| key.signedIn(),
         .servers => self.servers.signedIn(),
-        .google => true,
         .login => |*login| switch (login.*) {
             inline else => |*store| store.signedIn(),
         },
     };
 }
 
-pub fn loadError(self: *const Registry, index: usize) ?LoadError {
+pub fn loadError(self: *const Registry, index: usize) ?oauth.store.Error {
     return switch (self.slots[index]) {
         .servers => for (self.servers.entries.items) |*entry| {
             if (entry.load_error) |err| break err;
         } else null,
-        .absent, .key, .login, .google => self.load_errors[index],
+        .key, .login => self.load_errors[index],
     };
 }
 
@@ -602,7 +541,7 @@ pub fn signedIn(self: *Registry, target: *const Target) bool {
             const key = self.keyOf(target.account, serverText(target)) orelse return false;
             return key.signedIn();
         },
-        .absent, .key, .login, .google => self.isAuthenticated(target.account),
+        .key, .login => self.isAuthenticated(target.account),
     };
 }
 
@@ -613,7 +552,7 @@ fn serverText(target: *const Target) ?[]const u8 {
 fn serverEntry(self: *const Registry, index: usize, name: []const u8) ?*Servers.Entry {
     return switch (self.slots[index]) {
         .servers => self.servers.find(name),
-        .absent, .key, .login, .google => null,
+        .key, .login => null,
     };
 }
 
@@ -621,20 +560,18 @@ fn keyOf(self: *Registry, index: usize, server: ?[]const u8) ?*Key {
     return switch (self.slots[index]) {
         .key => |*key| key,
         .servers => (self.servers.find(server orelse return null) orelse return null).key(),
-        .absent, .login, .google => null,
+        .login => null,
     };
 }
 
 fn credential(self: *Registry, target: *const Target) ?providers.Credential {
     if (!self.signedIn(target)) return null;
     return switch (self.slots[target.account]) {
-        .absent => unreachable,
         .key => |*key| key.credential(),
         .servers => self.keyOf(target.account, serverText(target)).?.credential(),
         .login => |*login| switch (login.*) {
             inline else => |*store| store.credential(),
         },
-        .google => |*auth| auth.credential(),
     };
 }
 
@@ -655,13 +592,9 @@ pub fn open(self: *Registry, client: *Client, index: usize) error{ SignedOut, Ou
                 maybe_account_id = try store.copyField("account_id", self.gpa);
                 options.codex_account_id = maybe_account_id orelse "";
             },
-            .claude, .console, .grok, .openrouter => {},
+            .claude, .console, .grok => {},
         },
-        .google => |*auth| {
-            options.project = auth.project;
-            options.location = auth.location;
-        },
-        .absent, .key, .servers => {},
+        .key, .servers => {},
     }
     try client.init(self.gpa, self.io, &options);
 }
@@ -694,48 +627,41 @@ fn timeoutsOf(self: *const Registry, index: usize) providers.Transport.Timeouts 
 }
 
 pub fn takesPaste(account: *const Account) bool {
-    return callback(account) != null;
+    return callbackPort(account) != null;
 }
 
-fn callback(account: *const Account) ?Callback {
+fn callbackPort(account: *const Account) ?u16 {
     const login = switch (account.credential) {
         .login => |flow| flow,
-        .key, .key_file => return null,
+        .key => return null,
     };
     switch (login) {
         inline else => |tag| {
             const flow = @FieldType(Login, @tagName(tag)).flow;
             return switch (flow.sign_in) {
-                .callback => |binding| .{ .port = flow.callback_port, .binding = binding },
+                .callback => flow.callback_port,
                 .device => null,
             };
         },
     }
 }
 
-pub fn logout(self: *Registry, target: *const Target) !void {
+pub fn logout(self: *Registry, target: *const Target) oauth.store.Error!void {
     const index = target.account;
     switch (self.slots[index]) {
         .servers => {
             const entry = self.servers.find(serverText(target).?).?;
             try entry.key().remove();
             entry.load_error = null;
-            self.catalog.dropServer(entry.server.name);
+            return self.catalog.dropServer(entry.server.name);
         },
-        .login => |*login| {
-            switch (login.*) {
-                inline else => |*store| try store.signOut(),
-            }
-            self.load_errors[index] = null;
-            self.catalog.dropAccount(index);
+        .login => |*login| switch (login.*) {
+            inline else => |*store| try store.signOut(),
         },
-        .key => |*key| {
-            try key.remove();
-            self.load_errors[index] = null;
-            self.catalog.dropAccount(index);
-        },
-        .absent, .google => return error.AccountHasNoLogout,
+        .key => |*key| try key.remove(),
     }
+    self.load_errors[index] = null;
+    self.catalog.dropAccount(index);
 }
 
 pub fn invalidate(
@@ -744,7 +670,7 @@ pub fn invalidate(
 ) (oauth.store.Error || error{AccountHasNoRefreshCredential})!bool {
     const login = switch (self.slots[index]) {
         .login => |*login| login,
-        .absent, .key, .servers, .google => return error.AccountHasNoRefreshCredential,
+        .key, .servers => return error.AccountHasNoRefreshCredential,
     };
     switch (login.*) {
         inline else => |*store| switch (comptime @TypeOf(store.*).flow.secret) {
@@ -782,7 +708,7 @@ pub fn reloadKey(self: *Registry, target: *const Target) error{OutOfMemory}!bool
             entry.load_error = null;
             self.catalog.dropServer(entry.server.name);
         },
-        .absent, .key, .login, .google => {
+        .key, .login => {
             self.load_errors[index] = null;
             self.catalog.dropAccount(index);
         },
@@ -794,7 +720,7 @@ pub fn reloadCredentials(self: *Registry) error{OutOfMemory}!void {
     for (&self.slots, &self.load_errors, 0..) |*slot, *load_error, index| {
         if (self.isAuthenticated(index)) continue;
         const loaded: oauth.store.Error!void = switch (slot.*) {
-            .absent, .google, .servers => continue,
+            .servers => continue,
             .key => |*key| key.load(),
             .login => |*login| switch (login.*) {
                 inline else => |*store| store.reload(),
@@ -823,7 +749,7 @@ pub fn offersModel(self: *Registry, index: usize) bool {
         .servers => for (self.servers.entries.items) |*entry| {
             if (entry.key().signedIn() and self.catalog.listsServer(entry.server.name)) return true;
         } else return false,
-        .absent, .key, .login, .google => return !self.catalog.isEmpty(index),
+        .key, .login => return !self.catalog.isEmpty(index),
     }
 }
 
@@ -851,7 +777,7 @@ fn servesModel(self: *Registry, index: usize, model: *const Model) bool {
             const entry = self.servers.find(server) orelse return false;
             return entry.key().signedIn();
         },
-        .absent, .key, .login, .google => true,
+        .key, .login => true,
     };
 }
 
@@ -867,7 +793,10 @@ fn serve(self: *Registry) core.actor.Mailbox(Mail, mail_capacity).Error!void {
     while (true) {
         switch (try self.mailbox.receive(self.io)) {
             .command => |command| self.handle(command),
-            .shown => |*authorization| self.show(authorization),
+            .shown => |*authorization| {
+                defer authorization.deinit(self.gpa);
+                self.emit(&.{ .authorization = authorization.* });
+            },
             .browser_launch_failed => |account| self.emit(&.{ .browser_launch_failed = account }),
             .login_ended => |outcome| self.endLogin(outcome),
             .fetch_ended => |result| self.endFetch(result),
@@ -935,12 +864,7 @@ fn startWorker(
     comptime work: anytype,
     args: std.meta.ArgsTuple(@TypeOf(work)),
 ) std.Io.ConcurrentError!void {
-    self.worker = .{
-        .kind = kind,
-        .target = target.*,
-        .path_buffer = undefined,
-        .path_length = 0,
-    };
+    self.worker = .{ .kind = kind, .target = target.* };
     self.mailbox.start(self.io, work, args) catch |err| {
         self.worker = null;
         return err;
@@ -972,7 +896,7 @@ fn runLogin(self: *Registry, index: usize) Mail {
         .login => |*login| switch (login.*) {
             inline else => |*store| store.signIn(&context),
         },
-        .absent, .key, .servers, .google => unreachable,
+        .key, .servers => unreachable,
     };
     if (outcome) |_| {} else |err| if (err == error.OutOfMemory) core.fatal.outOfMemory();
     return .{ .login_ended = outcome };
@@ -998,20 +922,10 @@ fn checkKey(
     const index = target.account;
     const deadline = core.timeout.Deadline.start(self.io, self.timeoutsOf(index).connect_ms);
     const row = &Account.table[index];
-    const listed: ?[]Model = switch (row.model_source) {
-        .public => switch (row.vendor) {
-            .openrouter => public: {
-                try openrouter.key.verify(self.gpa, self.io, self.transport, &deadline, candidate);
-                break :public null;
-            },
-            .anthropic,
-            .openai,
-            .xai,
-            .deepseek,
-            .google,
-            .thinkingmachines,
-            .server,
-            => unreachable,
+    const listed: FetchError![]Model = switch (row.model_source) {
+        .openrouter => listed: {
+            try openrouter.key.verify(self.gpa, self.io, self.transport, &deadline, candidate);
+            break :listed openrouter.models.fetch(self.gpa, self.io, self.transport, &deadline);
         },
         .messages => try self.requestMessages(row.dialect.messages.identity, &deadline, candidate),
         .responses => try self.requestResponses(
@@ -1033,16 +947,22 @@ fn checkKey(
             &deadline,
             candidate,
         ),
-        .codex, .gemini => unreachable,
+        .codex => unreachable,
     };
-    defer if (listed) |models| self.gpa.free(models);
-    const metadata = self.publicMetadata(index, &deadline);
+    defer if (listed) |models| self.gpa.free(models) else |_| {};
+    if (listed) |_| {} else |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        else => {},
+    }
+    const metadata = self.fetchMetadata(index, &deadline);
     if (metadata) |fetched| {
-        if (fetched) |_| {} else |err| if (err == error.Canceled) return error.Canceled;
+        if (fetched.outcome) |_| {} else |err| if (err == error.Canceled) return error.Canceled;
     }
     const commit = try key.commit(candidate);
     var result: Refresh = .{};
-    if (listed) |models| recordSave(&result.models_save_error, self.saveList(target, models));
+    if (listed) |models| {
+        recordSave(&result.models_save_error, self.saveList(target, models));
+    } else |err| result.models_error = err;
     self.finishRefresh(target, metadata, &result);
     return .{ .commit = commit, .refresh = result };
 }
@@ -1104,19 +1024,6 @@ fn post(self: *Registry, mail: Mail) void {
     };
 }
 
-fn show(self: *Registry, authorization: *const Event.Authorization) void {
-    defer authorization.deinit(self.gpa);
-    if (authorization.callback_path) |path| self.recordPath(path);
-    self.emit(&.{ .authorization = authorization.* });
-}
-
-fn recordPath(self: *Registry, found: []const u8) void {
-    const worker = if (self.worker) |*worker| worker else return;
-    std.debug.assert(found.len <= worker.path_buffer.len);
-    @memcpy(worker.path_buffer[0..found.len], found);
-    worker.path_length = found.len;
-}
-
 fn paste(self: *Registry, line: []const u8) void {
     const worker = if (self.worker) |*worker|
         worker
@@ -1124,17 +1031,12 @@ fn paste(self: *Registry, line: []const u8) void {
         return self.emit(&.{ .paste_refused = .not_waiting });
     if (worker.kind != .login) return self.emit(&.{ .paste_refused = .not_waiting });
     const account = worker.target.account;
-    const found = callback(&Account.table[account]) orelse
+    const port = callbackPort(&Account.table[account]) orelse
         return self.emit(&.{ .paste_refused = .not_waiting });
-    const accepted = switch (found.binding) {
-        .state => oauth.callback.holdsStateRedirect(line),
-        .path => if (worker.path()) |path|
-            oauth.callback.holdsPathRedirect(&.{ .line = line, .path = path })
-        else
-            false,
-    };
-    if (!accepted) return self.emit(&.{ .paste_refused = .{ .not_a_redirect = account } });
-    self.loopbackOf().replay(found.port, line) catch |err| {
+    if (!oauth.callback.holdsStateRedirect(line)) {
+        return self.emit(&.{ .paste_refused = .{ .not_a_redirect = account } });
+    }
+    self.loopbackOf().replay(port, line) catch |err| {
         return self.emit(&.{ .paste_refused = .{ .replay_failed = err } });
     };
     self.emit(&.paste_replayed);
@@ -1152,54 +1054,46 @@ fn refresh(self: *Registry, target: *const Target) Refresh {
     const index = target.account;
     const deadline = core.timeout.Deadline.start(self.io, self.timeoutsOf(index).connect_ms);
     var result: Refresh = .{};
-    if (Account.table[index].model_source != .public) {
-        if (self.fetchModels(target, &deadline)) |discovered| {
-            defer self.gpa.free(discovered);
-            recordSave(&result.models_save_error, self.saveList(target, discovered));
-        } else |err| {
-            if (err == error.OutOfMemory) core.fatal.outOfMemory();
-            result.models_error = err;
-        }
-        if (isCanceled(FetchError, result.models_error)) return result;
-        if (isCanceled(json_store.SaveError, result.models_save_error)) return result;
+    if (self.fetchModels(target, &deadline)) |discovered| {
+        defer self.gpa.free(discovered);
+        recordSave(&result.models_save_error, self.saveList(target, discovered));
+    } else |err| {
+        if (err == error.OutOfMemory) core.fatal.outOfMemory();
+        result.models_error = err;
     }
-    const metadata = self.publicMetadata(index, &deadline);
+    if (isCanceled(FetchError, result.models_error)) return result;
+    if (isCanceled(json_store.SaveError, result.models_save_error)) return result;
+    const metadata = self.fetchMetadata(index, &deadline);
     self.finishRefresh(target, metadata, &result);
     return result;
 }
 
-fn publicMetadata(
+fn fetchMetadata(
     self: *Registry,
     index: usize,
     deadline: *const core.timeout.Deadline,
-) ?(Metadata.FetchError!Metadata) {
-    return switch (Account.table[index].model_source) {
-        .server => null,
-        .messages, .codex, .responses, .gemini, .tinker, .public => Metadata.fetch(
-            self.gpa,
-            self.io,
-            self.transport,
-            deadline,
-        ),
+) ?FetchedMetadata {
+    const provider = Account.table[index].metadata_provider orelse return null;
+    return .{
+        .provider = provider,
+        .outcome = Metadata.fetch(self.gpa, self.io, self.transport, deadline, provider),
     };
 }
 
 fn finishRefresh(
     self: *Registry,
     target: *const Target,
-    maybe_fetched: ?(Metadata.FetchError!Metadata),
+    maybe_fetched: ?FetchedMetadata,
     result: *Refresh,
 ) void {
     const index = target.account;
     if (maybe_fetched) |fetched| {
-        if (fetched) |metadata| {
-            recordSave(&result.metadata_save_error, self.catalog.setMetadata(metadata));
+        if (fetched.outcome) |metadata| {
+            const saved = self.catalog.setMetadata(fetched.provider, metadata);
+            recordSave(&result.metadata_save_error, saved);
         } else |err| {
             if (err == error.OutOfMemory) core.fatal.outOfMemory();
-            if (Account.table[index].model_source == .public)
-                result.models_error = err
-            else
-                result.metadata_error = err;
+            result.metadata_error = err;
         }
     }
 
@@ -1306,11 +1200,7 @@ fn requestModels(
                 .account_id = account_id,
             });
         },
-        .gemini => return google.models.fetch(self.gpa, self.io, self.transport, deadline, &.{
-            .access_token = try self.fetchToken(index, deadline, copies),
-            .location = slot.google.location,
-        }),
-        .public => unreachable,
+        .openrouter => return openrouter.models.fetch(self.gpa, self.io, self.transport, deadline),
     }
 }
 
@@ -1361,8 +1251,7 @@ fn fetchToken(
                 .api_key => (try store.apiKey(copies)) orelse error.SignedOut,
             },
         },
-        .google => |*auth| deadline.run(self.io, google.Auth.accessToken, .{ auth, copies }, null),
-        .absent, .servers => unreachable,
+        .servers => unreachable,
     };
 }
 
@@ -1384,34 +1273,33 @@ test "the saved keys authenticate their accounts, and a login account comes firs
 
     var keys: testing.Rig = undefined;
     try keys.init(gpa, io, &.{ .home = home, .keys = &.{
-        .{ "anthropic-api-key", "sk-ant" },
-        .{ "openai-api-key", "sk-openai" },
+        .{ "anthropic", "sk-ant" },
+        .{ "openai", "sk-openai" },
     } });
     defer keys.deinit();
-    try std.testing.expect(keys.registry.isAuthenticated(testing.anthropic_api_key));
-    try std.testing.expect(keys.registry.isAuthenticated(testing.openai_api_key));
-    try std.testing.expect(!keys.registry.isAuthenticated(testing.anthropic_plan));
-    try std.testing.expect(!keys.registry.isAuthenticated(testing.xai_api_key));
-    try std.testing.expect(!keys.registry.isAuthenticated(testing.google_cloud_key));
-    try std.testing.expectEqual(testing.anthropic_api_key, keys.registry.firstAuthenticated().?);
-    const anthropic_key: Target = .{ .account = testing.anthropic_api_key };
+    try std.testing.expect(keys.registry.isAuthenticated(testing.anthropic));
+    try std.testing.expect(keys.registry.isAuthenticated(testing.openai));
+    try std.testing.expect(!keys.registry.isAuthenticated(testing.anthropic_claude));
+    try std.testing.expect(!keys.registry.isAuthenticated(testing.xai));
+    try std.testing.expectEqual(testing.anthropic, keys.registry.firstAuthenticated().?);
+    const anthropic_key: Target = .{ .account = testing.anthropic };
     try std.testing.expect(keys.registry.credential(&anthropic_key) != null);
-    try std.testing.expect(keys.registry.credential(&.{ .account = testing.openai_plan }) == null);
+    try std.testing.expect(keys.registry.credential(&.{ .account = testing.openai_codex }) == null);
     try expectToken("sk-ant", keys.registry.credential(&anthropic_key).?);
     try std.testing.expect(!try keys.registry.credential(&anthropic_key).?.renew());
 
     try testing.writeStore(io, &tmp,
-        \\{ "openai-plan":
+        \\{ "openai-codex":
         \\    { "access": "a", "refresh": "r", "expires_ms": 4102444800000,
         \\      "account_id": "account" },
-        \\  "anthropic-api-key": { "api_key": "sk-ant" } }
+        \\  "anthropic": { "api_key": "sk-ant" } }
     );
     var signed_in: testing.Rig = undefined;
     try signed_in.init(gpa, io, &.{ .home = home });
     defer signed_in.deinit();
-    try std.testing.expect(signed_in.registry.isAuthenticated(testing.openai_plan));
-    try std.testing.expectEqual(testing.openai_plan, signed_in.registry.firstAuthenticated().?);
-    try expectToken("a", signed_in.registry.credential(&.{ .account = testing.openai_plan }).?);
+    try std.testing.expect(signed_in.registry.isAuthenticated(testing.openai_codex));
+    try std.testing.expectEqual(testing.openai_codex, signed_in.registry.firstAuthenticated().?);
+    try expectToken("a", signed_in.registry.credential(&.{ .account = testing.openai_codex }).?);
 }
 
 test "a malformed store leaves its accounts signed out, and the other accounts start" {
@@ -1423,29 +1311,29 @@ test "a malformed store leaves its accounts signed out, and the other accounts s
     const home = try testing.tmpHome(&home_buffer, &tmp);
 
     try testing.writeStore(io, &tmp,
-        \\{ "openai-plan": { "access": "a" },
-        \\  "xai-plan": { "access": "a", "refresh": "r", "expires_ms": 4102444800000 },
-        \\  "xai-api-key": { "key": "xai" },
-        \\  "anthropic-api-key": { "api_key": "sk-ant" } }
+        \\{ "openai-codex": { "access": "a" },
+        \\  "xai-grok": { "access": "a", "refresh": "r", "expires_ms": 4102444800000 },
+        \\  "xai": { "key": "xai" },
+        \\  "anthropic": { "api_key": "sk-ant" } }
     );
     var entry: testing.Rig = undefined;
     try entry.init(gpa, io, &.{ .home = home });
     defer entry.deinit();
-    try std.testing.expect(!entry.registry.isAuthenticated(testing.openai_plan));
+    try std.testing.expect(!entry.registry.isAuthenticated(testing.openai_codex));
     try std.testing.expectEqual(
-        @as(?LoadError, error.BadCredentials),
-        entry.registry.loadError(testing.openai_plan),
+        @as(?oauth.store.Error, error.BadCredentials),
+        entry.registry.loadError(testing.openai_codex),
     );
-    try std.testing.expect(entry.registry.isAuthenticated(testing.xai_plan));
-    try std.testing.expect(entry.registry.loadError(testing.xai_plan) == null);
-    try std.testing.expect(entry.registry.isAuthenticated(testing.anthropic_api_key));
-    try std.testing.expect(!entry.registry.isAuthenticated(testing.xai_api_key));
+    try std.testing.expect(entry.registry.isAuthenticated(testing.xai_grok));
+    try std.testing.expect(entry.registry.loadError(testing.xai_grok) == null);
+    try std.testing.expect(entry.registry.isAuthenticated(testing.anthropic));
+    try std.testing.expect(!entry.registry.isAuthenticated(testing.xai));
     try std.testing.expectEqual(
-        @as(?LoadError, error.BadCredentials),
-        entry.registry.loadError(testing.xai_api_key),
+        @as(?oauth.store.Error, error.BadCredentials),
+        entry.registry.loadError(testing.xai),
     );
-    try entry.registry.logout(&.{ .account = testing.openai_plan });
-    try std.testing.expect(entry.registry.loadError(testing.openai_plan) == null);
+    try entry.registry.logout(&.{ .account = testing.openai_codex });
+    try std.testing.expect(entry.registry.loadError(testing.openai_codex) == null);
 
     try testing.writeStore(io, &tmp, "not json");
     var file: testing.Rig = undefined;
@@ -1454,11 +1342,10 @@ test "a malformed store leaves its accounts signed out, and the other accounts s
         .servers = &.{.{ .name = "llama", .base_url = "http://a/v1" }},
     });
     defer file.deinit();
-    for (Account.table, 0..) |row, index| {
-        if (row.credential == .key_file) continue;
+    for (0..Account.table.len) |index| {
         try std.testing.expect(!file.registry.isAuthenticated(index));
         try std.testing.expectEqual(
-            @as(?LoadError, error.BadCredentials),
+            @as(?oauth.store.Error, error.BadCredentials),
             file.registry.loadError(index),
         );
     }
@@ -1479,27 +1366,27 @@ test "a client opens for an authenticated account and not for a signed-out one" 
     try rig.init(gpa, io, &.{
         .home = home,
         .timeouts = timeouts,
-        .keys = &.{.{ "xai-api-key", "xai-key" }},
+        .keys = &.{.{ "xai", "xai-key" }},
     });
     defer rig.deinit();
 
     var client: Client = undefined;
-    try rig.registry.open(&client, testing.xai_api_key);
+    try rig.registry.open(&client, testing.xai);
     defer client.deinit();
     try expectRequestLine(&rig, &client, "POST https://api.x.ai/v1/responses\n");
-    try std.testing.expectEqual(@as(u64, 4), rig.registry.timeoutsOf(testing.xai_api_key).idle_ms);
+    try std.testing.expectEqual(@as(u64, 4), rig.registry.timeoutsOf(testing.xai).idle_ms);
 
     var refused: Client = undefined;
     try std.testing.expectError(
         error.SignedOut,
         rig.registry.open(
             &refused,
-            testing.openai_api_key,
+            testing.openai,
         ),
     );
 }
 
-test "new timeouts limit the token requests of a sign-in store and of the key file account" {
+test "new timeouts limit the token requests of a sign-in store" {
     const gpa = std.testing.allocator;
     var clock: core.testing.ClockIo = undefined;
     clock.init(gpa);
@@ -1509,157 +1396,50 @@ test "new timeouts limit the token requests of a sign-in store and of the key fi
     defer tmp.cleanup();
     var home_buffer: [128]u8 = undefined;
     const home = try testing.tmpHome(&home_buffer, &tmp);
-    try testing.writeStore(io, &tmp, "{ \"openai-plan\": { \"access\": \"a\"," ++
+    try testing.writeStore(io, &tmp, "{ \"openai-codex\": { \"access\": \"a\"," ++
         " \"refresh\": \"r\", \"expires_ms\": 0, \"account_id\": \"account-1\" } }");
-    var key_buffer: [160]u8 = undefined;
-    const key_path = try std.mem.print(&key_buffer, "{s}/key.json", .{home});
-    const file = try std.json.Stringify.valueAlloc(gpa, .{
-        .type = "service_account",
-        .project_id = "my-project",
-        .private_key = testing.private_key_pem,
-        .client_email = "robot@example.iam.gserviceaccount.com",
-    }, .{});
-    defer gpa.free(file);
-    try tmp.dir.writeFile(io, .{ .sub_path = "key.json", .data = file });
     var stall: providers.testing.FakeTransport.Stall = .{ .io = io };
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{
         .home = home,
-        .variables = &.{
-            .{ "GOOGLE_APPLICATION_CREDENTIALS", key_path },
-            .{ "GOOGLE_CLOUD_LOCATION", "global" },
-        },
-        .replies = &.{ .{ .stall = &stall }, .{ .stall = &stall } },
+        .replies = &.{.{ .stall = &stall }},
     });
     defer rig.deinit();
 
     var timeouts = timeouts_default;
     timeouts.set(.openai, .{ .connect_ms = 11 });
-    timeouts.set(.google, .{ .connect_ms = 22 });
     rig.registry.setTimeouts(&timeouts);
-    for ([_]usize{ testing.openai_plan, testing.google_cloud_key }) |account| {
-        const held = rig.registry.credential(&.{ .account = account }).?;
-        try std.testing.expectError(error.Network, held.token(gpa));
-    }
-    try std.testing.expectEqualSlices(u64, &.{ 11, 22 }, clock.slept());
-}
-
-test "the key file account loads from the key file and records a failed load" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
-    var key_buffer: [160]u8 = undefined;
-    const key_path = try std.mem.print(&key_buffer, "{s}/key.json", .{home});
-
-    var half: testing.Rig = undefined;
-    try half.init(gpa, io, &.{
-        .home = home,
-        .variables = &.{.{ "GOOGLE_CLOUD_LOCATION", "global" }},
-    });
-    defer half.deinit();
-    try std.testing.expect(!half.registry.isAuthenticated(testing.google_cloud_key));
-    try std.testing.expect(half.registry.loadError(testing.google_cloud_key) == null);
-
-    var missing: testing.Rig = undefined;
-    try missing.init(gpa, io, &.{ .home = home, .variables = &.{
-        .{ "GOOGLE_APPLICATION_CREDENTIALS", key_path },
-        .{ "GOOGLE_CLOUD_LOCATION", "global" },
-    } });
-    defer missing.deinit();
-    try std.testing.expect(!missing.registry.isAuthenticated(testing.google_cloud_key));
-    try std.testing.expectEqual(
-        @as(?LoadError, error.FileNotFound),
-        missing.registry.loadError(testing.google_cloud_key),
-    );
-    try std.testing.expect(missing.registry.loadError(testing.openai_api_key) == null);
-    try std.testing.expect(missing.registry.firstAuthenticated() == null);
-
-    const file = try std.json.Stringify.valueAlloc(gpa, .{
-        .type = "service_account",
-        .project_id = "my-project",
-        .private_key = testing.private_key_pem,
-        .client_email = "robot@example.iam.gserviceaccount.com",
-    }, .{});
-    defer gpa.free(file);
-    try tmp.dir.writeFile(io, .{ .sub_path = "key.json", .data = file });
-    var ready: testing.Rig = undefined;
-    try ready.init(gpa, io, &.{
-        .home = home,
-        .variables = &.{
-            .{ "GOOGLE_APPLICATION_CREDENTIALS", key_path },
-            .{ "GOOGLE_CLOUD_LOCATION", "eu" },
-        },
-        .replies = &.{.{ .body = "{\"access_token\":\"ya29.a\",\"expires_in\":3599}" }},
-    });
-    defer ready.deinit();
-    try std.testing.expect(ready.registry.isAuthenticated(testing.google_cloud_key));
-    try std.testing.expectEqual(testing.google_cloud_key, ready.registry.firstAuthenticated().?);
-    var client: Client = undefined;
-    try ready.registry.open(&client, testing.google_cloud_key);
-    defer client.deinit();
-    try expectRequestLine(
-        &ready,
-        &client,
-        "POST https://aiplatform.eu.rep.googleapis.com/v1/projects/my-project/locations/eu/",
-    );
-
-    var bad_location: testing.Rig = undefined;
-    try bad_location.init(gpa, io, &.{
-        .home = home,
-        .keys = &.{.{ "anthropic-api-key", "sk-ant" }},
-        .variables = &.{
-            .{ "GOOGLE_APPLICATION_CREDENTIALS", key_path },
-            .{ "GOOGLE_CLOUD_LOCATION", "europe-west4" },
-        },
-    });
-    defer bad_location.deinit();
-    try std.testing.expectEqual(
-        @as(?LoadError, error.BadLocation),
-        bad_location.registry.loadError(testing.google_cloud_key),
-    );
-    try std.testing.expectEqual(
-        testing.anthropic_api_key,
-        bad_location.registry.firstAuthenticated().?,
-    );
+    const held = rig.registry.credential(&.{ .account = testing.openai_codex }).?;
+    try std.testing.expectError(error.Network, held.token(gpa));
+    try std.testing.expectEqualSlices(u64, &.{11}, clock.slept());
 }
 
 test "an account has a callback listener exactly when it has a callback login" {
     for (&Account.table) |*account| {
-        const callback_login = account.hasLogin() and account.credential.login != .grok;
-        try std.testing.expectEqual(callback_login, callback(account) != null);
+        const callback_login = switch (account.credential) {
+            .key => false,
+            .login => |flow| switch (flow) {
+                .claude, .console, .chatgpt => true,
+                .grok => false,
+            },
+        };
+        try std.testing.expectEqual(callback_login, takesPaste(account));
     }
     try std.testing.expectEqual(
         @as(u16, 53692),
-        callback(&Account.table[testing.anthropic_plan]).?.port,
+        callbackPort(&Account.table[testing.anthropic_claude]).?,
     );
     try std.testing.expectEqual(
         @as(u16, 53693),
-        callback(&Account.table[testing.anthropic_api]).?.port,
+        callbackPort(&Account.table[testing.anthropic_console]).?,
     );
     try std.testing.expectEqual(
         @as(u16, 1455),
-        callback(&Account.table[testing.openai_plan]).?.port,
-    );
-    try std.testing.expectEqual(
-        @as(u16, 53694),
-        callback(&Account.table[testing.openrouter_api]).?.port,
-    );
-    for ([_]usize{ testing.anthropic_plan, testing.anthropic_api, testing.openai_plan }) |index| {
-        try std.testing.expectEqual(
-            oauth.callback.Binding.state,
-            callback(&Account.table[index]).?.binding,
-        );
-    }
-    try std.testing.expectEqual(
-        oauth.callback.Binding.path,
-        callback(&Account.table[testing.openrouter_api]).?.binding,
+        callbackPort(&Account.table[testing.openai_codex]).?,
     );
 }
 
-test "logout refuses the key file, and invalidation refuses each account without a refresh token" {
+test "invalidation refuses each account without a refresh token" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1667,21 +1447,17 @@ test "logout refuses the key file, and invalidation refuses each account without
     var home_buffer: [128]u8 = undefined;
     const home = try testing.tmpHome(&home_buffer, &tmp);
     var rig: testing.Rig = undefined;
-    try rig.init(gpa, io, &.{ .home = home, .keys = &.{.{ "anthropic-api-key", "sk-ant" }} });
+    try rig.init(gpa, io, &.{ .home = home, .keys = &.{.{ "anthropic", "sk-ant" }} });
     defer rig.deinit();
-    try std.testing.expectError(
-        error.AccountHasNoLogout,
-        rig.registry.logout(&.{ .account = testing.google_cloud_key }),
-    );
     for ([_]usize{
-        testing.anthropic_api,
-        testing.anthropic_api_key,
-        testing.openai_api_key,
-        testing.xai_api_key,
-        testing.openrouter_api,
-        testing.openrouter_api_key,
-        testing.deepseek_api_key,
-        testing.google_cloud_key,
+        testing.anthropic_console,
+        testing.anthropic,
+        testing.openai,
+        testing.xai,
+        testing.openrouter,
+        testing.deepseek,
+        testing.thinkingmachines,
+        testing.server,
     }) |index| {
         try std.testing.expectError(
             error.AccountHasNoRefreshCredential,
@@ -1698,33 +1474,33 @@ test "invalidation forgets a rejected credential when store removal fails" {
     var home_buffer: [128]u8 = undefined;
     const home = try testing.tmpHome(&home_buffer, &tmp);
     try testing.writeStore(io, &tmp,
-        \\{ "anthropic-plan":
+        \\{ "anthropic-claude":
         \\    { "access": "a", "refresh": "r", "expires_ms": 4102444800000 } }
     );
 
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{ .home = home });
     defer rig.deinit();
-    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_plan));
-    try rig.seed(testing.anthropic_plan, &.{"claude-opus-5"});
-    try std.testing.expect(rig.registry.offersModel(testing.anthropic_plan));
+    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_claude));
+    try rig.seed(testing.anthropic_claude, &.{"claude-opus-5"});
+    try std.testing.expect(rig.registry.offersModel(testing.anthropic_claude));
 
     try tmp.dir.writeFile(io, .{ .sub_path = ".drinky/auth.json", .data = "not json" });
     try std.testing.expectError(
         error.BadCredentials,
-        rig.registry.invalidate(testing.anthropic_plan),
+        rig.registry.invalidate(testing.anthropic_claude),
     );
-    try std.testing.expect(!rig.registry.isAuthenticated(testing.anthropic_plan));
-    const plan: Target = .{ .account = testing.anthropic_plan };
+    try std.testing.expect(!rig.registry.isAuthenticated(testing.anthropic_claude));
+    const plan: Target = .{ .account = testing.anthropic_claude };
     try std.testing.expect(rig.registry.credential(&plan) == null);
-    try std.testing.expect(!rig.registry.offersModel(testing.anthropic_plan));
+    try std.testing.expect(!rig.registry.offersModel(testing.anthropic_claude));
 }
 
 test "Anthropic and Thinking Machines keep the shared window, and every other stream waits longer" {
     const shared: providers.Transport.Timeouts = .{};
     try std.testing.expectEqual(shared, timeouts_default.get(.anthropic));
     try std.testing.expectEqual(shared, timeouts_default.get(.thinkingmachines));
-    for ([_]Account.Vendor{ .openai, .xai, .openrouter, .deepseek, .google }) |vendor| {
+    for ([_]Account.Vendor{ .openai, .xai, .openrouter, .deepseek }) |vendor| {
         try std.testing.expectEqual(shared.connect_ms, timeouts_default.get(vendor).connect_ms);
         try std.testing.expectEqual(@as(u64, 300_000), timeouts_default.get(vendor).idle_ms);
     }
@@ -1735,10 +1511,10 @@ test "Anthropic and Thinking Machines keep the shared window, and every other st
 test "the model list of a Responses account is the models sibling of its base" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { id: []const u8, url: []const u8 }{
-        .{ .id = "openai-api-key", .url = "https://api.openai.com/v1/models" },
-        .{ .id = "xai-plan", .url = "https://api.x.ai/v1/models" },
-        .{ .id = "xai-api-key", .url = "https://api.x.ai/v1/models" },
-        .{ .id = "deepseek-api-key", .url = "https://api.deepseek.com/v1/models" },
+        .{ .id = "openai", .url = "https://api.openai.com/v1/models" },
+        .{ .id = "xai-grok", .url = "https://api.x.ai/v1/models" },
+        .{ .id = "xai", .url = "https://api.x.ai/v1/models" },
+        .{ .id = "deepseek", .url = "https://api.deepseek.com/v1/models" },
     };
     for (cases) |case| {
         const row = &Account.table[Account.index(case.id).?];
@@ -1756,36 +1532,36 @@ test "invalidation reloads a replacement without its model list and drops the ac
     var home_buffer: [128]u8 = undefined;
     const home = try testing.tmpHome(&home_buffer, &tmp);
     try testing.writeStore(io, &tmp,
-        \\{ "xai-plan":
+        \\{ "xai-grok":
         \\    { "access": "old_access", "refresh": "old_refresh", "expires_ms": 4102444800000 } }
     );
 
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{ .home = home });
     defer rig.deinit();
-    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_plan));
-    try rig.seed(testing.xai_plan, &.{"grok-4.6"});
-    try std.testing.expect(rig.registry.offersModel(testing.xai_plan));
+    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_grok));
+    try rig.seed(testing.xai_grok, &.{"grok-4.6"});
+    try std.testing.expect(rig.registry.offersModel(testing.xai_grok));
 
     try tmp.dir.writeFile(io, .{
         .sub_path = ".drinky/auth.json",
         .data =
-        \\{ "xai-plan":
+        \\{ "xai-grok":
         \\    { "access": "new_access", "refresh": "new_refresh", "expires_ms": 4102444800000 } }
         ,
     });
-    try std.testing.expect(try rig.registry.invalidate(testing.xai_plan));
-    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_plan));
-    try expectToken("new_access", rig.registry.credential(&.{ .account = testing.xai_plan }).?);
-    try std.testing.expect(!rig.registry.offersModel(testing.xai_plan));
+    try std.testing.expect(try rig.registry.invalidate(testing.xai_grok));
+    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_grok));
+    try expectToken("new_access", rig.registry.credential(&.{ .account = testing.xai_grok }).?);
+    try std.testing.expect(!rig.registry.offersModel(testing.xai_grok));
 
-    try std.testing.expect(!try rig.registry.invalidate(testing.xai_plan));
-    try std.testing.expect(!rig.registry.isAuthenticated(testing.xai_plan));
+    try std.testing.expect(!try rig.registry.invalidate(testing.xai_grok));
+    try std.testing.expect(!rig.registry.isAuthenticated(testing.xai_grok));
     var path_buffer: [160]u8 = undefined;
     const store_path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
     var file = (try json_store.open(gpa, io, store_path)).?;
     defer file.deinit();
-    try std.testing.expect(file.entry("xai-plan") == null);
+    try std.testing.expect(file.entry("xai-grok") == null);
 }
 
 test "a logout removes the store entry and the model list" {
@@ -1796,41 +1572,47 @@ test "a logout removes the store entry and the model list" {
     var home_buffer: [128]u8 = undefined;
     const home = try testing.tmpHome(&home_buffer, &tmp);
     try testing.writeStore(io, &tmp,
-        \\{ "openrouter-api": { "api_key": "sk-or-v1-x" },
-        \\  "deepseek-api-key": { "api_key": "sk-deepseek" },
-        \\  "anthropic-api": { "api_key": "sk-ant-api03-x" } }
+        \\{ "openrouter": { "api_key": "sk-or-v1-x" },
+        \\  "deepseek": { "api_key": "sk-deepseek" },
+        \\  "anthropic-console": { "api_key": "sk-ant-api03-x" } }
     );
 
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{ .home = home });
     defer rig.deinit();
-    try std.testing.expect(rig.registry.isAuthenticated(testing.openrouter_api));
-    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_api));
-    const router: Target = .{ .account = testing.openrouter_api };
-    try expectToken("sk-or-v1-x", rig.registry.credential(&router).?);
-    try rig.seed(testing.deepseek_api_key, &.{"deepseek-v4-pro"});
+    try std.testing.expect(rig.registry.isAuthenticated(testing.openrouter));
+    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_console));
+    const console: Target = .{ .account = testing.anthropic_console };
+    try expectToken("sk-ant-api03-x", rig.registry.credential(&console).?);
+    try rig.seed(testing.deepseek, &.{"deepseek-v4-pro"});
 
-    try rig.registry.logout(&.{ .account = testing.openrouter_api });
-    try rig.registry.logout(&.{ .account = testing.deepseek_api_key });
-    try std.testing.expect(!rig.registry.isAuthenticated(testing.openrouter_api));
-    try std.testing.expect(rig.registry.credential(&router) == null);
-    try std.testing.expect(!rig.registry.isAuthenticated(testing.deepseek_api_key));
-    try std.testing.expect(!rig.registry.offersModel(testing.deepseek_api_key));
-    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_api));
+    try rig.registry.logout(&console);
+    try rig.registry.logout(&.{ .account = testing.deepseek });
+    try std.testing.expect(!rig.registry.isAuthenticated(testing.anthropic_console));
+    try std.testing.expect(rig.registry.credential(&console) == null);
+    try std.testing.expect(!rig.registry.isAuthenticated(testing.deepseek));
+    try std.testing.expect(!rig.registry.offersModel(testing.deepseek));
+    try std.testing.expect(rig.registry.isAuthenticated(testing.openrouter));
     var path_buffer: [160]u8 = undefined;
     const store_path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
     var file = (try json_store.open(gpa, io, store_path)).?;
     defer file.deinit();
-    try std.testing.expect(file.entry("openrouter-api") == null);
-    try std.testing.expect(file.entry("deepseek-api-key") == null);
-    try std.testing.expect(file.entry("anthropic-api") != null);
+    try std.testing.expect(file.entry("anthropic-console") == null);
+    try std.testing.expect(file.entry("deepseek") == null);
+    try std.testing.expect(file.entry("openrouter") != null);
 }
 
-test "a server key check lists its server alone, saves the server key, and keeps the window" {
+test "a server key check lists one server and preserves old credentials through logout" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{
+        .store =
+        \\{ "server-key/llama": { "api_key": "old-server" },
+        \\  "deepseek-api-key": { "api_key": "old-key" },
+        \\  "openai-plan": { "access": "a", "refresh": "r", "expires_ms": 4102444800000,
+        \\    "account_id": "account" } }
+        ,
         .servers = &.{
             .{ .name = "llama", .base_url = "http://studio.tailnet.ts.net:8080/v1" },
             .{ .name = "mlx", .base_url = "http://studio.tailnet.ts.net:8000/v1" },
@@ -1841,15 +1623,15 @@ test "a server key check lists its server alone, saves the server key, and keeps
     });
     defer rig.deinit();
     try rig.registry.start();
-    const account = testing.server_key;
-    try std.testing.expect(!rig.registry.isAuthenticated(account));
+    const account = testing.server;
+    try std.testing.expect(rig.registry.firstAuthenticated() == null);
 
     try rig.registry.send(&.{ .check_key = .{
         .account = account,
         .server = Servers.Name.init("llama").?,
         .key = "none",
     } });
-    try rig.recorder.expect("key_checked:server-key/llama:saved:1");
+    try rig.recorder.expect("key_checked:server/llama:saved:1");
     try std.testing.expectEqual(@as(usize, 1), rig.transport.requests.items.len);
     try std.testing.expect(std.mem.startsWith(
         u8,
@@ -1869,12 +1651,21 @@ test "a server key check lists its server alone, saves the server key, and keeps
     const store_path = try testing.tmpPath(&path_buffer, &rig.tmp.?, ".drinky/auth.json");
     var file = (try json_store.open(gpa, io, store_path)).?;
     defer file.deinit();
-    const saved = file.entry("server-key/llama").?;
+    const saved = file.entry("server/llama").?;
     try std.testing.expectEqualStrings("none", saved.get("api_key").?.string);
 
     try rig.registry.logout(&llama);
     try std.testing.expect(!rig.registry.isAuthenticated(account));
     try std.testing.expect(rig.registry.findModel(account, "llama/qwen4") == null);
+    var after = (try json_store.open(gpa, io, store_path)).?;
+    defer after.deinit();
+    try std.testing.expect(after.entry("server/llama") == null);
+    const old_server = after.entry("server-key/llama").?;
+    try std.testing.expectEqualStrings("old-server", old_server.get("api_key").?.string);
+    const old_key = after.entry("deepseek-api-key").?;
+    try std.testing.expectEqualStrings("old-key", old_key.get("api_key").?.string);
+    const old_login = after.entry("openai-plan").?;
+    try std.testing.expectEqualStrings("r", old_login.get("refresh").?.string);
 }
 
 test "a server without a key offers none of its saved models" {
@@ -1882,14 +1673,14 @@ test "a server without a key offers none of its saved models" {
     const io = std.testing.io;
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{
-        .keys = &.{.{ "server-key/mlx", "sk-mlx" }},
+        .keys = &.{.{ "server/mlx", "sk-mlx" }},
         .servers = &.{
             .{ .name = "llama", .base_url = "http://a/v1" },
             .{ .name = "mlx", .base_url = "http://b/v1" },
         },
     });
     defer rig.deinit();
-    const account = testing.server_key;
+    const account = testing.server;
     try rig.registry.catalog.setServer("llama", &.{try Model.init("qwen4")});
     try std.testing.expect(rig.registry.findModel(account, "llama/qwen4") == null);
     try std.testing.expect(!rig.registry.offersModel(account));
@@ -1909,13 +1700,13 @@ test "a client keeps the key of a server that a config change removed" {
     const io = std.testing.io;
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{
-        .keys = &.{.{ "server-key/llama", "none" }},
+        .keys = &.{.{ "server/llama", "none" }},
         .servers = &.{.{ .name = "llama", .base_url = "http://a/v1" }},
         .replies = &.{.{ .body = providers.testing.reply_stream }},
     });
     defer rig.deinit();
     var client: Client = undefined;
-    try rig.registry.open(&client, testing.server_key);
+    try rig.registry.open(&client, testing.server);
     defer client.deinit();
 
     try rig.registry.setServers(&.{});
@@ -1934,12 +1725,12 @@ test "the server account lacks servers until the config names one, and then open
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var rig: testing.Rig = undefined;
-    try rig.init(gpa, io, &.{ .keys = &.{.{ "server-key/llama", "none" }} });
+    try rig.init(gpa, io, &.{ .keys = &.{.{ "server/llama", "none" }} });
     defer rig.deinit();
-    const account = testing.server_key;
+    const account = testing.server;
     try std.testing.expect(!rig.registry.isAuthenticated(account));
     try std.testing.expect(rig.registry.lacksServers(account));
-    try std.testing.expect(!rig.registry.lacksServers(testing.openai_api_key));
+    try std.testing.expect(!rig.registry.lacksServers(testing.openai));
     var client: Client = undefined;
     try std.testing.expectError(error.SignedOut, rig.registry.open(&client, account));
 
@@ -1959,21 +1750,21 @@ test "a key check saves a listed key, and a rejected key stays out of the store"
     try rig.init(gpa, io, &.{ .replies = &.{
         .{ .status = .unauthorized },
         .{ .body = "{\"data\":[{\"id\":\"deepseek-v4-pro\"}]}" },
-        .{ .body = "{\"data\":[{\"id\":\"deepseek/deepseek-v4-pro\",\"context_length\":1}]}" },
+        .{ .body = testing.metadataDocument("deepseek-v4-pro", "responses") },
     } });
     defer rig.deinit();
     try rig.registry.start();
-    const account = testing.deepseek_api_key;
+    const account = testing.deepseek;
 
     try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "sk-wrong" } });
-    try rig.recorder.expect("key_checked:deepseek-api-key:failed:ModelListUnauthorized");
+    try rig.recorder.expect("key_checked:deepseek:failed:ModelListUnauthorized");
     try std.testing.expect(!rig.registry.isAuthenticated(account));
     var path_buffer: [160]u8 = undefined;
     const store_path = try testing.tmpPath(&path_buffer, &rig.tmp.?, ".drinky/auth.json");
     try std.testing.expect(try json_store.open(gpa, io, store_path) == null);
 
     try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "sk-right" } });
-    try rig.recorder.expect("key_checked:deepseek-api-key:saved:1");
+    try rig.recorder.expect("key_checked:deepseek:saved:1");
     try std.testing.expect(rig.registry.holdsKey(&.{ .account = account }, "sk-right"));
     try expectToken("sk-right", rig.registry.credential(&.{ .account = account }).?);
     try std.testing.expect(rig.registry.findModel(account, "deepseek-v4-pro") != null);
@@ -1984,8 +1775,75 @@ test "a key check saves a listed key, and a rejected key stays out of the store"
     ));
     var file = (try json_store.open(gpa, io, store_path)).?;
     defer file.deinit();
-    const entry = file.entry("deepseek-api-key").?;
+    const entry = file.entry("deepseek").?;
     try std.testing.expectEqualStrings("sk-right", entry.get("api_key").?.string);
+}
+
+test "a DeepSeek key check offers the reasoning levels that DeepSeek states" {
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{ .replies = &.{
+        .{ .body = deepseek_list },
+        .{ .body = deepseek_metadata },
+    } });
+    defer rig.deinit();
+    try rig.registry.start();
+    const account = testing.deepseek;
+
+    try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "sk-deepseek" } });
+    try rig.recorder.expect("key_checked:deepseek:saved:2");
+    const pro = rig.registry.findModel(account, "deepseek-v4-pro").?;
+    const stated: std.EnumSet(core.Provider.Effort) = .initMany(&.{ .low, .high, .max });
+    try std.testing.expect(pro.efforts.eql(stated));
+    try std.testing.expectEqual(core.Provider.Effort.max, pro.fold(.max).?);
+}
+
+const deepseek_list =
+    \\{"object":"list","data":[{"id":"deepseek-flash","object":"model","owned_by":"deepseek",
+    \\"name":"DeepSeek-V4.1-Flash","context_window":1048576,"max_output_tokens":393216,
+    \\"effort":{"supported_levels":["low","high","max"],"default_level":"high"}},
+    \\{"id":"deepseek-v4-pro","object":"model","owned_by":"deepseek","name":"DeepSeek-V4-Pro",
+    \\"context_window":1048576,"max_output_tokens":393216,
+    \\"effort":{"supported_levels":["low","high","max"],"default_level":"high"}}]}
+;
+
+const deepseek_metadata =
+    \\{"id":"deepseek","name":"DeepSeek","models":{"deepseek-flash":{"id":"deepseek-flash",
+    \\"type":"chat","name":"DeepSeek V4.1 Flash 1017",
+    \\"capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,
+    \\"effort":["low","high","max"]}},"limit":{"context":1048576,"output":393216},
+    \\"api":{"chat-completions":{"base_url":"https://api.deepseek.com"},
+    \\"messages":{"base_url":"https://api.deepseek.com/anthropic/v1"},
+    \\"responses":{"base_url":"https://api.deepseek.com"}}},
+    \\"deepseek-v4-pro":{"id":"deepseek-v4-pro","type":"chat","name":"DeepSeek V4 Pro",
+    \\"capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,
+    \\"effort":["low","high","max"]}},"limit":{"context":1048576,"output":393216},
+    \\"api":{"chat-completions":{"base_url":"https://api.deepseek.com"},
+    \\"messages":{"base_url":"https://api.deepseek.com/anthropic/v1"},
+    \\"responses":{"base_url":"https://api.deepseek.com"}}}}}
+;
+
+test "a document without a chat entry fails the metadata and keeps the saved models" {
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{
+        .keys = &.{.{ "deepseek", "sk-deepseek" }},
+        .replies = &.{
+            .{ .body = deepseek_list },
+            .{ .body = deepseek_metadata },
+            .{ .body = deepseek_list },
+            .{ .body = "{\"id\":\"deepseek\",\"models\":{\"deepseek-v4-pro\":" ++
+                "{\"id\":\"deepseek-v4-pro\",\"kind\":\"chat\"}}}" },
+        },
+    });
+    defer rig.deinit();
+    try rig.registry.start();
+    const account = testing.deepseek;
+
+    try rig.registry.send(&.{ .fetch = .{ .account = account } });
+    try rig.recorder.expect("fetch_ended:deepseek:2");
+    try rig.registry.send(&.{ .fetch = .{ .account = account } });
+    try rig.recorder.expect("fetch_ended:deepseek:2:metadata:BadMetadata");
+    const pro = rig.registry.findModel(account, "deepseek-v4-pro").?;
+    try std.testing.expectEqual(core.Provider.Effort.max, pro.fold(.max).?);
 }
 
 test "a cancel during the metadata request of a key check leaves the key unsaved" {
@@ -1997,18 +1855,18 @@ test "a cancel during the metadata request of a key check leaves the key unsaved
     } });
     defer rig.deinit();
     try rig.registry.start();
-    const account = testing.deepseek_api_key;
+    const account = testing.deepseek;
 
     try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "sk-right" } });
     try stall.reached.wait(std.testing.io);
     try rig.registry.send(&.cancel);
-    try rig.recorder.expect("key_checked:deepseek-api-key:failed:Canceled");
+    try rig.recorder.expect("key_checked:deepseek:failed:Canceled");
     try std.testing.expect(stall.canceled);
     try std.testing.expect(!rig.registry.isAuthenticated(account));
     try std.testing.expect(!rig.registry.offersModel(account));
 }
 
-test "an OpenRouter key check asks for the key and then takes the public list" {
+test "an OpenRouter key check asks for the key and then takes the OpenRouter list" {
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{ .replies = &.{
         .{ .body = "{\"data\":{\"label\":\"sk-or-v1-x\"}}" },
@@ -2019,9 +1877,9 @@ test "an OpenRouter key check asks for the key and then takes the public list" {
     try rig.registry.start();
 
     try rig.registry.send(&.{
-        .check_key = .{ .account = testing.openrouter_api_key, .key = "sk-or-v1-x" },
+        .check_key = .{ .account = testing.openrouter, .key = "sk-or-v1-x" },
     });
-    try rig.recorder.expect("key_checked:openrouter-api-key:saved:1");
+    try rig.recorder.expect("key_checked:openrouter:saved:1");
     const requests = rig.transport.requests.items;
     try std.testing.expect(std.mem.startsWith(
         u8,
@@ -2035,46 +1893,107 @@ test "an OpenRouter key check asks for the key and then takes the public list" {
     ));
 }
 
-test "a Thinking Machines key check lists the capabilities with the price of each model" {
+test "an OpenRouter key check saves a verified key after a failed list but not after a cancel" {
+    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{ .replies = &.{
+        .{ .body = "{\"data\":{\"label\":\"sk-or-v1-x\"}}" },
+        .{ .stall = &stall },
+        .{ .body = "{\"data\":{\"label\":\"sk-or-v1-x\"}}" },
+        .{ .status = .internal_server_error },
+    } });
+    defer rig.deinit();
+    try rig.registry.start();
+    const account = testing.openrouter;
+
+    try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "sk-or-v1-x" } });
+    try stall.reached.wait(std.testing.io);
+    try rig.registry.send(&.cancel);
+    try rig.recorder.expect("key_checked:openrouter:failed:Canceled");
+    try std.testing.expect(!rig.registry.isAuthenticated(account));
+
+    try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "sk-or-v1-x" } });
+    try rig.recorder.expect("key_checked:openrouter:saved:0:ModelListRequestFailed");
+    try std.testing.expect(rig.registry.holdsKey(&.{ .account = account }, "sk-or-v1-x"));
+}
+
+test "OpenRouter uses the saved key to read credits before the reply stops" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, std.testing.io, &.{
+        .keys = &.{.{ "openrouter", "sk-or" }},
+        .replies = &.{
+            .{ .body = providers.testing.reply_stream },
+            .{ .body = "{\"data\":{\"total_credits\":10,\"total_usage\":2.5}}" },
+        },
+    });
+    defer rig.deinit();
+    var client: Client = undefined;
+    try rig.registry.open(&client, testing.openrouter);
+    defer client.deinit();
+    const reply = try providers.testing.trace(
+        gpa,
+        client.provider(),
+        &providers.testing.empty_request,
+    );
+    defer gpa.free(reply);
+    try std.testing.expect(std.mem.endsWith(u8, reply, "credits:10/2.5\nstopped:complete|\n"));
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        rig.transport.requests.items[1],
+        "GET https://openrouter.ai/api/v1/credits\nauthorization: Bearer sk-or\n",
+    ));
+}
+
+test "a Thinking Machines key check keeps the window of the capabilities and fills the rest" {
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{ .replies = &.{
         .{ .body = "{\"supported_models\":[{\"model_name\":\"thinkingmachines/Inkling\"," ++
             "\"max_context_length\":65536,\"sampleable\":true}]}" },
-        .{ .body = "[{\"tinker_id\":\"thinkingmachines/Inkling\",\"prefill\":\"$1.87\"," ++
-            "\"cached_prefill\":\"$0.374\",\"sample\":\"$4.68\"}]" },
-        .{ .body = "[]" },
-        .{ .body = "{\"data\":[]}" },
+        .{ .body = "{\"models\":{\"thinkingmachines/Inkling\":{" ++
+            "\"id\":\"thinkingmachines/Inkling\",\"type\":\"chat\",\"capabilities\":{" ++
+            "\"tools\":{\"supported\":true}," ++
+            "\"reasoning\":{\"supported\":true,\"effort\":[\"low\",\"max\"]}}," ++
+            "\"limit\":{\"context\":1,\"output\":32768},\"api\":{\"messages\":{}}}}}" },
     } });
     defer rig.deinit();
     try rig.registry.start();
-    const account = testing.thinkingmachines_api_key;
+    const account = testing.thinkingmachines;
 
     try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "tml-right" } });
-    try rig.recorder.expect("key_checked:thinkingmachines-api-key:saved:1");
+    try rig.recorder.expect("key_checked:thinkingmachines:saved:1");
     try std.testing.expect(std.mem.startsWith(
         u8,
         rig.transport.requests.items[0],
         "GET https://tinker.thinkingmachines.dev/services/tinker-prod/api/v1/" ++
             "get_server_capabilities\naccept: application/json\nx-api-key: tml-right\n",
     ));
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        rig.transport.requests.items[1],
+        "GET https://models.dev/experimental/v2.0/providers/thinkingmachines.json\n",
+    ));
     const model = rig.registry.findModel(account, "thinkingmachines/Inkling").?;
-    try std.testing.expectEqual(@as(f64, 1.87), model.price.?.input);
-    try std.testing.expectEqual(@as(?u64, 65536), model.context_window);
+    try std.testing.expectEqual(@as(?u64, 65_536), model.context_window);
+    try std.testing.expectEqual(@as(?u32, 32_768), model.tokens_max);
+    try std.testing.expectEqual(Model.Thinking.supported, model.thinking);
+    const stated: std.EnumSet(core.Provider.Effort) = .initMany(&.{ .low, .max });
+    try std.testing.expect(model.efforts.eql(stated));
 }
 
 test "a key reload adopts the key of another instance, and a stored key prefers the file" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var rig: testing.Rig = undefined;
-    try rig.init(gpa, io, &.{ .keys = &.{.{ "deepseek-api-key", "sk-old" }} });
+    try rig.init(gpa, io, &.{ .keys = &.{.{ "deepseek", "sk-old" }} });
     defer rig.deinit();
-    const account = testing.deepseek_api_key;
+    const account = testing.deepseek;
     try rig.seed(account, &.{"deepseek-v4-pro"});
     var home_buffer: [128]u8 = undefined;
     const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
 
     try std.testing.expect(!try rig.registry.reloadKey(&.{ .account = account }));
-    try testing.saveKeys(gpa, io, home, &.{.{ "deepseek-api-key", "sk-new" }});
+    try testing.saveKeys(gpa, io, home, &.{.{ "deepseek", "sk-new" }});
     const stored = (try rig.registry.storedKey(&.{ .account = account }, gpa)).?;
     defer gpa.free(stored);
     try std.testing.expectEqualStrings("sk-new", stored);
@@ -2089,7 +2008,7 @@ test "a key reload adopts the key of another instance, and a stored key prefers 
     const kept = (try rig.registry.storedKey(&.{ .account = account }, gpa)).?;
     defer gpa.free(kept);
     try std.testing.expectEqualStrings("sk-new", kept);
-    const plan: Target = .{ .account = testing.anthropic_plan };
+    const plan: Target = .{ .account = testing.anthropic_claude };
     try std.testing.expect(try rig.registry.storedKey(&plan, gpa) == null);
 }
 
@@ -2101,45 +2020,45 @@ test "a reload takes new sign-ins and model lists, keeps a held key, and resets 
     var home_buffer: [128]u8 = undefined;
     const home = try testing.tmpHome(&home_buffer, &tmp);
     var rig: testing.Rig = undefined;
-    try rig.init(gpa, io, &.{ .home = home, .keys = &.{.{ "openai-api-key", "sk-mine" }} });
+    try rig.init(gpa, io, &.{ .home = home, .keys = &.{.{ "openai", "sk-mine" }} });
     defer rig.deinit();
 
     var other: testing.Rig = undefined;
     try other.init(gpa, io, &.{ .home = home, .keys = &.{
-        .{ "openai-api-key", "sk-other" },
-        .{ "deepseek-api-key", "sk-deepseek" },
+        .{ "openai", "sk-other" },
+        .{ "deepseek", "sk-deepseek" },
     } });
     defer other.deinit();
-    try other.seed(testing.deepseek_api_key, &.{"deepseek-v4-pro"});
+    try other.seed(testing.deepseek, &.{"deepseek-v4-pro"});
     var path_buffer: [160]u8 = undefined;
     const store_path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
-    try json_store.save(gpa, io, &.{ .path = store_path, .key = "xai-plan" }, .{
+    try json_store.save(gpa, io, &.{ .path = store_path, .key = "xai-grok" }, .{
         .access = "a",
         .refresh = "r",
         .expires_ms = 4102444800000,
     }, .{});
-    try json_store.save(gpa, io, &.{ .path = store_path, .key = "anthropic-api-key" }, .{
+    try json_store.save(gpa, io, &.{ .path = store_path, .key = "anthropic" }, .{
         .key = "malformed",
     }, .{});
 
     try rig.registry.reloadCredentials();
-    try std.testing.expect(rig.registry.isAuthenticated(testing.deepseek_api_key));
-    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_plan));
-    const mine: Target = .{ .account = testing.openai_api_key };
+    try std.testing.expect(rig.registry.isAuthenticated(testing.deepseek));
+    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_grok));
+    const mine: Target = .{ .account = testing.openai };
     try std.testing.expect(rig.registry.holdsKey(&mine, "sk-mine"));
-    try std.testing.expect(!rig.registry.isAuthenticated(testing.anthropic_api_key));
+    try std.testing.expect(!rig.registry.isAuthenticated(testing.anthropic));
     try std.testing.expectEqual(
-        @as(?LoadError, error.BadCredentials),
-        rig.registry.loadError(testing.anthropic_api_key),
+        @as(?oauth.store.Error, error.BadCredentials),
+        rig.registry.loadError(testing.anthropic),
     );
-    try testing.saveKeys(gpa, io, home, &.{.{ "anthropic-api-key", "sk-ant" }});
+    try testing.saveKeys(gpa, io, home, &.{.{ "anthropic", "sk-ant" }});
     try rig.registry.reloadCredentials();
-    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_api_key));
-    try std.testing.expect(rig.registry.loadError(testing.anthropic_api_key) == null);
+    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic));
+    try std.testing.expect(rig.registry.loadError(testing.anthropic) == null);
 
-    try std.testing.expect(!rig.registry.offersModel(testing.deepseek_api_key));
+    try std.testing.expect(!rig.registry.offersModel(testing.deepseek));
     try rig.registry.reloadModels();
-    const listed = rig.registry.findModel(testing.deepseek_api_key, "deepseek-v4-pro");
+    const listed = rig.registry.findModel(testing.deepseek, "deepseek-v4-pro");
     try std.testing.expect(listed != null);
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
@@ -2152,10 +2071,10 @@ test "a failed cache write reports a failed save, not a failed fetch" {
     const io = clock.io();
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{
             .{ .body = "{\"data\":[{\"id\":\"gpt-5.6-sol\"}]}" },
-            .{ .body = "{\"data\":[{\"id\":\"openai/gpt-5.6-sol\",\"context_length\":1050000}]}" },
+            .{ .body = testing.metadataDocument("gpt-5.6-sol", "responses") },
         },
         .timeouts = .initFill(.{ .connect_ms = 0, .idle_ms = 0 }),
     });
@@ -2166,9 +2085,9 @@ test "a failed cache write reports a failed save, not a failed fetch" {
     defer held.close(io);
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai_api_key } });
-    try rig.recorder.expect("fetch_ended:openai-api-key:1:save:StoreBusy");
-    try std.testing.expect(rig.registry.offersModel(testing.openai_api_key));
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai } });
+    try rig.recorder.expect("fetch_ended:openai:1:save:StoreBusy");
+    try std.testing.expect(rig.registry.offersModel(testing.openai));
 }
 
 test "an expired window ends both parts of a fetch without a request" {
@@ -2178,18 +2097,18 @@ test "an expired window ends both parts of a fetch without a request" {
     defer clock.deinit();
     var rig: testing.Rig = undefined;
     try rig.init(gpa, clock.io(), &.{ .keys = &.{
-        .{ "anthropic-api-key", "sk-ant" },
-        .{ "openai-api-key", "sk-openai" },
+        .{ "anthropic", "sk-ant" },
+        .{ "openai", "sk-openai" },
     } });
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.anthropic_api_key } });
-    try rig.recorder.expect("fetch_ended:anthropic-api-key:0:Timeout:metadata:Timeout");
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai_api_key } });
-    try rig.recorder.expect("fetch_ended:openai-api-key:0:Timeout:metadata:Timeout");
-    try std.testing.expect(!rig.registry.offersModel(testing.anthropic_api_key));
-    try std.testing.expect(!rig.registry.offersModel(testing.openai_api_key));
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.anthropic } });
+    try rig.recorder.expect("fetch_ended:anthropic:0:Timeout:metadata:Timeout");
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai } });
+    try rig.recorder.expect("fetch_ended:openai:0:Timeout:metadata:Timeout");
+    try std.testing.expect(!rig.registry.offersModel(testing.anthropic));
+    try std.testing.expect(!rig.registry.offersModel(testing.openai));
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
@@ -2197,24 +2116,24 @@ test "a canceled list ends the fetch before the metadata request" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{
-        .keys = &.{.{ "anthropic-api-key", "sk-ant" }},
+        .keys = &.{.{ "anthropic", "sk-ant" }},
         .replies = &.{.{ .stall = &stall }},
     });
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.anthropic_api_key } });
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.anthropic } });
     try stall.reached.wait(std.testing.io);
     try rig.registry.send(&.cancel);
-    try rig.recorder.expect("fetch_ended:anthropic-api-key:0:Canceled");
+    try rig.recorder.expect("fetch_ended:anthropic:0:Canceled");
     try std.testing.expect(stall.canceled);
     try std.testing.expectEqual(@as(usize, 1), rig.transport.requests.items.len);
 }
 
-test "a refused list still asks for the public metadata" {
+test "a refused list still asks for the metadata of the provider" {
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{
-        .keys = &.{.{ "anthropic-api-key", "sk-ant" }},
+        .keys = &.{.{ "anthropic", "sk-ant" }},
         .replies = &.{
             .{ .fail = error.ConnectionRefused },
             .{ .status = .internal_server_error },
@@ -2223,21 +2142,21 @@ test "a refused list still asks for the public metadata" {
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.anthropic_api_key } });
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.anthropic } });
     try rig.recorder.expect(
-        "fetch_ended:anthropic-api-key:0:ConnectionRefused:metadata:MetadataRequestFailed",
+        "fetch_ended:anthropic:0:ConnectionRefused:metadata:MetadataRequestFailed",
     );
     try std.testing.expect(std.mem.startsWith(
         u8,
         rig.transport.requests.items[1],
-        "GET https://openrouter.ai/api/v1/models\n",
+        "GET https://models.dev/experimental/v2.0/providers/anthropic.json\n",
     ));
 }
 
-test "an OpenRouter fetch runs no list request and reports a failed body as the list" {
+test "an OpenRouter fetch reads its own list and asks for no metadata" {
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{
-        .keys = &.{.{ "openrouter-api-key", "sk-or" }},
+        .keys = &.{.{ "openrouter", "sk-or" }},
         .replies = &.{
             .{ .status = .internal_server_error },
             .{ .body = "{\"data\":[{\"id\":\"openai/gpt-5.6-sol\"," ++
@@ -2247,13 +2166,13 @@ test "an OpenRouter fetch runs no list request and reports a failed body as the 
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.openrouter_api_key } });
-    try rig.recorder.expect("fetch_ended:openrouter-api-key:0:MetadataRequestFailed");
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.openrouter_api_key } });
-    try rig.recorder.expect("fetch_ended:openrouter-api-key:1");
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.openrouter } });
+    try rig.recorder.expect("fetch_ended:openrouter:0:ModelListRequestFailed");
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.openrouter } });
+    try rig.recorder.expect("fetch_ended:openrouter:1");
     try std.testing.expect(
         rig.registry.findModel(
-            testing.openrouter_api_key,
+            testing.openrouter,
             "openai/gpt-5.6-sol",
         ) != null,
     );
@@ -2263,17 +2182,17 @@ test "an OpenRouter fetch runs no list request and reports a failed body as the 
 test "a command without its account or its sign-in is refused" {
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{
-        .keys = &.{.{ "xai-api-key", "xai-key" }},
+        .keys = &.{.{ "xai", "xai-key" }},
     });
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.anthropic_api_key } });
-    try rig.recorder.expect("refused:anthropic-api-key:fetch:signed_out");
-    try rig.registry.send(&.{ .login = testing.xai_api_key });
-    try rig.recorder.expect("refused:xai-api-key:login:no_login");
-    try rig.registry.send(&.{ .check_key = .{ .account = testing.xai_plan, .key = "xai" } });
-    try rig.recorder.expect("refused:xai-plan:check:no_key");
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.anthropic } });
+    try rig.recorder.expect("refused:anthropic:fetch:signed_out");
+    try rig.registry.send(&.{ .login = testing.xai });
+    try rig.recorder.expect("refused:xai:login:no_login");
+    try rig.registry.send(&.{ .check_key = .{ .account = testing.xai_grok, .key = "xai" } });
+    try rig.recorder.expect("refused:xai-grok:check:no_key");
     try rig.registry.send(&.{ .paste = "code=a&state=b" });
     try rig.recorder.expect("paste_refused:not_waiting");
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
@@ -2283,24 +2202,24 @@ test "a fetch runs as a child task that a cancel ends, and a command meanwhile i
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .stall = &stall }},
     });
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai_api_key } });
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai } });
     try stall.reached.wait(std.testing.io);
-    try rig.registry.send(&.{ .login = testing.anthropic_plan });
-    try rig.recorder.expect("refused:anthropic-plan:login:busy");
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai_api_key } });
-    try rig.recorder.expect("refused:openai-api-key:fetch:busy");
-    try rig.registry.send(&.{ .check_key = .{ .account = testing.xai_api_key, .key = "xai" } });
-    try rig.recorder.expect("refused:xai-api-key:check:busy");
+    try rig.registry.send(&.{ .login = testing.anthropic_claude });
+    try rig.recorder.expect("refused:anthropic-claude:login:busy");
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai } });
+    try rig.recorder.expect("refused:openai:fetch:busy");
+    try rig.registry.send(&.{ .check_key = .{ .account = testing.xai, .key = "xai" } });
+    try rig.recorder.expect("refused:xai:check:busy");
     try rig.registry.send(&.cancel);
-    try rig.recorder.expect("fetch_ended:openai-api-key:0:Canceled");
+    try rig.recorder.expect("fetch_ended:openai:0:Canceled");
     try std.testing.expect(stall.canceled);
-    try std.testing.expect(!rig.registry.offersModel(testing.openai_api_key));
+    try std.testing.expect(!rig.registry.offersModel(testing.openai));
 }
 
 test "a worker task that cannot start ends its fetch or its sign-in with the failure" {
@@ -2309,28 +2228,32 @@ test "a worker task that cannot start ends its fetch or its sign-in with the fai
     defer threaded.deinit();
     var rig: testing.Rig = undefined;
     try rig.init(gpa, threaded.io(), &.{
-        .keys = &.{.{ "openai-api-key", "sk-openai" }},
+        .keys = &.{.{ "openai", "sk-openai" }},
     });
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai_api_key } });
-    try rig.recorder.expect("fetch_ended:openai-api-key:0:ConcurrencyUnavailable");
-    try rig.registry.send(&.{ .login = testing.anthropic_plan });
-    try rig.recorder.expect("login_ended:anthropic-plan:failed:ConcurrencyUnavailable");
-    try rig.registry.send(&.{ .check_key = .{ .account = testing.xai_api_key, .key = "xai" } });
-    try rig.recorder.expect("key_checked:xai-api-key:failed:ConcurrencyUnavailable");
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai_api_key } });
-    try rig.recorder.expect("fetch_ended:openai-api-key:0:ConcurrencyUnavailable");
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai } });
+    try rig.recorder.expect("fetch_ended:openai:0:ConcurrencyUnavailable");
+    try rig.registry.send(&.{ .login = testing.anthropic_claude });
+    try rig.recorder.expect("login_ended:anthropic-claude:failed:ConcurrencyUnavailable");
+    try rig.registry.send(&.{ .check_key = .{ .account = testing.xai, .key = "xai" } });
+    try rig.recorder.expect("key_checked:xai:failed:ConcurrencyUnavailable");
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai } });
+    try rig.recorder.expect("fetch_ended:openai:0:ConcurrencyUnavailable");
 }
 
 const token_body = "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600}";
 
-fn pastePlanRedirect(rig: *testing.Rig) !void {
+fn pasteClaudeRedirect(rig: *testing.Rig) !void {
     const shown = try rig.recorder.next();
     defer rig.gpa.free(shown);
-    try std.testing.expect(std.mem.startsWith(u8, shown, "authorization:anthropic-plan:https://"));
-    try rig.recorder.expect("browser_launch_failed:anthropic-plan");
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        shown,
+        "authorization:anthropic-claude:https://",
+    ));
+    try rig.recorder.expect("browser_launch_failed:anthropic-claude");
     const state_at = std.mem.find(u8, shown, "state=").? + "state=".len;
     const rest = shown[state_at..];
     const state = rest[0 .. std.mem.findScalar(u8, rest, '&') orelse rest.len];
@@ -2351,11 +2274,11 @@ test "a callback sign-in completes through a pasted redirect and saves the token
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .login = testing.anthropic_plan });
-    try pastePlanRedirect(&rig);
+    try rig.registry.send(&.{ .login = testing.anthropic_claude });
+    try pasteClaudeRedirect(&rig);
     try rig.recorder.expect("paste_replayed");
-    try rig.recorder.expect("login_ended:anthropic-plan:saved");
-    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_plan));
+    try rig.recorder.expect("login_ended:anthropic-claude:saved");
+    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_claude));
     try std.testing.expect(
         std.mem.find(u8, rig.transport.requests.items[0], "\"code\":\"abc\"") != null,
     );
@@ -2372,11 +2295,11 @@ test "a sign-in whose store save fails keeps its tokens in memory" {
     blocked.close(std.testing.io);
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .login = testing.anthropic_plan });
-    try pastePlanRedirect(&rig);
+    try rig.registry.send(&.{ .login = testing.anthropic_claude });
+    try pasteClaudeRedirect(&rig);
     try rig.recorder.expect("paste_replayed");
-    try rig.recorder.expect("login_ended:anthropic-plan:memory_only");
-    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_plan));
+    try rig.recorder.expect("login_ended:anthropic-claude:memory_only");
+    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_claude));
 }
 
 test "a paste that the listener refuses keeps the sign-in waiting until a cancel" {
@@ -2386,12 +2309,12 @@ test "a paste that the listener refuses keeps the sign-in waiting until a cancel
     rig.loopback.refuses = true;
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .login = testing.anthropic_plan });
-    try pastePlanRedirect(&rig);
+    try rig.registry.send(&.{ .login = testing.anthropic_claude });
+    try pasteClaudeRedirect(&rig);
     try rig.recorder.expect("paste_refused:replay_failed:ConnectionRefused");
     try rig.registry.send(&.cancel);
-    try rig.recorder.expect("login_ended:anthropic-plan:failed:Canceled");
-    try std.testing.expect(!rig.registry.isAuthenticated(testing.anthropic_plan));
+    try rig.recorder.expect("login_ended:anthropic-claude:failed:Canceled");
+    try std.testing.expect(!rig.registry.isAuthenticated(testing.anthropic_claude));
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
@@ -2416,13 +2339,13 @@ test "a device sign-in polls until the grant and saves the tokens" {
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .login = testing.xai_plan });
+    try rig.registry.send(&.{ .login = testing.xai_grok });
     try rig.recorder.expect(
-        "authorization:xai-plan:https://auth.x.ai/activate?user_code=ABCD-EFGH",
+        "authorization:xai-grok:https://auth.x.ai/activate?user_code=ABCD-EFGH",
     );
-    try rig.recorder.expect("browser_launch_failed:xai-plan");
-    try rig.recorder.expect("login_ended:xai-plan:saved");
-    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_plan));
+    try rig.recorder.expect("browser_launch_failed:xai-grok");
+    try rig.recorder.expect("login_ended:xai-grok:saved");
+    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_grok));
     try std.testing.expectEqualSlices(u64, &.{ 5_000, 5_000 }, clock.slept());
     try std.testing.expectEqual(@as(usize, 3), rig.transport.requests.items.len);
 }
@@ -2433,9 +2356,8 @@ test "a copy of each event owns its bytes, and a failed copy leaks nothing" {
             .account = 0,
             .url = "https://example.invalid/authorize",
             .code = "ABCD-1234",
-            .callback_path = "/callback",
         } },
-        .{ .authorization = .{ .account = 0, .url = "u", .code = null, .callback_path = null } },
+        .{ .authorization = .{ .account = 0, .url = "u", .code = null } },
         .{ .login_ended = .{ .account = 0, .outcome = error.Canceled } },
         .{ .refused = .{ .account = 0, .command = .login, .reason = .busy } },
         .{ .key_checked = .{ .account = 0, .outcome = .{

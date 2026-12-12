@@ -306,7 +306,7 @@ const keys = [_]Key{
         .path = "interface.window_pages",
         .description = std.fmt.comptimePrint(
             "The pages of the newest conversation that the frontend keeps on the screen. " ++
-                "One page is one window height. A higher count costs more work per frame. " ++
+                "One page is one window height. A higher count requires more work per frame. " ++
                 "The count must be from {d} to {d}. " ++
                 "Drinky reports a value it cannot use and keeps the default.",
             .{ Settings.window_pages_min, Settings.window_pages_max },
@@ -1065,7 +1065,7 @@ test "load reads the request section" {
     var config = try loadDataForTest(
         \\{ "request": { "connect_timeout_ms": 1000,
         \\  "anthropic_idle_timeout_ms": 2000, "openai_idle_timeout_ms": 3000,
-        \\  "google_idle_timeout_ms": 4000, "xai_idle_timeout_ms": 4500,
+        \\  "xai_idle_timeout_ms": 4500,
         \\  "openrouter_idle_timeout_ms": 5500, "deepseek_idle_timeout_ms": 6000,
         \\  "attempts_max": 5, "delay_ms_initial": 100, "delay_ms_max": 900 } }
     );
@@ -1073,13 +1073,11 @@ test "load reads the request section" {
     try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.anthropic).connect_ms);
     try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.openai).connect_ms);
     try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.xai).connect_ms);
-    try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.google).connect_ms);
     try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.deepseek).connect_ms);
     try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.openrouter).connect_ms);
     try std.testing.expectEqual(@as(u64, 2000), config.timeouts.get(.anthropic).idle_ms);
     try std.testing.expectEqual(@as(u64, 3000), config.timeouts.get(.openai).idle_ms);
     try std.testing.expectEqual(@as(u64, 4500), config.timeouts.get(.xai).idle_ms);
-    try std.testing.expectEqual(@as(u64, 4000), config.timeouts.get(.google).idle_ms);
     try std.testing.expectEqual(@as(u64, 5500), config.timeouts.get(.openrouter).idle_ms);
     try std.testing.expectEqual(@as(u64, 6000), config.timeouts.get(.deepseek).idle_ms);
     try std.testing.expectEqual(@as(u32, 5), config.retry.attempts_max);
@@ -1678,7 +1676,7 @@ test "the config load frees every partial allocation" {
         .sub_path = "config.json",
         .data =
         \\{ "user_instructions": [{ "path": "first.md" }, { "path": "missing.md" }],
-        \\  "future": { "openai-api-key": "nope" }, "default_effort": "nope",
+        \\  "future": { "openai": "nope" }, "default_effort": "nope",
         \\  "unknown": 1, "interface": { "transcript_mode": "unknown" },
         \\  "servers": { "llama": { "base_url": "http://studio:8080/v1/",
         \\    "efforts": { "low": "low", "high": "xhigh", "medum": "x" } } } }

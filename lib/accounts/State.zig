@@ -218,23 +218,23 @@ test "a stored entry reads back the account, the effort level, and one model per
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(home);
     try writeForTest(io, &tmp,
-        \\{ "/elsewhere": { "account": "openai-api-key", "effort": "low",
-        \\    "models": { "openai-api-key": "gpt-5.6-luna" } },
-        \\  "/work": { "account": "anthropic-plan", "effort": "max",
-        \\    "models": { "anthropic-plan": "claude-opus-5",
-        \\      "openai-api-key": "gpt-5.6-luna" } } }
+        \\{ "/elsewhere": { "account": "openai", "effort": "low",
+        \\    "models": { "openai": "gpt-5.6-luna" } },
+        \\  "/work": { "account": "anthropic-claude", "effort": "max",
+        \\    "models": { "anthropic-claude": "claude-opus-5",
+        \\      "openai": "gpt-5.6-luna" } } }
     );
 
     var state = try openForTest(gpa, io, home);
     defer state.deinit();
-    try std.testing.expectEqual(testing.anthropic_plan, state.start.account.?);
+    try std.testing.expectEqual(testing.anthropic_claude, state.start.account.?);
     try std.testing.expectEqual(core.Provider.Effort.max, state.start.effort.?);
     try std.testing.expectEqualStrings(
         "claude-opus-5",
-        state.model_names[testing.anthropic_plan].?,
+        state.model_names[testing.anthropic_claude].?,
     );
-    try std.testing.expectEqualStrings("gpt-5.6-luna", state.model_names[testing.openai_api_key].?);
-    try std.testing.expect(state.model_names[testing.anthropic_api_key] == null);
+    try std.testing.expectEqualStrings("gpt-5.6-luna", state.model_names[testing.openai].?);
+    try std.testing.expect(state.model_names[testing.anthropic] == null);
 }
 
 test "a read returns every allocation failure and releases every partial allocation" {
@@ -245,9 +245,9 @@ test "a read returns every allocation failure and releases every partial allocat
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(home);
     try writeForTest(io, &tmp,
-        \\{ "/work": { "account": "anthropic-plan", "effort": "max",
-        \\    "models": { "anthropic-plan": "claude-opus-5",
-        \\      "openai-api-key": "gpt-5.6-luna" } } }
+        \\{ "/work": { "account": "anthropic-claude", "effort": "max",
+        \\    "models": { "anthropic-claude": "claude-opus-5",
+        \\      "openai": "gpt-5.6-luna" } } }
     );
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
@@ -259,7 +259,7 @@ test "a read returns every allocation failure and releases every partial allocat
 fn checkRead(gpa: std.mem.Allocator, home: []const u8) !void {
     var state = try openForTest(gpa, std.testing.io, home);
     defer state.deinit();
-    const name = state.model_names[testing.openai_api_key] orelse return error.TestExpectedModel;
+    const name = state.model_names[testing.openai] orelse return error.TestExpectedModel;
     try std.testing.expectEqualStrings("gpt-5.6-luna", name);
 }
 
@@ -276,10 +276,10 @@ test "an unusable value reads as nothing remembered" {
         ,
         \\{ "/work": { "account": 42, "models": 42 } }
         ,
-        \\{ "/work": { "account": [], "models": { "anthropic-api-key": 42 } } }
+        \\{ "/work": { "account": [], "models": { "anthropic": 42 } } }
         ,
-        \\{ "/elsewhere": { "account": "anthropic-api-key",
-        \\    "models": { "anthropic-api-key": "claude-opus-5" } } }
+        \\{ "/elsewhere": { "account": "anthropic",
+        \\    "models": { "anthropic": "claude-opus-5" } } }
         ,
     };
 
@@ -301,13 +301,13 @@ test "an unusable value reads as nothing remembered" {
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(home);
     try writeForTest(io, &tmp,
-        \\{ "/work": { "account": "anthropic-api-key", "effort": "nope",
-        \\    "models": { "anthropic-api-key": "claude-opus-5" } } }
+        \\{ "/work": { "account": "anthropic", "effort": "nope",
+        \\    "models": { "anthropic": "claude-opus-5" } } }
     );
     var state = try openForTest(gpa, io, home);
     defer state.deinit();
     try std.testing.expect(state.start.account != null);
-    try std.testing.expect(state.model_names[testing.anthropic_api_key] != null);
+    try std.testing.expect(state.model_names[testing.anthropic] != null);
     try std.testing.expect(state.start.effort == null);
 }
 
@@ -319,41 +319,41 @@ test "only a change writes the file, and it keeps another project" {
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(home);
     try writeForTest(io, &tmp,
-        \\{ "/elsewhere": { "account": "openai-api-key", "effort": "low",
-        \\    "models": { "openai-api-key": "gpt-5.6-luna" } } }
+        \\{ "/elsewhere": { "account": "openai", "effort": "low",
+        \\    "models": { "openai": "gpt-5.6-luna" } } }
     );
 
     var state = try openForTest(gpa, io, home);
     defer state.deinit();
-    try state.seed(testing.anthropic_api_key, "claude-opus-5", .xhigh);
+    try state.seed(testing.anthropic, "claude-opus-5", .xhigh);
 
-    try state.record(testing.anthropic_api_key, "claude-opus-5", .xhigh);
+    try state.record(testing.anthropic, "claude-opus-5", .xhigh);
     var before = (try json_store.open(gpa, io, state.path)).?;
     defer before.deinit();
     try std.testing.expect(before.entry("/work") == null);
 
-    try state.record(testing.anthropic_api_key, "claude-opus-5", .low);
+    try state.record(testing.anthropic, "claude-opus-5", .low);
     var after = (try json_store.open(gpa, io, state.path)).?;
     defer after.deinit();
     const entry = after.entry("/work").?;
-    try std.testing.expectEqualStrings("anthropic-api-key", entry.get("account").?.string);
+    try std.testing.expectEqualStrings("anthropic", entry.get("account").?.string);
     try std.testing.expectEqualStrings("low", entry.get("effort").?.string);
     try std.testing.expectEqualStrings(
         "claude-opus-5",
-        entry.get("models").?.object.get("anthropic-api-key").?.string,
+        entry.get("models").?.object.get("anthropic").?.string,
     );
     try std.testing.expectEqual(@as(usize, 1), entry.get("models").?.object.count());
     try std.testing.expectEqualStrings(
         "gpt-5.6-luna",
-        after.entry("/elsewhere").?.get("models").?.object.get("openai-api-key").?.string,
+        after.entry("/elsewhere").?.get("models").?.object.get("openai").?.string,
     );
 
     var restarted = try openForTest(gpa, io, home);
     defer restarted.deinit();
-    try std.testing.expectEqual(testing.anthropic_api_key, restarted.start.account.?);
+    try std.testing.expectEqual(testing.anthropic, restarted.start.account.?);
     try std.testing.expectEqualStrings(
         "claude-opus-5",
-        restarted.model_names[testing.anthropic_api_key].?,
+        restarted.model_names[testing.anthropic].?,
     );
     try std.testing.expectEqual(core.Provider.Effort.low, restarted.start.effort.?);
 }
@@ -368,24 +368,24 @@ test "each account keeps its own model across a switch and a restart" {
 
     var state = try openForTest(gpa, io, home);
     defer state.deinit();
-    try state.seed(testing.anthropic_api_key, "claude-opus-5", .high);
-    try state.record(testing.openai_api_key, "gpt-5.6-luna", .high);
+    try state.seed(testing.anthropic, "claude-opus-5", .high);
+    try state.record(testing.openai, "gpt-5.6-luna", .high);
     try std.testing.expectEqualStrings(
         "claude-opus-5",
-        state.model_names[testing.anthropic_api_key].?,
+        state.model_names[testing.anthropic].?,
     );
-    try std.testing.expectEqualStrings("gpt-5.6-luna", state.model_names[testing.openai_api_key].?);
+    try std.testing.expectEqualStrings("gpt-5.6-luna", state.model_names[testing.openai].?);
 
     var restarted = try openForTest(gpa, io, home);
     defer restarted.deinit();
-    try std.testing.expectEqual(testing.openai_api_key, restarted.start.account.?);
+    try std.testing.expectEqual(testing.openai, restarted.start.account.?);
     try std.testing.expectEqualStrings(
         "claude-opus-5",
-        restarted.model_names[testing.anthropic_api_key].?,
+        restarted.model_names[testing.anthropic].?,
     );
     try std.testing.expectEqualStrings(
         "gpt-5.6-luna",
-        restarted.model_names[testing.openai_api_key].?,
+        restarted.model_names[testing.openai].?,
     );
 }
 
@@ -397,45 +397,45 @@ test "the state keeps the model name that a command recorded" {
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(home);
     try writeForTest(io, &tmp,
-        \\{ "/work": { "account": "anthropic-api-key", "effort": "low",
-        \\    "models": { "anthropic-api-key": "claude-opus-5" } } }
+        \\{ "/work": { "account": "anthropic", "effort": "low",
+        \\    "models": { "anthropic": "claude-opus-5" } } }
     );
 
     var state = try openForTest(gpa, io, home);
     defer state.deinit();
-    try std.testing.expect(state.model_names[testing.anthropic_api_key] != null);
+    try std.testing.expect(state.model_names[testing.anthropic] != null);
 
-    try state.record(testing.anthropic_api_key, "claude-opus-6", .low);
+    try state.record(testing.anthropic, "claude-opus-6", .low);
     try std.testing.expectEqualStrings(
         "claude-opus-6",
-        state.model_names[testing.anthropic_api_key].?,
+        state.model_names[testing.anthropic].?,
     );
 
-    try state.record(testing.openai_api_key, null, .low);
-    try std.testing.expect(state.model_names[testing.openai_api_key] == null);
-    try state.record(testing.anthropic_api_key, null, .low);
+    try state.record(testing.openai, null, .low);
+    try std.testing.expect(state.model_names[testing.openai] == null);
+    try state.record(testing.anthropic, null, .low);
     try std.testing.expectEqualStrings(
         "claude-opus-6",
-        state.model_names[testing.anthropic_api_key].?,
+        state.model_names[testing.anthropic].?,
     );
 
     var file = (try json_store.open(gpa, io, state.path)).?;
     defer file.deinit();
     const entry = file.entry("/work").?;
-    try std.testing.expectEqualStrings("anthropic-api-key", entry.get("account").?.string);
+    try std.testing.expectEqualStrings("anthropic", entry.get("account").?.string);
     try std.testing.expectEqualStrings("low", entry.get("effort").?.string);
     const listed = entry.get("models").?.object;
     try std.testing.expectEqual(@as(usize, 1), listed.count());
-    try std.testing.expectEqualStrings("claude-opus-6", listed.get("anthropic-api-key").?.string);
+    try std.testing.expectEqualStrings("claude-opus-6", listed.get("anthropic").?.string);
 
     var restarted = try openForTest(gpa, io, home);
     defer restarted.deinit();
-    try std.testing.expectEqual(testing.anthropic_api_key, restarted.start.account.?);
+    try std.testing.expectEqual(testing.anthropic, restarted.start.account.?);
     try std.testing.expectEqualStrings(
         "claude-opus-6",
-        restarted.model_names[testing.anthropic_api_key].?,
+        restarted.model_names[testing.anthropic].?,
     );
-    try std.testing.expect(restarted.model_names[testing.openai_api_key] == null);
+    try std.testing.expect(restarted.model_names[testing.openai] == null);
 }
 
 test "temporary store contention leaves project-state saving enabled" {
@@ -452,7 +452,7 @@ test "temporary store contention leaves project-state saving enabled" {
     defer clock.deinit();
     var state = try openForTest(gpa, clock.io(), home);
     defer state.deinit();
-    try state.seed(testing.anthropic_api_key, "claude-opus-5", .low);
+    try state.seed(testing.anthropic, "claude-opus-5", .low);
     const lock_path = try json_store.lockPath(gpa, state.path);
     defer gpa.free(lock_path);
     {
@@ -464,18 +464,18 @@ test "temporary store contention leaves project-state saving enabled" {
         defer held.close(io);
         try std.testing.expectError(
             error.StoreBusy,
-            state.record(testing.openai_api_key, "gpt-5.6-luna", .high),
+            state.record(testing.openai, "gpt-5.6-luna", .high),
         );
     }
 
-    try state.record(testing.anthropic_api_key, "claude-opus-5", .low);
+    try state.record(testing.anthropic, "claude-opus-5", .low);
     var file = (try json_store.open(gpa, io, state.path)).?;
     defer file.deinit();
     const entry = file.entry("/work").?;
-    try std.testing.expectEqualStrings("anthropic-api-key", entry.get("account").?.string);
+    try std.testing.expectEqualStrings("anthropic", entry.get("account").?.string);
     try std.testing.expectEqualStrings(
         "gpt-5.6-luna",
-        entry.get("models").?.object.get("openai-api-key").?.string,
+        entry.get("models").?.object.get("openai").?.string,
     );
 }
 
@@ -498,7 +498,7 @@ test "a save beyond the project cap drops the oldest project" {
 
     var state = try openForTest(gpa, io, home);
     defer state.deinit();
-    try state.record(testing.anthropic_api_key, "claude-opus-5", .high);
+    try state.record(testing.anthropic, "claude-opus-5", .high);
     var file = (try json_store.open(gpa, io, state.path)).?;
     defer file.deinit();
     try std.testing.expect(file.entry("/p0") == null);
@@ -520,9 +520,9 @@ test "a corrupt file survives a refused write" {
     defer state.deinit();
     try std.testing.expectError(
         error.CorruptStore,
-        state.record(testing.anthropic_api_key, "claude-opus-5", .high),
+        state.record(testing.anthropic, "claude-opus-5", .high),
     );
-    try state.record(testing.anthropic_api_key, "claude-opus-5", .low);
+    try state.record(testing.anthropic, "claude-opus-5", .low);
     const data = try std.Io.Dir.cwd().readFileAlloc(io, state.path, gpa, .unlimited);
     defer gpa.free(data);
     try std.testing.expectEqualStrings("{ not json", data);

@@ -19,9 +19,8 @@ reaches them only through `application`.
   seam, retry policy, and shared actor helpers. It names no vendor. Account identifiers and
   reasoning payloads stay opaque.
 - `lib/providers` implements the provider seam. It owns the HTTP transport, SSE engine, credential
-  seam, and one dialect per wire: Responses, Messages, and Gemini. A dialect builds requests,
-  classifies failures, and decodes frames into core events. A per-account switch is a dialect
-  option.
+  seam, and one dialect per wire: Responses and Messages. A dialect builds requests, classifies
+  failures, and decodes frames into core events. A per-account switch is a dialect option.
 - `lib/tools` implements the tool seam. It owns the tool registry, required-skill checks, the write
   sandbox of the tools, the report pipe of a subagent, and the process-wide list of running
   commands. Tool outputs separate model content from the conditions and measures that a client

@@ -37,6 +37,7 @@ const Location = struct {
 
 const SaveOptions = struct {
     keys_max: ?usize = null,
+    overwrite_corrupt: bool = false,
 };
 
 const Condition = struct {
@@ -120,20 +121,6 @@ pub fn remove(gpa: std.mem.Allocator, io: std.Io, location: *const Location) Sav
     try rewrite(gpa, io, location, null, .{});
 }
 
-pub fn replace(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    value: anytype,
-) SaveError!void {
-    try ensureParent(io, path);
-    var lock_file = try lockFile(gpa, io, path);
-    defer lock_file.close(io);
-    const body = try std.json.Stringify.valueAlloc(gpa, value, .{});
-    defer gpa.free(body);
-    try replaceFile(io, path, body);
-}
-
 pub fn saveMatchingString(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -193,7 +180,13 @@ fn rewrite(
     defer if (existing) |data| gpa.free(data);
     if (existing == null and @TypeOf(entry) == @TypeOf(null)) return;
 
-    const body = try serialize(gpa, existing, location.key, entry, options);
+    const body = serialize(gpa, existing, location.key, entry, options) catch |err| switch (err) {
+        error.CorruptStore => if (options.overwrite_corrupt)
+            try serialize(gpa, null, location.key, entry, options)
+        else
+            return err,
+        error.OutOfMemory => return err,
+    };
     defer gpa.free(body);
     try replaceFile(io, path, body);
 }
@@ -347,8 +340,8 @@ test "serialize adds an entry, preserving other keys" {
 
     const merged = try serialize(
         gpa,
-        "{\"openai-plan\":{\"access\":\"keep\"}}",
-        "anthropic-plan",
+        "{\"openai-codex\":{\"access\":\"keep\"}}",
+        "anthropic-claude",
         entry,
         .{},
     );
@@ -358,9 +351,9 @@ test "serialize adds an entry, preserving other keys" {
     const root = parsed.value.object;
     try std.testing.expectEqualStrings(
         "keep",
-        root.get("openai-plan").?.object.get("access").?.string,
+        root.get("openai-codex").?.object.get("access").?.string,
     );
-    const added = root.get("anthropic-plan").?.object;
+    const added = root.get("anthropic-claude").?.object;
     try std.testing.expectEqualStrings("at", added.get("access").?.string);
     try std.testing.expectEqual(@as(i64, 1234), added.get("expires_ms").?.integer);
 }
@@ -369,21 +362,21 @@ test "serialize from nothing writes just the entry, and replaces its own" {
     const gpa = std.testing.allocator;
     const entry: TestEntry = .{ .access = "new", .refresh = "rt", .expires_ms = 1 };
 
-    const fresh = try serialize(gpa, null, "openai-plan", entry, .{});
+    const fresh = try serialize(gpa, null, "openai-codex", entry, .{});
     defer gpa.free(fresh);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, fresh, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed.value.object.count());
     try std.testing.expectEqualStrings(
         "new",
-        parsed.value.object.get("openai-plan").?.object.get("access").?.string,
+        parsed.value.object.get("openai-codex").?.object.get("access").?.string,
     );
 
     const replaced = try serialize(
         gpa,
-        "{\"anthropic-plan\":{\"access\":\"keep\"}," ++
-            "\"openai-plan\":{\"access\":\"old\"}}",
-        "openai-plan",
+        "{\"anthropic-claude\":{\"access\":\"keep\"}," ++
+            "\"openai-codex\":{\"access\":\"old\"}}",
+        "openai-codex",
         entry,
         .{},
     );
@@ -392,11 +385,11 @@ test "serialize from nothing writes just the entry, and replaces its own" {
     defer parsed_replaced.deinit();
     try std.testing.expectEqualStrings(
         "keep",
-        parsed_replaced.value.object.get("anthropic-plan").?.object.get("access").?.string,
+        parsed_replaced.value.object.get("anthropic-claude").?.object.get("access").?.string,
     );
     try std.testing.expectEqualStrings(
         "new",
-        parsed_replaced.value.object.get("openai-plan").?.object.get("access").?.string,
+        parsed_replaced.value.object.get("openai-codex").?.object.get("access").?.string,
     );
 }
 
@@ -406,11 +399,11 @@ test "serialize errors on an unparseable or non-object existing file" {
 
     try std.testing.expectError(
         error.CorruptStore,
-        serialize(gpa, "{ not valid json", "openai-plan", entry, .{}),
+        serialize(gpa, "{ not valid json", "openai-codex", entry, .{}),
     );
     try std.testing.expectError(
         error.CorruptStore,
-        serialize(gpa, "[1,2,3]", "openai-plan", entry, .{}),
+        serialize(gpa, "[1,2,3]", "openai-codex", entry, .{}),
     );
 }
 
@@ -418,9 +411,9 @@ test "serialize drops a key, preserving other keys" {
     const gpa = std.testing.allocator;
     const merged = try serialize(
         gpa,
-        "{\"anthropic-plan\":{\"access\":\"a\"}," ++
-            "\"openai-plan\":{\"access\":\"o\"}}",
-        "openai-plan",
+        "{\"anthropic-claude\":{\"access\":\"a\"}," ++
+            "\"openai-codex\":{\"access\":\"o\"}}",
+        "openai-codex",
         null,
         .{},
     );
@@ -428,13 +421,13 @@ test "serialize drops a key, preserving other keys" {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, merged, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
-    try std.testing.expect(root.get("openai-plan") == null);
+    try std.testing.expect(root.get("openai-codex") == null);
     try std.testing.expectEqualStrings(
         "a",
-        root.get("anthropic-plan").?.object.get("access").?.string,
+        root.get("anthropic-claude").?.object.get("access").?.string,
     );
 
-    const emptied = try serialize(gpa, merged, "anthropic-plan", null, .{});
+    const emptied = try serialize(gpa, merged, "anthropic-claude", null, .{});
     defer gpa.free(emptied);
     var parsed_empty = try std.json.parseFromSlice(std.json.Value, gpa, emptied, .{});
     defer parsed_empty.deinit();
@@ -507,14 +500,14 @@ test "save replaces the file atomically at owner-only permissions" {
     const path = try testing.tmpPath(&path_buffer, &tmp, "auth.json");
     const entry: TestEntry = .{ .access = "at", .refresh = "rt", .expires_ms = 1 };
 
-    try save(gpa, io, &.{ .path = path, .key = "openai-plan" }, entry, .{});
+    try save(gpa, io, &.{ .path = path, .key = "openai-codex" }, entry, .{});
     const before = try tmp.dir.statFile(io, "auth.json", .{});
     try std.testing.expectEqual(
         @as(std.posix.mode_t, 0o600),
         before.permissions.toMode() & 0o777,
     );
 
-    try save(gpa, io, &.{ .path = path, .key = "anthropic-plan" }, entry, .{});
+    try save(gpa, io, &.{ .path = path, .key = "anthropic-claude" }, entry, .{});
     const after = try tmp.dir.statFile(io, "auth.json", .{});
     try std.testing.expect(before.inode != after.inode);
 
@@ -522,11 +515,11 @@ test "save replaces the file atomically at owner-only permissions" {
     defer file.deinit();
     try std.testing.expectEqualStrings(
         "at",
-        file.entry("openai-plan").?.get("access").?.string,
+        file.entry("openai-codex").?.get("access").?.string,
     );
     try std.testing.expectEqualStrings(
         "at",
-        file.entry("anthropic-plan").?.get("access").?.string,
+        file.entry("anthropic-claude").?.get("access").?.string,
     );
 }
 
@@ -541,42 +534,17 @@ test "remove drops only its key on disk, and a missing file opens as null" {
 
     try std.testing.expect((try open(gpa, io, path)) == null);
 
-    try save(gpa, io, &.{ .path = path, .key = "openai-plan" }, entry, .{});
-    try save(gpa, io, &.{ .path = path, .key = "anthropic-plan" }, entry, .{});
-    try remove(gpa, io, &.{ .path = path, .key = "openai-plan" });
+    try save(gpa, io, &.{ .path = path, .key = "openai-codex" }, entry, .{});
+    try save(gpa, io, &.{ .path = path, .key = "anthropic-claude" }, entry, .{});
+    try remove(gpa, io, &.{ .path = path, .key = "openai-codex" });
 
     var file = (try open(gpa, io, path)).?;
     defer file.deinit();
-    try std.testing.expect(file.entry("openai-plan") == null);
+    try std.testing.expect(file.entry("openai-codex") == null);
     try std.testing.expectEqualStrings(
         "at",
-        file.entry("anthropic-plan").?.get("access").?.string,
+        file.entry("anthropic-claude").?.get("access").?.string,
     );
-}
-
-test "a replacement writes the whole file over every key and over a corrupt file" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [128]u8 = undefined;
-    const path = try testing.tmpPath(&path_buffer, &tmp, "metadata.json");
-    const entry: TestEntry = .{ .access = "at", .refresh = "rt", .expires_ms = 1 };
-
-    try save(gpa, io, &.{ .path = path, .key = "anthropic" }, entry, .{});
-    try replace(gpa, io, path, .{ .openai = entry });
-    {
-        var file = (try open(gpa, io, path)).?;
-        defer file.deinit();
-        try std.testing.expect(file.entry("anthropic") == null);
-        try std.testing.expectEqualStrings("at", file.entry("openai").?.get("access").?.string);
-    }
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "metadata.json", .data = "{ not json" });
-    try replace(gpa, io, path, .{ .xai = entry });
-    var file = (try open(gpa, io, path)).?;
-    defer file.deinit();
-    try std.testing.expectEqualStrings("at", file.entry("xai").?.get("access").?.string);
 }
 
 test "a conditional removal keeps a replacement entry" {
@@ -589,10 +557,10 @@ test "a conditional removal keeps a replacement entry" {
     const original: TestEntry = .{ .access = "a1", .refresh = "r1", .expires_ms = 1 };
     const replacement: TestEntry = .{ .access = "a2", .refresh = "r2", .expires_ms = 2 };
 
-    try save(gpa, io, &.{ .path = path, .key = "anthropic-plan" }, original, .{});
-    try save(gpa, io, &.{ .path = path, .key = "anthropic-plan" }, replacement, .{});
+    try save(gpa, io, &.{ .path = path, .key = "anthropic-claude" }, original, .{});
+    try save(gpa, io, &.{ .path = path, .key = "anthropic-claude" }, replacement, .{});
     const replacement_removed = try removeMatchingString(gpa, io, path, &.{
-        .key = "anthropic-plan",
+        .key = "anthropic-claude",
         .field = "refresh",
         .expected = "r1",
     });
@@ -603,19 +571,19 @@ test "a conditional removal keeps a replacement entry" {
         defer file.deinit();
         try std.testing.expectEqualStrings(
             "r2",
-            file.entry("anthropic-plan").?.get("refresh").?.string,
+            file.entry("anthropic-claude").?.get("refresh").?.string,
         );
     }
 
     const removed = try removeMatchingString(gpa, io, path, &.{
-        .key = "anthropic-plan",
+        .key = "anthropic-claude",
         .field = "refresh",
         .expected = "r2",
     });
     try std.testing.expect(removed);
     var file = (try open(gpa, io, path)).?;
     defer file.deinit();
-    try std.testing.expect(file.entry("anthropic-plan") == null);
+    try std.testing.expect(file.entry("anthropic-claude") == null);
 }
 
 test "open, save, and remove refuse a corrupt file, leaving it intact on disk" {
@@ -631,11 +599,11 @@ test "open, save, and remove refuse a corrupt file, leaving it intact on disk" {
     try std.testing.expectError(error.CorruptStore, open(gpa, io, path));
     try std.testing.expectError(
         error.CorruptStore,
-        save(gpa, io, &.{ .path = path, .key = "openai-plan" }, entry, .{}),
+        save(gpa, io, &.{ .path = path, .key = "openai-codex" }, entry, .{}),
     );
     try std.testing.expectError(error.CorruptStore, remove(gpa, io, &.{
         .path = path,
-        .key = "openai-plan",
+        .key = "openai-codex",
     }));
 
     const data = try tmp.dir.readFileAlloc(io, "auth.json", gpa, .unlimited);

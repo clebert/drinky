@@ -9,7 +9,7 @@ const oauth = @import("oauth.zig");
 
 const create_key_url = "https://api.anthropic.com/api/oauth/claude_cli/create_api_key";
 
-pub const sign_in: store.SignIn = .{ .callback = .state };
+pub const sign_in: store.SignIn = .callback;
 pub const secret: store.Secret = .api_key;
 pub const callback_port = 53693;
 

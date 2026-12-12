@@ -82,7 +82,6 @@ const vtable: Dialect.VTable = .{
     .quota = quota,
     .reset = reset,
     .decode = decode,
-    .finish = finish,
 };
 
 const Slot = struct {
@@ -130,7 +129,7 @@ fn prepare(
     arena: std.mem.Allocator,
     request: *const core.Provider.Request,
     token: []const u8,
-) Dialect.Error!Transport.Request {
+) error{OutOfMemory}!Transport.Request {
     const self: *Responses = @ptrCast(@alignCast(ptr));
     var prepared: Transport.Request = .{
         .url = self.options.endpoint,
@@ -397,16 +396,6 @@ fn reset(ptr: *anyopaque) void {
     self.call_named = false;
 }
 
-fn finish(
-    ptr: *anyopaque,
-    arena: std.mem.Allocator,
-    events: *Dialect.Events,
-) error{OutOfMemory}!void {
-    _ = ptr;
-    _ = arena;
-    _ = events;
-}
-
 fn clearItemIds(self: *Responses) void {
     var ids = self.completed_item_ids.keyIterator();
     while (ids.next()) |id| self.gpa.free(id.*);
@@ -502,7 +491,6 @@ fn terminal(
     if (reason == .complete and self.incomplete_message) self.reply.reject(.invalid);
     if (completedUsage(object)) |usage| {
         mergeUsage(&self.reply.usage, usage);
-        self.reply.usage.cost_usd = json.amountUsd(usage.getPtr("cost"));
         try events.append(arena, .{ .usage = self.reply.usage });
     }
     try self.reply.end(arena, events, reason);
@@ -1004,7 +992,7 @@ test "the body names the model, the instructions, the effort, the tools, and the
 }
 
 const test_options: Options = .{
-    .account = "xai-api-key",
+    .account = "xai",
     .endpoint = "https://api.x.ai/v1/responses",
 };
 
@@ -1107,7 +1095,7 @@ test "the system message switch sends the system prompt as the first developer m
     const items = [_]core.Conversation.Item{.{ .message = .{ .role = .user, .text = "hi" } }};
     const request = testRequest(&items, null);
     const moved = try Rig.body(.{
-        .account = "openai-api-key",
+        .account = "openai",
         .endpoint = "e",
         .switches = .{ .system_message = true },
     }, &request);
@@ -1133,7 +1121,7 @@ test "a Codex request names a cache key that fits a header in the session header
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var codex: Responses = .init(std.testing.allocator, .{
-        .account = "openai-plan",
+        .account = "openai-codex",
         .endpoint = "https://chatgpt.com/backend-api/codex/responses",
         .codex_account_id = "acct-1234",
     });
@@ -1193,26 +1181,26 @@ test "tool call arguments go out as a JSON string and a failed result takes the 
 
 test "the body replays only the complete proof of its own account" {
     const items = [_]core.Conversation.Item{
-        try proofItem("openai-plan", &.{
+        try proofItem("openai-codex", &.{
             .id = "rs_1",
             .text = "weigh it",
             .encrypted_content = "enc",
         }),
-        try proofItem("openai-api-key", &.{
+        try proofItem("openai", &.{
             .id = "rs_other",
             .text = "foreign",
             .encrypted_content = "other",
         }),
-        try proofItem("openai-plan", &.{ .id = "rs_2", .text = "no blob" }),
+        try proofItem("openai-codex", &.{ .id = "rs_2", .text = "no blob" }),
         .{ .reasoning = .{
-            .account = "openai-plan",
+            .account = "openai-codex",
             .payload = try std.testing.allocator.dupe(u8, "not json"),
         } },
         .{ .message = .{ .role = .assistant, .text = "done" } },
     };
     defer freeProofs(&items);
     const parsed = try Rig.body(
-        .{ .account = "openai-plan", .endpoint = "e" },
+        .{ .account = "openai-codex", .endpoint = "e" },
         &testRequest(&items, null),
     );
     defer parsed.deinit();
@@ -1231,14 +1219,14 @@ test "the body replays only the complete proof of its own account" {
 const golden_items = [_]core.Conversation.Item{
     .{ .message = .{ .role = .user, .text = "first" } },
     .{ .reasoning = .{
-        .account = "xai-api-key",
+        .account = "xai",
         .payload = "{\"id\":\"rs_1\",\"text\":\"think\",\"encrypted_content\":\"enc1\"}",
     } },
     .{ .tool_call = .{ .id = "call_1", .name = "read", .arguments = "{\"path\":\"a.zig\"}" } },
     .{ .message = .{ .role = .assistant, .text = "checking" } },
     .{ .tool_result = .{ .call_id = "call_1", .output = .{ .content = "contents" } } },
     .{ .reasoning = .{
-        .account = "xai-api-key",
+        .account = "xai",
         .payload = "{\"id\":\"rs_2\",\"encrypted_content\":\"enc2\"}",
     } },
     .{ .tool_call = .{ .id = "call_2", .name = "write", .arguments = "{\"path\":\"b\"}" } },
@@ -1247,7 +1235,7 @@ const golden_items = [_]core.Conversation.Item{
         .conditions = .initOne(.failed),
     } } },
     .{ .reasoning = .{
-        .account = "openai-plan",
+        .account = "openai-codex",
         .payload = "{\"id\":\"rs_3\",\"text\":\"foreign\",\"encrypted_content\":\"enc3\"}",
     } },
     .{ .message = .{ .role = .assistant, .text = "all set" } },
@@ -1283,24 +1271,24 @@ test "the golden bytes keep the Responses wire shape stable" {
 
 test "a routed request requires its parameters and replays plain reasoning" {
     const items = [_]core.Conversation.Item{
-        try proofItem("openrouter-api-key", &.{
+        try proofItem("openrouter", &.{
             .id = "rs_or",
             .text = "think",
             .encrypted_content = "enc",
             .raw_text = "raw reasoning",
         }),
-        try proofItem("openrouter-api", &.{
+        try proofItem("deepseek", &.{
             .id = "rs_foreign",
             .text = "foreign summary",
             .raw_text = "foreign reasoning",
         }),
-        try proofItem("openrouter-api-key", &.{ .id = "rs_plain", .raw_text = "plain reasoning" }),
+        try proofItem("openrouter", &.{ .id = "rs_plain", .raw_text = "plain reasoning" }),
     };
     defer freeProofs(&items);
     var request = testRequest(&items, null);
     request.tools = &testing.tools;
     const parsed = try Rig.body(.{
-        .account = "openrouter-api-key",
+        .account = "openrouter",
         .endpoint = "e",
         .switches = .{ .plain_reasoning = true, .require_parameters = true },
     }, &request);
@@ -1321,7 +1309,7 @@ test "a routed request requires its parameters and replays plain reasoning" {
     try std.testing.expectEqualStrings("reasoning_text", plain_part.get("type").?.string);
     try std.testing.expectEqualStrings("plain reasoning", plain_part.get("text").?.string);
 
-    const strict = try Rig.body(.{ .account = "openrouter-api-key", .endpoint = "e" }, &request);
+    const strict = try Rig.body(.{ .account = "openrouter", .endpoint = "e" }, &request);
     defer strict.deinit();
     try std.testing.expect(strict.value.object.get("parallel_tool_calls").?.bool);
     try std.testing.expect(strict.value.object.get("provider") == null);
@@ -1337,7 +1325,7 @@ test "prepare sends the bearer token, the event-stream accept, and the Codex ide
     defer arena.deinit();
     const request = testRequest(&.{}, null);
     var codex: Responses = .init(std.testing.allocator, .{
-        .account = "openai-plan",
+        .account = "openai-codex",
         .endpoint = "https://chatgpt.com/backend-api/codex/responses",
         .codex_account_id = "acct-1234",
     });
@@ -1577,7 +1565,7 @@ test "reasoning parts stream with a start each, and the done item carries the pr
         \\reasoning_started
         \\reasoning:b
         \\reasoning:c
-        \\proof:xai-api-key:{"id":"rs_1","text":"x\n\ny","encrypted_content":"enc","raw_text":""}
+        \\proof:xai:{"id":"rs_1","text":"x\n\ny","encrypted_content":"enc","raw_text":""}
         \\
     );
 }
@@ -1653,7 +1641,7 @@ test "a new reasoning item, a rising index, and answer text each start a new par
     try rig.frames.expect(
         \\reasoning_started
         \\reasoning:**a**
-        \\proof:xai-api-key:{"id":"rs_1","text":"**a**","encrypted_content":"enc","raw_text":""}
+        \\proof:xai:{"id":"rs_1","text":"**a**","encrypted_content":"enc","raw_text":""}
         \\reasoning_started
         \\reasoning:**b**
         \\reasoning_started
@@ -1681,7 +1669,7 @@ test "empty reasoning without encryption keeps the answer of a plain account" {
     for (payloads) |payload| {
         var rig: Rig = undefined;
         rig.init(.{
-            .account = "openrouter-api-key",
+            .account = "openrouter",
             .endpoint = "e",
             .switches = .{ .plain_reasoning = true },
         });
@@ -1708,7 +1696,7 @@ test "empty reasoning without encryption keeps the answer of a plain account" {
 test "a plain account keeps the reasoning text of an item without encryption" {
     var rig: Rig = undefined;
     rig.init(.{
-        .account = "deepseek-api-key",
+        .account = "deepseek",
         .endpoint = "e",
         .switches = .{ .plain_reasoning = true },
     });
@@ -1719,45 +1707,9 @@ test "a plain account keeps the reasoning text of an item without encryption" {
         \\"text":"raw"}]}}
     });
     try rig.frames.expect(
-        \\proof:deepseek-api-key:{"id":"rs_1","text":"sum","encrypted_content":"","raw_text":"raw"}
+        \\proof:deepseek:{"id":"rs_1","text":"sum","encrypted_content":"","raw_text":"raw"}
         \\
     );
-}
-
-test "the terminal cost accepts numeric strings and preserves small charges" {
-    const cases = [_]struct { value: []const u8, expected: []const u8 }{
-        .{ .value = "0.000123", .expected = "|0.000123" },
-        .{ .value = "\"0.000123\"", .expected = "|0.000123" },
-        .{ .value = "\"1.23e-4\"", .expected = "|0.000123" },
-        .{ .value = "0", .expected = "|0" },
-        .{ .value = "1", .expected = "|1" },
-        .{ .value = "1e9", .expected = "|1000000000" },
-        .{ .value = "null", .expected = "" },
-        .{ .value = "true", .expected = "" },
-        .{ .value = "\"bad\"", .expected = "" },
-        .{ .value = "\"nan\"", .expected = "" },
-        .{ .value = "\"inf\"", .expected = "" },
-        .{ .value = "-0.1", .expected = "" },
-        .{ .value = "1e999", .expected = "" },
-        .{ .value = "1e10", .expected = "" },
-    };
-    for (cases) |case| {
-        var rig: Rig = undefined;
-        rig.init(test_options);
-        defer rig.deinit();
-        const payload = try std.testing.allocator.print(
-            "{{\"type\":\"response.completed\",\"response\":{{\"usage\":{{\"cost\":{s}}}}}}}",
-            .{case.value},
-        );
-        defer std.testing.allocator.free(payload);
-        try rig.frames.feed(&.{payload});
-        const expected = try std.testing.allocator.print(
-            "usage:0/0/0/0{s}\nstopped:complete|\n",
-            .{case.expected},
-        );
-        defer std.testing.allocator.free(expected);
-        try rig.frames.expect(expected);
-    }
 }
 
 test "an invalid completed reasoning item latches through the terminal usage" {

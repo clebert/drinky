@@ -623,7 +623,6 @@ fn writeEvent(writer: *std.Io.Writer, event: *const Session.Event) std.Io.Writer
             usage.cache_read,
             usage.cache_write,
         }),
-        .cost => |amount| try writer.print("cost:{d}", .{amount}),
         .quota => |quota| try writer.print("quota:{d}", .{
             if (quota.primary) |window| window.used_percent else -1,
         }),

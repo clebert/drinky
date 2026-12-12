@@ -140,7 +140,7 @@ const ServerRow = struct {
 
 const SignInState = struct {
     active: bool,
-    signed_in: ?[]const u8,
+    signed_in: bool,
     load_failed: bool,
 };
 
@@ -210,14 +210,6 @@ fn onlyMatch(facts: []const application.query.Account, maybe_vendor: ?usize) ?us
         only = index;
     }
     return only;
-}
-
-pub fn signsOut(fact: *const application.query.Account) bool {
-    if (!fact.authenticated) return false;
-    return switch (fact.credential) {
-        .login, .key => true,
-        .key_file => false,
-    };
 }
 
 pub fn forAccount(facts: []const application.query.Account, account: usize) Step {
@@ -333,10 +325,7 @@ pub fn show(
                 if (active) shown.current = index;
                 try self.addSignInRow(.{ .sign_in = index }, fact.id, &.{
                     .active = active,
-                    .signed_in = if (fact.authenticated) switch (fact.credential) {
-                        .login, .key => signed_in_tag,
-                        .key_file => "Set",
-                    } else null,
+                    .signed_in = fact.authenticated,
                     .load_failed = fact.load_failed,
                 });
             }
@@ -344,7 +333,7 @@ pub fn show(
         .logout => {
             try self.setTitle("Sign out", .{});
             for (&facts, 0..) |*fact, index| {
-                if (!signsOut(fact)) continue;
+                if (!fact.authenticated) continue;
                 try self.addRow(.{ .sign_out = index }, &.{ .name = fact.id });
             }
         },
@@ -493,7 +482,7 @@ fn showServers(
             },
             .sign_in => try self.addSignInRow(item, row.name, &.{
                 .active = active == index,
-                .signed_in = if (row.authenticated) signed_in_tag else null,
+                .signed_in = row.authenticated,
                 .load_failed = row.load_failed,
             }),
             .sign_out => try self.addRow(item, &.{ .name = row.name }),
@@ -508,13 +497,16 @@ fn addSignInRow(
     name: []const u8,
     state: *const SignInState,
 ) error{OutOfMemory}!void {
-    const fallback: ?[]const u8 = if (state.load_failed) not_loaded_tag else null;
-    const tag: ?[]const u8 = if (state.active) null else state.signed_in orelse fallback;
-    try self.addRow(item, &.{
-        .name = name,
-        .tag = tag,
-        .tag_pressure = !state.active and state.signed_in == null and state.load_failed,
-    });
+    const unloaded = !state.active and !state.signed_in and state.load_failed;
+    const tag: ?[]const u8 = if (state.active)
+        null
+    else if (state.signed_in)
+        signed_in_tag
+    else if (unloaded)
+        not_loaded_tag
+    else
+        null;
+    try self.addRow(item, &.{ .name = name, .tag = tag, .tag_pressure = unloaded });
 }
 
 fn same(maybe_name: ?[]const u8, name: []const u8) bool {
@@ -640,13 +632,13 @@ fn firstSentence(description: []const u8) []const u8 {
 test "the model flow resolves single choices and lists vendors, accounts, and model rows" {
     var rig: application.testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "anthropic-api-key", "sk-ant" }},
-        .store = "{\"anthropic-plan\":{\"access\":\"a\",\"refresh\":\"r\"," ++
+        .keys = &.{.{ "anthropic", "sk-ant" }},
+        .store = "{\"anthropic-claude\":{\"access\":\"a\",\"refresh\":\"r\"," ++
             "\"expires_ms\":4102444800000}}",
         .models = &.{
-            .{ .account = accounts.testing.openai_api_key, .names = &.{"gpt-5.6-sol"} },
+            .{ .account = accounts.testing.openai, .names = &.{"gpt-5.6-sol"} },
             .{
-                .account = accounts.testing.anthropic_api_key,
+                .account = accounts.testing.anthropic,
                 .names = &.{ "claude-fable-5", "claude-sonnet-4-6" },
             },
         },
@@ -664,13 +656,13 @@ test "the model flow resolves single choices and lists vendors, accounts, and mo
 
     const step = resolve(rig.controller, .{ .account = vendor });
     const listed = try flow.show(rig.controller, &choice, step);
-    try expectRows(&listed, "Account", &.{ "anthropic-plan", "anthropic-api-key" });
+    try expectRows(&listed, "Account", &.{ "anthropic-claude", "anthropic" });
     try std.testing.expect(listed.current == null);
 
     const models = try flow.show(rig.controller, &choice, .{
-        .models = accounts.testing.anthropic_api_key,
+        .models = accounts.testing.anthropic,
     });
-    try expectRows(&models, "Model: anthropic-api-key", &.{
+    try expectRows(&models, "Model: anthropic", &.{
         "Refresh the model list",
         "claude-fable-5",
         "claude-sonnet-4-6",
@@ -679,24 +671,24 @@ test "the model flow resolves single choices and lists vendors, accounts, and mo
     try std.testing.expect(models.options[1].extra_pressure);
     try std.testing.expectEqual(@as(?usize, 1), models.preselected);
     try std.testing.expect(models.current == null);
-    try std.testing.expectEqual(accounts.testing.anthropic_api_key, flow.target(0).fetch.account);
+    try std.testing.expectEqual(accounts.testing.anthropic, flow.target(0).fetch.account);
     try std.testing.expect(flow.target(0).fetch.server == null);
     try std.testing.expectEqualStrings("claude-sonnet-4-6", flow.target(2).model.name);
 
     const empty = try flow.show(rig.controller, &choice, .{
-        .models = accounts.testing.anthropic_plan,
+        .models = accounts.testing.anthropic_claude,
     });
-    try expectRows(&empty, "Model: anthropic-plan", &.{"Fetch the model list"});
+    try expectRows(&empty, "Model: anthropic-claude", &.{"Fetch the model list"});
 
     var alone: application.testing.Rig = undefined;
     try alone.init(&.{});
     defer alone.deinit();
     try std.testing.expectEqual(
-        Step{ .models = accounts.testing.openai_api_key },
+        Step{ .models = accounts.testing.openai },
         resolve(alone.controller, .vendor),
     );
     const own = try flow.show(alone.controller, &try currentChoice(&alone), .{
-        .models = accounts.testing.openai_api_key,
+        .models = accounts.testing.openai,
     });
     try std.testing.expectEqual(@as(?usize, 1), own.current);
 }
@@ -705,13 +697,13 @@ test "the current mark follows the active account and not only the model name" {
     var rig: application.testing.Rig = undefined;
     try rig.init(&.{
         .authenticated = false,
-        .keys = &.{.{ "anthropic-api-key", "sk-ant" }},
-        .store = "{\"anthropic-plan\":{\"access\":\"a\",\"refresh\":\"r\"," ++
+        .keys = &.{.{ "anthropic", "sk-ant" }},
+        .store = "{\"anthropic-claude\":{\"access\":\"a\",\"refresh\":\"r\"," ++
             "\"expires_ms\":4102444800000}}",
-        .selected_account = accounts.testing.anthropic_plan,
+        .selected_account = accounts.testing.anthropic_claude,
         .models = &.{
-            .{ .account = accounts.testing.anthropic_plan, .names = &.{"claude-sonnet-4-6"} },
-            .{ .account = accounts.testing.anthropic_api_key, .names = &.{"claude-sonnet-4-6"} },
+            .{ .account = accounts.testing.anthropic_claude, .names = &.{"claude-sonnet-4-6"} },
+            .{ .account = accounts.testing.anthropic, .names = &.{"claude-sonnet-4-6"} },
         },
     });
     defer rig.deinit();
@@ -720,14 +712,14 @@ test "the current mark follows the active account and not only the model name" {
     defer flow.deinit();
     const step = resolve(rig.controller, .vendor);
     const listed = try flow.show(rig.controller, &choice, step);
-    try expectRows(&listed, "Account", &.{ "anthropic-plan", "anthropic-api-key" });
+    try expectRows(&listed, "Account", &.{ "anthropic-claude", "anthropic" });
     try std.testing.expectEqual(@as(?usize, 0), listed.current);
     const plan = try flow.show(rig.controller, &choice, .{
-        .models = accounts.testing.anthropic_plan,
+        .models = accounts.testing.anthropic_claude,
     });
     try std.testing.expectEqual(@as(?usize, 1), plan.current);
     const key = try flow.show(rig.controller, &choice, .{
-        .models = accounts.testing.anthropic_api_key,
+        .models = accounts.testing.anthropic,
     });
     try std.testing.expect(key.current == null);
 }
@@ -735,21 +727,21 @@ test "the current mark follows the active account and not only the model name" {
 test "the author step ranks authors and preselects a remembered author absent from the list" {
     var rig: application.testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "openrouter-api-key", "sk-or" }},
+        .keys = &.{.{ "openrouter", "sk-or" }},
         .remembered = &.{.{
-            .account = accounts.testing.openrouter_api_key,
+            .account = accounts.testing.openrouter,
             .name = "beta/gone",
         }},
-        .files = &.{.{ ".drinky/metadata.json", ranked_metadata }},
+        .files = &.{.{ ".drinky/models.json", ranked_models }},
     });
     defer rig.deinit();
     var choice = try currentChoice(&rig);
     var flow: Flow = .init(std.testing.allocator);
     defer flow.deinit();
-    const account = accounts.testing.openrouter_api_key;
+    const account = accounts.testing.openrouter;
 
     const authors = try flow.show(rig.controller, &choice, .{ .author = account });
-    try expectRows(&authors, "Author: openrouter-api-key", &.{
+    try expectRows(&authors, "Author: openrouter", &.{
         "Refresh the model list",
         "delta",
         "beta",
@@ -763,7 +755,7 @@ test "the author step ranks authors and preselects a remembered author absent fr
 
     try flow.setAuthor(flow.target(3).author.name);
     const alpha = try flow.show(rig.controller, &choice, .{ .author_models = account });
-    try expectRows(&alpha, "Model: openrouter-api-key", &.{ "alpha/one", "alpha/two" });
+    try expectRows(&alpha, "Model: openrouter", &.{ "alpha/one", "alpha/two" });
     try std.testing.expect(alpha.preselected == null);
 
     try std.testing.expect(rig.send(&.{ .select_model = .{
@@ -782,7 +774,7 @@ test "the author step ranks authors and preselects a remembered author absent fr
     }
 }
 
-const ranked_metadata = metadata: {
+const ranked_models = models: {
     const names = [_][]const u8{
         "gamma/one", "beta/one",  "alpha/one", "beta/two",
         "delta/one", "alpha/two", "delta/two", "delta/three",
@@ -790,10 +782,9 @@ const ranked_metadata = metadata: {
     var text: []const u8 = "{\"openrouter\":{\"models\":[";
     for (names, 0..) |name, index| {
         const separator = if (index == 0) "" else ",";
-        text = text ++ separator ++ "{\"name\":\"" ++ name ++
-            "\",\"context_window\":1,\"tools\":\"supported\"}";
+        text = text ++ separator ++ "{\"name\":\"" ++ name ++ "\",\"context_window\":1}";
     }
-    break :metadata text ++ "]}}";
+    break :models text ++ "]}}";
 };
 
 test "the effort rows mark the current level and each level that the model folds" {
@@ -826,13 +817,9 @@ test "the effort rows mark the current level and each level that the model folds
 test "the sign-in rows mark the active, the signed-in, and the failed accounts" {
     var rig: application.testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{.{ "anthropic-api-key", "sk-ant" }},
-        .variables = &.{
-            .{ "GOOGLE_APPLICATION_CREDENTIALS", "key.json" },
-            .{ "GOOGLE_CLOUD_LOCATION", "europe-west4" },
-        },
-        .store = "{\"anthropic-plan\":{\"access\":\"a\",\"refresh\":\"r\"," ++
-            "\"expires_ms\":4102444800000}}",
+        .keys = &.{.{ "anthropic", "sk-ant" }},
+        .store = "{\"anthropic-claude\":{\"access\":\"a\",\"refresh\":\"r\"," ++
+            "\"expires_ms\":4102444800000},\"xai\":{}}",
     });
     defer rig.deinit();
     var flow: Flow = .init(std.testing.allocator);
@@ -841,13 +828,13 @@ test "the sign-in rows mark the active, the signed-in, and the failed accounts" 
     const login = try flow.show(rig.controller, &choice, .login);
     try std.testing.expectEqualStrings("Sign in", login.title);
     try std.testing.expectEqual(application.query.account_count, login.options.len);
-    try std.testing.expectEqual(@as(?usize, accounts.testing.openai_api_key), login.current);
+    try std.testing.expectEqual(@as(?usize, accounts.testing.openai), login.current);
     const tags = [_]struct { account: usize, tag: ?[]const u8, pressure: bool }{
-        .{ .account = accounts.testing.anthropic_plan, .tag = "Signed in", .pressure = false },
-        .{ .account = accounts.testing.anthropic_api, .tag = null, .pressure = false },
-        .{ .account = accounts.testing.anthropic_api_key, .tag = "Signed in", .pressure = false },
-        .{ .account = accounts.testing.openai_api_key, .tag = null, .pressure = false },
-        .{ .account = accounts.testing.google_cloud_key, .tag = "Not loaded", .pressure = true },
+        .{ .account = accounts.testing.anthropic_claude, .tag = "Signed in", .pressure = false },
+        .{ .account = accounts.testing.anthropic_console, .tag = null, .pressure = false },
+        .{ .account = accounts.testing.anthropic, .tag = "Signed in", .pressure = false },
+        .{ .account = accounts.testing.openai, .tag = null, .pressure = false },
+        .{ .account = accounts.testing.xai, .tag = "Not loaded", .pressure = true },
     };
     for (tags) |case| {
         const option = login.options[case.account];
@@ -858,14 +845,14 @@ test "the sign-in rows mark the active, the signed-in, and the failed accounts" 
         };
         try std.testing.expectEqualStrings(tag, option.tag.?);
     }
-    try std.testing.expectEqual(accounts.testing.anthropic_plan, flow.target(0).sign_in);
+    try std.testing.expectEqual(accounts.testing.anthropic_claude, flow.target(0).sign_in);
     const logout = try flow.show(rig.controller, &choice, .logout);
     try expectRows(
         &logout,
         "Sign out",
-        &.{ "anthropic-plan", "anthropic-api-key", "openai-api-key" },
+        &.{ "anthropic-claude", "anthropic", "openai" },
     );
-    try std.testing.expectEqual(accounts.testing.anthropic_plan, flow.target(0).sign_out);
+    try std.testing.expectEqual(accounts.testing.anthropic_claude, flow.target(0).sign_out);
 }
 
 test "the skill rows sort by name and hold the first sentence of each description" {
@@ -963,7 +950,7 @@ fn checkRows(
 ) !void {
     var flow: Flow = .init(gpa);
     defer flow.deinit();
-    const account = accounts.testing.openai_api_key;
+    const account = accounts.testing.openai;
     const steps = [_]Step{
         .help,
         .vendor,
@@ -984,12 +971,12 @@ fn checkRows(
 test "the server account lists its servers before their models, each purpose with its servers" {
     var rig: application.testing.Rig = undefined;
     try rig.init(&.{
-        .keys = &.{ .{ "server-key/llama", "none" }, .{ "server-key/mlx", "sk-mlx" } },
+        .keys = &.{ .{ "server/llama", "none" }, .{ "server/mlx", "sk-mlx" } },
         .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
             "\"mlx\":{\"base_url\":\"http://b/v1\"},\"vllm\":{\"base_url\":\"http://c/v1\"}}}",
         .files = &.{.{
             ".drinky/models.json",
-            "{\"server-key/llama\":{\"base_url\":\"http://a/v1\",\"models\":" ++
+            "{\"server/llama\":{\"base_url\":\"http://a/v1\",\"models\":" ++
                 "[{\"name\":\"llama/qwen4\"},{\"name\":\"llama/gemma\"}]}}",
         }},
     });
@@ -997,17 +984,17 @@ test "the server account lists its servers before their models, each purpose wit
     const choice = try currentChoice(&rig);
     var flow: Flow = .init(std.testing.allocator);
     defer flow.deinit();
-    const account = accounts.testing.server_key;
+    const account = accounts.testing.server;
 
     const step = forAccount(&rig.controller.listAccounts(), account);
     const servers = try flow.show(rig.controller, &choice, step);
-    try expectRows(&servers, "Server: server-key", &.{ "llama", "mlx" });
+    try expectRows(&servers, "Server: server", &.{ "llama", "mlx" });
     try std.testing.expectEqualStrings("2 models", servers.options[0].extra.?);
     try std.testing.expectEqualStrings("0 models", servers.options[1].extra.?);
 
     try flow.setServer(flow.target(0).server.name);
     const models = try flow.show(rig.controller, &choice, .{ .server_models = account });
-    try expectRows(&models, "Model: server-key/llama", &.{
+    try expectRows(&models, "Model: server/llama", &.{
         "Refresh the model list",
         "llama/qwen4",
         "llama/gemma",
@@ -1018,7 +1005,7 @@ test "the server account lists its servers before their models, each purpose wit
         .account = account,
         .purpose = .sign_in,
     } });
-    try expectRows(&sign_in, "Server: server-key", &.{ "llama", "mlx", "vllm" });
+    try expectRows(&sign_in, "Server: server", &.{ "llama", "mlx", "vllm" });
     try std.testing.expectEqualStrings("Signed in", sign_in.options[0].tag.?);
     try std.testing.expect(sign_in.options[2].tag == null);
 }

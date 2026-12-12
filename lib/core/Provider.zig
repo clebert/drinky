@@ -73,7 +73,6 @@ pub const Usage = struct {
     output: u64 = 0,
     cache_read: u64 = 0,
     cache_write: u64 = 0,
-    cost_usd: ?f64 = null,
 
     pub fn total(self: *const Usage) u64 {
         return self.input +| self.output +| self.cache_read +| self.cache_write;

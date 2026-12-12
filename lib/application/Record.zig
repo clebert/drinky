@@ -623,14 +623,14 @@ test "a sign-in error maps to the reason of its words and keeps its error name" 
         .{ .err = error.ConnectionRefused, .reason = .failed },
     };
     for (cases) |case| {
-        const failure = Event.SignInFailure.from(accounts.testing.anthropic_plan, case.err);
+        const failure = Event.SignInFailure.from(accounts.testing.anthropic_claude, case.err);
         try std.testing.expectEqual(case.reason, failure.reason);
         try std.testing.expectEqualStrings(@errorName(case.err), failure.cause);
     }
 }
 
 test "a model fetch reports a failed fetch, a failed write, and an empty list, and nothing else" {
-    const account = accounts.testing.anthropic_api_key;
+    const account = accounts.testing.anthropic;
     try std.testing.expect(Event.fromRefresh(account, null, &.{ .count = 2 }) == null);
     try std.testing.expectEqualDeep(
         Event{ .models_fetched = .{ .account = account, .count = 0 } },
@@ -678,7 +678,7 @@ test "a failure, an attempt, and an unsaved credential hold no empty text" {
         .delay_ms = 0,
     };
     try std.testing.expectEqual(@as(?[]const u8, null), Event.Attempt.from(&attempt).details);
-    const account = accounts.testing.anthropic_plan;
+    const account = accounts.testing.anthropic_claude;
     const unknown = Event.CredentialsUnsaved.from(account, null, &.{
         .path = "",
         .save_error = error.StoreBusy,

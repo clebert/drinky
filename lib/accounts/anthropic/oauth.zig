@@ -9,7 +9,7 @@ const wire = @import("../oauth/wire.zig");
 const client_id = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const token_url = "https://platform.claude.com/v1/oauth/token";
 
-pub const sign_in: store.SignIn = .{ .callback = .state };
+pub const sign_in: store.SignIn = .callback;
 pub const secret: store.Secret = .access_token;
 pub const callback_port = 53692;
 

@@ -252,7 +252,6 @@ test parse {
     try std.testing.expect(haiku.fold(.high) == null);
     try std.testing.expect(haiku.efforts_denied);
     try std.testing.expectEqual(@as(?u32, 64_000), haiku.tokens_max);
-    try std.testing.expect(haiku.price == null);
 }
 
 test "a malformed entry is skipped" {

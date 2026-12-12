@@ -60,7 +60,7 @@ test "a choice names its account, its model, and the effort the model takes" {
     try std.testing.expect(choice.fold() == null);
     try std.testing.expect(choice.modelName() == null);
 
-    const plan = accounts.Account.index("anthropic-plan").?;
+    const plan = accounts.Account.index("anthropic-claude").?;
     choice.account = plan;
     var model = try accounts.Model.init("claude-opus-5");
     model.addEffort(.low);
@@ -69,7 +69,7 @@ test "a choice names its account, its model, and the effort the model takes" {
     try std.testing.expect(choice.isActive(plan));
     try std.testing.expect(choice.usesModel(plan, "claude-opus-5"));
     try std.testing.expect(!choice.usesModel(plan, "claude-opus-6"));
-    try std.testing.expectEqualStrings("anthropic-plan", choice.accountId().?);
+    try std.testing.expectEqualStrings("anthropic-claude", choice.accountId().?);
     try std.testing.expectEqualStrings("claude-opus-5", choice.modelName().?);
     try std.testing.expectEqual(core.Provider.Effort.high, choice.fold().?);
 
@@ -78,7 +78,7 @@ test "a choice names its account, its model, and the effort the model takes" {
 }
 
 test "two choices are equal when the account, the model, and the effort agree" {
-    const plan = accounts.Account.index("anthropic-plan").?;
+    const plan = accounts.Account.index("anthropic-claude").?;
     const opus = try accounts.Model.init("claude-opus-5");
     const first: Choice = .{ .account = plan, .model = opus, .effort = .high };
     var second = first;

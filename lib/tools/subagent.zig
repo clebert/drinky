@@ -16,15 +16,13 @@ const capture_bytes_max = 8 << 20;
 
 const read_buffer_bytes = 4096;
 
-const drain_reads_max = 64;
-
 const read_only_calls_max = 4;
 
 const common_description = "The subagent answers one prompt in its own conversation. " ++
     "It sees no part of this conversation, so the prompt must hold the whole task. " ++
     "It loads the user and project instructions. It cannot start another subagent. " ++
     "The result holds its final reply. " ++
-    "The call has no time limit. A small lookup costs less without a subagent.";
+    "The call has no time limit. For a small lookup, use the tools directly.";
 
 pub const read_only_spec: core.Tool = .{
     .name = "readonly_subagent",
@@ -192,7 +190,6 @@ fn collect(
     defer closeOwned(io, &failure_files, &failure_owned);
     var reports = try ReportPipe.init();
     defer reports.deinit(io);
-    var decoder: ReportPipe.Decoder = .{};
 
     var tracked = try spawnRun(context, request, &.{
         .input = input_files[0].handle,
@@ -202,10 +199,7 @@ fn collect(
     });
     defer tracked.release();
     var reaped = false;
-    defer if (!reaped) {
-        tracked.stop(io);
-        drainCosts(context, &reports, &decoder);
-    };
+    defer if (!reaped) tracked.stop(io);
     closeAt(io, &input_files, &input_owned, 0);
     closeAt(io, &reply_files, &reply_owned, 1);
     closeAt(io, &failure_files, &failure_owned, 1);
@@ -222,6 +216,7 @@ fn collect(
     };
     closeAt(io, &input_files, &input_owned, 1);
 
+    var decoder: ReportPipe.Decoder = .{};
     var buffer: [read_buffer_bytes]u8 = undefined;
     while (true) {
         const count = reports.reader.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
@@ -241,24 +236,6 @@ fn collect(
     try reply_future.await(io);
     try failure_future.await(io);
     return term;
-}
-
-fn drainCosts(context: *const Context, reports: *ReportPipe, decoder: *ReportPipe.Decoder) void {
-    var buffer: [read_buffer_bytes]u8 = undefined;
-    for (0..drain_reads_max) |_| {
-        const count = reports.readQueued(&buffer) catch return;
-        if (count == 0) return;
-        var offset: usize = 0;
-        while (offset < count) {
-            const decoded = decoder.decode(buffer[offset..count]) catch return;
-            offset += decoded.consumed;
-            const report = decoded.report orelse continue;
-            switch (report) {
-                .cost => |amount| context.sink.emit(context.host.io, &.{ .cost = amount }),
-                .phase, .quota, .credits, .context => {},
-            }
-        }
-    }
 }
 
 fn spawnRun(
@@ -364,7 +341,6 @@ const Phases = struct {
     fn apply(self: *Phases, report: *const ReportPipe.Report) error{OutOfMemory}!void {
         const io = self.context.host.io;
         switch (report.*) {
-            .cost => |amount| self.context.sink.emit(io, &.{ .cost = amount }),
             .quota => |quota| if (self.same_account) {
                 self.context.sink.emit(io, &.{ .quota = quota });
             },
@@ -606,7 +582,7 @@ test "the subagent refuses an unknown effort level and a session without a model
     try testing.expectConditions(&missing, &.{.invalid_arguments});
 }
 
-test "the subagent starts the run with the session values and reports its phases and costs" {
+test "the subagent starts the run with the session values and reports its phases" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -617,13 +593,11 @@ test "the subagent starts the run with the session values and reports its phases
         \\printf '%s\n' "$*" > arguments
         \\cat > prompt
         \\printf '%s' "${DRINKY_BASH:-unset}" > marker
-        \\report="/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\006\002\001\000\003' >"$report"
-        \\printf 'drinky\000\006\001\010\000\000\000\000\000\000\000\004\100' >"$report"
-        \\printf 'drinky\000\006\002\001\000\002' >"$report"
+        \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
         \\printf 'All good.\n'
         \\
     ;
+    try testing.writeReadings(&tmp, &.{ .{ .phase = .writing }, .{ .phase = .thinking } });
     try tmp.dir.writeFile(io, .{
         .sub_path = "drinky",
         .data = script,
@@ -636,7 +610,7 @@ test "the subagent starts the run with the session values and reports its phases
     const inherited = [_:null]?[*:0]const u8{ "PATH=/bin:/usr/bin", "DRINKY_BASH=1" };
     var events: testing.Events = .{};
     defer events.deinit();
-    const variables = Context.sessionVariables("openai-api-key/gpt-5.6-sol", .max);
+    const variables = Context.sessionVariables("openai/gpt-5.6-sol", .max);
     const context: Context = .{
         .gpa = gpa,
         .host = .{
@@ -653,30 +627,19 @@ test "the subagent starts the run with the session values and reports its phases
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings("All good.", result.content);
     try testing.expectConditions(&result, &.{});
-    try expectFile(&tmp, "arguments", "run --model openai-api-key/gpt-5.6-sol --effort max\n");
+    try expectFile(&tmp, "arguments", "run --model openai/gpt-5.6-sol --effort max\n");
     try expectFile(&tmp, "prompt", "Review the change.");
     try expectFile(&tmp, "marker", "unset");
-    try events.expectCosts(&.{2.5});
+    const expected = [_]std.meta.Tag(core.Tool.Progress.Phase){ .starting, .writing, .thinking };
     const recorded = events.recorded();
-    var phases: [3]std.meta.Tag(core.Tool.Progress.Phase) = undefined;
-    var count: usize = 0;
-    for (recorded) |*event| switch (event.*) {
-        .progress => |*progress| {
-            const subagent = &progress.subagent;
-            try std.testing.expectEqualStrings("openai-api-key/gpt-5.6-sol", subagent.agent.model);
-            try std.testing.expectEqual(core.Provider.Effort.max, subagent.agent.effort);
-            try std.testing.expectEqual(@as(u64, count), subagent.reports);
-            phases[count] = std.meta.activeTag(subagent.phase);
-            count += 1;
-        },
-        .cost, .quota, .credits => {},
-    };
-    try std.testing.expectEqual(@as(usize, 3), count);
-    try std.testing.expectEqualSlices(
-        std.meta.Tag(core.Tool.Progress.Phase),
-        &.{ .starting, .writing, .thinking },
-        &phases,
-    );
+    try std.testing.expectEqual(expected.len, recorded.len);
+    for (recorded, expected, 0..) |*event, phase, index| {
+        const subagent = &event.progress.subagent;
+        try std.testing.expectEqualStrings("openai/gpt-5.6-sol", subagent.agent.model);
+        try std.testing.expectEqual(core.Provider.Effort.max, subagent.agent.effort);
+        try std.testing.expectEqual(@as(u64, index), subagent.reports);
+        try std.testing.expectEqual(phase, std.meta.activeTag(subagent.phase));
+    }
 }
 
 fn expectFile(tmp: *std.testing.TmpDir, name: []const u8, expected: []const u8) !void {
@@ -708,19 +671,17 @@ test "the subagent forwards the quota and the credits of a run on the session ac
         .primary = .{ .used_percent = 42, .window_minutes = 300, .reset_seconds = 600 },
     };
     const credits: core.Provider.Credits = .{ .total = 10, .used = 4 };
-    try testing.writeReadings(&tmp, &.{
-        .{ .quota = quota }, .{ .credits = credits }, .{ .cost = 0.5 },
-    });
+    try testing.writeReadings(&tmp, &.{ .{ .quota = quota }, .{ .credits = credits } });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
     defer gpa.free(executable);
     const inherited = [_:null]?[*:0]const u8{"PATH=/bin:/usr/bin"};
-    const variables = Context.sessionVariables("openai-api-key/gpt-5.6-sol", .high);
+    const variables = Context.sessionVariables("openai-codex/gpt-5.6-sol", .high);
     const cases = [_]struct { input: []const u8, forwarded: bool }{
         .{ .input = "{\"prompt\":\"Review.\"}", .forwarded = true },
         .{
-            .input = "{\"prompt\":\"Review.\",\"model\":\"openai-api-key/gpt-5.6-luna\"}",
+            .input = "{\"prompt\":\"Review.\",\"model\":\"openai-codex/gpt-5.6-luna\"}",
             .forwarded = true,
         },
         .{
@@ -728,7 +689,7 @@ test "the subagent forwards the quota and the credits of a run on the session ac
             .forwarded = false,
         },
         .{
-            .input = "{\"prompt\":\"Review.\",\"model\":\"anthropic-api-key/claude-opus-5\"}",
+            .input = "{\"prompt\":\"Review.\",\"model\":\"anthropic/claude-opus-5\"}",
             .forwarded = false,
         },
     };
@@ -748,20 +709,13 @@ test "the subagent forwards the quota and the credits of a run on the session ac
         const result = try run(&context, case.input);
         defer result.deinit(gpa);
         try std.testing.expectEqualStrings("Done.", result.content);
-        try events.expectCosts(&.{0.5});
-        var readings: usize = 0;
-        for (events.recorded()) |*event| switch (event.*) {
-            .quota => |*seen| {
-                try std.testing.expectEqualDeep(quota, seen.*);
-                readings += 1;
-            },
-            .credits => |seen| {
-                try std.testing.expectEqual(credits, seen);
-                readings += 1;
-            },
-            .cost, .progress => {},
-        };
-        try std.testing.expectEqual(@as(usize, if (case.forwarded) 2 else 0), readings);
+        const recorded = events.recorded();
+        try std.testing.expectEqual(@as(usize, if (case.forwarded) 3 else 1), recorded.len);
+        try std.testing.expect(recorded[0].progress.subagent.phase == .starting);
+        if (case.forwarded) {
+            try std.testing.expectEqualDeep(quota, recorded[1].quota);
+            try std.testing.expectEqual(credits, recorded[2].credits);
+        }
     }
 }
 
@@ -795,7 +749,7 @@ test "the subagent progress shows the last context reading of its run across pha
     defer gpa.free(executable);
     var events: testing.Events = .{};
     defer events.deinit();
-    const variables = Context.sessionVariables("openai-api-key/gpt-5.6-sol", .high);
+    const variables = Context.sessionVariables("openai/gpt-5.6-sol", .high);
     const context: Context = .{
         .gpa = gpa,
         .host = .{ .io = io, .executable = executable },
@@ -806,19 +760,14 @@ test "the subagent progress shows the last context reading of its run across pha
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings("Done.", result.content);
     const expected = [_]?core.Tool.Progress.Context{ null, null, reading, reading };
-    var count: usize = 0;
-    for (events.recorded()) |*event| switch (event.*) {
-        .progress => |*progress| {
-            try std.testing.expect(count < expected.len);
-            try std.testing.expectEqual(expected[count], progress.subagent.context);
-            count += 1;
-        },
-        .cost, .quota, .credits => {},
-    };
-    try std.testing.expectEqual(expected.len, count);
+    const recorded = events.recorded();
+    try std.testing.expectEqual(expected.len, recorded.len);
+    for (recorded, expected) |*event, value| {
+        try std.testing.expectEqual(value, event.progress.subagent.context);
+    }
 }
 
-test "a cancel stops the subagent process and keeps its costs" {
+test "a cancel stops the subagent process and keeps its credit reading" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -828,12 +777,12 @@ test "a cancel stops the subagent process and keeps its costs" {
         \\cd "$(dirname "$0")"
         \\cat > /dev/null
         \\echo $$ > pid
-        \\report="/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'drinky\000\006\001\010\000\000\000\000\000\000\000\004\100' >"$report"
-        \\printf 'drinky\000\006\002\001\000\002' >"$report"
+        \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
         \\kill -STOP $$
         \\
     ;
+    const credits: core.Provider.Credits = .{ .total = 10, .used = 4 };
+    try testing.writeReadings(&tmp, &.{ .{ .credits = credits }, .{ .phase = .thinking } });
     try tmp.dir.writeFile(io, .{
         .sub_path = "drinky",
         .data = script,
@@ -845,7 +794,7 @@ test "a cancel stops the subagent process and keeps its costs" {
     defer gpa.free(executable);
     var events: testing.Events = .{};
     defer events.deinit();
-    const variables = Context.sessionVariables("openai-api-key/gpt-5.6-sol", .high);
+    const variables = Context.sessionVariables("openai/gpt-5.6-sol", .high);
     const context: Context = .{
         .gpa = gpa,
         .host = .{ .io = io, .executable = executable },
@@ -867,7 +816,7 @@ test "a cancel stops the subagent process and keeps its costs" {
     const result = future.cancel(io);
     joined = true;
     try std.testing.expectError(error.Canceled, result);
-    try events.expectCosts(&.{2.5});
+    try std.testing.expectEqual(credits, events.recorded()[1].credits);
     const text = try tmp.dir.readFileAlloc(io, "pid", gpa, .limited(64));
     defer gpa.free(text);
     const process_id = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
@@ -884,10 +833,11 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
         \\#!/bin/sh
         \\cat > /dev/null
         \\trap 'printf "Stopped.\n"; exit 0' USR1
-        \\printf 'drinky\000\006\002\001\000\002' >"/dev/fd/$DRINKY_REPORT_FD"
+        \\cat "${0%/*}/readings" >"/dev/fd/$DRINKY_REPORT_FD"
         \\while :; do sleep 0.05; done
         \\
     ;
+    try testing.writeReadings(&tmp, &.{.{ .phase = .thinking }});
     try tmp.dir.writeFile(io, .{
         .sub_path = "drinky",
         .data = script,
@@ -899,7 +849,7 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
     defer gpa.free(executable);
     var events: testing.Events = .{};
     defer events.deinit();
-    const variables = Context.sessionVariables("openai-api-key/gpt-5.6-sol", .high);
+    const variables = Context.sessionVariables("openai/gpt-5.6-sol", .high);
     const context: Context = .{
         .gpa = gpa,
         .host = .{ .io = io, .executable = executable },
@@ -924,25 +874,4 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("Stopped.", result.content);
-}
-
-test "a drain after a stop emits each cost that waits in the report pipe" {
-    const io = std.testing.io;
-    var reports = try ReportPipe.init();
-    defer reports.deinit(io);
-    const writer = try testing.reportWriter(&reports);
-    try writer.send(&.{ .cost = 0.5 });
-    try writer.send(&.{ .phase = .thinking });
-    try writer.send(&.{ .cost = 0.25 });
-    var events: testing.Events = .{};
-    defer events.deinit();
-    const context: Context = .{
-        .gpa = std.testing.allocator,
-        .host = .{ .io = io },
-        .sink = events.sink(),
-    };
-    var decoder: ReportPipe.Decoder = .{};
-    drainCosts(&context, &reports, &decoder);
-    try events.expectCosts(&.{ 0.5, 0.25 });
-    try std.testing.expectEqual(@as(usize, 2), events.recorded().len);
 }

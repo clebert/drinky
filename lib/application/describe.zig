@@ -67,12 +67,10 @@ const servers = std.fmt.comptimePrint(
     \\  in the model list.
     \\- A server offers only the saved model list of its current base URL. After a change of
     \\  `{[base_url]s}`, the user fetches the list of that server again.
-    \\- A server model has a price of zero.
     \\- Each request names the effort. The `servers.<name>.efforts` keys map a level to the word
     \\  of the server. A chat template can refuse a word. For example, a llama.cpp template can
     \\  take only low, high, and xhigh.
-    \\- The key check and the model fetch contact only the server, and never the public
-    \\  metadata.
+    \\- The key check and the model fetch contact only the server, and never models.dev.
     \\
 , .{
     .account = Config.server_account,
@@ -133,22 +131,23 @@ const accounts_head =
     \\
     \\## Accounts
     \\
-    \\An account identifier reads `vendor-product`, as in `anthropic-plan`. A `plan` account uses a
-    \\consumer subscription, such as Claude Pro, ChatGPT, or SuperGrok. An `api` account uses the
-    \\developer API of the vendor, billed per token. A `cloud` account uses the cloud platform of
-    \\the vendor. A model under an account reads `<account>/<model>`. Each account signs in
-    \\through one method:
+    \\The key account of a provider takes the models.dev identifier of the provider, as in
+    \\`anthropic`, and bills per token. A login account adds its route or its product to that
+    \\identifier, as in `openai-codex` or `anthropic-claude`. A consumer subscription, such as
+    \\Claude Pro, ChatGPT, or SuperGrok, signs in through a login account. The `anthropic-console`
+    \\login bills per token. The `server` account reaches the servers of the config. A model under
+    \\an account reads `<account>/<model>`. Each account signs in through one method:
     \\
     \\
 ;
 
 const accounts_tail =
     \\
-    \\Drinky saves the tokens of each login and each key in `~/.drinky/auth.json`. Only the key
-    \\file account reads a credential from the environment. Drinky checks a new key with the
-    \\provider before it saves the key. A saved key that the provider later rejects stays saved
-    \\until a replacement or a sign-out. A sign-out removes the credentials and the saved model
-    \\list of the account. The key file account has no sign-out.
+    \\Drinky saves the tokens of each login and each key in `~/.drinky/auth.json`. No account reads
+    \\a credential from the environment. Drinky checks a new key with the provider before it saves
+    \\the key. A saved key that the provider later rejects stays saved until a replacement or a
+    \\sign-out. A sign-out removes the credentials and the saved model list of the account.
+    \\Drinky ignores an entry of `auth.json` under an unknown account identifier and keeps it.
     \\
 ;
 
@@ -178,7 +177,7 @@ const session_files = std.fmt.comptimePrint(
     \\file. Drinky creates a missing directory with access for the owner only.
     \\
     \\- The file holds the model conversation, the transcript, the prompts of the turns, the waiting
-    \\  messages, and the draft. It also holds the account, the model, the effort, the cost, the
+    \\  messages, and the draft. It also holds the account, the model, the effort, the
     \\  context tokens, and the detail and raw text preferences.
     \\- Drinky saves the file after each reply, each tool call, and each change through a command.
     \\  The file holds no reply that streams.
@@ -255,12 +254,8 @@ fn writeAccounts(writer: *std.Io.Writer) !void {
         const method = switch (account.credential) {
             .login => "an OAuth login in the browser",
             .key => "a key that the user enters",
-            .key_file => "a key file",
         };
-        try writer.print("- `{s}`: {s}.", .{ account.id, method });
-        if (account.setting()) |setting|
-            try writer.print(" It reads {s} from the environment.", .{setting});
-        try writer.writeByte('\n');
+        try writer.print("- `{s}`: {s}.\n", .{ account.id, method });
     }
     try writer.writeAll(accounts_tail);
 }
@@ -275,7 +270,8 @@ fn writeFiles(writer: *std.Io.Writer) !void {
             },
             .config => .{ "The config file.", false },
             .metadata => .{
-                "The public metadata of the models, such as prices and context windows.",
+                "The models.dev facts of the models, such as context windows, under the " ++
+                    "models.dev identifier of each provider.",
                 true,
             },
             .models => .{ "The saved model list of each account and each server.", true },
@@ -367,24 +363,22 @@ test "the fixed system block section names each account that sends the block" {
     try writeSystemHeaders(&output.writer);
     const text = output.written();
     const line = "`: `You are Claude Code, Anthropic's official CLI for Claude.`\n";
-    try std.testing.expect(std.mem.find(u8, text, "- `anthropic-plan" ++ line) != null);
-    try std.testing.expect(std.mem.find(u8, text, "- `anthropic-api" ++ line) != null);
-    try std.testing.expect(std.mem.find(u8, text, "anthropic-api-key") == null);
+    try std.testing.expect(std.mem.find(u8, text, "- `anthropic-claude" ++ line) != null);
+    try std.testing.expect(std.mem.find(u8, text, "- `anthropic-console" ++ line) != null);
+    try std.testing.expect(std.mem.find(u8, text, "- `anthropic`") == null);
     try std.testing.expect(std.mem.find(u8, text, "thinkingmachines") == null);
 }
 
-test "the account section names the sign-in method of each account and the key file settings" {
+test "the account section names the sign-in method of each account" {
     const gpa = std.testing.allocator;
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
     try writeAccounts(&output.writer);
     const text = output.written();
     const rows = [_][]const u8{
-        "- `anthropic-plan`: an OAuth login in the browser.\n",
-        "- `openai-api-key`: a key that the user enters.\n",
-        "- `google-cloud-key`: a key file. It reads GOOGLE_APPLICATION_CREDENTIALS and " ++
-            "GOOGLE_CLOUD_LOCATION from the environment.\n",
-        "- `server-key`: a key that the user enters.\n",
+        "- `anthropic-claude`: an OAuth login in the browser.\n",
+        "- `openai`: a key that the user enters.\n",
+        "- `server`: a key that the user enters.\n",
     };
     for (rows) |row| try std.testing.expect(std.mem.find(u8, text, row) != null);
 }

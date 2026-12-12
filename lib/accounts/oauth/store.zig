@@ -21,10 +21,7 @@ pub const Commit = union(enum) {
     },
 };
 
-pub const SignIn = union(enum) {
-    callback: callback.Binding,
-    device,
-};
+pub const SignIn = enum { callback, device };
 
 pub const Secret = enum { access_token, api_key };
 
@@ -42,11 +39,11 @@ pub const Options = struct {
     link: wire.Link,
 };
 
-pub const TokenError = wire.Error || error{ NotAuthenticated, KeyRejected, BadPrivateKey };
+pub const TokenError = wire.Error || error{NotAuthenticated};
 
-pub fn Bearer(comptime Auth: type) type {
+fn Bearer(comptime Auth: type) type {
     return struct {
-        pub const vtable: providers.Credential.VTable = .{
+        const vtable: providers.Credential.VTable = .{
             .token = bearerToken,
             .renew = renewToken,
         };
@@ -57,9 +54,8 @@ pub fn Bearer(comptime Auth: type) type {
         ) providers.Credential.Error!?[]const u8 {
             const self: *Auth = @ptrCast(@alignCast(ptr));
             return self.accessToken(gpa) catch |err| {
-                const failure: TokenError = err;
-                if (failure == error.NotAuthenticated) return null;
-                return credentialError(failure);
+                if (err == error.NotAuthenticated) return null;
+                return credentialError(err);
             };
         }
 
@@ -93,8 +89,6 @@ fn credentialError(failure: TokenError) providers.Credential.Error {
         error.NotAuthenticated,
         error.BadCredentials,
         error.TokenGrantRejected,
-        error.KeyRejected,
-        error.BadPrivateKey,
         error.BadDeviceResponse,
         error.MissingApiKey,
         error.AuthorizationPending,
@@ -259,7 +253,7 @@ pub fn Store(comptime Flow: type) type {
 
         pub fn signIn(self: *Self, context: *const login.Context) SignInError!Commit {
             const tokens = switch (comptime Flow.sign_in) {
-                .callback => |binding| try self.receiveTokens(binding, context),
+                .callback => try self.receiveTokens(context),
                 .device => try self.pollTokens(context),
             };
             return self.commit(tokens);
@@ -392,49 +386,19 @@ pub fn Store(comptime Flow: type) type {
             return true;
         }
 
-        fn receiveTokens(
-            self: *Self,
-            comptime binding: callback.Binding,
-            context: *const login.Context,
-        ) !Tokens {
+        fn receiveTokens(self: *Self, context: *const login.Context) !Tokens {
             const pkce = wire.pkce(self.io);
-            var path_buffer: [callback.path_bytes_max]u8 = undefined;
-            const redirect = switch (binding) {
-                .path => bound: {
-                    const path = Flow.callbackPath(&path_buffer, self.io);
-                    const url = try Flow.authorizeUrl(self.gpa, &pkce, path);
-                    defer self.gpa.free(url);
-                    break :bound try login.receive(self.gpa, context, &.{
-                        .url = url,
-                        .port = Flow.callback_port,
-                        .expected = .{ .path = path },
-                    });
-                },
-                .state => plain: {
-                    const url = try Flow.authorizeUrl(self.gpa, &pkce);
-                    defer self.gpa.free(url);
-                    break :plain try login.receive(self.gpa, context, &.{
-                        .url = url,
-                        .port = Flow.callback_port,
-                        .expected = .{ .state = &pkce.state },
-                    });
-                },
-            };
+            const url = try Flow.authorizeUrl(self.gpa, &pkce);
+            defer self.gpa.free(url);
+            const redirect = try login.receive(self.gpa, context, &.{
+                .url = url,
+                .port = Flow.callback_port,
+                .expected_state = &pkce.state,
+            });
             defer redirect.deinit(self.gpa);
-            return self.exchange(binding, &redirect, &pkce);
-        }
-
-        fn exchange(
-            self: *Self,
-            comptime binding: callback.Binding,
-            redirect: *const callback.Redirect,
-            pkce: *const wire.Pkce,
-        ) !Tokens {
-            if (binding == .state) {
-                const state = redirect.state orelse return error.StateMismatch;
-                if (!std.mem.eql(u8, state, &pkce.state)) return error.StateMismatch;
-            }
-            return Flow.exchange(self.gpa, self.io, &self.link, redirect, pkce);
+            const state = redirect.state orelse return error.StateMismatch;
+            if (!std.mem.eql(u8, state, &pkce.state)) return error.StateMismatch;
+            return Flow.exchange(self.gpa, self.io, &self.link, &redirect, &pkce);
         }
 
         fn pollTokens(self: *Self, context: *const login.Context) !Tokens {
@@ -551,7 +515,7 @@ test "a credential keeps uncertain token failures separate from rejected grants"
     }
 }
 
-const test_account = "test-plan";
+const test_account = "test-login";
 
 const TestRefresh = union(enum) {
     fail: wire.Error,
@@ -619,7 +583,7 @@ const TestFlow = struct {
 
 const KeyFlow = struct {
     const secret: Secret = .api_key;
-    const sign_in: SignIn = .{ .callback = .state };
+    const sign_in: SignIn = .callback;
     const callback_port = 0;
 
     fn authorizeUrl(gpa: std.mem.Allocator, pkce: *const wire.Pkce) error{OutOfMemory}![]u8 {
@@ -759,7 +723,7 @@ const ScriptedSignIn = struct {
         };
     }
 
-    fn showAuthorization(_: *anyopaque, _: []const u8, _: ?[]const u8) error{OutOfMemory}!void {}
+    fn showAuthorization(_: *anyopaque, _: []const u8) error{OutOfMemory}!void {}
 
     fn showDeviceCode(_: *anyopaque, _: []const u8, _: []const u8) error{OutOfMemory}!void {
         unreachable;
@@ -772,11 +736,11 @@ const ScriptedSignIn = struct {
     fn receive(
         ptr: *anyopaque,
         gpa: std.mem.Allocator,
-        expected: *const callback.Expected,
+        expected_state: []const u8,
     ) callback.Loopback.ReceiveError!callback.Redirect {
         const self: *ScriptedSignIn = @ptrCast(@alignCast(ptr));
         const maybe_state: ?[]const u8 = switch (self.state) {
-            .matching => expected.state,
+            .matching => expected_state,
             .another => "another",
             .verifier => &test_verifier,
             .absent => null,
@@ -815,7 +779,7 @@ test "a store takes its path from the home and its entry from the id of its row"
     try std.testing.expect(!try subject.load());
     try json_store.save(gpa, io, &.{
         .path = path,
-        .key = "another-plan",
+        .key = "another-login",
     }, .{ .access = "a" }, .{});
     try std.testing.expect(!try subject.load());
     try json_store.save(gpa, io, &.{ .path = path, .key = test_account }, .{
@@ -850,7 +814,7 @@ test "an api key store reads its key and rejects an entry without one" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try testing.writeStore(io, &tmp, "{\"test-plan\":{\"api_key\":\"sk-x\"}}");
+    try testing.writeStore(io, &tmp, "{\"test-login\":{\"api_key\":\"sk-x\"}}");
 
     var subject = try testSubject(KeyFlow, io, &tmp, .{});
     defer subject.deinit();
@@ -860,7 +824,7 @@ test "an api key store reads its key and rejects an entry without one" {
     try std.testing.expectEqualStrings("sk-x", key);
     try std.testing.expect(!try subject.credential().renew());
 
-    try testing.writeStore(io, &tmp, "{\"test-plan\":{}}");
+    try testing.writeStore(io, &tmp, "{\"test-login\":{}}");
     var missing = try testSubject(KeyFlow, io, &tmp, .{});
     defer missing.deinit();
     try std.testing.expectError(error.BadCredentials, missing.load());
@@ -872,7 +836,7 @@ test "load ignores the marker keys that an earlier store wrote" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try testing.writeStore(io, &tmp,
-        \\{"test-plan":
+        \\{"test-login":
         \\  {"access":"a","refresh":"r","expires_ms":1,
         \\   "account_uuid":"account","organization_uuid":"organization"}}
     );
@@ -886,14 +850,14 @@ test "load rejects an entry missing a credential field" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try testing.writeStore(io, &tmp, "{\"test-plan\":{\"access\":\"a\"}}");
+    try testing.writeStore(io, &tmp, "{\"test-login\":{\"access\":\"a\"}}");
     var subject = try testSubject(TestFlow, io, &tmp, .{});
     defer subject.deinit();
     try std.testing.expectError(error.BadCredentials, subject.load());
     try std.testing.expect(!subject.signedIn());
 }
 
-test "a state sign-in refuses the redirect of another sign-in before the exchange" {
+test "a callback sign-in refuses the redirect of another sign-in before the exchange" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

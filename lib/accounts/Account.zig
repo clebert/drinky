@@ -2,6 +2,8 @@ const std = @import("std");
 
 const providers = @import("providers");
 
+const Metadata = @import("Metadata.zig");
+
 const Account = @This();
 
 id: []const u8,
@@ -9,6 +11,7 @@ vendor: Vendor,
 dialect: Dialect,
 credential: Credential,
 model_source: ModelSource,
+metadata_provider: ?Metadata.Provider,
 usage: Usage,
 
 pub const Vendor = enum {
@@ -17,7 +20,6 @@ pub const Vendor = enum {
     xai,
     openrouter,
     deepseek,
-    google,
     thinkingmachines,
     server,
 
@@ -28,7 +30,6 @@ pub const Vendor = enum {
             .xai => "xAI",
             .openrouter => "OpenRouter",
             .deepseek => "DeepSeek",
-            .google => "Google",
             .thinkingmachines => "Thinking Machines",
             .server => "server",
         };
@@ -38,7 +39,6 @@ pub const Vendor = enum {
 const Dialect = union(enum) {
     responses: Responses,
     messages: Messages,
-    gemini,
 
     const Responses = struct {
         base_url: BaseUrl,
@@ -61,12 +61,11 @@ const BaseUrl = union(enum) {
 pub const Credential = union(enum) {
     login: Login,
     key,
-    key_file,
 };
 
-pub const Login = enum { claude, console, chatgpt, grok, openrouter };
+pub const Login = enum { claude, console, chatgpt, grok };
 
-const ModelSource = enum { messages, codex, responses, gemini, tinker, public, server };
+const ModelSource = enum { messages, codex, responses, tinker, openrouter, server };
 
 const Usage = union(enum) {
     none,
@@ -83,35 +82,36 @@ const deepseek_balance_url = "https://api.deepseek.com/user/balance";
 const anthropic_base_url = "https://api.anthropic.com/v1";
 const tinker_base_url = "https://tinker.thinkingmachines.dev/services/tinker-prod/anthropic/api/v1";
 
-const key_file_setting = "GOOGLE_APPLICATION_CREDENTIALS and GOOGLE_CLOUD_LOCATION";
-
 pub const table = [_]Account{
     .{
-        .id = "anthropic-plan",
+        .id = "anthropic-claude",
         .vendor = .anthropic,
         .dialect = .{ .messages = .{ .base_url = anthropic_base_url, .identity = .subscription } },
         .credential = .{ .login = .claude },
         .model_source = .messages,
+        .metadata_provider = .anthropic,
         .usage = .head,
     },
     .{
-        .id = "anthropic-api",
+        .id = "anthropic-console",
         .vendor = .anthropic,
         .dialect = .{ .messages = .{ .base_url = anthropic_base_url, .identity = .console } },
         .credential = .{ .login = .console },
         .model_source = .messages,
+        .metadata_provider = .anthropic,
         .usage = .none,
     },
     .{
-        .id = "anthropic-api-key",
+        .id = "anthropic",
         .vendor = .anthropic,
         .dialect = .{ .messages = .{ .base_url = anthropic_base_url, .identity = .api_key } },
         .credential = .key,
         .model_source = .messages,
+        .metadata_provider = .anthropic,
         .usage = .none,
     },
     .{
-        .id = "openai-plan",
+        .id = "openai-codex",
         .vendor = .openai,
         .dialect = .{ .responses = .{
             .base_url = .{ .fixed = "https://chatgpt.com/backend-api/codex" },
@@ -120,10 +120,11 @@ pub const table = [_]Account{
         } },
         .credential = .{ .login = .chatgpt },
         .model_source = .codex,
+        .metadata_provider = .openai_codex,
         .usage = .head,
     },
     .{
-        .id = "openai-api-key",
+        .id = "openai",
         .vendor = .openai,
         .dialect = .{ .responses = .{
             .base_url = .{ .fixed = "https://api.openai.com/v1" },
@@ -131,48 +132,41 @@ pub const table = [_]Account{
         } },
         .credential = .key,
         .model_source = .responses,
+        .metadata_provider = .openai,
         .usage = .none,
     },
     .{
-        .id = "xai-plan",
+        .id = "xai-grok",
         .vendor = .xai,
         .dialect = .{ .responses = .{ .base_url = .{ .fixed = "https://api.x.ai/v1" } } },
         .credential = .{ .login = .grok },
         .model_source = .responses,
+        .metadata_provider = .xai,
         .usage = .{ .xai_billing = xai_billing_url },
     },
     .{
-        .id = "xai-api-key",
+        .id = "xai",
         .vendor = .xai,
         .dialect = .{ .responses = .{ .base_url = .{ .fixed = "https://api.x.ai/v1" } } },
         .credential = .key,
         .model_source = .responses,
+        .metadata_provider = .xai,
         .usage = .none,
     },
     .{
-        .id = "openrouter-api",
-        .vendor = .openrouter,
-        .dialect = .{ .responses = .{
-            .base_url = .{ .fixed = "https://openrouter.ai/api/v1" },
-            .switches = .{ .plain_reasoning = true, .require_parameters = true },
-        } },
-        .credential = .{ .login = .openrouter },
-        .model_source = .public,
-        .usage = .{ .openrouter_credits = openrouter_credits_url },
-    },
-    .{
-        .id = "openrouter-api-key",
+        .id = "openrouter",
         .vendor = .openrouter,
         .dialect = .{ .responses = .{
             .base_url = .{ .fixed = "https://openrouter.ai/api/v1" },
             .switches = .{ .plain_reasoning = true, .require_parameters = true },
         } },
         .credential = .key,
-        .model_source = .public,
+        .model_source = .openrouter,
+        .metadata_provider = null,
         .usage = .{ .openrouter_credits = openrouter_credits_url },
     },
     .{
-        .id = "deepseek-api-key",
+        .id = "deepseek",
         .vendor = .deepseek,
         .dialect = .{ .responses = .{
             .base_url = .{ .fixed = "https://api.deepseek.com/v1" },
@@ -180,18 +174,11 @@ pub const table = [_]Account{
         } },
         .credential = .key,
         .model_source = .responses,
+        .metadata_provider = .deepseek,
         .usage = .{ .deepseek_balance = deepseek_balance_url },
     },
     .{
-        .id = "google-cloud-key",
-        .vendor = .google,
-        .dialect = .gemini,
-        .credential = .key_file,
-        .model_source = .gemini,
-        .usage = .none,
-    },
-    .{
-        .id = "thinkingmachines-api-key",
+        .id = "thinkingmachines",
         .vendor = .thinkingmachines,
         .dialect = .{ .messages = .{
             .base_url = tinker_base_url,
@@ -200,10 +187,11 @@ pub const table = [_]Account{
         } },
         .credential = .key,
         .model_source = .tinker,
+        .metadata_provider = .thinkingmachines,
         .usage = .none,
     },
     .{
-        .id = "server-key",
+        .id = "server",
         .vendor = .server,
         .dialect = .{ .responses = .{
             .base_url = .configured,
@@ -211,6 +199,7 @@ pub const table = [_]Account{
         } },
         .credential = .key,
         .model_source = .server,
+        .metadata_provider = null,
         .usage = .none,
     },
 };
@@ -219,34 +208,32 @@ comptime {
     for (&table) |*row| {
         const login: ?Login = switch (row.credential) {
             .login => |flow| flow,
-            .key, .key_file => null,
+            .key => null,
         };
         const fetchable = switch (row.model_source) {
             .messages => row.dialect == .messages and
                 (row.credential == .key or login == .claude or login == .console),
             .codex => login == .chatgpt,
             .responses => row.credential == .key or login == .grok,
-            .gemini => row.credential == .key_file,
             .tinker => row.dialect == .messages and row.credential == .key,
-            .public => true,
-            .server => row.credential == .key,
+            .openrouter, .server => row.credential == .key,
         };
         if (!fetchable) {
             @compileError("The model source of a row must match its dialect and its credential.");
         }
-        const checkable = switch (row.model_source) {
-            .messages, .responses, .tinker, .public, .server => true,
-            .codex, .gemini => false,
-        };
-        if (row.credential == .key and !checkable) {
-            @compileError("A key row must take a model source that can check a new key.");
+        if (row.model_source == .openrouter and row.vendor != .openrouter) {
+            @compileError("Only an OpenRouter row can take the OpenRouter model list.");
         }
-        if (row.model_source == .public and row.vendor != .openrouter) {
-            @compileError("Only an OpenRouter row can take the public model list.");
+        const merged = switch (row.model_source) {
+            .messages, .codex, .responses, .tinker => true,
+            .openrouter, .server => false,
+        };
+        if (merged != (row.metadata_provider != null)) {
+            @compileError("A row names a models.dev provider exactly when it merges its list.");
         }
         const configured = switch (row.dialect) {
             .responses => |responses| responses.base_url == .configured,
-            .messages, .gemini => false,
+            .messages => false,
         };
         if (configured != (row.hostsServers() and row.vendor == .server)) {
             @compileError("Only the server row takes a configured base URL and the server lists.");
@@ -268,7 +255,7 @@ pub fn index(id: []const u8) ?usize {
 pub fn hostsServers(self: *const Account) bool {
     return switch (self.model_source) {
         .server => true,
-        .messages, .codex, .responses, .gemini, .tinker, .public => false,
+        .messages, .codex, .responses, .tinker, .openrouter => false,
     };
 }
 
@@ -279,77 +266,78 @@ pub fn hasLogin(self: *const Account) bool {
 pub fn requiresOutputLimit(self: *const Account) bool {
     return switch (self.dialect) {
         .messages => true,
-        .responses, .gemini => false,
-    };
-}
-
-pub fn setting(self: *const Account) ?[]const u8 {
-    return switch (self.credential) {
-        .key_file => key_file_setting,
-        .login, .key => null,
+        .responses => false,
     };
 }
 
 pub fn systemHeader(self: *const Account) ?[]const u8 {
     return switch (self.dialect) {
         .messages => |messages| messages.identity.systemHeader(),
-        .responses, .gemini => null,
+        .responses => null,
     };
 }
 
-test "an account identifier starts with its vendor and ends in -key without a login" {
+test "a key uses its models.dev provider id and a login names its route or product" {
     for (&table, 0..) |*account, position| {
-        const prefix = @tagName(account.vendor);
-        try std.testing.expect(std.mem.startsWith(u8, account.id, prefix));
-        try std.testing.expect(std.mem.findAny(u8, account.id, "_/") == null);
+        const expected = switch (account.credential) {
+            .key => @tagName(account.vendor),
+            .login => |flow| switch (flow) {
+                .claude => "anthropic-claude",
+                .console => "anthropic-console",
+                .chatgpt => "openai-codex",
+                .grok => "xai-grok",
+            },
+        };
+        const provider: ?[]const u8 = switch (account.credential) {
+            .key => switch (account.vendor) {
+                .anthropic, .openai, .xai, .deepseek, .thinkingmachines => account.id,
+                .openrouter, .server => null,
+            },
+            .login => |flow| switch (flow) {
+                .claude, .console => "anthropic",
+                .chatgpt => "openai-codex",
+                .grok => "xai",
+            },
+        };
+        try std.testing.expectEqualStrings(expected, account.id);
         try std.testing.expectEqual(position, index(account.id).?);
-        try std.testing.expectEqual(account.credential == .key_file, account.setting() != null);
-        try std.testing.expectEqual(account.id[prefix.len], '-');
-        try std.testing.expectEqual(!account.hasLogin(), std.mem.endsWith(u8, account.id, "-key"));
+        const named: ?[]const u8 = if (account.metadata_provider) |known| known.id() else null;
+        try std.testing.expectEqualDeep(provider, named);
     }
-    try std.testing.expectEqual(@as(usize, 13), table.len);
-    try std.testing.expect(index("anthropic_plan") == null);
-    try std.testing.expect(index("anthropic-plan/claude-fable-5-1") == null);
+    try std.testing.expectEqual(@as(usize, 11), table.len);
+    try std.testing.expect(index("anthropic_claude") == null);
+    try std.testing.expect(index("anthropic-claude/claude-fable-5-1") == null);
     try std.testing.expect(index("") == null);
 }
 
-test "only the key file account names a setting of the environment" {
-    try std.testing.expectEqualStrings(
-        "GOOGLE_APPLICATION_CREDENTIALS and GOOGLE_CLOUD_LOCATION",
-        table[index("google-cloud-key").?].setting().?,
-    );
-    try std.testing.expect(table[index("deepseek-api-key").?].setting() == null);
-    try std.testing.expect(table[index("anthropic-api").?].setting() == null);
-}
-
-test "each Responses row takes the switches of its vendor, and only openai-plan is Codex" {
+test "each Responses row takes the switches of its vendor, and only openai-codex is Codex" {
     for (&table) |*account| {
         const options = switch (account.dialect) {
             .responses => |responses| responses,
-            .messages, .gemini => continue,
+            .messages => continue,
         };
         const plain = switch (account.vendor) {
             .openrouter, .deepseek, .server => true,
-            .anthropic, .openai, .xai, .google, .thinkingmachines => false,
+            .anthropic, .openai, .xai, .thinkingmachines => false,
         };
         const routed = switch (account.vendor) {
             .openrouter => true,
-            .anthropic, .openai, .xai, .deepseek, .google, .thinkingmachines, .server => false,
+            .anthropic, .openai, .xai, .deepseek, .thinkingmachines, .server => false,
         };
         const system_message = switch (account.vendor) {
             .openai => true,
-            .anthropic, .xai, .openrouter, .deepseek, .google, .thinkingmachines, .server => false,
+            .anthropic, .xai, .openrouter, .deepseek, .thinkingmachines, .server => false,
         };
         const empty_message = switch (account.vendor) {
             .server => true,
-            .anthropic, .openai, .xai, .openrouter, .deepseek, .google, .thinkingmachines => false,
+            .anthropic, .openai, .xai, .openrouter, .deepseek, .thinkingmachines => false,
         };
         const switches = options.switches;
         try std.testing.expectEqual(plain, switches.plain_reasoning);
         try std.testing.expectEqual(routed, switches.require_parameters);
         try std.testing.expectEqual(system_message, switches.system_message);
         try std.testing.expectEqual(empty_message, switches.empty_message);
-        try std.testing.expectEqual(std.mem.eql(u8, account.id, "openai-plan"), options.codex);
+        try std.testing.expectEqual(std.mem.eql(u8, account.id, "openai-codex"), options.codex);
     }
 }
 
@@ -357,7 +345,7 @@ test "only Thinking Machines replays unsigned thinking" {
     for (&table) |*account| {
         const options = switch (account.dialect) {
             .messages => |messages| messages,
-            .responses, .gemini => continue,
+            .responses => continue,
         };
         const unsigned = account.vendor == .thinkingmachines;
         try std.testing.expectEqual(unsigned, options.switches.unsigned_thinking);
@@ -366,18 +354,18 @@ test "only Thinking Machines replays unsigned thinking" {
 
 test "a usage source belongs to the plan and the pool accounts alone" {
     for (&table) |*account| {
-        const expected: std.meta.Tag(Usage) = if (std.mem.eql(u8, account.id, "xai-plan"))
-            .xai_billing
-        else if (account.vendor == .openrouter)
-            .openrouter_credits
-        else if (account.vendor == .deepseek)
-            .deepseek_balance
-        else if (!account.hasLogin())
-            .none
-        else if (account.credential.login == .console)
-            .none
-        else
-            .head;
+        const expected: std.meta.Tag(Usage) = switch (account.credential) {
+            .login => |flow| switch (flow) {
+                .claude, .chatgpt => .head,
+                .console => .none,
+                .grok => .xai_billing,
+            },
+            .key => switch (account.vendor) {
+                .openrouter => .openrouter_credits,
+                .deepseek => .deepseek_balance,
+                .anthropic, .openai, .xai, .thinkingmachines, .server => .none,
+            },
+        };
         try std.testing.expectEqual(expected, std.meta.activeTag(account.usage));
     }
 }

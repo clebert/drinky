@@ -19,7 +19,7 @@ that you can read, build from source, and change.
 - **No history, no telemetry.** Old conversations are a privacy risk, so Drinky keeps none by
   default. A quit ends the conversation. The [resume](#rex), which is off by default, keeps the open
   conversation in a file.
-- **No vendor lock-in.** Sign in with a Claude, ChatGPT, or Grok plan, or pay per token at seven
+- **No vendor lock-in.** Sign in with a Claude, ChatGPT, or Grok plan, or pay per token at six
   providers.
 
 ## Build and run
@@ -43,25 +43,22 @@ grapheme cluster processing gives the best experience.
 
 ## Accounts
 
-| Provider          | Plan    | Pay per token       |
-| ----------------- | ------- | ------------------- |
-| Anthropic         | Claude  | Login or API key    |
-| OpenAI            | ChatGPT | API key             |
-| xAI               | Grok    | API key             |
-| OpenRouter        |         | Login or API key    |
-| DeepSeek          |         | API key             |
-| Google            |         | Service account key |
-| Thinking Machines |         | Tinker API key      |
+| Provider          | Plan    | Pay per token    |
+| ----------------- | ------- | ---------------- |
+| Anthropic         | Claude  | Login or API key |
+| OpenAI            | ChatGPT | API key          |
+| xAI               | Grok    | API key          |
+| OpenRouter        |         | API key          |
+| DeepSeek          |         | API key          |
+| Thinking Machines |         | Tinker API key   |
 
-The Google account reads `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_LOCATION`. It uses
-Gemini on Gemini Enterprise Agent Platform (Vertex AI). `/model` fetches the model list from the
-provider, so a new model needs no Drinky update.
+`/model` fetches the model list from the provider, so a new model needs no Drinky update.
 
-The `server-key` account reaches the servers that you run, such as llama.cpp or oMLX, on any host.
-Name each server in the `servers` map of `~/.drinky/config.json`, and give its entry a `base_url`,
-such as `{ "servers": { "llama": { "base_url": "http://127.0.0.1:8080/v1" } } }`. Each server needs
-the OpenAI Responses API and its own key. A server without authentication takes any text as its key.
-A model of a server reads `server-key/<server>/<model>`.
+The `server` account reaches the servers that you run, such as llama.cpp or oMLX, on any host. Name
+each server in the `servers` map of `~/.drinky/config.json`, and give its entry a `base_url`, such
+as `{ "servers": { "llama": { "base_url": "http://127.0.0.1:8080/v1" } } }`. Each server needs the
+OpenAI Responses API and its own key. A server without authentication takes any text as its key. A
+model of a server reads `server/<server>/<model>`.
 
 Drinky is not affiliated with the providers. You use each account at your own risk. Make sure that
 the terms of your provider allow this use.

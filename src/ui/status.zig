@@ -17,7 +17,6 @@ pub const Info = struct {
     branch: ?[]const u8,
     context_tokens: ?u64,
     cache: ?application.Usage,
-    cost: f64,
     context_window: ?u64,
     model: ?[]const u8,
     effort: []const u8,
@@ -54,13 +53,11 @@ const Parts = struct {
     branch: Form,
     context: gauge.Form,
     quota_wait: bool,
-    cost: bool,
     quota_short: bool,
     quota_long: bool,
     credits: bool,
     cache: bool,
     account: bool,
-    author: bool,
     effort: bool,
 
     const Form = enum { full, short, hidden };
@@ -70,13 +67,11 @@ const Parts = struct {
         .branch = .full,
         .context = .full,
         .quota_wait = true,
-        .cost = true,
         .quota_short = true,
         .quota_long = true,
         .credits = true,
         .cache = true,
         .account = true,
-        .author = true,
         .effort = true,
     };
 };
@@ -92,9 +87,7 @@ const Reduction = enum {
     drop_quota_long,
     drop_quota_short,
     drop_credits,
-    drop_cost,
     drop_account,
-    drop_author,
     drop_branch,
     drop_place,
     drop_effort,
@@ -137,12 +130,10 @@ fn reduce(parts: *Parts, reduction: Reduction) void {
         .shorten_context => parts.context = .short,
         .shorten_quota => parts.quota_wait = false,
         .drop_cache => parts.cache = false,
-        .drop_cost => parts.cost = false,
         .drop_quota_long => parts.quota_long = false,
         .drop_quota_short => parts.quota_short = false,
         .drop_credits => parts.credits = false,
         .drop_account => parts.account = false,
-        .drop_author => parts.author = false,
         .drop_branch => parts.branch = .hidden,
         .drop_place => parts.place = .hidden,
         .drop_effort => parts.effort = false,
@@ -250,7 +241,8 @@ fn writeRight(line: *Line, info: *const Info, parts: *const Parts) !void {
         line.mark(value_start, .warning);
         return writeEffort(line, info, parts);
     };
-    try line.out.writeAll(if (parts.author) model else application.query.modelWithoutAuthor(model));
+    const shown = if (parts.account) model else application.query.modelWithoutAuthor(model);
+    try line.out.writeAll(shown);
     line.mark(value_start, .text);
     try writeEffort(line, info, parts);
 }
@@ -271,7 +263,6 @@ fn writeLeft(line: *Line, info: *const Info, parts: *const Parts) !void {
         try line.out.writeAll(paint.separator);
     }
     try writeContext(line, info, parts.context);
-    if (parts.cost) try writeCost(line, info);
     if (info.quota) |*quota| {
         const windows = orderedWindows(&quota.windows);
         if (parts.quota_short) try writeQuotaPart(line, &windows[0], quota.age_ms, parts);
@@ -353,11 +344,6 @@ fn writeContext(line: *Line, info: *const Info, form: gauge.Form) !void {
         .form = form,
     });
     if (maybe_accent) |accent| line.mark(accent.start, accent.role);
-}
-
-fn writeCost(line: *Line, info: *const Info) !void {
-    if (info.cost <= 0) return;
-    try line.out.print("{s}Cost: ~${d:.2}", .{ paint.separator, @max(info.cost, 0.01) });
 }
 
 fn writeUsd(out: *std.Io.Writer, amount: f64) !void {
@@ -455,43 +441,16 @@ const test_info: Info = .{
         .cache_read = 160_000,
         .cache_write = 23_000,
     },
-    .cost = 0.393,
     .context_window = 1_000_000,
     .model = "claude-opus-4-8",
     .effort = "xhigh",
-    .account = "anthropic-plan",
+    .account = "anthropic-claude",
     .quota = .{ .windows = .{
         .primary = .{ .used_percent = 11.6, .window_minutes = 300, .reset_seconds = 3180 },
         .secondary = .{ .used_percent = 73.6, .window_minutes = 10080, .reset_seconds = 580_769 },
     }, .age_ms = 0 },
     .credits = null,
 };
-
-test "a positive sub-cent cost never displays as zero, and a zero cost hides" {
-    const cases = [_]struct { cost: f64, expected: ?[]const u8 }{
-        .{ .cost = 0.000123, .expected = " · Cost: ~$0.01 · " },
-        .{ .cost = 0.00999, .expected = " · Cost: ~$0.01 · " },
-        .{ .cost = 1e-12, .expected = " · Cost: ~$0.01 · " },
-        .{ .cost = 0, .expected = null },
-        .{ .cost = 0.01, .expected = " · Cost: ~$0.01 · " },
-        .{ .cost = 0.42, .expected = " · Cost: ~$0.42 · " },
-    };
-    for (cases) |case| {
-        var info = test_info;
-        info.cost = case.cost;
-        var rig: testing.Rig = undefined;
-        rig.init(std.testing.allocator);
-        defer rig.deinit();
-        try renderForTest(&rig, &info, 200);
-        const painted = try rig.painted();
-        if (case.expected) |expected| {
-            try testing.expectShows(painted, &.{expected});
-        } else {
-            try testing.expectShows(painted, &.{"(206k/1.0M) · 5h: 12%"});
-            try testing.expectHides(painted, &.{"Cost:"});
-        }
-    }
-}
 
 fn renderForTest(rig: *testing.Rig, info: *const Info, columns: usize) !void {
     const placement = try rig.begin(&.{ .columns = columns, .rows = 24, .pages = 4 });
@@ -519,11 +478,10 @@ test render {
     try testing.expectShows(painted, &.{
         "~/github/clebert/drinky (main)",
         "Context: 21% (206k/1.0M)",
-        "Cost: ~$0.39",
         "5h: 12% (53m) · Week: 74% (6d)",
         "Cache: 87%",
         "Model: ",
-        "anthropic-plan/claude-opus-4-8",
+        "anthropic-claude/claude-opus-4-8",
         " · Effort: ",
         "xhigh",
     });
@@ -574,39 +532,39 @@ test "a narrow window shortens fields before it gives up parts" {
         account: ?[]const u8 = test_info.account,
     }{
         .{
-            .columns = 167,
+            .columns = 152,
             .shows = &.{ "~/…/drinky (main)", "Context: 21% (206k/1.0M)", "Cache: 87%" },
             .hides = &.{"~/github"},
         },
         .{
-            .columns = 152,
+            .columns = 137,
             .shows = &.{ "Context: 21%", "5h: 12% (53m)", "Week: 74% (6d)", "Cache: 87%" },
             .hides = &.{"(206k/1.0M)"},
         },
         .{
-            .columns = 142,
-            .shows = &.{ "Cost: ~$0.39", "5h: 12%", "Week: 74%", "Cache: 87%" },
+            .columns = 127,
+            .shows = &.{ "5h: 12%", "Week: 74%", "Cache: 87%" },
             .hides = &.{ "(53m)", "(6d)" },
         },
         .{
-            .columns = 132,
-            .shows = &.{ "Cost: ~$0.39", "5h: 12%", "Week: 74%" },
+            .columns = 117,
+            .shows = &.{ "5h: 12%", "Week: 74%" },
             .hides = &.{"Cache:"},
         },
         .{
-            .columns = 117,
-            .shows = &.{ "Cost: ~$0.39", "5h: 12%" },
+            .columns = 102,
+            .shows = &.{"5h: 12%"},
             .hides = &.{ "Week:", "Cache:" },
         },
         .{
-            .columns = 107,
-            .shows = &.{ "~/…/drinky (main)", "Cost: ~$0.39", "anthropic-plan/" },
+            .columns = 92,
+            .shows = &.{ "~/…/drinky (main)", "anthropic-claude/" },
             .hides = &.{ "5h:", "Week:", "Cache:" },
         },
         .{
             .columns = 82,
             .shows = &.{ "~/…/drinky (main)", "claude-opus-4-8", "Effort: " },
-            .hides = &.{ "anthropic-plan", "Cost:" },
+            .hides = &.{"anthropic-claude"},
         },
         .{
             .columns = 67,
@@ -622,7 +580,7 @@ test "a narrow window shortens fields before it gives up parts" {
             .columns = 32,
             .model = null,
             .shows = &.{ "Context: 21%", "Model: ", "none" },
-            .hides = &.{ "anthropic-plan", "Effort:" },
+            .hides = &.{ "anthropic-claude", "Effort:" },
         },
         .{
             .columns = 32,
@@ -650,7 +608,7 @@ test "a narrow window shortens fields before it gives up parts" {
     }
 }
 
-test "a narrow window drops the model author after the account and before the branch" {
+test "a narrow window drops the model author together with the account and before the branch" {
     const gpa = std.testing.allocator;
     const steps = [_]struct {
         columns: usize,
@@ -658,14 +616,14 @@ test "a narrow window drops the model author after the account and before the br
         hides: []const []const u8,
     }{
         .{
-            .columns = 87,
-            .shows = &.{ "~/…/drinky (main)", "Model: thinkingmachines/Inkling-2-Mini · " },
-            .hides = &.{"thinkingmachines-api-key"},
+            .columns = 85,
+            .shows = &.{ "~/…/drinky (main)", "Model: openrouter/openai/gpt-5.6-sol · " },
+            .hides = &.{},
         },
         .{
-            .columns = 86,
-            .shows = &.{ "~/…/drinky (main)", "Model: Inkling-2-Mini · Effort: xhigh" },
-            .hides = &.{"thinkingmachines"},
+            .columns = 84,
+            .shows = &.{ "~/…/drinky (main)", "Model: gpt-5.6-sol · Effort: xhigh" },
+            .hides = &.{ "openrouter", "openai/" },
         },
     };
     for (steps) |step| {
@@ -673,8 +631,8 @@ test "a narrow window drops the model author after the account and before the br
         rig.init(gpa);
         defer rig.deinit();
         var info = test_info;
-        info.account = "thinkingmachines-api-key";
-        info.model = "thinkingmachines/Inkling-2-Mini";
+        info.account = "openrouter";
+        info.model = "openai/gpt-5.6-sol";
         try renderForTest(&rig, &info, step.columns);
         const plain = try rig.plain();
         try testing.expectShows(plain, step.shows);
@@ -759,7 +717,7 @@ test "the model value and the effort level leave the faint intensity" {
     const reset = comptime attribute.sequence(.reset);
     const muted = comptime role.sequence(.muted);
     try testing.expectShows(painted, &.{
-        reset ++ "anthropic-plan/claude-opus-4-8" ++ muted,
+        reset ++ "anthropic-claude/claude-opus-4-8" ++ muted,
         reset ++ "xhigh" ++ muted,
     });
     try testing.expectHides(painted, &.{
@@ -794,7 +752,7 @@ test "a cut keeps the color it lands in and drops the color it takes away" {
     try expectNoColor(try label_rig.painted());
 }
 
-test "shortening the directory never costs columns" {
+test "shortening the directory never adds columns" {
     const gpa = std.testing.allocator;
     var info = test_info;
     info.directory = "~/a";
@@ -824,13 +782,12 @@ test "a long branch keeps 16 columns and a whole grapheme" {
     var rig: testing.Rig = undefined;
     rig.init(gpa);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 177);
+    try renderForTest(&rig, &info, 162);
 
     const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         "~/…/drinky (feature/" ++ core.text.repeat("🇩🇪", 4) ++ "…)",
         "Context: 21% (206k/1.0M)",
-        "Cost: ~$0.39",
         "5h: 12% (53m)",
         "Week: 74% (6d)",
         "Cache: 87%",
@@ -999,7 +956,7 @@ test "an account with no model shows the value in the warning role" {
     try testing.expectShows(painted, &.{
         "Model: ",
         comptime attribute.sequence(.reset) ++ role.sequence(.warning) ++
-            "anthropic-plan/none" ++ role.sequence(.muted),
+            "anthropic-claude/none" ++ role.sequence(.muted),
         " · Effort: ",
         "xhigh",
     });
@@ -1025,7 +982,7 @@ test "quota windows show the used share, labeled by length" {
     var info = test_info;
     info.directory = "";
     info.model = "gpt-5.6-sol";
-    info.account = "openai-plan";
+    info.account = "openai-codex";
     var rig: testing.Rig = undefined;
     rig.init(gpa);
     defer rig.deinit();
@@ -1089,7 +1046,7 @@ test "the credit pool shows the remaining amount" {
     const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "openai/gpt-5.6-sol";
-    info.account = "openrouter-api-key";
+    info.account = "openrouter";
     info.quota = null;
     info.credits = .{ .total = 10, .used = 2.864085024 };
     var rig: testing.Rig = undefined;
@@ -1098,7 +1055,7 @@ test "the credit pool shows the remaining amount" {
     try renderForTest(&rig, &info, 200);
     try testing.expectShows(
         try rig.painted(),
-        &.{ "Cost: ~$0.39", "Credits: $7.14", "Cache: 87%" },
+        &.{ "Credits: $7.14", "Cache: 87%" },
     );
 }
 
@@ -1106,7 +1063,7 @@ test "a sub-cent credit pool never reads as an empty one" {
     const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "openai/gpt-5.6-sol";
-    info.account = "openrouter-api-key";
+    info.account = "openrouter";
     info.quota = null;
     info.credits = .{ .total = 0.02, .used = 0.015 };
     var rig: testing.Rig = undefined;
@@ -1120,7 +1077,7 @@ test "the credit pool takes no color at any used share" {
     const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "openai/gpt-5.6-sol";
-    info.account = "openrouter-api-key";
+    info.account = "openrouter";
     info.quota = null;
     for ([_]core.Provider.Credits{
         .{ .total = 10, .used = 9 },
@@ -1137,27 +1094,27 @@ test "the credit pool takes no color at any used share" {
     }
 }
 
-test "a narrow window drops the credit pool before the session cost" {
+test "a narrow window drops the credit pool before the account" {
     const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "openai/gpt-5.6-sol";
-    info.account = "openrouter-api-key";
+    info.account = "openrouter";
     info.quota = null;
     info.credits = .{ .total = 10, .used = 2.86 };
     var rig: testing.Rig = undefined;
     rig.init(gpa);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 127);
-    try testing.expectShows(try rig.painted(), &.{ "Cost: ~$0.39", "Credits: $7.14" });
+    try renderForTest(&rig, &info, 104);
+    try testing.expectShows(try rig.painted(), &.{"Credits: $7.14"});
     try testing.expectHides(try rig.painted(), &.{"Cache:"});
 
     var narrow_rig: testing.Rig = undefined;
     narrow_rig.init(gpa);
     defer narrow_rig.deinit();
-    try renderForTest(&narrow_rig, &info, 117);
+    try renderForTest(&narrow_rig, &info, 94);
     try testing.expectShows(
         try narrow_rig.painted(),
-        &.{ "~/…/drinky (main)", "Context: 21%", "Cost: ~$0.39" },
+        &.{ "~/…/drinky (main)", "Context: 21%", "openrouter/" },
     );
     try testing.expectHides(try narrow_rig.painted(), &.{ "Credits:", "Cache:" });
 }
@@ -1204,7 +1161,7 @@ test "the status line hides a cache rate, a quota, and credits that it does not 
     try renderForTest(&rig, &info, 200);
 
     const painted = try rig.painted();
-    try testing.expectShows(painted, &.{"Context: 21% (206k/1.0M) · Cost: ~$0.39"});
+    try testing.expectShows(painted, &.{"Context: 21% (206k/1.0M)"});
     try testing.expectHides(painted, &.{ "5h:", "Week:", "Cache:", "Credits:" });
 }
 

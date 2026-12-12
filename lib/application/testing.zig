@@ -27,7 +27,7 @@ pub const describe_call_stream =
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
 
 pub const expired_plan_store =
-    "{\"openai-plan\":{\"access\":\"access-first\",\"refresh\":\"refresh-first\"," ++
+    "{\"openai-codex\":{\"access\":\"access-first\",\"refresh\":\"refresh-first\"," ++
     "\"expires_ms\":0,\"account_id\":\"account-1\"}}";
 pub const plan_models_body =
     "{\"models\":[{\"slug\":\"gpt-next\",\"visibility\":\"list\",\"context_window\":400000}]}";
@@ -163,12 +163,11 @@ pub const Rig = struct {
         transport: ?providers.Transport = null,
         config: []const u8 = "{\"request\":{\"delay_ms_initial\":0,\"delay_ms_max\":0}}",
         authenticated: bool = true,
-        selected_account: usize = accounts.testing.openai_api_key,
+        selected_account: usize = accounts.testing.openai,
         store: ?[]const u8 = null,
         keys: []const [2][]const u8 = &.{},
-        variables: []const [2][]const u8 = &.{},
         models: []const struct { account: usize, names: []const []const u8 } = &.{.{
-            .account = accounts.testing.openai_api_key,
+            .account = accounts.testing.openai,
             .names = &.{"gpt-5.6-sol"},
         }},
         remembered: []const struct { account: usize, name: []const u8 } = &.{},
@@ -189,14 +188,13 @@ pub const Rig = struct {
         try self.tree.write(".drinky/config.json", options.config);
         if (options.store) |store| try self.tree.write(".drinky/auth.json", store);
         if (options.authenticated) {
-            const key = [_][2][]const u8{.{ "openai-api-key", "key" }};
+            const key = [_][2][]const u8{.{ "openai", "key" }};
             try accounts.testing.saveKeys(gpa, io, self.tree.root, &key);
         }
         try accounts.testing.saveKeys(gpa, io, self.tree.root, options.keys);
         for (options.files) |file| try self.tree.write(file[0], file[1]);
         self.environment = .init(gpa);
         errdefer self.environment.deinit();
-        for (options.variables) |variable| try self.environment.put(variable[0], variable[1]);
         var catalog: accounts.testing.Rig = undefined;
         try catalog.init(gpa, io, &.{ .home = self.tree.root });
         defer catalog.deinit();

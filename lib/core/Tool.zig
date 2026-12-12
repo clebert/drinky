@@ -516,7 +516,7 @@ test "a subagent note names the last phase and its time" {
     };
     for (cases) |case| {
         const subagent: Progress.Subagent = .{
-            .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+            .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
             .phase = case.phase,
             .phase_started_ms = 1_000,
             .reports = 1,
@@ -546,7 +546,7 @@ fn checkProgressCopy(gpa: std.mem.Allocator) !void {
     };
     for (&phases) |*phase| {
         const progress: Progress = .{ .subagent = .{
-            .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+            .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
             .phase = phase.*,
             .phase_started_ms = 1,
             .reports = 3,

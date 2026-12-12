@@ -78,10 +78,6 @@ pub fn accountId(account: usize) []const u8 {
     return accounts.Account.table[account].id;
 }
 
-pub fn accountSetting(account: usize) ?[]const u8 {
-    return accounts.Account.table[account].setting();
-}
-
 pub fn accountsOf(
     registry: *accounts.Registry,
     remembered_model_names: *const [account_count]?[]const u8,
@@ -97,7 +93,7 @@ pub fn accountsOf(
             .load_failed = registry.loadError(index) != null,
             .servers = registry.hostsServers(index),
             .servers_missing = registry.lacksServers(index),
-            .authors = row.model_source == .public,
+            .authors = row.model_source == .openrouter,
             .remembered = if (remembered) |name| remembered: {
                 const origin = originOf(index, name);
                 break :remembered .{
@@ -120,7 +116,7 @@ pub fn serverOf(entry: *const accounts.Servers.Entry) Server {
 }
 
 pub fn modelWithoutAuthor(name: []const u8) []const u8 {
-    return accounts.Metadata.withoutAuthor(name);
+    return accounts.Model.withoutAuthor(name);
 }
 
 pub fn modelOf(account: usize, model: *const accounts.Model) Model {
@@ -136,10 +132,10 @@ pub fn modelOf(account: usize, model: *const accounts.Model) Model {
 fn originOf(account: usize, name: []const u8) Origin {
     const server = switch (accounts.Account.table[account].model_source) {
         .server => accounts.Servers.serverOf(name),
-        .messages, .codex, .responses, .gemini, .tinker, .public => null,
+        .messages, .codex, .responses, .tinker, .openrouter => null,
     };
     const listed = if (server) |prefix| name[prefix.len + 1 ..] else name;
-    return .{ .author = accounts.Metadata.authorOf(listed), .server = server };
+    return .{ .author = accounts.Model.authorOf(listed), .server = server };
 }
 
 pub fn effortOf(choice: *const Choice) Effort {

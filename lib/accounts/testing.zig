@@ -4,9 +4,7 @@ const core = @import("core");
 const providers = @import("providers");
 
 const Account = @import("Account.zig");
-const Catalog = @import("Catalog.zig");
 const json_store = @import("json_store.zig");
-const Metadata = @import("Metadata.zig");
 const Model = @import("Model.zig");
 const oauth = @import("oauth/root.zig");
 const Registry = @import("Registry.zig");
@@ -14,19 +12,17 @@ const Servers = @import("Servers.zig");
 
 const tmp_root = ".zig-cache/tmp/";
 
-pub const anthropic_plan = Account.index("anthropic-plan").?;
-pub const anthropic_api = Account.index("anthropic-api").?;
-pub const anthropic_api_key = Account.index("anthropic-api-key").?;
-pub const openai_plan = Account.index("openai-plan").?;
-pub const openai_api_key = Account.index("openai-api-key").?;
-pub const xai_plan = Account.index("xai-plan").?;
-pub const xai_api_key = Account.index("xai-api-key").?;
-pub const openrouter_api = Account.index("openrouter-api").?;
-pub const openrouter_api_key = Account.index("openrouter-api-key").?;
-pub const deepseek_api_key = Account.index("deepseek-api-key").?;
-pub const google_cloud_key = Account.index("google-cloud-key").?;
-pub const thinkingmachines_api_key = Account.index("thinkingmachines-api-key").?;
-pub const server_key = Account.index("server-key").?;
+pub const anthropic_claude = Account.index("anthropic-claude").?;
+pub const anthropic_console = Account.index("anthropic-console").?;
+pub const anthropic = Account.index("anthropic").?;
+pub const openai_codex = Account.index("openai-codex").?;
+pub const openai = Account.index("openai").?;
+pub const xai_grok = Account.index("xai-grok").?;
+pub const xai = Account.index("xai").?;
+pub const openrouter = Account.index("openrouter").?;
+pub const deepseek = Account.index("deepseek").?;
+pub const thinkingmachines = Account.index("thinkingmachines").?;
+pub const server = Account.index("server").?;
 
 const Recorder = core.testing.Recorder(Registry.Event, render);
 
@@ -92,7 +88,7 @@ pub const FakeLoopback = struct {
     fn receive(
         ptr: *anyopaque,
         gpa: std.mem.Allocator,
-        expected: *const oauth.callback.Expected,
+        expected_state: []const u8,
     ) oauth.callback.Loopback.ReceiveError!oauth.callback.Redirect {
         const self: *FakeLoopback = @ptrCast(@alignCast(ptr));
         for (0..replays_max) |_| {
@@ -106,8 +102,10 @@ pub const FakeLoopback = struct {
                 break :request std.mem.print(&request_buffer, "GET {s} HTTP/1.1", .{line}) catch
                     unreachable;
             };
-            if (try oauth.callback.redirectOf(gpa, request_line, expected)) |redirect|
-                return redirect;
+            if (try oauth.callback.redirectOf(gpa, &.{
+                .request_line = request_line,
+                .expected_state = expected_state,
+            })) |redirect| return redirect;
         }
         return error.CallbackTimeout;
     }
@@ -258,10 +256,10 @@ fn render(writer: *std.Io.Writer, event: *const Registry.Event) std.Io.Writer.Er
 fn writeTarget(
     writer: *std.Io.Writer,
     account: usize,
-    server: *const ?Servers.Name,
+    server_name: *const ?Servers.Name,
 ) std.Io.Writer.Error!void {
     try writer.writeAll(Account.table[account].id);
-    if (server.*) |*name| try writer.print("/{s}", .{name.text()});
+    if (server_name.*) |*name| try writer.print("/{s}", .{name.text()});
 }
 
 fn renderRefresh(
@@ -293,32 +291,6 @@ pub fn saveKeys(
     }
 }
 
-pub const private_key_pem =
-    "-----BEGIN PRIVATE KEY-----\n" ++
-    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCJKO7Ta0mj+Lutt13/EQ/MiETo\n" ++
-    "Ct5d3dUY5VCO5KgYSeP3xcpIGiM/mYlQuzsk4ki8FapTEgWwd2dO50pZFUAjIwg0Oq6CPS+61b6t\n" ++
-    "Gwo03JJwhp2qNKOZaabSAmjHXxKuwrG+yfJMbCdZyxzGvZQ1dxSXBDkI7eV+klJYu4AZUs2ryeYY\n" ++
-    "E7kV2ZqkIrDH5adAJe1L41+QRrYE05wY+pjZ9KyVN3Uah7WSkEMBcA98i7ZOqSJnaP3pUWitgUYM\n" ++
-    "t2K/l3+0oif7jF8frgOUQBqS/CnLgt1ryKMGB1vuvvszsdXt9noOM3hS7/gs6LBPuj6T+ooXrsjk\n" ++
-    "58DDIL5j+vO5AgMBAAECggEAAK6vKHwFnY7tWm8ET6fACGnATldj1ZD21aUUvmSUEwHcGYWWrOmS\n" ++
-    "CxJqbi1uR6/SAjsz3JkFJaR5w2Ovw/YbenPwSfflmhuFPHoCKmDimefOg92MP4ERSXWOzpzpNJ5h\n" ++
-    "bLSRLI8wjnGGd8IvTOxQxlF8N7JIo9sbdmKdOFiKHxDKPJSMqhgFFXZjrMh7YH6UAdcKbS47VXZv\n" ++
-    "KSG4Io9msKveeBLU5NA9i9wyYeco4RwcoBzPzynVlttRrc0O5xIF3yNYErOhjL/SNa8UmnsTM97n\n" ++
-    "hq12Doi7vjO0jGdz0Qos4+4YhEbFUujFjZ3sJbFOCq0K/GE/VrkJGbwB6fhwkQKBgQC89QQiTSOQ\n" ++
-    "PLf1BqB9jZLX0CcG++9UI8O6oumaLHa7PHdGqaLVeON4UJA5NV7s4IAKwWmGWKFP5pvW1cdbUtYL\n" ++
-    "u8jKDjGvn/oA0MKoJQBKSUIUR6VpN0XlRnGUA6LPus5+ObRI+59guEIyUaoVXjT91dWhNWlSf7xi\n" ++
-    "SlH8uS8fsQKBgQC50yyPwq4Qt8hSzrAa+Kpr6lCLhCQw1CxijHDIa1uobZSU2MtyqhMwphUtrF13\n" ++
-    "2er3TwHWo2SENqsSnYkCvI5SA4o7x/noTnS6PD1pUscDqVYOH1cBPvsdES+TrwsdgkBG+BbJfzr+\n" ++
-    "gDPF4OQJh7kWOjvQgYL1txcHGv4T5iBeiQKBgCMKKIcX2OVxbQeCABboPvfIQMR5yYrHyw78EOen\n" ++
-    "ISldcBzpbim57iyse+Iv9HdmtjfIYAIqw1cmw3VWVU6pEMpCO1zEvw/7UYf/Lmmx2tjrttY95v2Y\n" ++
-    "41w98OfquLFeydX8a2MxTf/Ii3X7UNf/jUIY+jGXzv0edNehQozj5koxAoGAbL298vaaw9+4U3Tu\n" ++
-    "KypfGD2LGsmeIBDZVGYYzb+9aGePrjbbf2M1TZ+y/wJBxBP64vQSAFenR5NyMreLaNWMd0PpDait\n" ++
-    "fpsCxcTgrxSor2TVnfgLAwinDFB1RfgGCiOhl6YwN4PDsxC0u1QqPcV1syMqw442Y7HbwOWzz1M4\n" ++
-    "l/kCgYEAs+13PymPYIcmanpdieGhZRT3UvQbYFLd8PF4I84Cq8phyzGqRYZjVtOj7e6bY1zXr28i\n" ++
-    "9Btq5CJgQ4X+eOVwI7zyz7LQjMEfz/vZRhPbpYM6ZOZQRkp+K6UAd9Y7z9nGwizbqkbDU9wiD+H0\n" ++
-    "qz/S1W3Lemsig3n6+HIURz26LqU=\n" ++
-    "-----END PRIVATE KEY-----\n";
-
 pub fn fakeJwt(gpa: std.mem.Allocator, claims: []const u8) ![]u8 {
     var encoded: [1024]u8 = undefined;
     const middle = std.base64.url_safe_no_pad.Encoder.encode(&encoded, claims);
@@ -334,7 +306,7 @@ pub fn tmpPath(buffer: []u8, tmp: *const std.testing.TmpDir, sub_path: []const u
 }
 
 pub fn planStore(comptime generation: []const u8) []const u8 {
-    return "{ \"openai-plan\": { \"access\": \"access-" ++ generation ++
+    return "{ \"openai-codex\": { \"access\": \"access-" ++ generation ++
         "\", \"refresh\": \"refresh-" ++ generation ++
         "\", \"expires_ms\": 4102444800000, \"account_id\": \"account-1\" } }";
 }
@@ -345,17 +317,8 @@ pub fn writeStore(io: std.Io, tmp: *const std.testing.TmpDir, data: []const u8) 
     try tmp.dir.writeFile(io, .{ .sub_path = ".drinky/auth.json", .data = data });
 }
 
-pub fn seedMetadata(catalog: *Catalog, names: []const []const u8) !void {
-    const gpa = catalog.gpa;
-    const entries = try gpa.alloc(Metadata.Entry, names.len);
-    {
-        errdefer gpa.free(entries);
-        for (entries, names) |*entry, name| {
-            var model = try Model.init(name);
-            model.context_window = 1;
-            model.tools = .supported;
-            entry.* = .{ .vendor = .openrouter, .model = model };
-        }
-    }
-    try catalog.setMetadata(.{ .gpa = gpa, .entries = entries });
+pub fn metadataDocument(comptime id: []const u8, comptime protocol: []const u8) []const u8 {
+    return "{\"models\":{\"" ++ id ++ "\":{\"id\":\"" ++ id ++ "\",\"type\":\"chat\"," ++
+        "\"capabilities\":{\"tools\":{\"supported\":true}},\"limit\":{\"context\":1}," ++
+        "\"api\":{\"" ++ protocol ++ "\":{}}}}}";
 }

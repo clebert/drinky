@@ -65,7 +65,7 @@ pub fn apply(
             turn.releaseBlocks(self.gpa, 0);
         },
         .tail_discarded => |count| try discardTail(self, turn, count),
-        .checkpoint, .usage, .cost, .quota, .credits, .context => {},
+        .checkpoint, .usage, .quota, .credits, .context => {},
         .model_served => |served| try recordServed(self, turn, &served, time),
         .attempt_failed => |*attempt| {
             finishThinking(self);
@@ -308,7 +308,7 @@ test "a progress report reaches the live call, and its agent reaches the result 
     _ = try reduction.apply(&.{ .tool_call_started = "subagent" }, time);
     _ = try reduction.apply(&.{ .tool_started = call }, time);
     const progress: core.Tool.Progress = .{ .subagent = .{
-        .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .max },
+        .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .max },
         .phase = .{ .running = .{
             .names = &.{"bash"},
             .command = .{ .description = "Build the project" },
@@ -340,7 +340,7 @@ test "a progress report reaches the live call, and its agent reaches the result 
     } }, time);
     const entries = reduction.surface.transcript.entries();
     const result = entries[entries.len - 1].record.content.tool_result;
-    try std.testing.expectEqualStrings("openai-api-key/gpt-5.6-sol", result.agent.?.model);
+    try std.testing.expectEqualStrings("openai/gpt-5.6-sol", result.agent.?.model);
     try std.testing.expectEqual(core.Provider.Effort.max, result.agent.?.effort);
 }
 
@@ -422,7 +422,7 @@ fn checkReductionAllocations(gpa: std.mem.Allocator) error{OutOfMemory}!void {
         .{ .tool_call_arguments = call.arguments },
         .{ .tool_started = call },
         .{ .tool_progress = .{ .call_id = "call", .progress = .{ .subagent = .{
-            .agent = .{ .model = "openai-api-key/gpt-5.6-sol", .effort = .high },
+            .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
             .phase = .{ .running = .{
                 .names = &.{"bash"},
                 .command = .{ .description = "Build the project" },
