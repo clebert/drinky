@@ -163,8 +163,7 @@ error of a development tool. Everything else is not a finding.
 are the documents. Prettier formats every document, and `.prettierrc.json` configures it.
 `README.md` states the stable product and stays concise. It states why Drinky exists, gives the
 onboarding facts, and presents the main features and integrations. It is no manual. Ask the user
-before you document a new feature in `README.md`. `BACKLOG.md` holds the open direction, and a line
-leaves it when its work lands. `TODO.md` is its inbox, and Git ignores it.
+before you document a new feature in `README.md`. Add requested items to `BACKLOG.md`.
 
 The `describe_drinky` reference helps an agent to set up Drinky and to answer a user question about
 Drinky. It states only these facts:
