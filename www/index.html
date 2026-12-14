@@ -370,8 +370,8 @@
             <div class="edge bottom"></div>
             <div class="status">
               <span class="dim"
-                ><span class="context">Context: 7%</span
-                ><span class="context-tokens"> (34k/500k)</span><span class="quota"> · 5h: 8%</span
+                ><span class="context">Context: 4%</span
+                ><span class="context-tokens"> (34k/872k)</span><span class="quota"> · 5h: 8%</span
                 ><span class="quota-wait"> (4h)</span><span class="cache"> · Cache: 96%</span></span
               >
               <span class="model"
@@ -473,7 +473,7 @@ zig build -Doptimize=safe
         return startedMs + phase.ms;
       }, 0);
 
-      const contextWindow = 500000;
+      const contextWindow = 872000;
       const subagentContextWindow = 200000;
       const quotaWait = "4h";
       const opening = { contextTokens: 34000, quota: 8, cache: 96 };

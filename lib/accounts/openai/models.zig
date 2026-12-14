@@ -90,8 +90,8 @@ fn decodeSubscription(value: *const std.json.Value) ?Model {
     const slug = providers.json.string(object.getPtr("slug")) orelse return null;
     var model = Model.init(slug) catch return null;
 
-    model.context_window = json.positive(u64, object.getPtr("context_window")) orelse
-        json.positive(u64, object.getPtr("max_context_window"));
+    model.context_window = json.positive(u64, object.getPtr("max_context_window")) orelse
+        json.positive(u64, object.getPtr("context_window"));
 
     const levels = providers.json.array(object.getPtr("supported_reasoning_levels")) orelse
         return model;
@@ -139,6 +139,7 @@ const codex_sample =
     \\    "context_window": null, "max_context_window": 1000000,
     \\    "supported_reasoning_levels": [ { "effort": "none" }, { "effort": "low" },
     \\                                    { "effort": "high" } ] },
+    \\  { "slug": "gpt-default", "context_window": 272000 },
     \\  { "slug": "gpt-reserve", "visibility": "hide",
     \\    "context_window": 272000, "max_context_window": 872000 }
     \\] }
@@ -220,24 +221,27 @@ test "the Codex guard accepts a credential that names no account" {
     }
 }
 
-test parseSubscription {
+test "the Codex list prefers the maximum context window and keeps supported efforts" {
     const gpa = std.testing.allocator;
     const models = try parseSubscription(gpa, codex_sample);
     defer gpa.free(models);
 
-    try std.testing.expectEqual(@as(usize, 2), models.len);
+    try std.testing.expectEqual(@as(usize, 3), models.len);
     try std.testing.expectEqualStrings("gpt-5.6-sol", models[0].name());
     try std.testing.expectEqualStrings("gpt-5.4", models[1].name());
+    try std.testing.expectEqualStrings("gpt-default", models[2].name());
+
+    try std.testing.expectEqual(@as(?u64, 872_000), models[0].context_window);
+    try std.testing.expectEqual(@as(?u64, 1_000_000), models[1].context_window);
+    try std.testing.expectEqual(@as(?u64, 272_000), models[2].context_window);
 
     const sol = models[0];
-    try std.testing.expectEqual(@as(?u64, 272_000), sol.context_window);
     try std.testing.expectEqual(@as(usize, 5), sol.efforts.count());
     try std.testing.expect(sol.efforts.contains(.low));
     try std.testing.expect(sol.efforts.contains(.max));
     try std.testing.expectEqual(Model.Thinking.unknown, sol.thinking);
     try std.testing.expectEqual(@as(?u32, null), sol.tokens_max);
 
-    try std.testing.expectEqual(@as(?u64, 1_000_000), models[1].context_window);
     try std.testing.expectEqual(core.Provider.Effort.high, models[1].fold(.max).?);
     try std.testing.expectEqual(@as(usize, 2), models[1].efforts.count());
 }

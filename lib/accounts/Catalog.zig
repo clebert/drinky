@@ -631,7 +631,7 @@ test "the own list wins every field it states, and the entry fills the rest" {
     defer rig.deinit();
     const catalog = &rig.catalog;
 
-    const vendor = vendorModel("gpt-5.6-sol", 272_000, .high);
+    const vendor = vendorModel("gpt-5.6-sol", 872_000, .high);
     try catalog.setAccount(testing.openai_codex, &.{vendor}, .local_and_saved);
 
     var public = Model.init("gpt-5.6-sol") catch unreachable;
@@ -642,7 +642,7 @@ test "the own list wins every field it states, and the entry fills the rest" {
     try describe(catalog, .openai_codex, &.{chatEntry(public)});
 
     const merged = catalog.find(testing.openai_codex, "gpt-5.6-sol").?;
-    try std.testing.expectEqual(@as(?u64, 272_000), merged.context_window);
+    try std.testing.expectEqual(@as(?u64, 872_000), merged.context_window);
     try std.testing.expectEqual(@as(?u32, 128_000), merged.tokens_max);
     try std.testing.expect(merged.efforts.contains(.high));
     try std.testing.expect(!merged.efforts.contains(.low));
