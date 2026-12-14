@@ -207,6 +207,7 @@ pub const Event = union(enum) {
     };
     pub const Reload = struct {
         account: usize,
+        server: ?[]const u8 = null,
         next: Next,
 
         pub const Next = union(enum) { retry_turn, step: Step };

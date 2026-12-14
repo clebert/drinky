@@ -1547,10 +1547,11 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome) !void {
                 if (try self.rejectKey(&target)) try self.recordEvent(&.{
                     .credential_reloaded = .{
                         .account = account,
+                        .server = nameText(&target.server),
                         .next = if (self.choice.model != null)
                             .retry_turn
                         else
-                            .{ .step = self.stepOf(&.{ .account = account }) },
+                            .{ .step = self.stepOf(&target) },
                     },
                 });
             }
@@ -1825,7 +1826,8 @@ fn finishFetch(self: *Controller, ended: *const accounts.Registry.Event.FetchEnd
     const target: accounts.Registry.Target = .{ .account = fetch.account, .server = fetch.server };
     if (try self.rejectKey(&target)) try self.recordEvent(&.{ .credential_reloaded = .{
         .account = fetch.account,
-        .next = .{ .step = self.stepOf(&.{ .account = fetch.account }) },
+        .server = server,
+        .next = .{ .step = self.stepOf(&target) },
     } });
 }
 
@@ -2878,6 +2880,43 @@ test "an unchanged key switches to the named server and reports its own model st
         try rig.expectTurn(.stopped);
         try expectRequest(&rig, 0, "POST http://a/v1/responses\n");
         try expectRequest(&rig, 0, "authorization: Bearer old\n");
+    }
+}
+
+test "a server key reload ignores sibling models and preserves a turn retry" {
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.server;
+    const Rejection = enum { fetch, turn };
+    for (std.enums.values(Rejection)) |rejection| {
+        var options = server_options;
+        if (rejection == .turn) options.remembered = &.{.{ .account = account, .name = "a/m" }};
+        options.replies = &.{rejected_reply};
+        var rig: testing.Rig = undefined;
+        try rig.init(&options);
+        defer rig.deinit();
+        const keys = [_][2][]const u8{.{ "server/a", "new" }};
+        try accounts.testing.saveKeys(gpa, std.testing.io, rig.tree.root, &keys);
+        switch (rejection) {
+            .fetch => {
+                const target: Command.Target = .{ .account = account, .server = "a" };
+                const started = rig.send(&.{ .fetch_models = target });
+                try expectFetchEnd(&rig, started.operation.?, false);
+            },
+            .turn => {
+                try std.testing.expect(rig.send(&.{ .send_message = "hello" }).accepted());
+                try rig.expectTurn(.failed);
+            },
+        }
+        const after = try rig.snapshot();
+        defer after.deinit(gpa);
+        const models = rig.controller.listModels(account);
+        try std.testing.expectEqual(1, models.len);
+        try std.testing.expectEqualStrings("b/m", models[0].name);
+        try std.testing.expectEqualDeep(Record.Event.Reload{
+            .account = account,
+            .server = "a",
+            .next = if (rejection == .turn) .retry_turn else .{ .step = .fetch_models },
+        }, testing.eventOf(after.records, .credential_reloaded).?);
     }
 }
 

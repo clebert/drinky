@@ -406,7 +406,10 @@ fn writeEvent(
             try writer.writeAll(credential_reloaded);
             switch (reload.next) {
                 .retry_turn => try writer.writeAll("Try the turn again."),
-                .step => |step| try writeStep(writer, &.{ .account = reload.account }, step),
+                .step => |step| try writeStep(writer, &.{
+                    .account = reload.account,
+                    .server = reload.server,
+                }, step),
             }
         },
         .key_rejected => |rejection| try writer.writeAll(switch (rejection.key) {
@@ -1097,6 +1100,15 @@ test "an account change names the model, the model selection, or the model fetch
 
 test "a server event names the server after its account" {
     const account = accounts.testing.server;
+    try expectEvent(
+        &.{ .credential_reloaded = .{
+            .account = account,
+            .server = "a",
+            .next = .{ .step = .fetch_models },
+        } },
+        .information,
+        credential_reloaded ++ "Fetch the model list of server/a with /model.",
+    );
     try expectEvent(
         &.{ .use_changed = .{ .account = .{
             .account = account,
