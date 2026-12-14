@@ -50,7 +50,7 @@ pub const Loaded = struct {
     system: []const u8,
     document: []const u8,
 
-    fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
         gpa.free(self.document);
         gpa.free(self.system);
         self.sandbox_arena.deinit();
@@ -90,13 +90,13 @@ pub fn deinit(self: *Harness, gpa: std.mem.Allocator) void {
     gpa.free(self.frontend.instructions);
 }
 
-pub fn reload(
+pub fn replace(
     self: *Harness,
     gpa: std.mem.Allocator,
     io: std.Io,
-) error{ OutOfMemory, Canceled }!void {
-    var guard: tools.SkillGuard = .{ .working_directory = self.directories.working_directory };
-    const loaded = try self.load(gpa, io, &guard);
+    loaded: Loaded,
+    guard: *const tools.SkillGuard,
+) void {
     self.skill_guard.replace(io, guard.rules());
     self.loaded.deinit(gpa);
     self.loaded = loaded;
@@ -123,7 +123,7 @@ fn link(self: *Harness) void {
     host.sandbox = if (self.loaded.sandbox_policy) |*policy| policy else null;
 }
 
-fn load(
+pub fn load(
     self: *const Harness,
     gpa: std.mem.Allocator,
     io: std.Io,

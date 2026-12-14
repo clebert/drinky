@@ -321,11 +321,11 @@ const keys = [_]Key{
     },
     .{
         .path = "session.retain",
-        .description = "The retain switch. While it is true, Drinky keeps the session file of " ++
-            "each conversation that a quit or a clear ends. Drinky then saves every " ++
-            "interactive session in `~/.drinky/sessions/`, also while " ++
-            "`session.resume` is false. The files serve an analysis of past sessions. " ++
-            "`session.retention_days` still limits their age. A clear reads this key again.",
+        .description = "The retain switch. While it is true, Drinky keeps the original " ++
+            "conversation after a quit, a clear, or a rewind. Drinky then saves every " ++
+            "interactive session in `~/.drinky/sessions/` even when `session.resume` is false. " ++
+            "The files support analysis of past sessions. `session.retention_days` limits " ++
+            "their age. A clear reads this key again.",
     },
     .{
         .path = "session.retention_days",

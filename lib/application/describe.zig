@@ -197,8 +197,12 @@ const session_files = std.fmt.comptimePrint(
     \\- The file exists only while the session holds work: a conversation, a draft, or a waiting
     \\  message. Without `{[retain]s}`, a quit deletes the file. A signal or the loss of the
     \\  terminal keeps it.
-    \\- With `{[retain]s}`, a quit or a clear keeps the file of the old conversation without the
-    \\  draft. A clear starts a new file. A `drinky run` saves no file.
+    \\- With `{[retain]s}`, Drinky omits the draft from the file of the original conversation.
+    \\  A clear or a rewind starts a new file. After a rewind, the new file keeps the turns
+    \\  before the chosen turn.
+    \\- If a session save fails during a clear or a rewind, Drinky refuses the command. The
+    \\  conversation and the draft stay. Retry the command after storage recovers.
+    \\- A `drinky run` saves no file.
     \\- An instance locks its file through a lock file with the suffix `.lock`. Drinky does not
     \\  resume a file that another instance uses, a damaged or edited file, or a file of an
     \\  unsupported format version. It keeps such a file and starts a new session.

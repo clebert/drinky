@@ -150,6 +150,19 @@ pub const Durable = struct {
     prompts: []const Prompt,
     turn_count: usize,
     measured: ?Turn.Measured,
+
+    pub fn beforeTurn(self: *const Durable, turn: usize) Durable {
+        const kept = for (self.prompts, 0..) |entry, index| {
+            if (entry.turn == turn) break index;
+        } else unreachable;
+        return .{
+            .items = self.items[0..self.prompts[kept].item],
+            .cache_key = self.cache_key,
+            .prompts = self.prompts[0..kept],
+            .turn_count = turn,
+            .measured = null,
+        };
+    }
 };
 
 pub const Locked = struct {
@@ -655,15 +668,13 @@ fn clear(self: *Session) void {
 
 fn rewind(self: *Session, turn: usize) void {
     std.debug.assert(!self.mailbox.busy());
-    const kept = for (self.prompts.items, 0..) |entry, index| {
-        if (entry.turn == turn) break index;
-    } else unreachable;
     const revision = revision: {
-        self.shared.lock(self.io);
-        defer self.shared.unlock(self.io);
-        self.conversation.truncate(self.gpa, self.prompts.items[kept].item);
-        self.prompts.shrinkRetainingCapacity(kept);
-        self.turn_count = turn;
+        const locked = self.lockDurable();
+        defer self.unlockDurable();
+        const kept = locked.durable.beforeTurn(turn);
+        self.conversation.truncate(self.gpa, kept.items.len);
+        self.prompts.shrinkRetainingCapacity(kept.prompts.len);
+        self.turn_count = kept.turn_count;
         self.handled += 1;
         self.forgetMeasured();
         break :revision self.shared.advance();

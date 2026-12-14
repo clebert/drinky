@@ -197,10 +197,11 @@ const program_resume_section = std.fmt.comptimePrint(
     \\absolute path of the executable, `"{[resume_flag]s}"`, and
     \\`rex.match.under("~/.drinky/sessions")`. Rex never matches a program name to a path.
     \\
-    \\- While the resume is on and the terminal sets the token, Drinky reports the command
-    \\  `<executable> {[resume_flag]s} <file>` and the working directory to the terminal at
-    \\  startup. The executable is the absolute path of the running program. Without a session
-    \\  file, Drinky tells the terminal to forget the command.
+    \\- With resume on and the token set, Drinky sends the terminal a report at startup.
+    \\  Drinky sends another report when the session file path changes. The report gives the
+    \\  command `<executable> {[resume_flag]s} <file>` and the working directory. The executable
+    \\  is the absolute path of the running program. Without a session file, Drinky tells the
+    \\  terminal to forget the command.
     \\- A quit with Ctrl+D or Ctrl+C tells the terminal to forget the command. A signal or the loss
     \\  of the terminal keeps the command.
     \\- A resume returns the conversation, the waiting messages, and the last saved draft. Drinky
