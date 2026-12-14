@@ -4,6 +4,7 @@ const providers = @import("providers");
 
 const json_store = @import("json_store.zig");
 const store = @import("oauth/store.zig");
+const testing = @import("testing.zig");
 
 const Key = @This();
 
@@ -71,7 +72,10 @@ pub fn copy(self: *Key, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
     return try gpa.dupe(u8, held.value);
 }
 
-pub fn lockForModels(self: *Key) store.Error!?json_store.Transaction {
+pub fn lockForModels(
+    self: *Key,
+    attempted: ?*const providers.Credential.Token,
+) store.ModelLockError!?json_store.Transaction {
     {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
@@ -81,7 +85,7 @@ pub fn lockForModels(self: *Key) store.Error!?json_store.Transaction {
     return try store.lockSaved(store.ApiKey, self.gpa, self.io, &.{
         .path = self.path,
         .account = self.account,
-    });
+    }, attempted);
 }
 
 pub fn stored(self: *Key, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
@@ -159,7 +163,8 @@ fn read(self: *Key, gpa: std.mem.Allocator) store.Error!?[]u8 {
         else => |other| return other,
     }) orelse return null;
     defer file.deinit();
-    const entry = file.entry(self.account) orelse return null;
+    const maybe_entry = file.checkedEntry(self.account) catch return error.BadCredentials;
+    const entry = maybe_entry orelse return null;
     const value = providers.json.string(entry.getPtr("api_key")) orelse
         return error.BadCredentials;
     return try gpa.dupe(u8, value);
@@ -175,4 +180,26 @@ fn token(
 
 fn renew(_: *anyopaque, _: *const providers.Credential.Token) providers.Credential.Error!bool {
     return false;
+}
+
+test "load distinguishes absent, malformed, and valid API key entries" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
+    var key = try Key.init(std.testing.allocator, io, &.{ .path = path, .account = "deepseek" });
+    defer key.deinit();
+
+    try testing.writeStore(io, &tmp, "{}");
+    try key.load();
+    try std.testing.expect(!key.signedIn());
+
+    try testing.writeStore(io, &tmp, "{\"deepseek\":false}");
+    try std.testing.expectError(error.BadCredentials, key.load());
+    try std.testing.expect(!key.signedIn());
+
+    try testing.writeStore(io, &tmp, "{\"deepseek\":{\"api_key\":\"sk-test\"}}");
+    try key.load();
+    try std.testing.expect(key.holds("sk-test"));
 }

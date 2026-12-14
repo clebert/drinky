@@ -17,6 +17,8 @@ pub const SignInError = login.ReceiveError || wire.Error || json_store.SaveError
 
 pub const Error = json_store.SaveError || error{ BadCredentials, NotAuthenticated };
 
+pub const ModelLockError = Error || error{ApiKeyChanged};
+
 pub const Commit = union(enum) {
     saved: []const u8,
     memory_only: struct {
@@ -124,7 +126,8 @@ pub fn lockSaved(
     gpa: std.mem.Allocator,
     io: std.Io,
     location: *const AccountFile,
-) Error!json_store.Transaction {
+    attempted: ?*const providers.Credential.Token,
+) ModelLockError!json_store.Transaction {
     var transaction = try json_store.Transaction.begin(gpa, io, &.{
         .path = location.path,
         .key = location.account,
@@ -133,7 +136,11 @@ pub fn lockSaved(
     var file = try transaction.read() orelse return error.NotAuthenticated;
     defer file.deinit();
     const entry = try file.checkedEntry(location.account) orelse return error.NotAuthenticated;
-    _ = try borrowEntry(Tokens, entry);
+    const saved = try borrowEntry(Tokens, entry);
+    if (Tokens == ApiKey) {
+        const used = attempted orelse return transaction;
+        if (!std.mem.eql(u8, saved.api_key, used.value)) return error.ApiKeyChanged;
+    }
     return transaction;
 }
 
@@ -322,7 +329,10 @@ pub fn Store(comptime Flow: type) type {
             };
         }
 
-        pub fn lockForModels(self: *Self) Error!?json_store.Transaction {
+        pub fn lockForModels(
+            self: *Self,
+            attempted: ?*const providers.Credential.Token,
+        ) ModelLockError!?json_store.Transaction {
             switch (comptime Flow.secret) {
                 .access_token => {},
                 .api_key => {
@@ -334,7 +344,7 @@ pub fn Store(comptime Flow: type) type {
             return try lockSaved(Tokens, self.gpa, self.io, &.{
                 .path = self.path,
                 .account = self.account,
-            });
+            }, attempted);
         }
 
         pub fn modelToken(
@@ -1114,7 +1124,7 @@ test "a sign-in whose save fails keeps its key in memory, and the next sign-in s
         .saved => return error.TestUnexpectedResult,
     }
     try expectKey("k1", &subject);
-    try std.testing.expect(try subject.lockForModels() == null);
+    try std.testing.expect(try subject.lockForModels(&.{ .value = "k1" }) == null);
 
     try tmp.dir.deleteFile(io, ".drinky/auth.json");
     switch (try subject.signIn(&context)) {

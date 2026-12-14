@@ -355,10 +355,11 @@ fn refuseStartup(
                 .{shown},
             );
         },
-        .account_unloaded => |unloaded| try writer.print(
-            "Drinky could not load the {s} account because of error {t}.",
-            .{ application.query.accountId(unloaded.account), unloaded.cause },
-        ),
+        .account_unloaded => |*unloaded| {
+            const message = try wording.accountUnloaded(gpa, unloaded, .run);
+            defer message.deinit(gpa);
+            try writer.writeAll(message.content);
+        },
         .signed_out => |account| try writer.print(
             "Drinky cannot use the account {s} because it is signed out. Sign in with " ++
                 reference.line(.login) ++ " in Drinky.",
@@ -932,6 +933,30 @@ test "a run refuses an unknown model and names why it cannot use an account" {
         try std.testing.expectEqualStrings(case.refusal, rig.stderr.written());
         try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
     }
+}
+
+test "a run names the server whose key failed to load when another server is signed in" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .store = "{\"server/a\":{}}",
+        .keys = &.{.{ "server/b", "key" }},
+        .seeds = &.{},
+    });
+    defer rig.deinit();
+    try rig.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".drinky/config.json",
+        .data =
+        \\{"servers":{"a":{"base_url":"http://a/v1"},"b":{"base_url":"http://b/v1"}}}
+        ,
+    });
+
+    try std.testing.expect(!try rig.ask(.high, "server/a/m", "Private."));
+    try std.testing.expectEqualStrings(
+        "Drinky could not load the key of server/a because of error BadCredentials.\n",
+        rig.stderr.written(),
+    );
+    try std.testing.expectEqualStrings("", rig.stdout.written());
+    try std.testing.expectEqual(0, rig.transport.requests.items.len);
 }
 
 test "the model list names each saved model of a signed-in account and fails when empty" {

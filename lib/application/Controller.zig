@@ -36,7 +36,10 @@ saved: accounts.State,
 session: core.Session,
 clients: Clients,
 choice: Choice,
-unloaded_choice: ?Choice = null,
+unloaded_choice: ?struct {
+    target: accounts.Registry.Target,
+    model_name: ?[]const u8,
+} = null,
 offer: ?Offer = null,
 turns: Turns,
 working_directory: []const u8,
@@ -300,7 +303,11 @@ pub const Refusal = union(enum) {
     key_malformed,
 
     pub const SkillUnreadable = struct { name: []const u8, cause: tools.skill_file.ReadError };
-    pub const Unloaded = struct { account: usize, cause: accounts.oauth.store.Error };
+    pub const Unloaded = struct {
+        account: usize,
+        server: ?accounts.Servers.Name = null,
+        cause: accounts.oauth.store.Error,
+    };
 };
 pub const StartupRefusal = union(enum) {
     nested,
@@ -659,11 +666,12 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     self.session = self.harness.session(gpa, io, .{ .ptr = self, .vtable = &session_sink_vtable });
     errdefer self.session.deinit();
     errdefer self.clients.deinit();
+    errdefer self.dropUnloadedChoice();
     const config = &self.harness.loaded.config;
     if (options.startup == .session) {
         self.choice.effort = self.saved.start.effort orelse
             config.effort_default orelse reference.effort_default;
-        if (!self.applyStartupChoice(self.saved.start.account, null))
+        if (!try self.applyStartupChoice(self.saved.start.account, null))
             self.adopt(self.account_registry.firstAuthenticated());
         if (self.stateAccount()) |account|
             try self.saved.seed(account, self.choice.modelName(), self.choice.effort);
@@ -740,6 +748,7 @@ fn deinit(self: *Controller) void {
         self.releaseSession();
         if (self.notice) |*notice| notice.deinit(self.gpa);
         self.dropOffer();
+        self.dropUnloadedChoice();
         self.turns.deinit();
         self.surface.deinit();
         self.session.deinit();
@@ -756,16 +765,19 @@ fn selectRun(self: *Controller, value: []const u8, effort: core.Provider.Effort)
     const slash = std.mem.findScalar(u8, value, '/') orelse return self.unknownRunModel(value);
     const account = accounts.Account.index(value[0..slash]) orelse
         return self.unknownRunModel(value);
+    const name = value[slash + 1 ..];
+    if (self.startupLoadFailure(account, name)) |failure| {
+        self.startup_refusal = .{ .account_unloaded = failure };
+        return;
+    }
     if (!self.account_registry.isAuthenticated(account)) {
-        self.startup_refusal = if (self.account_registry.loadError(account)) |err|
-            .{ .account_unloaded = .{ .account = account, .cause = err } }
-        else if (self.account_registry.lacksServers(account))
+        self.startup_refusal = if (self.account_registry.lacksServers(account))
             .{ .servers_missing = account }
         else
             .{ .signed_out = account };
         return;
     }
-    const model = self.account_registry.findModel(account, value[slash + 1 ..]) orelse
+    const model = self.account_registry.findModel(account, name) orelse
         return self.unknownRunModel(value);
     self.choice.account = account;
     self.choice.model = model;
@@ -860,19 +872,24 @@ fn adoptReload(self: *Controller) !void {
     try self.reportLoad();
 }
 
-fn applyStartupChoice(self: *Controller, maybe_account: ?usize, maybe_name: ?[]const u8) bool {
+fn applyStartupChoice(
+    self: *Controller,
+    maybe_account: ?usize,
+    maybe_name: ?[]const u8,
+) error{OutOfMemory}!bool {
     const account = maybe_account orelse return false;
-    if (!self.account_registry.isAuthenticated(account)) {
-        const requested = maybe_name orelse self.saved.model_names[account];
-        if (!self.startupLoadFailed(account, requested)) return false;
+    const requested = maybe_name orelse self.saved.model_names[account];
+    if (self.startupLoadFailure(account, requested)) |failure| {
+        const model_name = if (requested) |name| try self.gpa.dupe(u8, name) else null;
+        self.dropUnloadedChoice();
         self.unloaded_choice = .{
-            .account = account,
-            .model = if (requested) |name| accounts.Model.init(name) catch null else null,
-            .effort = self.choice.effort,
+            .target = .{ .account = account, .server = failure.server },
+            .model_name = model_name,
         };
         self.adopt(null);
         return true;
     }
+    if (!self.account_registry.isAuthenticated(account)) return false;
     self.adopt(account);
     if (maybe_name) |name| {
         if (self.account_registry.findModel(account, name)) |model| self.choice.model = model;
@@ -880,21 +897,35 @@ fn applyStartupChoice(self: *Controller, maybe_account: ?usize, maybe_name: ?[]c
     return true;
 }
 
-fn startupLoadFailed(self: *const Controller, account: usize, maybe_name: ?[]const u8) bool {
-    if (!self.account_registry.hostsServers(account))
-        return self.account_registry.loadError(account) != null;
-    const model = maybe_name orelse return false;
-    const server = accounts.Servers.serverOf(model) orelse return false;
-    for (self.account_registry.serverEntries()) |*entry| {
-        if (std.mem.eql(u8, entry.server.name, server)) return entry.load_error != null;
-    }
-    return false;
+fn dropUnloadedChoice(self: *Controller) void {
+    const choice = if (self.unloaded_choice) |*choice| choice else return;
+    if (choice.model_name) |name| self.gpa.free(name);
+    self.unloaded_choice = null;
 }
 
-fn unloadedAccount(self: *const Controller) ?Refusal.Unloaded {
-    const account = if (self.unloaded_choice) |*choice| choice.account.? else return null;
-    const cause = self.account_registry.loadError(account) orelse return null;
-    return .{ .account = account, .cause = cause };
+fn startupLoadFailure(
+    self: *Controller,
+    account: usize,
+    maybe_name: ?[]const u8,
+) ?Refusal.Unloaded {
+    const server = if (self.account_registry.hostsServers(account))
+        accounts.Servers.serverOf(maybe_name orelse return null)
+    else
+        null;
+    const target = self.registryTarget(account, server) orelse return null;
+    return self.targetLoadFailure(&target);
+}
+
+fn targetLoadFailure(self: *Controller, target: *const accounts.Registry.Target) ?Refusal.Unloaded {
+    const registry = &self.account_registry;
+    if (registry.signedIn(target)) return null;
+    const cause = registry.targetLoadError(target) orelse return null;
+    return .{ .account = target.account, .server = target.server, .cause = cause };
+}
+
+fn unloadedAccount(self: *Controller) ?Refusal.Unloaded {
+    const choice = if (self.unloaded_choice) |*choice| choice else return null;
+    return self.targetLoadFailure(&choice.target);
 }
 
 const no_remembered_names: [query.account_count]?[]const u8 = @splat(null);
@@ -1010,7 +1041,7 @@ fn sync(self: *Controller) !void {
             self.surface.showChoice(&self.choice);
         },
     };
-    if (self.choice.account != null) self.unloaded_choice = null;
+    if (self.choice.account != null) self.dropUnloadedChoice();
     if (!shown.eql(&self.choice)) self.changed();
     try self.configure();
     try self.recordState();
@@ -2131,7 +2162,7 @@ fn restoreSession(
         id_max = @max(id_max, turn.id);
     }
     self.operation_next = id_max +| 1;
-    self.restoreChoice(content);
+    try self.restoreChoice(content);
     self.surface.statistics.context_tokens = content.context_tokens;
     if (content.offer) |offer| {
         const restored: Offer = switch (offer) {
@@ -2182,11 +2213,11 @@ fn promptsTurn(prompts: []const core.Session.Prompt, turn: usize) bool {
     return false;
 }
 
-fn restoreChoice(self: *Controller, content: *const SessionFile.Content) void {
+fn restoreChoice(self: *Controller, content: *const SessionFile.Content) error{OutOfMemory}!void {
     self.choice.effort = content.effort;
     self.resumed_choice = true;
     const id = content.account orelse return;
-    _ = self.applyStartupChoice(accounts.Account.index(id), content.model);
+    _ = try self.applyStartupChoice(accounts.Account.index(id), content.model);
 }
 
 fn closeInterruptedTurn(self: *Controller, content: *const SessionFile.Content) !void {
@@ -2294,14 +2325,17 @@ fn encodeSession(
     defer core.Session.Waiting.release(gpa, &waiting);
     try waiting.ensureUnusedCapacity(gpa, returned.len);
     for (returned) |text| waiting.appendAssumeCapacity(try gpa.dupe(u8, text));
-    const choice = if (self.unloaded_choice) |*choice| choice else &self.choice;
+    const account, const model_name = if (self.unloaded_choice) |*choice|
+        .{ query.accountId(choice.target.account), choice.model_name }
+    else
+        .{ self.choice.accountId(), self.choice.modelName() };
     const content: SessionFile.Content = .{
         .awake_ms = self.nowMs(),
         .durable = durable.*,
         .records = records,
         .turns = turns,
-        .account = choice.accountId(),
-        .model = choice.modelName(),
+        .account = account,
+        .model = model_name,
         .effort = self.choice.effort,
         .context_tokens = self.surface.statistics.context_tokens,
         .offer = if (self.offer) |offer| switch (offer) {
@@ -2847,6 +2881,36 @@ test "a run on the server account without servers refuses its start" {
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
+test "a run reports a key load error only for the requested server" {
+    const server = accounts.testing.server;
+    const malformed: StartupRefusal = .{ .account_unloaded = .{
+        .account = server,
+        .server = accounts.Servers.Name.init("a").?,
+        .cause = error.BadCredentials,
+    } };
+    const cases = [_]struct { store: []const u8, refusal: StartupRefusal }{
+        .{ .store = "{\"server/b\":false}", .refusal = .{ .signed_out = server } },
+        .{ .store = "{\"server/a\":false}", .refusal = malformed },
+        .{ .store = "{\"server/a\":{},\"server/b\":{\"api_key\":\"key\"}}", .refusal = malformed },
+    };
+    for (&cases) |*case| {
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{
+            .authenticated = false,
+            .config =
+            \\{"servers":{"a":{"base_url":"http://a/v1"},"b":{"base_url":"http://b/v1"}}}
+            ,
+            .store = case.store,
+            .startup = .{ .run = .{ .model = "server/a/m", .effort = .high, .prompt = "Task." } },
+        });
+        defer rig.deinit();
+        const refused = try rig.next();
+        defer refused.deinit(std.testing.allocator);
+        try std.testing.expectEqualDeep(case.refusal, refused.startup_refused);
+        try std.testing.expectEqual(0, rig.transport.requests.items.len);
+    }
+}
+
 test "a missing saved login permits another signed-in account at startup" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .selected_account = accounts.testing.openai_codex });
@@ -2858,10 +2922,11 @@ test "a missing saved login permits another signed-in account at startup" {
 
 test "a server key load error blocks startup only for the remembered server" {
     const server = accounts.testing.server;
-    const cases = [_]struct { model: ?[]const u8, blocked: bool }{
+    const cases = [_]struct { model: ?[]const u8, blocked: bool, llama_signed_in: bool = false }{
         .{ .model = "llama/qwen4", .blocked = false },
         .{ .model = null, .blocked = false },
         .{ .model = "other/qwen4", .blocked = true },
+        .{ .model = "other/qwen4", .blocked = true, .llama_signed_in = true },
     };
     for (cases) |case| {
         var rig: testing.Rig = undefined;
@@ -2871,6 +2936,7 @@ test "a server key load error blocks startup only for the remembered server" {
             .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
                 "\"other\":{\"base_url\":\"http://b/v1\"}}}",
             .store = "{\"server/other\":{}}",
+            .keys = if (case.llama_signed_in) &.{.{ "server/llama", "none" }} else &.{},
         });
         defer rig.deinit();
         const initial = try rig.snapshot();
@@ -2878,13 +2944,81 @@ test "a server key load error blocks startup only for the remembered server" {
         if (case.blocked) {
             try std.testing.expectEqual(null, initial.state.choice.account);
             try expectRefusal(rig.send(&.{ .send_message = "Private." }), .{
-                .account_unloaded = .{ .account = server, .cause = error.BadCredentials },
+                .account_unloaded = .{
+                    .account = server,
+                    .server = accounts.Servers.Name.init("other").?,
+                    .cause = error.BadCredentials,
+                },
             });
         } else {
             try std.testing.expectEqual(accounts.testing.openai, initial.state.choice.account);
             try std.testing.expectEqualStrings("gpt-5.6-sol", initial.state.choice.modelName().?);
         }
     }
+}
+
+test "a resume keeps an invalid model name and its server error despite a new project default" {
+    const gpa = std.testing.allocator;
+    const server = accounts.testing.server;
+    const name = "a/bad model";
+    const draft = "Private.";
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .authenticated = false,
+        .selected_account = server,
+        .remembered = &.{.{ .account = server, .name = name }},
+        .saving = .resumable,
+        .config =
+        \\{"session":{"resume":true},"servers":{
+        \\  "a":{"base_url":"http://a/v1"},"b":{"base_url":"http://b/v1"}}}
+        ,
+        .store = "{\"server/a\":{}}",
+        .keys = &.{.{ "server/b", "key" }},
+        .models = &.{},
+        .files = &.{.{
+            ".drinky/models.json",
+            \\{"server/b":{"base_url":"http://b/v1","models":[{"name":"b/m"}]}}
+        }},
+    });
+    defer rig.deinit();
+    const failure: Refusal.Unloaded = .{
+        .account = server,
+        .server = accounts.Servers.Name.init("a").?,
+        .cause = error.BadCredentials,
+    };
+    const event = try rig.eventOf(.no_account);
+    defer event.deinit(gpa);
+    try std.testing.expectEqualDeep(@as(?Refusal.Unloaded, failure), event.no_account);
+    try expectRefusal(rig.send(&.{ .send_message = draft }), .{ .account_unloaded = failure });
+    _ = rig.send(&.{ .keep_interface = .{ .draft = draft, .verbose = false, .raw = false } });
+    const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(path);
+
+    var defaults = try accounts.State.open(gpa, std.testing.io, &.{
+        .directories = rig.created.directories,
+        .project = rig.tree.root,
+    });
+    defer defaults.deinit();
+    try defaults.record(server, "b/m", .high);
+    try rig.restart(.unresumable);
+    const fresh = try rig.snapshot();
+    defer fresh.deinit(gpa);
+    try std.testing.expect(fresh.state.choice.usesModel(server, "b/m"));
+
+    try rig.restart(.{ .@"resume" = path });
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.resumed);
+    try std.testing.expectEqualStrings(draft, resumed.draft);
+    try expectRefusal(rig.send(&.{ .send_message = resumed.draft }), .{
+        .account_unloaded = failure,
+    });
+    try std.testing.expectEqual(0, rig.transport.requests.items.len);
+    const bytes = try retainedSessionText(gpa, &rig);
+    defer gpa.free(bytes);
+    var loaded = try SessionFile.decode(gpa, bytes);
+    defer loaded.content.deinit();
+    try std.testing.expectEqualDeep(@as(?[]const u8, name), loaded.content.value.model);
 }
 
 test "a failed load of the saved login blocks a turn until an explicit account selection" {
@@ -2981,20 +3115,31 @@ test "a resume keeps the saved login and model through a load failure and a repa
     ));
 }
 
-test "repeated resumes keep a blocked server model instead of the project default until repair" {
+test "resumes keep a blocked server model until repair or an explicit switch to another server" {
     const gpa = std.testing.allocator;
     const server = accounts.testing.server;
+    const failure: Refusal.Unloaded = .{
+        .account = server,
+        .server = accounts.Servers.Name.init("llama").?,
+        .cause = error.BadCredentials,
+    };
+    const broken =
+        \\{"server/llama":false,"server/mlx":{"api_key":"sk-mlx"}}
+    ;
     var rig: testing.Rig = undefined;
     try rig.init(&.{
         .saving = .resumable,
         .config =
-        \\{"session":{"resume":true},"servers":{"llama":{"base_url":"http://a/v1"}}}
+        \\{"session":{"resume":true},"servers":{
+        \\  "llama":{"base_url":"http://a/v1"},"mlx":{"base_url":"http://b/v1"}}}
         ,
-        .keys = &.{.{ "server/llama", "none" }},
+        .keys = &.{ .{ "server/llama", "none" }, .{ "server/mlx", "sk-mlx" } },
         .files = &.{.{
             ".drinky/models.json",
-            \\{"server/llama":{"base_url":"http://a/v1","models":[{"name":"llama/qwen4"}]}}
+            \\{"server/llama":{"base_url":"http://a/v1","models":[{"name":"llama/qwen4"}]},
+            \\ "server/mlx":{"base_url":"http://b/v1","models":[{"name":"mlx/qwen4"}]}}
         }},
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
     });
     defer rig.deinit();
     var defaults = try accounts.State.open(gpa, std.testing.io, &.{
@@ -3010,32 +3155,50 @@ test "repeated resumes keep a blocked server model instead of the project defaul
     _ = rig.send(&.{ .keep_interface = .{ .draft = draft, .verbose = false, .raw = false } });
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
-    try defaults.record(accounts.testing.openai, null, .high);
-    try rig.tree.write(".drinky/auth.json",
-        \\{"server/llama":{},"openai":{"api_key":"key"}}
-    );
+    try defaults.record(server, "mlx/qwen4", .high);
+    try rig.tree.write(".drinky/auth.json", broken);
+    try rig.restart(.unresumable);
+    const fresh = try rig.snapshot();
+    defer fresh.deinit(gpa);
+    try std.testing.expect(fresh.state.choice.usesModel(server, "mlx/qwen4"));
     for ([_][]const u8{ "First edit", "Second edit" }) |edit| {
         try rig.restart(.{ .@"resume" = path });
         const blocked = try rig.snapshot();
         defer blocked.deinit(gpa);
         try std.testing.expect(blocked.resumed);
         try std.testing.expectEqualStrings(draft, blocked.draft);
-        try std.testing.expectEqual(null, blocked.state.choice.account);
         try expectRefusal(rig.send(&.{ .send_message = "Private." }), .{
-            .account_unloaded = .{ .account = server, .cause = error.BadCredentials },
+            .account_unloaded = failure,
         });
+        try std.testing.expectEqual(null, blocked.state.choice.account);
         draft = edit;
         _ = rig.send(&.{ .keep_interface = .{ .draft = draft, .verbose = false, .raw = false } });
     }
     try std.testing.expectEqual(0, rig.transport.requests.items.len);
     try rig.tree.write(".drinky/auth.json",
-        \\{"server/llama":{"api_key":"repaired"},"openai":{"api_key":"key"}}
+        \\{"server/llama":{"api_key":"repaired"},"server/mlx":{"api_key":"sk-mlx"}}
     );
     try rig.restart(.{ .@"resume" = path });
     const repaired = try rig.snapshot();
     defer repaired.deinit(gpa);
     try std.testing.expectEqualStrings(draft, repaired.draft);
     try std.testing.expect(repaired.state.choice.usesModel(server, "llama/qwen4"));
+
+    try rig.tree.write(".drinky/auth.json", broken);
+    try rig.restart(.{ .@"resume" = path });
+    const event = try rig.eventOf(.no_account);
+    defer event.deinit(gpa);
+    try std.testing.expectEqualDeep(failure, event.no_account.?);
+    try std.testing.expect(rig.send(&.{ .select_model = .{
+        .account = server,
+        .model = "mlx/qwen4",
+    } }).accepted());
+    try std.testing.expect(rig.send(&.{ .send_message = "Public." }).accepted());
+    try rig.expectTurn(.stopped);
+    try std.testing.expectEqual(1, rig.transport.requests.items.len);
+    try expectRequest(&rig, 0, "POST http://b/v1/responses");
+    try expectRequest(&rig, 0, "Public.");
+    try std.testing.expect(std.mem.find(u8, rig.transport.requests.items[0], "Private.") == null);
 }
 
 test "an account that failed to load refuses its selection and names the account and the error" {
@@ -3712,10 +3875,20 @@ test "document facts name the fixed system block that the selected account sends
     );
 }
 
-test "session initialization releases every partial allocation" {
+test "session initialization releases every partial allocation with a blocked server choice" {
     var tree: testing.Tree = try .init();
     defer tree.deinit();
     try tree.write(".git", "");
+    try tree.write(".drinky/config.json",
+        \\{"servers":{"a":{"base_url":"http://a/v1"}}}
+    );
+    try tree.write(".drinky/auth.json", "{\"server/a\":{}}");
+    var defaults = try accounts.State.open(std.testing.allocator, std.testing.io, &.{
+        .directories = .{ .working_directory = tree.root, .home = tree.root },
+        .project = tree.root,
+    });
+    defer defaults.deinit();
+    try defaults.record(accounts.testing.server, "a/bad model", .high);
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
         checkSessionInitialization,

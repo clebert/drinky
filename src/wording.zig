@@ -66,7 +66,7 @@ pub fn refusal(
             "Drinky could not load the skill {s} because of error {t}.",
             .{ unreadable.name, unreadable.cause },
         ),
-        .account_unloaded => |unloaded| try accountUnloaded(gpa, unloaded),
+        .account_unloaded => |*unloaded| try accountUnloaded(gpa, unloaded, .session),
         .servers_missing => |account| try ui.Message.print(
             gpa,
             .warning,
@@ -85,12 +85,26 @@ pub fn refusal(
 
 pub fn accountUnloaded(
     gpa: std.mem.Allocator,
-    unloaded: application.Refusal.Unloaded,
+    unloaded: *const application.Refusal.Unloaded,
+    comptime startup: std.meta.Tag(application.Startup),
 ) error{OutOfMemory}!ui.Message {
+    const reason = " because of error {t}." ++ switch (startup) {
+        .session => " Fix it and restart Drinky.",
+        .run => "",
+    };
+    if (unloaded.server) |*server| return ui.Message.print(
+        gpa,
+        .failure,
+        "Drinky could not load the key of {f}" ++ reason,
+        .{
+            format.Target{ .account = unloaded.account, .server = server.text() },
+            unloaded.cause,
+        },
+    );
     return ui.Message.print(
         gpa,
         .failure,
-        "Drinky could not load the {s} account because of error {t}. Fix it and restart Drinky.",
+        "Drinky could not load the {s} account" ++ reason,
         .{ application.query.accountId(unloaded.account), unloaded.cause },
     );
 }
@@ -1377,6 +1391,16 @@ test "a refusal names the action of its command, and a silent refusal holds no t
                 .cause = error.BadCredentials,
             } },
             .text = "Drinky could not load the openai-codex account because of error " ++
+                "BadCredentials. Fix it and restart Drinky.",
+        },
+        .{
+            .command = .{ .send_message = "Private." },
+            .refusal = .{ .account_unloaded = .{
+                .account = accounts.testing.server,
+                .server = application.ServerName.init("llama").?,
+                .cause = error.BadCredentials,
+            } },
+            .text = "Drinky could not load the key of server/llama because of error " ++
                 "BadCredentials. Fix it and restart Drinky.",
         },
         .{

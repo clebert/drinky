@@ -45,7 +45,7 @@ worker: ?Worker,
 
 pub const FetchError = paging.Error ||
     oauth.store.TokenError ||
-    error{SignedOut};
+    error{ SignedOut, ApiKeyChanged };
 
 pub const CheckError = FetchError || openrouter.key.Error;
 
@@ -526,6 +526,12 @@ pub fn loadError(self: *const Registry, index: usize) ?oauth.store.Error {
         } else null,
         .key, .login => self.load_errors[index],
     };
+}
+
+pub fn targetLoadError(self: *const Registry, target: *const Target) ?oauth.store.Error {
+    const name = serverText(target) orelse return self.load_errors[target.account];
+    const entry = self.serverEntry(target.account, name) orelse return null;
+    return entry.load_error;
 }
 
 pub fn firstAuthenticated(self: *Registry) ?usize {
@@ -1043,7 +1049,7 @@ fn refresh(self: *Registry, target: *const Target) error{SignedOut}!Refresh {
         result.credential_failure = switch (err) {
             error.OutOfMemory => core.fatal.outOfMemory(),
             error.SignedOut => return error.SignedOut,
-            error.Canceled => return result,
+            error.Canceled, error.ApiKeyChanged => return result,
             error.CredentialStoreFailed => .storage,
             error.TokenGrantRejected,
             error.NotAuthenticated,
@@ -1114,17 +1120,18 @@ fn recordSave(target: *?json_store.SaveError, outcome: json_store.SaveError!void
     };
 }
 
-fn refreshModels(
+fn publishModels(
     self: *Registry,
     target: *const Target,
     deadline: *const core.timeout.Deadline,
+    models: []const Model,
+    attempted: ?*const providers.Credential.Token,
     save_error: *?json_store.SaveError,
 ) FetchError!void {
-    const models = try self.fetchModels(target, deadline);
     defer self.gpa.free(models);
     var auth: ?json_store.Transaction = null;
     defer if (auth) |*transaction| transaction.deinit();
-    deadline.run(self.io, lockForModels, .{ self, target, &auth }, null) catch |err| {
+    deadline.run(self.io, lockForModels, .{ self, target, attempted, &auth }, null) catch |err| {
         if (err == error.NotAuthenticated) {
             if (target.server) |*server| {
                 self.catalog.dropServer(server.text(), .local);
@@ -1138,32 +1145,38 @@ fn refreshModels(
 fn lockForModels(
     self: *Registry,
     target: *const Target,
+    attempted: ?*const providers.Credential.Token,
     auth: *?json_store.Transaction,
-) oauth.store.TokenError!void {
+) (oauth.store.TokenError || error{ApiKeyChanged})!void {
     const locked = switch (self.slots[target.account]) {
-        .key, .servers => self.keyOf(target.account, serverText(target)).?.lockForModels(),
+        .key, .servers => self.keyOf(target.account, serverText(target)).?.lockForModels(attempted),
         .login => |*login| switch (login.*) {
-            inline else => |*store| store.lockForModels(),
+            inline else => |*store| store.lockForModels(attempted),
         },
     };
-    auth.* = locked catch |err| return oauth.store.storageError(err);
+    auth.* = locked catch |err| switch (err) {
+        error.ApiKeyChanged => return error.ApiKeyChanged,
+        else => |other| return oauth.store.storageError(other),
+    };
 }
 
-fn fetchModels(
+fn refreshModels(
     self: *Registry,
     target: *const Target,
     deadline: *const core.timeout.Deadline,
-) FetchError![]Model {
+    save_error: *?json_store.SaveError,
+) FetchError!void {
     const row = &Account.table[target.account];
     if (row.model_source == .openrouter) {
         if (!self.signedIn(target)) return error.SignedOut;
-        return openrouter.models.fetch(self.gpa, self.io, self.transport, deadline);
+        const models = try openrouter.models.fetch(self.gpa, self.io, self.transport, deadline);
+        return self.publishModels(target, deadline, models, null, save_error);
     }
     var secrets: std.heap.ArenaAllocator = .init(self.gpa);
     defer secrets.deinit();
     var token = try self.fetchToken(target, deadline, &secrets, null) orelse return error.SignedOut;
     for (0..2) |attempt| {
-        return self.requestModels(target, deadline, &token) catch |err| {
+        const models = self.requestModels(target, deadline, &token) catch |err| {
             if (!refreshes(row)) return err;
             if (err == error.ModelListUnauthorized and attempt == 0) {
                 token = try self.fetchToken(target, deadline, &secrets, &token) orelse
@@ -1180,6 +1193,7 @@ fn fetchModels(
             }
             return err;
         };
+        return self.publishModels(target, deadline, models, &token, save_error);
     }
     unreachable;
 }
@@ -1643,6 +1657,84 @@ test "a successful model fetch cannot restore a list after another instance sign
         try std.testing.expect(try saved.checkedEntry(id) == null);
         try std.testing.expect(!rig.registry.offersModel(account));
         try std.testing.expectEqualStrings("fetch_ended:" ++ id ++ ":0:NotAuthenticated", ended);
+    }
+}
+
+test "a late model list for an old API key cannot replace the list of a new key" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const servers = [_]Servers.Server{.{ .name = "llama", .base_url = "http://studio/v1" }};
+    const replacement: providers.testing.FakeTransport.Reply = .{ .body =
+        \\{"data":[{"id":"new-only","max_input_tokens":1000}]}
+    };
+    const metadata: providers.testing.FakeTransport.Reply = .{
+        .body = testing.metadataDocument("new-only", "messages"),
+    };
+    inline for (.{ testing.server, testing.anthropic, testing.anthropic_console }) |account| {
+        const server = account == testing.server;
+        const id = if (server) "server/llama" else Account.table[account].id;
+        const prefix = if (server) "llama/" else "";
+        const target: Target = .{
+            .account = account,
+            .server = if (server) Servers.Name.init("llama").? else null,
+        };
+        var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+        var rig: testing.Rig = undefined;
+        try rig.init(gpa, io, &.{
+            .keys = &.{.{ id, "old-key" }},
+            .servers = &servers,
+            .timeouts = .initFill(.{ .connect_ms = 0 }),
+            .replies = &.{.{
+                .body = "{\"data\":[{\"id\":\"old-only\",\"max_input_tokens\":1000}]}",
+                .hold = &hold,
+            }},
+        });
+        defer rig.deinit();
+        defer hold.released.set(io);
+        try rig.registry.start();
+        try rig.registry.send(&.{ .fetch = target });
+        try hold.reached.wait(io);
+
+        var home_buffer: [128]u8 = undefined;
+        const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
+        var other: testing.Rig = undefined;
+        try other.init(gpa, io, &.{
+            .home = home,
+            .servers = &servers,
+            .replies = &.{ replacement, metadata },
+        });
+        defer other.deinit();
+        try other.registry.start();
+        try other.registry.logout(&target);
+        if (account == testing.anthropic_console) {
+            try testing.saveKeys(gpa, io, home, &.{.{ id, "new-key" }});
+            try other.registry.reloadCredentials();
+            try other.registry.send(&.{ .fetch = target });
+            try other.recorder.expect("fetch_ended:" ++ id ++ ":1");
+        } else {
+            try other.registry.send(&.{ .check_key = .{
+                .account = account,
+                .server = target.server,
+                .key = "new-key",
+            } });
+            try other.recorder.expect("key_checked:" ++ id ++ ":saved:1");
+        }
+        try std.testing.expect(other.registry.findModel(account, prefix ++ "new-only") != null);
+        const before = rig.transport.requests.items[0];
+        const after = other.transport.requests.items[0];
+        try std.testing.expect(std.mem.find(u8, before, "old-key") != null);
+        try std.testing.expect(std.mem.find(u8, after, "new-key") != null);
+        hold.released.set(io);
+        const ended = try rig.recorder.next();
+        defer gpa.free(ended);
+
+        var reopened: testing.Rig = undefined;
+        try reopened.init(gpa, io, &.{ .home = home, .servers = &servers });
+        defer reopened.deinit();
+        try std.testing.expect(reopened.registry.findModel(account, prefix ++ "new-only") != null);
+        try std.testing.expect(reopened.registry.findModel(account, prefix ++ "old-only") == null);
+        try std.testing.expect(rig.registry.findModel(account, prefix ++ "old-only") == null);
+        try std.testing.expectEqualStrings("fetch_ended:" ++ id ++ ":0:ApiKeyChanged", ended);
     }
 }
 
@@ -2550,7 +2642,7 @@ test "a refused list still asks for the metadata of the provider" {
     ));
 }
 
-test "an OpenRouter fetch reads its own list and asks for no metadata" {
+test "OpenRouter fetches its public list after a key change and asks for no metadata" {
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{
         .keys = &.{.{ "openrouter", "sk-or" }},
@@ -2565,6 +2657,9 @@ test "an OpenRouter fetch reads its own list and asks for no metadata" {
 
     try rig.registry.send(&.{ .fetch = .{ .account = testing.openrouter } });
     try rig.recorder.expect("fetch_ended:openrouter:0:ModelListRequestFailed");
+    try testing.writeStore(std.testing.io, &rig.tmp.?,
+        \\{"openrouter":{"api_key":"replacement"}}
+    );
     try rig.registry.send(&.{ .fetch = .{ .account = testing.openrouter } });
     try rig.recorder.expect("fetch_ended:openrouter:1");
     try std.testing.expect(

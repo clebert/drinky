@@ -969,9 +969,9 @@ fn applyEvent(self: *App, event: *const application.Event) !void {
         .paste_replayed => if (self.paste_edits == self.edits) self.clearDraft(),
         .sign_in_ended => |ended| self.postpone(.{ .sign_in = ended }),
         .fetch_ended => |ended| self.postpone(.{ .fetch = ended }),
-        .no_account => |failure| {
-            if (failure) |unloaded| {
-                const message = try wording.accountUnloaded(self.gpa, unloaded);
+        .no_account => |*failure| {
+            if (failure.*) |*unloaded| {
+                const message = try wording.accountUnloaded(self.gpa, unloaded, .session);
                 defer message.deinit(self.gpa);
                 try self.screen.addStartupFailure(message.content);
             }
