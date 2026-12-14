@@ -159,11 +159,12 @@ error of a development tool. Everything else is not a finding.
 
 ## Documents
 
-`README.md`, `BACKLOG.md`, this file, `.agents/SYSTEM.md`, and the skills under `.agents/skills/`
-are the documents. Prettier formats every document, and `.prettierrc.json` configures it.
-`README.md` states the stable product and stays concise. It states why Drinky exists, gives the
-onboarding facts, and presents the main features and integrations. It is no manual. Ask the user
-before you document a new feature in `README.md`. Add requested items to `BACKLOG.md`.
+The documents are `README.md`, `BACKLOG.md`, this file, `.agents/SYSTEM.md`, the Markdown files in
+`docs/`, and the skills under `.agents/skills/`. Prettier formats every document, and
+`.prettierrc.json` configures it. `README.md` states the stable product and stays concise. It states
+why Drinky exists, gives the onboarding facts, and presents the main features and integrations. It
+is no manual. Ask the user before you document a new feature in `README.md`. Add requested items to
+`BACKLOG.md`.
 
 The `describe_drinky` reference helps an agent to set up Drinky and to answer a user question about
 Drinky. It states only these facts:

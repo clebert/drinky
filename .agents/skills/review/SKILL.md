@@ -63,19 +63,37 @@ Start a review only at the request of the user. Do not start one automatically a
    finding undecided. In a later round, a finding can repeat an earlier rejected finding. Mark it as
    rejected earlier, and name the earlier verdict. Check it again only when the code that it names
    changed since that round.
-6. Present one entry for each finding. Do not repeat the full text of the review.
+6. In the second round for the same approved outcome, check whether any finding warrants another
+   fix. If so, get a **strategy assessment** before you recommend fixes.
+7. Present one entry for each finding. Summarize the strategy assessment if available. Do not repeat
+   the full text of the review.
    - **Finding:** the finding in one line.
    - **Verdict:** valid, partly valid, invalid, or rejected earlier.
    - **Evidence:** the file and the line, the rule, or the command output that decides the verdict.
    - **Fix:** the change that you propose, or none.
    - **Recommendation:** fix, defer, or skip, with a brief reason based on impact, risk, and effort.
-7. List the recommended fixes in priority order. Do not recommend a fix solely because a finding is
-   valid or optional.
-8. When you recommend at least one fix, end the answer with a question that asks whether to apply
-   them. When you recommend no fix, ask no question about fixes, and end the answer with the round
-   recommendation. Stop and wait for the decision of the user. Change no file before that decision.
-9. Apply the fixes that the user chooses. A reply of `yes` chooses every recommended fix. Then give
-   the round recommendation, and wait.
+8. If a fix needs a product decision, explain the trade-off and recommend an option. Ask for that
+   decision alone. Wait for the answer before you ask for approval of the fixes.
+9. List the recommended fixes in priority order. Do not recommend a fix solely because a finding is
+   valid or optional. If you recommend no fix, end with the round recommendation. Otherwise, ask
+   whether to apply the recommended fixes. Wait for approval before you change any file.
+10. Apply the fixes that the user chooses. A `yes` to the request for approval selects all
+    recommended fixes. Then give the round recommendation and wait.
+
+## Strategy assessment
+
+Call `readonly_subagent` once per approved outcome. Use the model and effort of the reviewer. Give
+the agent only the original goal, explicit requirements, relevant constraints and observed failures
+from the reviews. Separate observations from requirements. State any assumptions as open questions.
+Omit the implementation history and proposed fixes. Add these instructions to the brief:
+
+```text
+Use only this brief. Do not use tools.
+What is the simplest way to meet the approved outcome now?
+Identify any decision the user needs to make before further edits.
+```
+
+Treat the assessment as advice, not as another review.
 
 ## Round recommendation
 
@@ -86,9 +104,12 @@ of a recommended round.
 
 ## Failure
 
-A failed subagent call states its failure in the result. Report that failure. A subagent that stops
-at a limit still returns its last reply text. That text can hold no review. Validate any review text
-that arrived, and mark the result as incomplete.
+Report each failed call.
 
-When the user cancels the turn, the result names the last phase of the reviewer. Report that phase,
-and wait for the decision of the user.
+- If the reviewer fails or stops at a limit, mark the review as incomplete. Validate any review text
+  that arrived.
+- If the strategy assessment fails, continue with the review findings. Do not mark the review as
+  incomplete for that reason. Do not retry the assessment automatically.
+
+When the user cancels the turn, report the last phase of the active agent. Wait for the decision of
+the user.
