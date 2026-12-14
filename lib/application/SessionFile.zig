@@ -32,6 +32,7 @@ pub const Content = struct {
     records: []const Transcript.Saved,
     turns: []const Turns.Saved,
     account: ?[]const u8,
+    server: ?[]const u8 = null,
     model: ?[]const u8,
     effort: core.Provider.Effort,
     context_tokens: ?u64,

@@ -110,7 +110,7 @@ pub const Event = union(enum) {
 
     pub const ModelChoice = struct { account: usize, model: []const u8 };
     pub const Step = enum { select_model, fetch_models };
-    pub const AccountStep = struct { account: usize, step: Step };
+    pub const AccountStep = struct { account: usize, server: ?[]const u8 = null, step: Step };
     pub const Use = union(enum) { model: ModelChoice, account: AccountStep };
     pub const PathCause = struct { path: []const u8, cause: []const u8 };
     pub const AccountCause = struct {

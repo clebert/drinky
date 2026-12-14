@@ -45,7 +45,7 @@ worker: ?Worker,
 
 pub const FetchError = paging.Error ||
     oauth.store.TokenError ||
-    error{ SignedOut, ApiKeyChanged };
+    error{ SignedOut, CredentialChanged };
 
 pub const CheckError = FetchError || openrouter.key.Error;
 
@@ -743,6 +743,11 @@ pub fn offersModel(self: *Registry, index: usize) bool {
     }
 }
 
+pub fn targetOffersModel(self: *Registry, target: *const Target) bool {
+    const name = serverText(target) orelse return self.offersModel(target.account);
+    return self.signedIn(target) and self.catalog.listsServer(name);
+}
+
 pub fn listModels(
     self: *Registry,
     index: usize,
@@ -1052,7 +1057,7 @@ fn refresh(self: *Registry, target: *const Target) error{SignedOut}!Refresh {
         result.credential_failure = switch (err) {
             error.OutOfMemory => core.fatal.outOfMemory(),
             error.SignedOut => return error.SignedOut,
-            error.Canceled, error.ApiKeyChanged => return result,
+            error.Canceled, error.CredentialChanged => return result,
             error.CredentialStoreFailed => .storage,
             error.TokenGrantRejected,
             error.NotAuthenticated,
@@ -1154,7 +1159,7 @@ fn lockForModels(
     target: *const Target,
     attempted: ?*const providers.Credential.Token,
     auth: *?json_store.Transaction,
-) (oauth.store.TokenError || error{ApiKeyChanged})!void {
+) (oauth.store.TokenError || error{CredentialChanged})!void {
     const locked = switch (self.slots[target.account]) {
         .key, .servers => self.keyOf(target.account, serverText(target)).?.lockForModels(attempted),
         .login => |*login| switch (login.*) {
@@ -1162,7 +1167,7 @@ fn lockForModels(
         },
     };
     auth.* = locked catch |err| switch (err) {
-        error.ApiKeyChanged => return error.ApiKeyChanged,
+        error.CredentialChanged => return error.CredentialChanged,
         else => |other| return oauth.store.storageError(other),
     };
 }
@@ -1669,6 +1674,105 @@ test "a successful model fetch cannot restore a list after another instance sign
     }
 }
 
+test "a late Codex model list cannot replace the list of another account ID" {
+    try expectLateCodexList(.sign_in);
+}
+
+test "a late Codex model list survives token rotation for the same account ID" {
+    try expectLateCodexList(.rotation);
+}
+
+fn expectLateCodexList(change: enum { sign_in, rotation }) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const account = testing.openai_codex;
+    const target: Target = .{ .account = account };
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, io, &.{
+        .store = testing.planStore("first"),
+        .timeouts = .initFill(.{ .connect_ms = 0 }),
+        .replies = &.{
+            .{
+                .body = "{\"models\":[{\"slug\":\"old-only\",\"context_window\":1000}]}",
+                .hold = &hold,
+            },
+            .{ .body = testing.metadataDocument("old-only", "responses") },
+        },
+    });
+    defer rig.deinit();
+    defer hold.released.set(io);
+    try rig.registry.start();
+    try rig.registry.send(&.{ .fetch = target });
+    try hold.reached.wait(io);
+    const before = rig.transport.requests.items[0];
+    try std.testing.expect(std.mem.find(u8, before, "chatgpt-account-id: account-1") != null);
+
+    const jwt = try testing.fakeJwt(gpa, switch (change) {
+        .sign_in =>
+        \\{"exp":4102444800,"https://api.openai.com/auth":{"chatgpt_account_id":"account-2"}}
+        ,
+        .rotation => "{\"exp\":4102444800}",
+    });
+    defer gpa.free(jwt);
+    const body = try gpa.print("{{\"access_token\":\"{s}\",\"refresh_token\":\"next\"}}", .{jwt});
+    defer gpa.free(body);
+    const grant: providers.testing.FakeTransport.Reply = .{ .body = body };
+    const list: providers.testing.FakeTransport.Reply = .{
+        .body = "{\"models\":[{\"slug\":\"new-only\",\"context_window\":1000}]}",
+    };
+    const metadata: providers.testing.FakeTransport.Reply = .{
+        .body = testing.metadataDocument("new-only", "responses"),
+    };
+    var home_buffer: [128]u8 = undefined;
+    const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
+    var other: testing.Rig = undefined;
+    try other.init(gpa, io, &.{
+        .home = home,
+        .replies = switch (change) {
+            .sign_in => &.{ grant, list, metadata },
+            .rotation => &.{ .{ .status = .unauthorized }, grant, list, metadata },
+        },
+    });
+    defer other.deinit();
+    try other.registry.start();
+    if (change == .sign_in) {
+        try other.registry.send(&.{ .login = account });
+        try pasteRedirect(&other, account);
+        try other.recorder.expect("paste_replayed");
+        try other.recorder.expect("login_ended:openai-codex:saved");
+    }
+    try other.registry.send(&.{ .fetch = target });
+    try other.recorder.expect("fetch_ended:openai-codex:1");
+    try std.testing.expect(other.registry.findModel(account, "new-only") != null);
+    hold.released.set(io);
+    const ended = try rig.recorder.next();
+    defer gpa.free(ended);
+
+    var reopened: testing.Rig = undefined;
+    try reopened.init(gpa, io, &.{ .home = home });
+    defer reopened.deinit();
+    var saved: std.ArrayList(Model) = .empty;
+    defer saved.deinit(gpa);
+    try reopened.registry.listModels(account, &saved, gpa);
+    try std.testing.expectEqual(1, saved.items.len);
+    const local = rig.registry.findModel(account, "old-only");
+    switch (change) {
+        .sign_in => {
+            try std.testing.expectEqualStrings("new-only", saved.items[0].name());
+            try std.testing.expect(local == null);
+            const expected = "fetch_ended:openai-codex:0:CredentialChanged";
+            try std.testing.expectEqualStrings(expected, ended);
+            try std.testing.expectEqual(1, rig.transport.requests.items.len);
+        },
+        .rotation => {
+            try std.testing.expectEqualStrings("old-only", saved.items[0].name());
+            try std.testing.expect(local != null);
+            try std.testing.expectEqualStrings("fetch_ended:openai-codex:1", ended);
+        },
+    }
+}
+
 test "a late model list for an old API key cannot replace the list of a new key" {
     try expectLateList(.saved, &.{ testing.server, testing.anthropic, testing.anthropic_console });
 }
@@ -1750,7 +1854,7 @@ fn expectLateList(
         switch (storage) {
             .saved => {
                 try std.testing.expect(local == null);
-                const expected = "fetch_ended:" ++ id ++ ":0:ApiKeyChanged";
+                const expected = "fetch_ended:" ++ id ++ ":0:CredentialChanged";
                 try std.testing.expectEqualStrings(expected, ended);
             },
             .memory_only => {
@@ -1906,7 +2010,7 @@ fn expectReplacementAfterCommit(
         if (logout_task) |*task| {
             try task.await(io);
             try std.testing.expect(!rig.registry.signedIn(&target));
-        } else try rig.recorder.expect("key_checked:" ++ id ++ ":saved:0:ApiKeyChanged");
+        } else try rig.recorder.expect("key_checked:" ++ id ++ ":saved:0:CredentialChanged");
         try std.testing.expect(!rig.registry.offersModel(account));
         try expectReplacement(account, home);
     }

@@ -190,8 +190,8 @@ const session_files = std.fmt.comptimePrint(
     \\file. Drinky creates a missing directory with access for the owner only.
     \\
     \\- The file holds the model conversation, the transcript, the prompts of the turns, the waiting
-    \\  messages, and the draft. It also holds the account, the model, the effort, the
-    \\  context tokens, and the detail and raw text preferences.
+    \\  messages, and the draft. It also holds the account, the selected server, the model, the
+    \\  effort, the context tokens, and the detail and raw text preferences.
     \\- Drinky saves the file after each reply, each tool call, and each change through a command.
     \\  The file holds no reply that streams.
     \\- The file exists only while the session holds work: a conversation, a draft, or a waiting
@@ -203,7 +203,8 @@ const session_files = std.fmt.comptimePrint(
     \\  resume a file that another instance uses, a damaged or edited file, or a file of an
     \\  unsupported format version. It keeps such a file and starts a new session.
     \\- A resume uses the account, the model, and the effort of the session while they are still
-    \\  available. It does not change the saved choices.
+    \\  available. It keeps the selected server even without a model. It does not change the saved
+    \\  choices.
     \\
 , .{ .retain = Config.keyPath("session.retain") });
 

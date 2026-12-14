@@ -17,7 +17,7 @@ pub const SignInError = login.ReceiveError || wire.Error || json_store.SaveError
 
 pub const Error = json_store.SaveError || error{ BadCredentials, NotAuthenticated };
 
-pub const ModelLockError = Error || error{ApiKeyChanged};
+pub const ModelLockError = Error || error{CredentialChanged};
 
 pub const Commit = union(enum) {
     saved: []const u8,
@@ -137,9 +137,12 @@ pub fn lockSaved(
     defer file.deinit();
     const entry = try file.checkedEntry(location.account) orelse return error.NotAuthenticated;
     const saved = try borrowEntry(Tokens, entry);
+    const used = attempted orelse return transaction;
     if (Tokens == ApiKey) {
-        const used = attempted orelse return transaction;
-        if (!std.mem.eql(u8, saved.api_key, used.value)) return error.ApiKeyChanged;
+        if (!std.mem.eql(u8, saved.api_key, used.value)) return error.CredentialChanged;
+    } else if (@hasField(Tokens, "account_id")) {
+        const account_id = used.account_id orelse return error.CredentialChanged;
+        if (!std.mem.eql(u8, saved.account_id, account_id)) return error.CredentialChanged;
     }
     return transaction;
 }

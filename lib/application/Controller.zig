@@ -779,8 +779,7 @@ fn selectRun(self: *Controller, value: []const u8, effort: core.Provider.Effort)
     }
     const model = self.account_registry.findModel(account, name) orelse
         return self.unknownRunModel(value);
-    self.choice.account = account;
-    self.choice.model = model;
+    self.choice.selectModel(account, &model);
 }
 fn unknownRunModel(self: *Controller, value: []const u8) !void {
     self.startup_refusal = .{ .unknown_model = try self.gpa.dupe(u8, value) };
@@ -880,21 +879,27 @@ fn applyStartupChoice(
     const account = maybe_account orelse return false;
     const requested = maybe_name orelse self.saved.model_names[account];
     if (self.startupLoadFailure(account, requested)) |failure| {
-        const model_name = if (requested) |name| try self.gpa.dupe(u8, name) else null;
-        self.dropUnloadedChoice();
-        self.unloaded_choice = .{
-            .target = .{ .account = account, .server = failure.server },
-            .model_name = model_name,
-        };
-        self.adopt(null);
+        try self.keepUnloadedChoice(&.{ .account = account, .server = failure.server }, requested);
         return true;
     }
     if (!self.account_registry.isAuthenticated(account)) return false;
     self.adopt(account);
     if (maybe_name) |name| {
-        if (self.account_registry.findModel(account, name)) |model| self.choice.model = model;
+        if (self.account_registry.findModel(account, name)) |model|
+            self.choice.selectModel(account, &model);
     }
     return true;
+}
+
+fn keepUnloadedChoice(
+    self: *Controller,
+    target: *const accounts.Registry.Target,
+    maybe_name: ?[]const u8,
+) error{OutOfMemory}!void {
+    const model_name = if (maybe_name) |name| try self.gpa.dupe(u8, name) else null;
+    self.dropUnloadedChoice();
+    self.unloaded_choice = .{ .target = target.*, .model_name = model_name };
+    self.adopt(null);
 }
 
 fn dropUnloadedChoice(self: *Controller) void {
@@ -1019,25 +1024,13 @@ fn sameServer(left: *const ?accounts.Servers.Name, right: *const ?accounts.Serve
     return std.mem.eql(u8, held, other);
 }
 
-fn activeServerIs(self: *const Controller, account: usize, name: []const u8) bool {
-    const active = self.activeServer(account) orelse return false;
-    return std.mem.eql(u8, active, name);
-}
-
-fn activeServer(self: *const Controller, account: usize) ?[]const u8 {
-    if (!self.account_registry.hostsServers(account)) return null;
-    const model = if (self.choice.model) |*model| model else return null;
-    return accounts.Servers.serverOf(model.name());
-}
-
 fn sync(self: *Controller) !void {
     const shown = self.surface.choice;
     self.surface.showChoice(&self.choice);
     self.clients.select(&self.account_registry, self.choice.account) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SignedOut => {
-            self.choice.account = null;
-            self.choice.model = null;
+            self.adopt(null);
             self.surface.showChoice(&self.choice);
         },
     };
@@ -1221,12 +1214,15 @@ fn clearConversation(self: *Controller) void {
     self.surface.clearConversation();
 }
 
-fn selectAccount(self: *Controller, account: usize) !void {
+fn selectAccount(self: *Controller, target: *const accounts.Registry.Target) !void {
     if (self.refuseBusy()) return;
+    const account = target.account;
     if (account >= query.account_count) return self.refuse(.unknown_target);
-    if (self.choice.isActive(account)) return self.setNotice(&.{ .account_active = account });
+    if (self.choice.isActive(account) and
+        (target.server == null or sameServer(&target.server, &self.choice.server)))
+        return self.setNotice(&.{ .account_active = account });
     if (self.account_registry.isAuthenticated(account)) {
-        self.adopt(account);
+        self.adoptSignIn(target);
         self.resumed_choice = false;
         try self.recordEvent(&.{ .use_changed = self.currentUse() });
         return self.sync();
@@ -1242,13 +1238,17 @@ fn selectAccount(self: *Controller, account: usize) !void {
 
 fn currentUse(self: *Controller) Record.Event.Use {
     const account = self.choice.account.?;
-    const model = self.choice.modelName() orelse
-        return .{ .account = .{ .account = account, .step = self.stepOf(account) } };
-    return .{ .model = .{ .account = account, .model = model } };
+    if (self.choice.modelName()) |model|
+        return .{ .model = .{ .account = account, .model = model } };
+    return .{ .account = .{
+        .account = account,
+        .server = nameText(&self.choice.server),
+        .step = self.stepOf(&.{ .account = account, .server = self.choice.server }),
+    } };
 }
 
-fn stepOf(self: *Controller, account: usize) Record.Event.Step {
-    return if (self.account_registry.offersModel(account)) .select_model else .fetch_models;
+fn stepOf(self: *Controller, target: *const accounts.Registry.Target) Record.Event.Step {
+    return if (self.account_registry.targetOffersModel(target)) .select_model else .fetch_models;
 }
 
 fn signOut(self: *Controller, target: *const Command.Target) !void {
@@ -1277,7 +1277,7 @@ fn submitKey(self: *Controller, entry: *const Command.Key) !void {
     const value = std.mem.trim(u8, entry.value, &std.ascii.whitespace);
     if (value.len == 0 or std.mem.findAny(u8, value, &std.ascii.whitespace) != null)
         return self.refuse(.key_malformed);
-    if (self.account_registry.holdsKey(&target, value)) return self.selectAccount(entry.account);
+    if (self.account_registry.holdsKey(&target, value)) return self.selectAccount(&target);
     try self.account_registry.send(&.{ .check_key = .{
         .account = entry.account,
         .server = target.server,
@@ -1328,8 +1328,7 @@ fn selectModel(self: *Controller, choice: *const Command.ModelChoice) !void {
                 .model = active.name(),
             } });
     }
-    self.choice.account = choice.account;
-    self.choice.model = model;
+    self.choice.selectModel(choice.account, &model);
     self.resumed_choice = false;
     try self.recordEvent(&.{ .use_changed = self.currentUse() });
     try self.sync();
@@ -1541,15 +1540,17 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome) !void {
             try self.offerRetry(failure);
             if (failure.reason == .unauthorized) {
                 const account = self.choice.account orelse return;
-                const target = self.registryTarget(account, self.activeServer(account)) orelse
-                    return;
+                const target: accounts.Registry.Target = .{
+                    .account = account,
+                    .server = self.choice.server,
+                };
                 if (try self.rejectKey(&target)) try self.recordEvent(&.{
                     .credential_reloaded = .{
                         .account = account,
                         .next = if (self.choice.model != null)
                             .retry_turn
                         else
-                            .{ .step = self.stepOf(account) },
+                            .{ .step = self.stepOf(&.{ .account = account }) },
                     },
                 });
             }
@@ -1587,6 +1588,7 @@ fn handOff(
     account: usize,
     server: ?[]const u8,
 ) !void {
+    self.dropUnloadedChoice();
     const kept = self.account_registry.isAuthenticated(account);
     self.adopt(if (kept) account else self.account_registry.firstAuthenticated());
     try self.sync();
@@ -1701,19 +1703,36 @@ fn finishLogin(self: *Controller, ended: *const accounts.Registry.Event.LoginEnd
     try self.completeSignIn(&sign_in, &committed);
 }
 
-fn serverSignInModel(self: *Controller, account: usize, server: []const u8) ?accounts.Model {
+fn adoptSignIn(self: *Controller, target: *const accounts.Registry.Target) void {
+    const account = target.account;
+    const server = if (target.server) |*server| server else return self.adopt(account);
     const current = if (self.unloaded_choice) |*blocked|
         if (blocked.target.account == account) blocked.model_name else null
     else if (self.choice.isActive(account))
         self.choice.modelName()
     else
         null;
-    for ([_]?[]const u8{ current, self.saved.model_names[account] }) |maybe_name| {
+    self.adoptServer(server, current);
+}
+
+fn adoptServer(
+    self: *Controller,
+    server: *const accounts.Servers.Name,
+    preferred: ?[]const u8,
+) void {
+    const account = accounts.Account.server_row;
+    const model = for ([_]?[]const u8{ preferred, self.saved.model_names[account] }) |maybe_name| {
         const name = maybe_name orelse continue;
         const host = accounts.Servers.serverOf(name) orelse continue;
-        if (std.mem.eql(u8, host, server)) return self.account_registry.findModel(account, name);
-    }
-    return null;
+        if (!std.mem.eql(u8, host, server.text())) continue;
+        if (self.account_registry.findModel(account, name)) |found| break found;
+    } else null;
+    self.choice = .{
+        .account = account,
+        .server = server.*,
+        .model = model,
+        .effort = self.choice.effort,
+    };
 }
 
 fn completeSignIn(
@@ -1723,10 +1742,7 @@ fn completeSignIn(
 ) !void {
     const account = sign_in.account;
     const server = nameText(&sign_in.server);
-    if (server) |name| {
-        self.choice.model = self.serverSignInModel(account, name);
-        self.choice.account = account;
-    } else self.adopt(account);
+    self.adoptSignIn(&.{ .account = account, .server = sign_in.server });
     self.resumed_choice = false;
     try self.sync();
     const signed_in: Record.Event = .{ .signed_in = .{
@@ -1809,7 +1825,7 @@ fn finishFetch(self: *Controller, ended: *const accounts.Registry.Event.FetchEnd
     const target: accounts.Registry.Target = .{ .account = fetch.account, .server = fetch.server };
     if (try self.rejectKey(&target)) try self.recordEvent(&.{ .credential_reloaded = .{
         .account = fetch.account,
-        .next = .{ .step = self.stepOf(fetch.account) },
+        .next = .{ .step = self.stepOf(&.{ .account = fetch.account }) },
     } });
 }
 
@@ -1817,15 +1833,17 @@ fn logoutAccount(self: *Controller, target: *const accounts.Registry.Target) !vo
     const account = target.account;
     const server = nameText(&target.server);
     const active = self.choice.isActive(account);
-    const serves_choice = if (server) |name| self.activeServerIs(account, name) else true;
+    const serves_choice = sameServer(&target.server, &self.choice.server);
     if (active and serves_choice) self.clients.close();
     self.account_registry.logout(target) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return self.setNotice(&.{ .sign_out_failed = @errorName(err) });
     };
-    const was_active = active and
-        (serves_choice or !self.account_registry.isAuthenticated(account));
-    if (was_active) return self.handOff(account, server);
+    const selected = if (self.unloaded_choice) |*unloaded|
+        std.meta.eql(unloaded.target, target.*)
+    else
+        active and (serves_choice or !self.account_registry.isAuthenticated(account));
+    if (selected) return self.handOff(account, server);
     try self.recordEvent(&.{ .signed_out = .{
         .account = account,
         .server = server,
@@ -1973,7 +1991,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .return_messages => |id| self.returnMessages(id),
         .invoke_skill => |*skill| try self.invokeSkill(skill),
         .new_conversation => try self.newConversation(),
-        .select_account => |account| try self.selectAccount(account),
+        .select_account => |account| try self.selectAccount(&.{ .account = account }),
         .sign_out => |*target| try self.signOut(target),
         .submit_callback => |*callback| try self.submitCallback(callback),
         .submit_key => |*entry| try self.submitKey(entry),
@@ -2201,6 +2219,11 @@ fn restoreSession(
 }
 
 fn validateSession(content: *const SessionFile.Content) error{InvalidSession}!void {
+    if (content.server) |server| {
+        const id = content.account orelse return error.InvalidSession;
+        if (accounts.Account.index(id) != accounts.Account.server_row or
+            !accounts.Servers.validName(server)) return error.InvalidSession;
+    }
     const turns = content.turns;
     if (turns.len != content.durable.turn_count) return error.InvalidSession;
     var position: usize = 0;
@@ -2235,6 +2258,16 @@ fn restoreChoice(self: *Controller, content: *const SessionFile.Content) error{O
     self.choice.effort = content.effort;
     self.resumed_choice = true;
     const id = content.account orelse return;
+    if (content.server) |name| {
+        const server = accounts.Servers.Name.init(name).?;
+        const target: accounts.Registry.Target = .{
+            .account = accounts.Account.server_row,
+            .server = server,
+        };
+        if (!self.account_registry.signedIn(&target))
+            return self.keepUnloadedChoice(&target, content.model);
+        return self.adoptServer(&server, content.model);
+    }
     _ = try self.applyStartupChoice(accounts.Account.index(id), content.model);
 }
 
@@ -2343,16 +2376,18 @@ fn encodeSession(
     defer core.Session.Waiting.release(gpa, &waiting);
     try waiting.ensureUnusedCapacity(gpa, returned.len);
     for (returned) |text| waiting.appendAssumeCapacity(try gpa.dupe(u8, text));
-    const account, const model_name = if (self.unloaded_choice) |*choice|
-        .{ query.accountId(choice.target.account), choice.model_name }
-    else
-        .{ self.choice.accountId(), self.choice.modelName() };
+    const account, const server, const model_name = if (self.unloaded_choice) |*choice| .{
+        query.accountId(choice.target.account),
+        nameText(&choice.target.server),
+        choice.model_name,
+    } else .{ self.choice.accountId(), nameText(&self.choice.server), self.choice.modelName() };
     const content: SessionFile.Content = .{
         .awake_ms = self.nowMs(),
         .durable = durable.*,
         .records = records,
         .turns = turns,
         .account = account,
+        .server = server,
         .model = model_name,
         .effort = self.choice.effort,
         .context_tokens = self.surface.statistics.context_tokens,
@@ -2786,6 +2821,179 @@ test "a key of one server signs in that server, and its sign-out keeps the model
     try std.testing.expect(signed_out.next == .unchanged);
 }
 
+const server_options: testing.Rig.Options = .{
+    .authenticated = false,
+    .selected_account = accounts.testing.server,
+    .remembered = &.{.{ .account = accounts.testing.server, .name = "b/m" }},
+    .saving = .resumable,
+    .config =
+    \\{"session":{"resume":true},"servers":{
+    \\  "a":{"base_url":"http://a/v1"},"b":{"base_url":"http://b/v1"}}}
+    ,
+    .keys = &.{ .{ "server/a", "old" }, .{ "server/b", "other" } },
+    .models = &.{},
+    .files = &.{.{
+        ".drinky/models.json",
+        \\{"server/a":{"base_url":"http://a/v1","models":[{"name":"a/m"}]},
+        \\ "server/b":{"base_url":"http://b/v1","models":[{"name":"b/m"}]}}
+    }},
+    .replies = &.{.{ .body = providers.testing.reply_stream }},
+};
+
+test "an unchanged key switches to the named server and reports its own model step" {
+    const account = accounts.testing.server;
+    for ([_]Record.Event.Step{ .fetch_models, .select_model }) |step| {
+        var options = server_options;
+        if (step == .fetch_models) options.files = &.{.{
+            ".drinky/models.json",
+            \\{"server/b":{"base_url":"http://b/v1","models":[{"name":"b/m"}]}}
+        }};
+        var rig: testing.Rig = undefined;
+        try rig.init(&options);
+        defer rig.deinit();
+        const before = try rig.snapshot();
+        defer before.deinit(std.testing.allocator);
+        try std.testing.expect(before.state.choice.usesModel(account, "b/m"));
+        const selected = rig.send(&.{ .submit_key = .{
+            .account = account,
+            .server = "a",
+            .value = "old",
+        } });
+        try std.testing.expect(selected.accepted() and selected.operation == null);
+        const after = try rig.snapshot();
+        defer after.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("a", after.state.choice.server.?.text());
+        try std.testing.expectEqual(null, after.state.choice.model);
+        try expectRefusal(rig.send(&.{ .send_message = "Private." }), .no_model);
+        try std.testing.expectEqual(0, rig.transport.requests.items.len);
+        try std.testing.expectEqualDeep(Record.Event.Use{ .account = .{
+            .account = account,
+            .server = "a",
+            .step = step,
+        } }, testing.eventOf(after.records, .use_changed).?);
+        if (step == .fetch_models) continue;
+        const pick: Command.ModelChoice = .{ .account = account, .model = "a/m" };
+        try std.testing.expect(rig.send(&.{ .select_model = pick }).accepted());
+        try std.testing.expect(rig.send(&.{ .send_message = "Private." }).accepted());
+        try rig.expectTurn(.stopped);
+        try expectRequest(&rig, 0, "POST http://a/v1/responses\n");
+        try expectRequest(&rig, 0, "authorization: Bearer old\n");
+    }
+}
+
+test "a resume replaces a missing model only with the project default of the same server" {
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.server;
+    var options = server_options;
+    options.remembered = &.{.{ .account = account, .name = "a/old" }};
+    options.files = &.{.{
+        ".drinky/models.json",
+        \\{"server/a":{"base_url":"http://a/v1","models":[{"name":"a/old"}]}}
+    }};
+    for ([_][]const u8{ "a/new", "b/m" }) |name| {
+        var rig: testing.Rig = undefined;
+        try rig.init(&options);
+        defer rig.deinit();
+        const before = try rig.snapshot();
+        defer before.deinit(gpa);
+        try std.testing.expect(before.state.choice.usesModel(account, "a/old"));
+        _ = rig.send(&.{ .keep_interface = .{ .draft = "Draft", .verbose = false, .raw = false } });
+        const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+        defer gpa.free(path);
+        try rig.tree.write(".drinky/models.json",
+            \\{"server/a":{"base_url":"http://a/v1","models":[{"name":"a/new"}]},
+            \\ "server/b":{"base_url":"http://b/v1","models":[{"name":"b/m"}]}}
+        );
+        var defaults = try accounts.State.open(gpa, std.testing.io, &.{
+            .directories = rig.created.directories,
+            .project = rig.tree.root,
+        });
+        defer defaults.deinit();
+        try defaults.record(account, name, .high);
+        for (0..2) |_| {
+            try rig.restart(.{ .@"resume" = path });
+            const resumed = try rig.snapshot();
+            defer resumed.deinit(gpa);
+            try std.testing.expect(resumed.resumed);
+            try std.testing.expectEqualStrings("a", resumed.state.choice.server.?.text());
+            if (std.mem.eql(u8, name, "a/new")) {
+                try std.testing.expect(resumed.state.choice.usesModel(account, "a/new"));
+            } else {
+                try expectRefusal(rig.send(&.{ .send_message = resumed.draft }), .no_model);
+                try std.testing.expectEqual(0, rig.transport.requests.items.len);
+            }
+        }
+    }
+}
+
+test "a resume keeps the selected server without a model despite a sibling project default" {
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.server;
+    var options = server_options;
+    options.replies = &.{
+        .{ .body = "{\"data\":[]}" },
+        .{ .body = providers.testing.reply_stream },
+    };
+    var rig: testing.Rig = undefined;
+    try rig.init(&options);
+    defer rig.deinit();
+    const started = rig.send(&.{ .submit_key = .{
+        .account = account,
+        .server = "a",
+        .value = "replacement",
+    } });
+    try std.testing.expect(started.operation != null);
+    const ended = (try rig.eventOf(.sign_in_ended)).sign_in_ended;
+    try std.testing.expect(ended.signed_in);
+    try std.testing.expectEqualStrings("a", ended.server.?.text());
+    try expectRequest(&rig, 0, "GET http://a/v1/models\n");
+    try expectRefusal(rig.send(&.{ .send_message = "Private." }), .no_model);
+    _ = rig.send(&.{ .keep_interface = .{ .draft = "Private.", .verbose = false, .raw = false } });
+    const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(path);
+    try rig.restart(.{ .@"resume" = path });
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.resumed);
+    try std.testing.expectEqualStrings("Private.", resumed.draft);
+    try std.testing.expectEqualStrings("a", resumed.state.choice.server.?.text());
+    const signed_in = testing.eventOf(resumed.records, .signed_in).?;
+    try std.testing.expectEqualStrings("a", signed_in.server.?);
+    try std.testing.expectEqual(null, signed_in.model);
+    const remembered = rig.controller.listAccounts()[account].remembered.?;
+    try std.testing.expectEqualStrings("b/m", remembered.model);
+    try expectRefusal(rig.send(&.{ .send_message = resumed.draft }), .no_model);
+    try std.testing.expectEqual(1, rig.transport.requests.items.len);
+
+    try rig.tree.write(".drinky/auth.json",
+        \\{"server/a":false,"server/b":{"api_key":"other"}}
+    );
+    try rig.restart(.{ .@"resume" = path });
+    try expectRefusal(rig.send(&.{ .send_message = "Private." }), .{ .account_unloaded = .{
+        .account = account,
+        .server = accounts.Servers.Name.init("a").?,
+        .cause = error.BadCredentials,
+    } });
+    try rig.tree.write(".drinky/auth.json",
+        \\{"server/b":{"api_key":"other"}}
+    );
+    try rig.restart(.{ .@"resume" = path });
+    try expectRefusal(rig.send(&.{ .send_message = "Private." }), .signed_out);
+
+    try accounts.testing.saveKeys(gpa, std.testing.io, rig.tree.root, options.keys);
+    try rig.restart(.{ .@"resume" = path });
+    try expectRefusal(rig.send(&.{ .send_message = "Private." }), .no_model);
+    try std.testing.expectEqual(1, rig.transport.requests.items.len);
+    const pick: Command.ModelChoice = .{ .account = account, .model = "b/m" };
+    try std.testing.expect(rig.send(&.{ .select_model = pick }).accepted());
+    try rig.restart(.{ .@"resume" = path });
+    try std.testing.expect(rig.send(&.{ .send_message = "Public." }).accepted());
+    try rig.expectTurn(.stopped);
+    try expectRequest(&rig, 1, "POST http://b/v1/responses\n");
+    try expectRequest(&rig, 1, "Public.");
+    try std.testing.expect(std.mem.find(u8, rig.transport.requests.items[1], "Private.") == null);
+}
+
 test "a server key replacement never selects the remembered model of another server" {
     const gpa = std.testing.allocator;
     const account = accounts.testing.server;
@@ -2794,31 +3002,16 @@ test "a server key replacement never selects the remembered model of another ser
         .{ .start = .blocked },
         .{ .start = .active },
         .{ .start = .blocked, .empty = true },
-        .{ .start = .sibling, .empty = true },
         .{ .start = .sibling },
     };
     for (cases) |case| {
         const resume_a = case.start != .sibling;
         const list = if (case.empty) "{\"data\":[]}" else "{\"data\":[{\"id\":\"m\"}]}";
+        var options = server_options;
+        if (resume_a) options.remembered = &.{.{ .account = account, .name = "a/m" }};
+        options.replies = &.{ .{ .body = list }, .{ .body = providers.testing.reply_stream } };
         var rig: testing.Rig = undefined;
-        try rig.init(&.{
-            .authenticated = false,
-            .selected_account = account,
-            .remembered = &.{.{ .account = account, .name = if (resume_a) "a/m" else "b/m" }},
-            .saving = .resumable,
-            .config =
-            \\{"session":{"resume":true},"servers":{
-            \\  "a":{"base_url":"http://a/v1"},"b":{"base_url":"http://b/v1"}}}
-            ,
-            .keys = &.{ .{ "server/a", "old" }, .{ "server/b", "other" } },
-            .models = &.{},
-            .files = &.{.{
-                ".drinky/models.json",
-                \\{"server/a":{"base_url":"http://a/v1","models":[{"name":"a/m"}]},
-                \\ "server/b":{"base_url":"http://b/v1","models":[{"name":"b/m"}]}}
-            }},
-            .replies = &.{ .{ .body = list }, .{ .body = providers.testing.reply_stream } },
-        });
+        try rig.init(&options);
         defer rig.deinit();
         if (resume_a) {
             _ = rig.send(&.{ .keep_interface = .{
@@ -2916,6 +3109,81 @@ test "a clear looks up the active server model again and drops one that the new 
     );
     try std.testing.expect(rig.send(&.new_conversation).accepted());
     try std.testing.expect(rig.controller.effort().folds == null);
+}
+
+test "a sign-out of the selected server immediately restores the remembered sibling model" {
+    const account = accounts.testing.server;
+    var rig: testing.Rig = undefined;
+    try rig.init(&server_options);
+    defer rig.deinit();
+    try std.testing.expect(rig.send(&.{ .submit_key = .{
+        .account = account,
+        .server = "a",
+        .value = "old",
+    } }).accepted());
+    try expectRefusal(rig.send(&.{ .send_message = "Private." }), .no_model);
+    try std.testing.expect(rig.send(&.{ .sign_out = .{
+        .account = account,
+        .server = "a",
+    } }).accepted());
+    const after = try rig.snapshot();
+    defer after.deinit(std.testing.allocator);
+    try std.testing.expect(after.state.choice.usesModel(account, "b/m"));
+    try std.testing.expectEqualStrings("b", after.state.choice.server.?.text());
+    try std.testing.expectEqualDeep(Record.Event.SignedOut{
+        .account = account,
+        .server = "a",
+        .next = .{ .use = .{ .model = .{ .account = account, .model = "b/m" } } },
+    }, testing.eventOf(after.records, .signed_out).?);
+}
+
+test "only a successful sign-out of the unloaded server removes it from the session file" {
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.server;
+    const Logout = enum { sibling, failed, last };
+    for (std.enums.values(Logout)) |logout| {
+        var options = server_options;
+        options.remembered = &.{.{ .account = account, .name = "a/m" }};
+        options.store = "{\"server/a\":false}";
+        options.keys = if (logout == .sibling) &.{.{ "server/b", "other" }} else &.{};
+        var rig: testing.Rig = undefined;
+        try rig.init(&options);
+        defer rig.deinit();
+        const blocked = try rig.eventOf(.no_account);
+        defer blocked.deinit(gpa);
+        try std.testing.expectEqualStrings("a", blocked.no_account.?.server.?.text());
+        _ = rig.send(&.{ .keep_interface = .{ .draft = "Draft", .verbose = false, .raw = false } });
+        const keys = [_][2][]const u8{.{ "server/a", "new" }};
+        try accounts.testing.saveKeys(gpa, std.testing.io, rig.tree.root, &keys);
+        try std.testing.expect(rig.controller.listServers()[0].authenticated);
+        if (logout == .failed) try rig.tree.write(".drinky/auth.json", "{");
+        try std.testing.expect(rig.send(&.{ .sign_out = .{
+            .account = account,
+            .server = if (logout == .sibling) "b" else "a",
+        } }).accepted());
+        const after = try rig.snapshot();
+        defer after.deinit(gpa);
+        const bytes = try retainedSessionText(gpa, &rig);
+        defer gpa.free(bytes);
+        var loaded = try SessionFile.decode(gpa, bytes);
+        defer loaded.content.deinit();
+        const saved = &loaded.content.value;
+        if (logout == .last) {
+            try std.testing.expectEqual(null, saved.account);
+            try std.testing.expectEqual(null, saved.server);
+            try std.testing.expectEqual(null, saved.model);
+            try std.testing.expect(testing.eventOf(after.records, .signed_out).?.next == .none);
+        } else {
+            try std.testing.expectEqualStrings("a", saved.server.?);
+            try std.testing.expectEqualStrings("a/m", saved.model.?);
+            if (logout == .failed) {
+                try std.testing.expect(after.state.notice.? == .sign_out_failed);
+            } else {
+                const signed_out = testing.eventOf(after.records, .signed_out).?;
+                try std.testing.expect(signed_out.next == .unchanged);
+            }
+        }
+    }
 }
 
 test "a sign-out of the last server hands the choice to another account" {

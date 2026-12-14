@@ -6,6 +6,7 @@ const core = @import("core");
 const Choice = @This();
 
 account: ?usize = null,
+server: ?accounts.Servers.Name = null,
 model: ?accounts.Model = null,
 effort: core.Provider.Effort,
 
@@ -15,15 +16,25 @@ pub fn adopt(
     remembered_model_names: *const [accounts.Account.table.len]?[]const u8,
     maybe_account: ?usize,
 ) void {
-    self.account = maybe_account;
-    self.model = null;
+    self.* = .{ .account = maybe_account, .effort = self.effort };
     const account = maybe_account orelse return;
     const name = remembered_model_names[account] orelse return;
-    self.model = registry.findModel(account, name);
+    const model = registry.findModel(account, name) orelse return;
+    self.selectModel(account, &model);
+}
+
+pub fn selectModel(self: *Choice, account: usize, model: *const accounts.Model) void {
+    self.account = account;
+    self.server = if (account == accounts.Account.server_row)
+        accounts.Servers.Name.init(accounts.Servers.serverOf(model.name()).?).?
+    else
+        null;
+    self.model = model.*;
 }
 
 pub fn eql(self: *const Choice, other: *const Choice) bool {
     if (self.account != other.account or self.effort != other.effort) return false;
+    if (!std.meta.eql(self.server, other.server)) return false;
     const model = self.model orelse return other.model == null;
     const other_model = other.model orelse return false;
     return model.eql(&other_model);
@@ -77,7 +88,7 @@ test "a choice names its account, its model, and the effort the model takes" {
     try std.testing.expect(choice.fold() == null);
 }
 
-test "two choices are equal when the account, the model, and the effort agree" {
+test "two choices are equal when the account, the server, the model, and the effort agree" {
     const plan = accounts.Account.index("anthropic-claude").?;
     const opus = try accounts.Model.init("claude-opus-5");
     const first: Choice = .{ .account = plan, .model = opus, .effort = .high };
@@ -94,4 +105,13 @@ test "two choices are equal when the account, the model, and the effort agree" {
     second = first;
     second.account = null;
     try std.testing.expect(!first.eql(&second));
+
+    const server: Choice = .{
+        .account = accounts.Account.server_row,
+        .server = accounts.Servers.Name.init("a").?,
+        .effort = .high,
+    };
+    second = server;
+    second.server = accounts.Servers.Name.init("b").?;
+    try std.testing.expect(!server.eql(&second));
 }

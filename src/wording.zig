@@ -406,7 +406,7 @@ fn writeEvent(
             try writer.writeAll(credential_reloaded);
             switch (reload.next) {
                 .retry_turn => try writer.writeAll("Try the turn again."),
-                .step => |step| try writeStep(writer, reload.account, step),
+                .step => |step| try writeStep(writer, &.{ .account = reload.account }, step),
             }
         },
         .key_rejected => |rejection| try writer.writeAll(switch (rejection.key) {
@@ -574,29 +574,26 @@ fn writeUse(
             .{ application.query.accountId(choice.account), choice.model },
         ),
         .account => |next| {
-            try writer.print(
-                "Drinky now uses {s}. ",
-                .{application.query.accountId(next.account)},
-            );
-            try writeStep(writer, next.account, next.step);
+            const target: format.Target = .{ .account = next.account, .server = next.server };
+            try writer.print("Drinky now uses {f}. ", .{target});
+            try writeStep(writer, &target, next.step);
         },
     }
 }
 
 fn writeStep(
     writer: *std.Io.Writer,
-    account: usize,
+    target: *const format.Target,
     step: application.Record.Event.Step,
 ) std.Io.Writer.Error!void {
-    const id = application.query.accountId(account);
     switch (step) {
         .select_model => try writer.print(
-            "Select a model of {s} with " ++ reference.line(.model) ++ ".",
-            .{id},
+            "Select a model of {f} with " ++ reference.line(.model) ++ ".",
+            .{target},
         ),
         .fetch_models => try writer.print(
-            "Fetch the model list of {s} with " ++ reference.line(.model) ++ ".",
-            .{id},
+            "Fetch the model list of {f} with " ++ reference.line(.model) ++ ".",
+            .{target},
         ),
     }
 }
@@ -1100,6 +1097,24 @@ test "an account change names the model, the model selection, or the model fetch
 
 test "a server event names the server after its account" {
     const account = accounts.testing.server;
+    try expectEvent(
+        &.{ .use_changed = .{ .account = .{
+            .account = account,
+            .server = "a",
+            .step = .fetch_models,
+        } } },
+        .information,
+        "Drinky now uses server/a. Fetch the model list of server/a with /model.",
+    );
+    try expectEvent(
+        &.{ .use_changed = .{ .account = .{
+            .account = account,
+            .server = "a",
+            .step = .select_model,
+        } } },
+        .information,
+        "Drinky now uses server/a. Select a model of server/a with /model.",
+    );
     try expectEvent(
         &.{ .signed_in = .{ .account = account, .server = "llama", .model = null } },
         .information,

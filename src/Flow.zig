@@ -443,12 +443,15 @@ fn showServers(
         for (rows.items) |row| self.gpa.free(row.name);
         rows.deinit(self.gpa);
     }
+    const selected = if (choice.server) |*name| name.text() else null;
+    const mark_active = servers.purpose != .sign_out and choice.isActive(account);
     for (controller.listServers()) |*server| {
         const listed = switch (servers.purpose) {
             .models, .sign_out => server.authenticated,
             .sign_in => true,
         };
         if (!listed) continue;
+        if (mark_active and same(selected, server.name)) shown.current = rows.items.len;
         try rows.ensureUnusedCapacity(self.gpa, 1);
         rows.appendAssumeCapacity(.{
             .name = try self.gpa.dupe(u8, server.name),
@@ -456,12 +459,9 @@ fn showServers(
             .load_failed = server.load_failed,
         });
     }
-    var active: ?usize = null;
     for (controller.listModels(account)) |*model| {
-        for (rows.items, 0..) |*row, index| {
-            if (!same(model.server, row.name)) continue;
-            row.count += 1;
-            if (choice.usesModel(account, model.name)) active = index;
+        for (rows.items) |*row| {
+            if (same(model.server, row.name)) row.count += 1;
         }
     }
     for (rows.items, 0..) |*row, index| {
@@ -472,7 +472,7 @@ fn showServers(
         } };
         switch (servers.purpose) {
             .models => {
-                if (same(remembered, row.name)) shown.preselected = index;
+                if (shown.current == null and same(remembered, row.name)) shown.preselected = index;
                 const extra = try self.gpa.print(
                     "{d} model{s}",
                     .{ row.count, application.support.pluralSuffix(row.count) },
@@ -481,14 +481,13 @@ fn showServers(
                 try self.addRow(item, &.{ .name = row.name, .extra = extra });
             },
             .sign_in => try self.addSignInRow(item, row.name, &.{
-                .active = active == index,
+                .active = shown.current == index,
                 .signed_in = row.authenticated,
                 .load_failed = row.load_failed,
             }),
             .sign_out => try self.addRow(item, &.{ .name = row.name }),
         }
     }
-    if (servers.purpose != .sign_out) shown.current = active;
 }
 
 fn addSignInRow(
@@ -969,8 +968,11 @@ fn checkRows(
 }
 
 test "the server account lists its servers before their models, each purpose with its servers" {
+    const account = accounts.testing.server;
     var rig: application.testing.Rig = undefined;
     try rig.init(&.{
+        .selected_account = account,
+        .remembered = &.{.{ .account = account, .name = "mlx/gone" }},
         .keys = &.{ .{ "server/llama", "none" }, .{ "server/mlx", "sk-mlx" } },
         .config = "{\"servers\":{\"llama\":{\"base_url\":\"http://a/v1\"}," ++
             "\"mlx\":{\"base_url\":\"http://b/v1\"},\"vllm\":{\"base_url\":\"http://c/v1\"}}}",
@@ -984,11 +986,12 @@ test "the server account lists its servers before their models, each purpose wit
     const choice = try currentChoice(&rig);
     var flow: Flow = .init(std.testing.allocator);
     defer flow.deinit();
-    const account = accounts.testing.server;
 
     const step = forAccount(&rig.controller.listAccounts(), account);
     const servers = try flow.show(rig.controller, &choice, step);
     try expectRows(&servers, "Server: server", &.{ "llama", "mlx" });
+    try std.testing.expect(servers.current == null);
+    try std.testing.expectEqual(@as(?usize, 1), servers.preselected);
     try std.testing.expectEqualStrings("2 models", servers.options[0].extra.?);
     try std.testing.expectEqualStrings("0 models", servers.options[1].extra.?);
 
@@ -1008,6 +1011,70 @@ test "the server account lists its servers before their models, each purpose wit
     try expectRows(&sign_in, "Server: server", &.{ "llama", "mlx", "vllm" });
     try std.testing.expectEqualStrings("Signed in", sign_in.options[0].tag.?);
     try std.testing.expect(sign_in.options[2].tag == null);
+}
+
+test "the picker starts on the selected server with or without a model and offers its sibling" {
+    const account = accounts.testing.server;
+    var rig: application.testing.Rig = undefined;
+    try rig.init(&.{
+        .authenticated = false,
+        .selected_account = account,
+        .keys = &.{ .{ "server/b", "other" }, .{ "server/a", "key" } },
+        .config =
+        \\{"servers":{"b":{"base_url":"http://b/v1"},"a":{"base_url":"http://a/v1"}}}
+        ,
+        .models = &.{},
+        .remembered = &.{.{ .account = account, .name = "b/m" }},
+        .files = &.{.{
+            ".drinky/models.json",
+            \\{"server/b":{"base_url":"http://b/v1","models":[{"name":"b/m"}]},
+            \\ "server/a":{"base_url":"http://a/v1","models":[{"name":"a/m"}]}}
+        }},
+    });
+    defer rig.deinit();
+    var flow: Flow = .init(std.testing.allocator);
+    defer flow.deinit();
+    const step = forAccount(&rig.controller.listAccounts(), account);
+    const before = try flow.show(rig.controller, &try currentChoice(&rig), step);
+    try std.testing.expectEqual(@as(?usize, 0), before.current);
+    try std.testing.expect(before.preselected == null);
+
+    try std.testing.expect(rig.send(&.{ .submit_key = .{
+        .account = account,
+        .server = "a",
+        .value = "key",
+    } }).accepted());
+    const choice = try currentChoice(&rig);
+    try std.testing.expectEqualStrings("a", choice.server.?.text());
+    try std.testing.expect(choice.model == null);
+    const facts = rig.controller.listAccounts();
+    try std.testing.expectEqualStrings("b/m", facts[account].remembered.?.model);
+
+    var with_model = choice;
+    with_model.selectModel(account, &try accounts.Model.init("a/m"));
+    for ([_]*const application.Choice{ &choice, &with_model }) |selected| {
+        const servers = try flow.show(rig.controller, selected, step);
+        try expectRows(&servers, "Server: server", &.{ "b", "a" });
+        var picker = try ui.Picker.init(std.testing.allocator, servers.title, servers.options, &.{
+            .current = servers.current,
+            .preselected = servers.preselected,
+        });
+        defer picker.deinit();
+        try std.testing.expectEqual(@as(?usize, 1), servers.current);
+        try std.testing.expectEqualStrings("a", flow.target(picker.cursor().?).server.name);
+        try picker.moveUp();
+        try flow.setServer(flow.target(picker.cursor().?).server.name);
+        const models = try flow.show(rig.controller, selected, .{ .server_models = account });
+        try expectRows(&models, "Model: server/b", &.{ "Refresh the model list", "b/m" });
+    }
+
+    const sign_in = try flow.show(rig.controller, &choice, .{ .servers = .{
+        .account = account,
+        .purpose = .sign_in,
+    } });
+    try std.testing.expectEqual(@as(?usize, 1), sign_in.current);
+    try std.testing.expect(sign_in.options[1].tag == null);
+    try std.testing.expectEqualStrings(signed_in_tag, sign_in.options[0].tag.?);
 }
 
 fn currentChoice(rig: *application.testing.Rig) !application.Choice {
