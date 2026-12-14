@@ -141,16 +141,16 @@ fn save(self: *Key, value: []const u8) error{OutOfMemory}!store.Commit {
     return .{ .saved = self.path };
 }
 
-pub fn remove(self: *Key) store.Error!void {
+pub fn removeLocked(self: *Key) store.Error!json_store.Transaction {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    json_store.remove(self.gpa, self.io, &.{ .path = self.path, .key = self.account }) catch |err|
-        switch (err) {
-            error.CorruptStore => return error.BadCredentials,
-            else => |other| return other,
-        };
+    const auth = try store.removeLocked(self.gpa, self.io, &.{
+        .path = self.path,
+        .account = self.account,
+    });
     if (self.held) |held| self.gpa.free(held.value);
     self.held = null;
+    return auth;
 }
 
 pub fn credential(self: *Key) providers.Credential {

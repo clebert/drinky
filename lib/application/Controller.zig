@@ -1701,6 +1701,21 @@ fn finishLogin(self: *Controller, ended: *const accounts.Registry.Event.LoginEnd
     try self.completeSignIn(&sign_in, &committed);
 }
 
+fn serverSignInModel(self: *Controller, account: usize, server: []const u8) ?accounts.Model {
+    const current = if (self.unloaded_choice) |*blocked|
+        if (blocked.target.account == account) blocked.model_name else null
+    else if (self.choice.isActive(account))
+        self.choice.modelName()
+    else
+        null;
+    for ([_]?[]const u8{ current, self.saved.model_names[account] }) |maybe_name| {
+        const name = maybe_name orelse continue;
+        const host = accounts.Servers.serverOf(name) orelse continue;
+        if (std.mem.eql(u8, host, server)) return self.account_registry.findModel(account, name);
+    }
+    return null;
+}
+
 fn completeSignIn(
     self: *Controller,
     sign_in: *const Work.SignIn,
@@ -1708,7 +1723,10 @@ fn completeSignIn(
 ) !void {
     const account = sign_in.account;
     const server = nameText(&sign_in.server);
-    self.adopt(account);
+    if (server) |name| {
+        self.choice.model = self.serverSignInModel(account, name);
+        self.choice.account = account;
+    } else self.adopt(account);
     self.resumed_choice = false;
     try self.sync();
     const signed_in: Record.Event = .{ .signed_in = .{
@@ -2766,6 +2784,101 @@ test "a key of one server signs in that server, and its sign-out keeps the model
     const signed_out = testing.eventOf(snapshot.records, .signed_out).?;
     try std.testing.expectEqualStrings("mlx", signed_out.server.?);
     try std.testing.expect(signed_out.next == .unchanged);
+}
+
+test "a server key replacement never selects the remembered model of another server" {
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.server;
+    const Start = enum { blocked, active, sibling };
+    const cases = [_]struct { start: Start, empty: bool = false }{
+        .{ .start = .blocked },
+        .{ .start = .active },
+        .{ .start = .blocked, .empty = true },
+        .{ .start = .sibling, .empty = true },
+        .{ .start = .sibling },
+    };
+    for (cases) |case| {
+        const resume_a = case.start != .sibling;
+        const list = if (case.empty) "{\"data\":[]}" else "{\"data\":[{\"id\":\"m\"}]}";
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{
+            .authenticated = false,
+            .selected_account = account,
+            .remembered = &.{.{ .account = account, .name = if (resume_a) "a/m" else "b/m" }},
+            .saving = .resumable,
+            .config =
+            \\{"session":{"resume":true},"servers":{
+            \\  "a":{"base_url":"http://a/v1"},"b":{"base_url":"http://b/v1"}}}
+            ,
+            .keys = &.{ .{ "server/a", "old" }, .{ "server/b", "other" } },
+            .models = &.{},
+            .files = &.{.{
+                ".drinky/models.json",
+                \\{"server/a":{"base_url":"http://a/v1","models":[{"name":"a/m"}]},
+                \\ "server/b":{"base_url":"http://b/v1","models":[{"name":"b/m"}]}}
+            }},
+            .replies = &.{ .{ .body = list }, .{ .body = providers.testing.reply_stream } },
+        });
+        defer rig.deinit();
+        if (resume_a) {
+            _ = rig.send(&.{ .keep_interface = .{
+                .draft = "Private.",
+                .verbose = false,
+                .raw = false,
+            } });
+            const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+            defer gpa.free(path);
+            var defaults = try accounts.State.open(gpa, std.testing.io, &.{
+                .directories = rig.created.directories,
+                .project = rig.tree.root,
+            });
+            defer defaults.deinit();
+            try defaults.record(account, "b/m", .high);
+            if (case.start == .blocked) try rig.tree.write(".drinky/auth.json",
+                \\{"server/a":false,"server/b":{"api_key":"other"}}
+            );
+            try rig.restart(.{ .@"resume" = path });
+        }
+        const before = try rig.snapshot();
+        defer before.deinit(gpa);
+        switch (case.start) {
+            .blocked => try std.testing.expectEqual(null, before.state.choice.account),
+            .active => try std.testing.expect(before.state.choice.usesModel(account, "a/m")),
+            .sibling => try std.testing.expect(before.state.choice.usesModel(account, "b/m")),
+        }
+        const remembered = rig.controller.listAccounts()[account].remembered.?;
+        try std.testing.expectEqualStrings("b/m", remembered.model);
+        const started = rig.send(&.{ .submit_key = .{
+            .account = account,
+            .server = "a",
+            .value = "replacement",
+        } });
+        try std.testing.expect(started.operation != null);
+        const ended = (try rig.eventOf(.sign_in_ended)).sign_in_ended;
+        try std.testing.expect(ended.signed_in);
+        try std.testing.expectEqualStrings("a", ended.server.?.text());
+        try expectRequest(&rig, 0, "GET http://a/v1/models\n");
+        const after = try rig.snapshot();
+        defer after.deinit(gpa);
+        const signed_in = testing.eventOf(after.records, .signed_in).?;
+        try std.testing.expectEqualStrings("a", signed_in.server.?);
+        if (case.empty or !resume_a) {
+            try std.testing.expectEqual(null, signed_in.model);
+            try expectRefusal(rig.send(&.{ .send_message = "Private." }), .no_model);
+            try std.testing.expectEqual(1, rig.transport.requests.items.len);
+            if (case.empty) continue;
+            const pick: Command.ModelChoice = .{ .account = account, .model = "a/m" };
+            try std.testing.expect(rig.send(&.{ .select_model = pick }).accepted());
+        }
+        const text = if (resume_a) after.draft else "Private.";
+        try std.testing.expect(rig.send(&.{ .send_message = text }).accepted());
+        try rig.expectTurn(.stopped);
+        try expectRequest(&rig, 1, "POST http://a/v1/responses\n");
+        try expectRequest(&rig, 1, "authorization: Bearer replacement\n");
+        try expectRequest(&rig, 1, "\"model\":\"m\"");
+        try expectRequest(&rig, 1, "Private.");
+        if (resume_a) try std.testing.expectEqualStrings("a/m", signed_in.model.?);
+    }
 }
 
 test "a clear looks up the active server model again and drops one that the new base URL lacks" {

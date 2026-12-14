@@ -656,18 +656,20 @@ fn callbackPort(account: *const Account) ?u16 {
 
 pub fn logout(self: *Registry, target: *const Target) oauth.store.Error!void {
     const index = target.account;
-    switch (self.slots[index]) {
+    var auth = switch (self.slots[index]) {
         .servers => {
             const entry = self.servers.find(serverText(target).?).?;
-            try entry.key().remove();
+            var server_auth = try entry.key().removeLocked();
+            defer server_auth.deinit();
             entry.load_error = null;
             return self.catalog.dropServer(entry.server.name, .local_and_saved);
         },
         .login => |*login| switch (login.*) {
-            inline else => |*store| try store.signOut(),
+            inline else => |*store| try store.signOutLocked(),
         },
-        .key => |*key| try key.remove(),
-    }
+        .key => |*key| try key.removeLocked(),
+    };
+    defer auth.deinit();
     self.load_errors[index] = null;
     self.catalog.dropAccount(index, .local_and_saved);
 }
@@ -948,7 +950,17 @@ fn checkKey(
     const commit = try key.commit(candidate);
     var result: Refresh = .{};
     if (listed) |models| {
-        recordSave(&result.models_save_error, self.saveList(target, models));
+        const attempted: providers.Credential.Token = .{ .value = candidate };
+        self.publishModels(
+            target,
+            &.unbounded,
+            models,
+            &attempted,
+            &result.models_save_error,
+        ) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            result.models_error = err;
+        };
     } else |err| result.models_error = err;
     self.finishRefresh(target, metadata, &result);
     return .{ .commit = commit, .refresh = result };
@@ -963,15 +975,6 @@ fn fixedBase(row: *const Account) []const u8 {
         .fixed => |url| url,
         .configured => unreachable,
     };
-}
-
-fn saveList(
-    self: *Registry,
-    target: *const Target,
-    models: []const Model,
-) json_store.SaveError!void {
-    const server = target.server orelse return self.catalog.setAccount(target.account, models);
-    return self.catalog.setServer(server.text(), models);
 }
 
 fn endLogin(self: *Registry, outcome: oauth.store.SignInError!oauth.store.Commit) void {
@@ -1128,7 +1131,6 @@ fn publishModels(
     attempted: ?*const providers.Credential.Token,
     save_error: *?json_store.SaveError,
 ) FetchError!void {
-    defer self.gpa.free(models);
     var auth: ?json_store.Transaction = null;
     defer if (auth) |*transaction| transaction.deinit();
     deadline.run(self.io, lockForModels, .{ self, target, attempted, &auth }, null) catch |err| {
@@ -1139,7 +1141,12 @@ fn publishModels(
         }
         return err;
     };
-    recordSave(save_error, self.saveList(target, models));
+    const scope: Catalog.Scope = if (auth != null) .local_and_saved else .local;
+    const saved = if (target.server) |*server|
+        self.catalog.setServer(server.text(), models, scope)
+    else
+        self.catalog.setAccount(target.account, models, scope);
+    recordSave(save_error, saved);
 }
 
 fn lockForModels(
@@ -1170,6 +1177,7 @@ fn refreshModels(
     if (row.model_source == .openrouter) {
         if (!self.signedIn(target)) return error.SignedOut;
         const models = try openrouter.models.fetch(self.gpa, self.io, self.transport, deadline);
+        defer self.gpa.free(models);
         return self.publishModels(target, deadline, models, null, save_error);
     }
     var secrets: std.heap.ArenaAllocator = .init(self.gpa);
@@ -1193,6 +1201,7 @@ fn refreshModels(
             }
             return err;
         };
+        defer self.gpa.free(models);
         return self.publishModels(target, deadline, models, &token, save_error);
     }
     unreachable;
@@ -1661,80 +1670,245 @@ test "a successful model fetch cannot restore a list after another instance sign
 }
 
 test "a late model list for an old API key cannot replace the list of a new key" {
+    try expectLateList(.saved, &.{ testing.server, testing.anthropic, testing.anthropic_console });
+}
+
+test "a late model list for a memory-only key stays local after a repair" {
+    try expectLateList(.memory_only, &.{ testing.server, testing.anthropic_console });
+}
+
+const replacement_servers = [_]Servers.Server{.{ .name = "llama", .base_url = "http://studio/v1" }};
+const old_list = "{\"data\":[{\"id\":\"old-only\",\"max_input_tokens\":1000}]}";
+
+fn replacementTarget(account: usize) Target {
+    return .{
+        .account = account,
+        .server = if (account == testing.server) Servers.Name.init("llama").? else null,
+    };
+}
+
+fn expectLateList(
+    comptime storage: std.meta.Tag(oauth.store.Commit),
+    comptime accounts: []const usize,
+) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const servers = [_]Servers.Server{.{ .name = "llama", .base_url = "http://studio/v1" }};
-    const replacement: providers.testing.FakeTransport.Reply = .{ .body =
-        \\{"data":[{"id":"new-only","max_input_tokens":1000}]}
-    };
-    const metadata: providers.testing.FakeTransport.Reply = .{
-        .body = testing.metadataDocument("new-only", "messages"),
-    };
-    inline for (.{ testing.server, testing.anthropic, testing.anthropic_console }) |account| {
+    inline for (accounts) |account| {
         const server = account == testing.server;
         const id = if (server) "server/llama" else Account.table[account].id;
         const prefix = if (server) "llama/" else "";
-        const target: Target = .{
-            .account = account,
-            .server = if (server) Servers.Name.init("llama").? else null,
-        };
+        const target = replacementTarget(account);
         var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+        const late: providers.testing.FakeTransport.Reply = .{ .body = old_list, .hold = &hold };
         var rig: testing.Rig = undefined;
         try rig.init(gpa, io, &.{
-            .keys = &.{.{ id, "old-key" }},
-            .servers = &servers,
+            .store = if (storage == .memory_only) "not json" else null,
+            .keys = if (storage == .saved) &.{.{ id, "old-key" }} else &.{},
+            .servers = &replacement_servers,
             .timeouts = .initFill(.{ .connect_ms = 0 }),
-            .replies = &.{.{
-                .body = "{\"data\":[{\"id\":\"old-only\",\"max_input_tokens\":1000}]}",
-                .hold = &hold,
-            }},
+            .replies = if (storage == .saved) &.{late} else if (server) &.{
+                .{ .body = "{\"data\":[]}" }, late,
+            } else &.{
+                .{ .body = token_body },
+                .{ .body = "{\"raw_key\":\"old-key\"}" },
+                late,
+                .{ .body = testing.metadataDocument("old-only", "messages") },
+            },
         });
         defer rig.deinit();
         defer hold.released.set(io);
         try rig.registry.start();
+        if (storage == .memory_only) {
+            if (server) {
+                try rig.registry.send(&.{ .check_key = .{
+                    .account = account,
+                    .server = target.server,
+                    .key = "old-key",
+                } });
+                try rig.recorder.expect("key_checked:" ++ id ++ ":memory_only:0");
+            } else {
+                try rig.registry.send(&.{ .login = account });
+                try pasteRedirect(&rig, account);
+                try rig.recorder.expect("paste_replayed");
+                try rig.recorder.expect("login_ended:" ++ id ++ ":memory_only");
+            }
+        }
         try rig.registry.send(&.{ .fetch = target });
         try hold.reached.wait(io);
-
+        const before = rig.transport.requests.last().?;
+        try std.testing.expect(std.mem.find(u8, before, "old-key") != null);
+        if (storage == .memory_only) try testing.writeStore(io, &rig.tmp.?, "{}");
         var home_buffer: [128]u8 = undefined;
         const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
-        var other: testing.Rig = undefined;
-        try other.init(gpa, io, &.{
-            .home = home,
-            .servers = &servers,
-            .replies = &.{ replacement, metadata },
-        });
-        defer other.deinit();
-        try other.registry.start();
-        try other.registry.logout(&target);
-        if (account == testing.anthropic_console) {
-            try testing.saveKeys(gpa, io, home, &.{.{ id, "new-key" }});
-            try other.registry.reloadCredentials();
-            try other.registry.send(&.{ .fetch = target });
-            try other.recorder.expect("fetch_ended:" ++ id ++ ":1");
-        } else {
-            try other.registry.send(&.{ .check_key = .{
-                .account = account,
-                .server = target.server,
-                .key = "new-key",
-            } });
-            try other.recorder.expect("key_checked:" ++ id ++ ":saved:1");
-        }
-        try std.testing.expect(other.registry.findModel(account, prefix ++ "new-only") != null);
-        const before = rig.transport.requests.items[0];
-        const after = other.transport.requests.items[0];
-        try std.testing.expect(std.mem.find(u8, before, "old-key") != null);
-        try std.testing.expect(std.mem.find(u8, after, "new-key") != null);
+        try publishReplacement(account, home, if (storage == .saved) .logout_first else .no_key);
         hold.released.set(io);
         const ended = try rig.recorder.next();
         defer gpa.free(ended);
+        try expectReplacement(account, home);
+        if (storage == .memory_only) try rig.registry.reloadModels();
+        const local = rig.registry.findModel(account, prefix ++ "old-only");
+        switch (storage) {
+            .saved => {
+                try std.testing.expect(local == null);
+                const expected = "fetch_ended:" ++ id ++ ":0:ApiKeyChanged";
+                try std.testing.expectEqualStrings(expected, ended);
+            },
+            .memory_only => {
+                try std.testing.expect(local != null);
+                try std.testing.expectEqualStrings("fetch_ended:" ++ id ++ ":1", ended);
+            },
+        }
+    }
+}
 
-        var reopened: testing.Rig = undefined;
-        try reopened.init(gpa, io, &.{ .home = home, .servers = &servers });
-        defer reopened.deinit();
-        try std.testing.expect(reopened.registry.findModel(account, prefix ++ "new-only") != null);
-        try std.testing.expect(reopened.registry.findModel(account, prefix ++ "old-only") == null);
-        try std.testing.expect(rig.registry.findModel(account, prefix ++ "old-only") == null);
-        try std.testing.expectEqualStrings("fetch_ended:" ++ id ++ ":0:ApiKeyChanged", ended);
+fn publishReplacement(
+    comptime account: usize,
+    home: []const u8,
+    previous: enum { logout_first, checked, no_key },
+) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const target = replacementTarget(account);
+    const id = if (account == testing.server) "server/llama" else Account.table[account].id;
+    var other: testing.Rig = undefined;
+    try other.init(gpa, io, &.{
+        .home = home,
+        .servers = &replacement_servers,
+        .replies = &.{
+            .{ .body = "{\"data\":[{\"id\":\"new-only\",\"max_input_tokens\":1000}]}" },
+            .{ .body = testing.metadataDocument("new-only", "messages") },
+        },
+    });
+    defer other.deinit();
+    try other.registry.start();
+    switch (previous) {
+        .logout_first => try other.registry.logout(&target),
+        .checked => try std.testing.expect(other.registry.holdsKey(&target, "old-key")),
+        .no_key => try std.testing.expect(!other.registry.signedIn(&target)),
+    }
+    if (account == testing.anthropic_console) {
+        try testing.saveKeys(gpa, io, home, &.{.{ id, "new-key" }});
+        try other.registry.reloadCredentials();
+        try other.registry.send(&.{ .fetch = target });
+        try other.recorder.expect("fetch_ended:" ++ id ++ ":1");
+    } else {
+        try other.registry.send(&.{ .check_key = .{
+            .account = account,
+            .server = target.server,
+            .key = "new-key",
+        } });
+        try other.recorder.expect("key_checked:" ++ id ++ ":saved:1");
+    }
+    const after = other.transport.requests.items[0];
+    try std.testing.expect(std.mem.find(u8, after, "new-key") != null);
+    try expectReplacement(account, home);
+}
+
+fn expectReplacement(comptime account: usize, home: []const u8) !void {
+    const prefix = if (account == testing.server) "llama/" else "";
+    var reopened: testing.Rig = undefined;
+    try reopened.init(std.testing.allocator, std.testing.io, &.{
+        .home = home,
+        .servers = &replacement_servers,
+    });
+    defer reopened.deinit();
+    const target = replacementTarget(account);
+    try expectToken("new-key", reopened.registry.credential(&target).?);
+    try std.testing.expect(reopened.registry.findModel(account, prefix ++ "new-only") != null);
+    try std.testing.expect(reopened.registry.findModel(account, prefix ++ "old-only") == null);
+}
+
+test "a key check cannot overwrite the list of a later commit" {
+    try expectReplacementAfterCommit(.check, &.{ testing.server, testing.anthropic });
+}
+
+test "logout cannot delete a list that another instance saves after sign-out" {
+    try expectReplacementAfterCommit(.logout, &.{
+        testing.anthropic,
+        testing.anthropic_console,
+        testing.server,
+    });
+}
+
+const PauseAfterAuth = struct {
+    var auth_handle: ?std.Io.File.Handle = null;
+    var reached: std.Io.Event = .unset;
+    var released: std.Io.Event = .unset;
+
+    fn create(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        path: []const u8,
+        options: std.Io.Dir.CreateFileOptions,
+    ) std.Io.File.OpenError!std.Io.File {
+        const file = try std.testing.io.vtable.dirCreateFile(userdata, dir, path, options);
+        if (std.mem.endsWith(u8, path, "auth.json.lock")) auth_handle = file.handle;
+        return file;
+    }
+
+    fn close(userdata: ?*anyopaque, files: []const std.Io.File) void {
+        const io = std.testing.io;
+        io.vtable.fileClose(userdata, files);
+        for (files) |file| {
+            if (file.handle != auth_handle) continue;
+            auth_handle = null;
+            reached.set(io);
+            released.waitUncancelable(io);
+        }
+    }
+};
+
+fn expectReplacementAfterCommit(
+    comptime operation: enum { check, logout },
+    comptime accounts: []const usize,
+) !void {
+    inline for (accounts) |account| {
+        var io = std.testing.io;
+        var vtable = io.vtable.*;
+        io.vtable = &vtable;
+        const id = if (account == testing.server) "server/llama" else Account.table[account].id;
+        const target = replacementTarget(account);
+        var rig: testing.Rig = undefined;
+        try rig.init(std.testing.allocator, io, &.{
+            .keys = &.{.{ id, "first" }},
+            .servers = &replacement_servers,
+            .replies = &.{
+                .{ .body = old_list },
+                .{ .body = testing.metadataDocument("old-only", "messages") },
+            },
+        });
+        defer rig.deinit();
+        var home_buffer: [128]u8 = undefined;
+        const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
+        try rig.registry.start();
+        if (operation == .logout) {
+            try rig.registry.send(&.{ .fetch = target });
+            try rig.recorder.expect("fetch_ended:" ++ id ++ ":1");
+        }
+        PauseAfterAuth.reached.reset();
+        PauseAfterAuth.released.reset();
+        vtable.dirCreateFile = PauseAfterAuth.create;
+        vtable.fileClose = PauseAfterAuth.close;
+        var logout_task: ?std.Io.Future(oauth.store.Error!void) = null;
+        defer if (logout_task) |*task| task.cancel(io) catch {};
+        defer PauseAfterAuth.released.set(io);
+        switch (operation) {
+            .check => try rig.registry.send(&.{ .check_key = .{
+                .account = account,
+                .server = target.server,
+                .key = "old-key",
+            } }),
+            .logout => logout_task = try io.concurrent(logout, .{ &rig.registry, &target }),
+        }
+        try PauseAfterAuth.reached.wait(io);
+        try publishReplacement(account, home, if (operation == .check) .checked else .no_key);
+        PauseAfterAuth.released.set(io);
+        if (logout_task) |*task| {
+            try task.await(io);
+            try std.testing.expect(!rig.registry.signedIn(&target));
+        } else try rig.recorder.expect("key_checked:" ++ id ++ ":saved:0:ApiKeyChanged");
+        try std.testing.expect(!rig.registry.offersModel(account));
+        try expectReplacement(account, home);
     }
 }
 
@@ -1788,6 +1962,10 @@ test "a server can fetch its models with a memory-only key" {
         .key = "none",
     } });
     try rig.recorder.expect("key_checked:server/llama:memory_only:1");
+    try std.testing.expect(rig.registry.findModel(target.account, "llama/first") != null);
+    var saved = try json_store.open(rig.gpa, std.testing.io, rig.registry.catalog.models_path);
+    defer if (saved) |*file| file.deinit();
+    try std.testing.expect(saved == null);
     try rig.registry.send(&.{ .fetch = target });
     try rig.recorder.expect("fetch_ended:server/llama:1");
     try std.testing.expect(rig.registry.findModel(target.account, "llama/second") != null);
@@ -1872,11 +2050,11 @@ test "a server without a key offers none of its saved models" {
     });
     defer rig.deinit();
     const account = testing.server;
-    try rig.registry.catalog.setServer("llama", &.{try Model.init("qwen4")});
+    try rig.registry.catalog.setServer("llama", &.{try Model.init("qwen4")}, .local_and_saved);
     try std.testing.expect(rig.registry.findModel(account, "llama/qwen4") == null);
     try std.testing.expect(!rig.registry.offersModel(account));
 
-    try rig.registry.catalog.setServer("mlx", &.{try Model.init("gemma")});
+    try rig.registry.catalog.setServer("mlx", &.{try Model.init("gemma")}, .local_and_saved);
     try std.testing.expect(rig.registry.findModel(account, "mlx/gemma") != null);
     try std.testing.expect(rig.registry.offersModel(account));
     var listed: std.ArrayList(Model) = .empty;
@@ -2246,7 +2424,11 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
         defer hold.released.set(io);
         try rig.seed(testing.openai, &.{"kept"});
         if (server) {
-            try rig.registry.catalog.setServer("llama", &.{try Model.init("old-only")});
+            try rig.registry.catalog.setServer(
+                "llama",
+                &.{try Model.init("old-only")},
+                .local_and_saved,
+            );
         } else {
             try rig.seed(account, &.{"old-only"});
         }
@@ -2761,23 +2943,20 @@ test "a worker task that cannot start ends its fetch or its sign-in with the fai
 
 const token_body = "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600}";
 
-fn pasteClaudeRedirect(rig: *testing.Rig) !void {
+fn pasteRedirect(rig: *testing.Rig, comptime account: usize) !void {
+    const id = Account.table[account].id;
     const shown = try rig.recorder.next();
     defer rig.gpa.free(shown);
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        shown,
-        "authorization:anthropic-claude:https://",
-    ));
-    try rig.recorder.expect("browser_launch_failed:anthropic-claude");
+    try std.testing.expect(std.mem.startsWith(u8, shown, "authorization:" ++ id ++ ":https://"));
+    try rig.recorder.expect("browser_launch_failed:" ++ id);
     const state_at = std.mem.find(u8, shown, "state=").? + "state=".len;
     const rest = shown[state_at..];
     const state = rest[0 .. std.mem.findScalar(u8, rest, '&') orelse rest.len];
     var line_buffer: [256]u8 = undefined;
     const line = try std.mem.print(
         &line_buffer,
-        "http://localhost:53692/callback?code=abc&state={s}",
-        .{state},
+        "http://localhost:{d}/callback?code=abc&state={s}",
+        .{ callbackPort(&Account.table[account]).?, state },
     );
     try rig.registry.send(&.{ .paste = line });
 }
@@ -2791,7 +2970,7 @@ test "a callback sign-in completes through a pasted redirect and saves the token
     try rig.registry.start();
 
     try rig.registry.send(&.{ .login = testing.anthropic_claude });
-    try pasteClaudeRedirect(&rig);
+    try pasteRedirect(&rig, testing.anthropic_claude);
     try rig.recorder.expect("paste_replayed");
     try rig.recorder.expect("login_ended:anthropic-claude:saved");
     try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_claude));
@@ -2809,7 +2988,7 @@ test "a paste that the listener refuses keeps the sign-in waiting until a cancel
     try rig.registry.start();
 
     try rig.registry.send(&.{ .login = testing.anthropic_claude });
-    try pasteClaudeRedirect(&rig);
+    try pasteRedirect(&rig, testing.anthropic_claude);
     try rig.recorder.expect("paste_refused:replay_failed:ConnectionRefused");
     try rig.registry.send(&.cancel);
     try rig.recorder.expect("login_ended:anthropic-claude:failed:Canceled");

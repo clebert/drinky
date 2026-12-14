@@ -28,7 +28,7 @@ metadata_unsaved: std.EnumSet(Metadata.Provider),
 servers: std.ArrayList(ServerList),
 mutex: std.Io.Mutex,
 
-const DropScope = enum { local, local_and_saved };
+pub const Scope = enum { local, local_and_saved };
 
 const ServerList = struct {
     name: []u8,
@@ -268,6 +268,7 @@ pub fn setAccount(
     self: *Catalog,
     index: usize,
     fetched: []const Model,
+    scope: Scope,
 ) json_store.SaveError!void {
     std.debug.assert(!Account.table[index].hostsServers());
     const models = try self.gpa.dupe(Model, fetched);
@@ -277,11 +278,15 @@ pub fn setAccount(
     self.gpa.free(self.lists[index]);
     self.lists[index] = models;
     self.lists_unsaved.set(index);
+    switch (scope) {
+        .local => return,
+        .local_and_saved => {},
+    }
     try self.saveAccount(index);
     self.lists_unsaved.unset(index);
 }
 
-pub fn dropAccount(self: *Catalog, index: usize, scope: DropScope) void {
+pub fn dropAccount(self: *Catalog, index: usize, scope: Scope) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     self.gpa.free(self.lists[index]);
@@ -305,6 +310,7 @@ pub fn setServer(
     self: *Catalog,
     name: []const u8,
     fetched: []const Model,
+    scope: Scope,
 ) json_store.SaveError!void {
     var named: std.ArrayList(Model) = try .initCapacity(self.gpa, fetched.len);
     errdefer named.deinit(self.gpa);
@@ -317,11 +323,15 @@ pub fn setServer(
     self.gpa.free(hosted.models);
     hosted.models = models;
     hosted.unsaved = true;
+    switch (scope) {
+        .local => return,
+        .local_and_saved => {},
+    }
     try self.saveServer(hosted);
     hosted.unsaved = false;
 }
 
-pub fn dropServer(self: *Catalog, name: []const u8, scope: DropScope) void {
+pub fn dropServer(self: *Catalog, name: []const u8, scope: Scope) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     const hosted = self.findServer(name).?;
@@ -552,7 +562,7 @@ test "a list makes an account nonempty, and a drop empties it" {
     const catalog = &rig.catalog;
 
     const kept = [_]Model{vendorModel("kept", 10, .high)};
-    try catalog.setAccount(testing.anthropic, &kept);
+    try catalog.setAccount(testing.anthropic, &kept, .local_and_saved);
     try std.testing.expect(!catalog.isEmpty(testing.anthropic));
     catalog.dropAccount(testing.anthropic, .local_and_saved);
     try std.testing.expect(catalog.isEmpty(testing.anthropic));
@@ -622,7 +632,7 @@ test "the own list wins every field it states, and the entry fills the rest" {
     const catalog = &rig.catalog;
 
     const vendor = vendorModel("gpt-5.6-sol", 272_000, .high);
-    try catalog.setAccount(testing.openai_codex, &.{vendor});
+    try catalog.setAccount(testing.openai_codex, &.{vendor}, .local_and_saved);
 
     var public = Model.init("gpt-5.6-sol") catch unreachable;
     public.context_window = 1_050_000;
@@ -647,7 +657,7 @@ test "an own list that states no reasoning keeps every level of the entry out" {
 
     var vendor = vendorModel("claude-haiku-4-5-20251001", 200_000, null);
     vendor.thinking = .unsupported;
-    try catalog.setAccount(testing.anthropic, &.{vendor});
+    try catalog.setAccount(testing.anthropic, &.{vendor}, .local_and_saved);
 
     var public = Model.init("claude-haiku-4-5-20251001") catch unreachable;
     public.thinking = .supported;
@@ -671,7 +681,7 @@ test "an own list that denies the effort control keeps every level of the entry 
 
     var vendor = vendorModel("claude-fable-5", 200_000, null);
     vendor.efforts_denied = true;
-    try catalog.setAccount(testing.anthropic, &.{vendor});
+    try catalog.setAccount(testing.anthropic, &.{vendor}, .local_and_saved);
 
     var public = Model.init("claude-fable-5") catch unreachable;
     public.thinking = .supported;
@@ -693,6 +703,7 @@ test "an entry that states no reasoning keeps the levels of the own list" {
     try catalog.setAccount(
         testing.anthropic,
         &.{vendorModel("claude-opus-4-8", 1_000_000, .high)},
+        .local_and_saved,
     );
 
     var public = Model.init("claude-opus-4-8") catch unreachable;
@@ -715,7 +726,7 @@ test "a model without an entry is offered only when its own list describes it" {
     try catalog.setAccount(testing.openai, &.{
         vendorModel("text-embedding-3-large", null, null),
         vendorModel("gpt-5.6-sol", null, null),
-    });
+    }, .local_and_saved);
     try std.testing.expect(catalog.isEmpty(testing.openai));
 
     var public = Model.init("gpt-5.6-sol") catch unreachable;
@@ -736,7 +747,7 @@ test "a model without an entry is offered only when its own list describes it" {
     try catalog.setAccount(testing.thinkingmachines, &.{
         vendorModel("thinkingmachines/Windowed", 65_536, null),
         vendorModel("thinkingmachines/Unwindowed", null, null),
-    });
+    }, .local_and_saved);
     const windowed = catalog.find(testing.thinkingmachines, "thinkingmachines/Windowed").?;
     try std.testing.expect(windowed.outputLimitUnknown(&Account.table[testing.thinkingmachines]));
     try std.testing.expect(
@@ -756,7 +767,7 @@ test "an entry matches a model by its exact id or by its served name" {
         alias,
         vendorModel("grok-4.6", null, null),
         vendorModel("grok-4.6-fast", null, null),
-    });
+    }, .local_and_saved);
     try describe(catalog, .xai, &.{
         chatEntry(vendorModel("grok-4.20-0309-reasoning", 1_000_000, null)),
         chatEntry(vendorModel("grok-4.6", 500_000, .xhigh)),
@@ -791,7 +802,7 @@ test "an entry that is not a chat model, lacks tools, or lacks the protocol drop
         .{ .entry = foreign, .offered = false },
         .{ .entry = matching, .offered = true },
     }) |case| {
-        try catalog.setAccount(testing.anthropic, &.{described});
+        try catalog.setAccount(testing.anthropic, &.{described}, .local_and_saved);
         try describe(catalog, .anthropic, &.{case.entry});
         try std.testing.expectEqual(
             case.offered,
@@ -806,7 +817,11 @@ test "the entry of one provider never reaches the account of another" {
     defer rig.deinit();
     const catalog = &rig.catalog;
 
-    try catalog.setAccount(testing.anthropic, &.{vendorModel("shared-name", null, .high)});
+    try catalog.setAccount(
+        testing.anthropic,
+        &.{vendorModel("shared-name", null, .high)},
+        .local_and_saved,
+    );
     try describe(catalog, .openai, &.{chatEntry(vendorModel("shared-name", 1_050_000, null))});
 
     const merged = catalog.find(testing.anthropic, "shared-name").?;
@@ -850,7 +865,7 @@ test "a stored model and a stored entry survive a round trip through both files"
     var denied = Model.init("claude-fable-5") catch unreachable;
     denied.context_window = 200_000;
     denied.efforts_denied = true;
-    try written.setAccount(testing.anthropic_claude, &.{ model, alias, denied });
+    try written.setAccount(testing.anthropic_claude, &.{ model, alias, denied }, .local_and_saved);
     var public = Model.init("claude-opus-4-8") catch unreachable;
     public.context_window = 1_000_000;
     var entry = chatEntry(public);
@@ -899,8 +914,16 @@ test "a metadata save keeps the entries that another catalog saved for another p
 
     var read = try rig.open(gpa, std.testing.io);
     defer read.deinit();
-    try read.setAccount(testing.anthropic, &.{vendorModel("claude-opus-4-8", null, null)});
-    try read.setAccount(testing.openai, &.{vendorModel("gpt-5.6-sol", null, null)});
+    try read.setAccount(
+        testing.anthropic,
+        &.{vendorModel("claude-opus-4-8", null, null)},
+        .local_and_saved,
+    );
+    try read.setAccount(
+        testing.openai,
+        &.{vendorModel("gpt-5.6-sol", null, null)},
+        .local_and_saved,
+    );
     try std.testing.expectEqual(
         @as(?u64, 1_000_000),
         read.find(testing.anthropic, "claude-opus-4-8").?.context_window,
@@ -922,7 +945,7 @@ test "each cache save writes over a corrupt file" {
     try catalog.configure(&.{llama});
 
     try rig.write("models.json", "not json");
-    try catalog.setServer("llama", &.{try Model.init("qwen4")});
+    try catalog.setServer("llama", &.{try Model.init("qwen4")}, .local_and_saved);
     {
         var read = try rig.open(gpa, io);
         defer read.deinit();
@@ -932,7 +955,11 @@ test "each cache save writes over a corrupt file" {
 
     try rig.write("models.json", "not json");
     try rig.write("metadata.json", "not json");
-    try catalog.setAccount(testing.anthropic, &.{vendorModel("claude-opus-4-8", null, null)});
+    try catalog.setAccount(
+        testing.anthropic,
+        &.{vendorModel("claude-opus-4-8", null, null)},
+        .local_and_saved,
+    );
     try describe(catalog, .anthropic, &.{
         chatEntry(vendorModel("claude-opus-4-8", 1_000_000, null)),
     });
@@ -955,8 +982,16 @@ test "a reload keeps the entry that a locked file refused and reads the other en
     defer clock.deinit();
     var catalog = try rig.open(gpa, clock.io());
     defer catalog.deinit();
-    try catalog.setAccount(testing.anthropic, &.{vendorModel("claude-opus-4-8", null, null)});
-    try catalog.setAccount(testing.openai, &.{vendorModel("gpt-5.6-sol", null, null)});
+    try catalog.setAccount(
+        testing.anthropic,
+        &.{vendorModel("claude-opus-4-8", null, null)},
+        .local_and_saved,
+    );
+    try catalog.setAccount(
+        testing.openai,
+        &.{vendorModel("gpt-5.6-sol", null, null)},
+        .local_and_saved,
+    );
     try rig.write("metadata.json",
         \\{ "anthropic": { "models": [ { "name": "claude-opus-4-8", "type": "chat",
         \\    "tools": true, "protocols": "messages", "context_window": 10 } ] },
@@ -1005,7 +1040,7 @@ test "an entry that rejects its model still drops it after a reload" {
     try rig.init(std.testing.allocator);
     defer rig.deinit();
     const described = vendorModel("described", 200_000, .high);
-    try rig.catalog.setAccount(testing.anthropic, &.{described});
+    try rig.catalog.setAccount(testing.anthropic, &.{described}, .local_and_saved);
     var rejected = chatEntry(described);
     rejected.tools = false;
     try describe(&rig.catalog, .anthropic, &.{rejected});
@@ -1044,7 +1079,7 @@ test "a reload keeps a list or a drop that a locked cache refused until a write 
     const fetched = [_]Model{vendorModel("claude-opus-4-8", 1_000_000, .high)};
     try std.testing.expectError(
         error.StoreBusy,
-        catalog.setAccount(testing.anthropic, &fetched),
+        catalog.setAccount(testing.anthropic, &fetched, .local_and_saved),
     );
     try catalog.reload();
     try std.testing.expect(catalog.find(testing.anthropic, "claude-opus-4-8") != null);
@@ -1132,8 +1167,8 @@ test "a server list carries its server name, holds with its base URL, and takes 
     const mlx: Servers.Server = .{ .name = "mlx", .base_url = "http://studio:8000/v1" };
 
     try catalog.configure(&.{ llama, mlx });
-    try catalog.setServer("llama", &.{try Model.init("qwen4")});
-    try catalog.setServer("mlx", &.{try Model.init("mlx-community/gemma")});
+    try catalog.setServer("llama", &.{try Model.init("qwen4")}, .local_and_saved);
+    try catalog.setServer("mlx", &.{try Model.init("mlx-community/gemma")}, .local_and_saved);
     const listed = catalog.find(account, "llama/qwen4").?;
     try std.testing.expectEqual(core.Provider.Effort.low, listed.fold(.medium).?);
     try std.testing.expectEqual(core.Provider.Effort.xhigh, listed.fold(.max).?);

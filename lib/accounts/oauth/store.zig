@@ -144,6 +144,23 @@ pub fn lockSaved(
     return transaction;
 }
 
+pub fn removeLocked(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    location: *const AccountFile,
+) Error!json_store.Transaction {
+    var transaction = try json_store.Transaction.begin(gpa, io, &.{
+        .path = location.path,
+        .key = location.account,
+    }, .{});
+    errdefer transaction.deinit();
+    transaction.write(null, .{}) catch |err| switch (err) {
+        error.CorruptStore => return error.BadCredentials,
+        else => |other| return other,
+    };
+    return transaction;
+}
+
 pub fn refreshLockPath(
     gpa: std.mem.Allocator,
     options: *const AccountFile,
@@ -464,18 +481,15 @@ pub fn Store(comptime Flow: type) type {
             return .{ .saved = self.path };
         }
 
-        pub fn signOut(self: *Self) Error!void {
+        pub fn signOutLocked(self: *Self) Error!json_store.Transaction {
             try self.permit.wait(self.io);
             defer self.permit.post(self.io);
-            json_store.remove(self.gpa, self.io, &.{
+            const auth = try removeLocked(self.gpa, self.io, &.{
                 .path = self.path,
-                .key = self.account,
-            }) catch |err|
-                switch (err) {
-                    error.CorruptStore => return error.BadCredentials,
-                    else => |other| return other,
-                };
+                .account = self.account,
+            });
             self.replace(null);
+            return auth;
         }
 
         fn replace(self: *Self, tokens: ?Tokens) void {
@@ -1708,7 +1722,10 @@ test "a sign-in or sign-out wins over a grant, a rejection, or a temporary failu
             if (sign_in) {
                 var scripted: ScriptedSignIn = .{};
                 _ = try other.signIn(&scripted.context());
-            } else try other.signOut();
+            } else {
+                var auth = try other.signOutLocked();
+                auth.deinit();
+            }
             hold.released.set(io);
             const renewed = request.await(io);
             if (sign_in) {
@@ -1837,7 +1854,8 @@ test "a committed sign-out prevents a stale refresh even if the file is absent" 
         defer subject.deinit();
         var other = try testSubject(TestFlow, io, &tmp, .{});
         defer other.deinit();
-        try other.signOut();
+        var auth = try other.signOutLocked();
+        auth.deinit();
         if (missing) try tmp.dir.deleteFile(io, ".drinky/auth.json");
         try std.testing.expectError(
             error.NotAuthenticated,
@@ -2368,5 +2386,6 @@ test "a cancel during a refresh releases the credential lock without a write" {
     try test_refresh_entered.wait(io);
     try std.testing.expectError(error.Canceled, request.cancel(io));
     try expectStoredRefresh(io, &tmp, "old");
-    try subject.signOut();
+    var auth = try subject.signOutLocked();
+    auth.deinit();
 }

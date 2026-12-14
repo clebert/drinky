@@ -572,7 +572,7 @@ test "a run reports its context with the window of its model for the subagent to
     defer catalog.deinit();
     var model = try accounts.Model.init("windowed-child");
     model.context_window = 128_000;
-    try catalog.registry.catalog.setAccount(accounts.testing.openai, &.{model});
+    try catalog.registry.catalog.setAccount(accounts.testing.openai, &.{model}, .local_and_saved);
     var reports: Reports = undefined;
     try reports.init();
     defer reports.deinit();

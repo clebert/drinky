@@ -204,7 +204,7 @@ pub const Rig = struct {
             models[index].addEffort(.low);
             models[index].addEffort(.high);
         }
-        try self.registry.catalog.setAccount(account, models[0..names.len]);
+        try self.registry.catalog.setAccount(account, models[0..names.len], .local_and_saved);
     }
 };
 
