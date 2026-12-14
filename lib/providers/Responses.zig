@@ -91,9 +91,9 @@ const Slot = struct {
     reset_seconds: ?u64 = null,
 
     fn window(self: *const Slot) ?core.Provider.Quota.Window {
-        const used = self.used orelse return null;
+        if (self.minutes == 0) return null;
         return .{
-            .used_percent = used,
+            .used_percent = self.used orelse return null,
             .window_minutes = self.minutes,
             .reset_seconds = self.reset_seconds,
         };
@@ -933,8 +933,12 @@ fn parseQuota(headers: []const std.http.Header) ?core.Provider.Quota {
             secondary.reset_seconds = parseResetSeconds(value);
         }
     }
-    if (primary.used == null and secondary.used == null) return null;
-    return .{ .primary = primary.window(), .secondary = secondary.window() };
+    const windows: core.Provider.Quota = .{
+        .primary = primary.window(),
+        .secondary = secondary.window(),
+    };
+    if (windows.primary == null and windows.secondary == null) return null;
+    return windows;
 }
 
 fn parseResetSeconds(value: []const u8) ?u64 {
@@ -2247,26 +2251,28 @@ test "the head quota reads the Codex windows" {
     try std.testing.expectEqual(@as(?u64, 580_769), quota_both.secondary.?.reset_seconds);
 
     const weekly_primary = [_]std.http.Header{
-        .{ .name = "x-codex-primary-used-percent", .value = "10" },
+        .{ .name = "x-codex-primary-used-percent", .value = "4" },
         .{ .name = "x-codex-primary-window-minutes", .value = "10080" },
-        .{ .name = "x-codex-primary-reset-after-seconds", .value = "580769" },
+        .{ .name = "x-codex-primary-reset-after-seconds", .value = "596187" },
+    };
+    const empty_secondary = [_]std.http.Header{
         .{ .name = "x-codex-secondary-used-percent", .value = "0" },
         .{ .name = "x-codex-secondary-window-minutes", .value = "0" },
         .{ .name = "x-codex-secondary-reset-after-seconds", .value = "0" },
     };
-    const slots = parseQuota(&weekly_primary).?;
+    const slots = parseQuota(&(weekly_primary ++ empty_secondary)).?;
     try std.testing.expectEqual(@as(?u32, 10080), slots.primary.?.window_minutes);
-    try std.testing.expectEqual(@as(?u64, 580_769), slots.primary.?.reset_seconds);
-    try std.testing.expectEqual(@as(?u32, 0), slots.secondary.?.window_minutes);
-    try std.testing.expectEqual(@as(?u64, null), slots.secondary.?.reset_seconds);
+    try std.testing.expectEqual(@as(?u64, 596_187), slots.primary.?.reset_seconds);
+    try std.testing.expect(slots.secondary == null);
+    try std.testing.expect(parseQuota(&empty_secondary) == null);
 
     const weekly = [_]std.http.Header{
-        .{ .name = "X-Codex-Secondary-Used-Percent", .value = " 74 " },
+        .{ .name = "X-Codex-Secondary-Used-Percent", .value = " 0 " },
         .{ .name = "x-codex-secondary-window-minutes", .value = "10080" },
     };
     const weekly_quota = parseQuota(&weekly).?;
     try std.testing.expect(weekly_quota.primary == null);
-    try std.testing.expectEqual(@as(f64, 74), weekly_quota.secondary.?.used_percent);
+    try std.testing.expectEqual(@as(f64, 0), weekly_quota.secondary.?.used_percent);
 
     const partial = parseQuota(&.{.{ .name = "x-codex-primary-used-percent", .value = "5" }}).?;
     try std.testing.expectEqual(@as(f64, 5), partial.primary.?.used_percent);
