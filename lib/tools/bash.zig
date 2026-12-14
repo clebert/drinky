@@ -247,7 +247,7 @@ fn releaseSpill(
 }
 
 const CollectError = process.SpawnError || std.process.Child.WaitError ||
-    std.Io.Threaded.PipeError || std.Io.File.OpenError ||
+    process.PipeError || std.Io.File.OpenError ||
     error{ StreamTooLong, ReadFailed };
 
 fn collect(

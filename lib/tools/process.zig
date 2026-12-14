@@ -5,6 +5,11 @@ const Context = @import("Context.zig");
 const process_tree = @import("process_tree.zig");
 const ReportPipe = @import("ReportPipe.zig");
 const Sandbox = @import("Sandbox.zig");
+const testing = @import("testing.zig");
+
+const pipe_cloexec_atomic = @TypeOf(std.posix.system.pipe2) != void;
+
+var fork_mutex: std.Io.Mutex = .init;
 
 const child_setup_attempts_max = 64;
 
@@ -103,15 +108,7 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
         .path = path,
     };
 
-    const fork_result = std.posix.system.fork();
-    switch (std.posix.errno(fork_result)) {
-        .SUCCESS => {},
-        .AGAIN, .NOMEM => return error.SystemResources,
-        .NOSYS => return error.OperationUnsupported,
-        else => |err| return std.posix.unexpectedErrno(err),
-    }
-    const process_id: std.posix.pid_t = @intCast(fork_result);
-    if (process_id == 0) runChild(&setup);
+    const process_id = try fork(&setup);
 
     error_files[1].close(io);
     defer error_files[0].close(io);
@@ -139,7 +136,27 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
     };
 }
 
-pub fn pipe() std.Io.Threaded.PipeError![2]std.Io.File {
+fn fork(setup: *const ChildSetup) SpawnError!std.posix.pid_t {
+    if (!pipe_cloexec_atomic) try std.Io.Threaded.mutexLock(&fork_mutex);
+    defer if (!pipe_cloexec_atomic) std.Io.Threaded.mutexUnlock(&fork_mutex);
+
+    const result = std.posix.system.fork();
+    switch (std.posix.errno(result)) {
+        .SUCCESS => {},
+        .AGAIN, .NOMEM => return error.SystemResources,
+        .NOSYS => return error.OperationUnsupported,
+        else => |err| return std.posix.unexpectedErrno(err),
+    }
+    if (result == 0) runChild(setup);
+    return @intCast(result);
+}
+
+pub const PipeError = std.Io.Threaded.PipeError || std.Io.Cancelable;
+
+pub fn pipe() PipeError![2]std.Io.File {
+    if (!pipe_cloexec_atomic) try std.Io.Threaded.mutexLock(&fork_mutex);
+    defer if (!pipe_cloexec_atomic) std.Io.Threaded.mutexUnlock(&fork_mutex);
+
     const handles = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     return .{
         .{ .handle = handles[0], .flags = .{ .nonblocking = false } },
@@ -365,6 +382,58 @@ fn exitChild(code: u8) noreturn {
         std.os.linux.exit_group(code);
     } else {
         @compileError("The child exit path needs a POSIX implementation.");
+    }
+}
+
+test "a child inherits no pipe that another task opens during spawn" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const context: Context = .{
+        .gpa = gpa,
+        .host = .{ .io = io },
+        .sink = testing.discard_sink,
+    };
+    const check = check: {
+        const first = try pipe();
+        defer std.Io.File.closeMany(io, &first);
+        const second = try pipe();
+        defer std.Io.File.closeMany(io, &second);
+        break :check try gpa.printSentinel(
+            "for fd in {d} {d} {d} {d}; do [ ! -p /dev/fd/$fd ] || exit 1; done",
+            .{ first[0].handle, first[1].handle, second[0].handle, second[1].handle },
+            0,
+        );
+    };
+    defer gpa.free(check);
+    var ready: std.Io.Event = .unset;
+    var worker = try io.concurrent(cyclePipes, .{&ready});
+    errdefer worker.cancel(io) catch {};
+    try ready.wait(io);
+    for (0..24) |_| {
+        var tracked = try spawn(&context, &.{
+            .program = &.{ "/bin/sh", "-c", check.ptr },
+            .environ = &.{null},
+            .files = .{ .input = 0, .output = 1, .errors = 2 },
+            .user_stop = .kill,
+        });
+        defer tracked.release();
+        const term = tracked.wait(io) catch |err| {
+            tracked.stop(io);
+            return err;
+        };
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    }
+    worker.cancel(io) catch |err| if (err != error.Canceled) return err;
+}
+
+fn cyclePipes(ready: *std.Io.Event) !void {
+    const io = std.testing.io;
+    defer ready.set(io);
+    for (0..100_000) |index| {
+        try io.checkCancel();
+        const files = try pipe();
+        if (index == 0) ready.set(io);
+        std.Io.File.closeMany(io, &files);
     }
 }
 

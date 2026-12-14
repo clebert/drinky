@@ -94,7 +94,7 @@ const Captured = struct {
 };
 
 const CollectError = process.SpawnError || std.process.Child.WaitError ||
-    std.Io.Threaded.PipeError || std.Io.File.ReadStreamingError || std.Io.ConcurrentError ||
+    process.PipeError || std.Io.File.ReadStreamingError || std.Io.ConcurrentError ||
     ReportPipe.Error || error{ReadFailed};
 
 pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {

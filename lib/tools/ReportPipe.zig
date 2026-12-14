@@ -301,7 +301,7 @@ fn writeNames(payload: *std.Io.Writer, names: []const []const u8) std.Io.Writer.
     }
 }
 
-pub fn init() std.Io.Threaded.PipeError!ReportPipe {
+pub fn init() process.PipeError!ReportPipe {
     const files = try process.pipe();
     return .{ .reader = files[0], .writer = files[1] };
 }
