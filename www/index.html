@@ -185,7 +185,9 @@
       }
 
       .screen .row {
+        height: 1.5em;
         overflow: hidden;
+        text-overflow: ellipsis;
         white-space: nowrap;
       }
 
@@ -283,8 +285,20 @@
         }
       }
 
+      @container (width < 20ch) {
+        .hints {
+          display: none;
+        }
+      }
+
       @container (width < 46ch) {
         .tool-calls {
+          display: none;
+        }
+      }
+
+      @container (width < 29ch) {
+        .completed-time {
           display: none;
         }
       }
@@ -340,7 +354,8 @@
               Add a --version flag that prints the version from build.zig.zon, and test it.
             </p>
             <p class="row">
-              <span class="dim success">Work: complete</span><span class="dim"> · Time: 1m 48s</span
+              <span class="dim success">Work: complete</span
+              ><span class="dim completed-time"> · Time: 1m 48s</span
               ><span class="dim tool-calls"> · Tool calls: 15</span>
             </p>
             <p>
@@ -353,16 +368,14 @@
               </li>
               <li><b>Check:</b> <code>zig build test</code> passes.</li>
             </ul>
-            <p class="user">
-              Compare two test designs in parallel. Then get a review from Opus 5.5.
-            </p>
+            <p class="user">Ask GPT‑6.3 Astra to review the changes.</p>
             <p class="row">
               <span class="dim accent"
-                ><span class="activity">Work: agent waits for the model</span
+                ><span class="activity"></span
                 ><span class="work-detail" hidden>: <span class="description"></span></span></span
-              ><span class="dim time"> · Time: <span class="elapsed">0s</span></span
+              ><span class="dim time" hidden> · Time: <span class="elapsed"></span></span
               ><span class="dim work-context" hidden></span
-              ><span class="dim work-model" hidden> · Model: anthropic-claude/claude-opus-5-5</span
+              ><span class="dim work-model" hidden> · Model: openai-codex/gpt-6.3-astra</span
               ><span class="dim work-effort" hidden> · Effort: high</span>
             </p>
             <div class="edge top"></div>
@@ -401,30 +414,15 @@ zig build -Doptimize=safe
       const growthDelayTicks = 31;
       const growthIntervalTicks = 6;
 
+      const workStartMs = 1500;
       const phases = [
-        {
-          text: "Work: agent waits for the model",
-          ms: 1500,
-          quiet: true,
-          readings: [{ at: 1000, quota: 9 }],
-        },
+        { text: "", ms: workStartMs, quiet: true, readings: [{ at: 1000, quota: 9 }] },
         { text: "Work: agent thinks", ms: 2500 },
         {
-          text: "Work: agent calls readonly_subagent",
+          text: "Work: agent calls subagent",
           ms: 2000,
           readings: [{ contextTokens: 36000, cache: 97 }],
         },
-        { text: "Work: 2 subagents", counts: "Waiting: 2", ms: 1200, quiet: true },
-        { text: "Work: 2 subagents", counts: "Thinking: 1 · Running tools: 1", ms: 800 },
-        { text: "Work: 2 subagents", counts: "Thinking: 2", ms: 3000 },
-        {
-          text: "Work: 2 subagents",
-          counts: "Writing text: 2",
-          ms: 2200,
-        },
-        { text: "Work: agent waits for the model", ms: 1200, quiet: true },
-        { text: "Work: agent thinks", ms: 2000 },
-        { text: "Work: agent calls subagent", ms: 2000 },
         { text: "Work: subagent starts", ms: 1000, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
         { text: "Work: subagent thinks", ms: 3000 },
@@ -474,10 +472,18 @@ zig build -Doptimize=safe
       }, 0);
 
       const contextWindow = 872000;
-      const subagentContextWindow = 200000;
+      const subagentContextWindow = 872000;
       const quotaWait = "4h";
       const opening = { contextTokens: 34000, quota: 8, cache: 96 };
-      const reductions = ["contextTokens", "quotaWait", "cache", "quota", "account", "effort"];
+      const reductions = [
+        "contextTokens",
+        "quotaWait",
+        "cache",
+        "quota",
+        "account",
+        "effort",
+        "model",
+      ];
       const status = {
         context: document.querySelector(".context"),
         contextTokens: document.querySelector(".context-tokens"),
@@ -486,9 +492,10 @@ zig build -Doptimize=safe
         cache: document.querySelector(".cache"),
         account: document.querySelector(".account"),
         effort: document.querySelector(".effort"),
+        model: document.querySelector(".model"),
       };
       const modelColumns =
-        document.querySelector(".model").textContent.length -
+        status.model.textContent.length -
         status.account.textContent.length -
         status.effort.textContent.length;
 
@@ -521,9 +528,10 @@ zig build -Doptimize=safe
       }
 
       function statusAt(ms) {
-        const state = { ...opening };
+        const state = { ...opening, lastReadingMs: 0 };
         for (const reading of readings) {
           if (reading.ms > ms) break;
+          state.lastReadingMs = reading.ms;
           state.contextTokens = reading.contextTokens ?? state.contextTokens;
           state.subagentTokens = reading.subagentTokens ?? state.subagentTokens;
           state.quota = reading.quota ?? state.quota;
@@ -565,9 +573,14 @@ zig build -Doptimize=safe
         return shown;
       }
 
+      function cut(text, columns) {
+        return text.length > columns ? `${text.slice(0, columns - 1)}…` : text;
+      }
+
       function drawStatus(state, columns) {
         const texts = statusTexts(state);
         const shown = fitStatus(texts, columns);
+        texts.context = cut(texts.context, columns);
         for (const [name, text] of Object.entries(texts)) {
           if (status[name].textContent !== text) status[name].textContent = text;
         }
@@ -610,8 +623,7 @@ zig build -Doptimize=safe
       }
 
       function workFields(phase, shownTime, subagentTokens) {
-        const fields = [{ part: time, text: ` · Time: ${shownTime}` }];
-        if (phase.counts) fields.push({ part: workContext, text: ` · ${phase.counts}` });
+        const fields = shownTime ? [{ part: time, text: ` · Time: ${shownTime}` }] : [];
         if (!phase.text.startsWith("Work: subagent")) {
           return { fields, outranking: fields.length };
         }
@@ -651,16 +663,17 @@ zig build -Doptimize=safe
       }
 
       function frame() {
-        const runMs = performance.now() - startMs;
-        const ms = runMs % loopMs;
+        const ms = (performance.now() - startMs) % loopMs;
         const { phase, startedMs } = phaseAt(ms);
-        const shownTime = duration(ms);
+        const shownTime = ms < workStartMs ? "" : duration(ms - workStartMs);
         const glyphWidth = probe.getBoundingClientRect().width / 10;
-        const columns = Math.max(1, Math.floor(topEdge.clientWidth / glyphWidth));
+        const width = topEdge.getBoundingClientRect().width;
+        const columns = Math.max(1, Math.floor(width / glyphWidth));
         const state = statusAt(ms);
         const work = workFields(phase, shownTime, state.subagentTokens);
         const fit = fitWork(phase, work, columns);
-        if (activity.textContent !== phase.text) activity.textContent = phase.text;
+        const shownActivity = cut(phase.text, columns);
+        if (activity.textContent !== shownActivity) activity.textContent = shownActivity;
         const shownDescription = fit.detail ? phase.description : "";
         if (description.textContent !== shownDescription) {
           description.textContent = shownDescription;
@@ -672,9 +685,9 @@ zig build -Doptimize=safe
         const shownParts = work.fields.slice(0, fit.kept).map((field) => field.part);
         for (const part of workParts) part.hidden = !shownParts.includes(part);
         drawStatus(state, columns);
-        const tick = still.matches ? 0 : Math.floor(runMs / frameMs);
-        const phaseStartTick = Math.floor((runMs - (ms - startedMs)) / frameMs);
-        const quietTicks = phase.quiet && !still.matches ? tick - phaseStartTick : 0;
+        const tick = still.matches ? 0 : Math.floor(ms / frameMs);
+        const progressTick = Math.floor(Math.max(startedMs, state.lastReadingMs) / frameMs);
+        const quietTicks = phase.quiet && !still.matches ? tick - progressTick : 0;
         drawSegment(columns, tick, quietTicks);
         requestAnimationFrame(frame);
       }
