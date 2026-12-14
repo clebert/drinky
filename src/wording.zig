@@ -66,13 +66,7 @@ pub fn refusal(
             "Drinky could not load the skill {s} because of error {t}.",
             .{ unreadable.name, unreadable.cause },
         ),
-        .account_unloaded => |unloaded| try ui.Message.print(
-            gpa,
-            .failure,
-            "Drinky could not load the {s} account because of error {t}. " ++
-                "Fix it and restart Drinky.",
-            .{ application.query.accountId(unloaded.account), unloaded.cause },
-        ),
+        .account_unloaded => |unloaded| try accountUnloaded(gpa, unloaded),
         .servers_missing => |account| try ui.Message.print(
             gpa,
             .warning,
@@ -87,6 +81,18 @@ pub fn refusal(
             .{},
         ),
     };
+}
+
+pub fn accountUnloaded(
+    gpa: std.mem.Allocator,
+    unloaded: application.Refusal.Unloaded,
+) error{OutOfMemory}!ui.Message {
+    return ui.Message.print(
+        gpa,
+        .failure,
+        "Drinky could not load the {s} account because of error {t}. Fix it and restart Drinky.",
+        .{ application.query.accountId(unloaded.account), unloaded.cause },
+    );
 }
 
 fn prerequisite(

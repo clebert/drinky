@@ -147,6 +147,9 @@ const accounts_tail =
     \\a credential from the environment. Drinky ignores an entry under an unknown account identifier
     \\and keeps it. A sign-out removes the credentials and the saved model list of the account.
     \\
+    \\If Drinky gets an error when it loads the credential of the saved account at startup, it keeps
+    \\the saved choice. Drinky selects no other account.
+    \\
     \\Drinky must save a login with a refresh token before it can use the credential. If the
     \\credential becomes unusable, Drinky stops the turn or model fetch. It keeps the account,
     \\model, saved credential, and saved model list. If `auth.json` exists, it must contain a valid

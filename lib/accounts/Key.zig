@@ -11,7 +11,7 @@ gpa: std.mem.Allocator,
 io: std.Io,
 path: []const u8,
 account: []const u8,
-value: ?[]const u8,
+held: ?Held,
 mutex: std.Io.Mutex,
 
 pub const Options = struct {
@@ -19,7 +19,7 @@ pub const Options = struct {
     account: []const u8,
 };
 
-const Entry = struct { api_key: []const u8 };
+const Held = struct { value: []const u8, storage: std.meta.Tag(store.Commit) };
 
 const vtable: providers.Credential.VTable = .{ .token = token, .renew = renew };
 
@@ -29,42 +29,59 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, options: *const Options) error{O
         .io = io,
         .path = try gpa.dupe(u8, options.path),
         .account = options.account,
-        .value = null,
+        .held = null,
         .mutex = .init,
     };
 }
 
 pub fn deinit(self: *Key) void {
-    if (self.value) |value| self.gpa.free(value);
+    if (self.held) |held| self.gpa.free(held.value);
     self.gpa.free(self.path);
 }
 
 pub fn load(self: *Key) store.Error!void {
     const loaded = try self.read(self.gpa) orelse return;
+    self.replace(loaded, .saved);
+}
+
+fn replace(self: *Key, value: []const u8, storage: std.meta.Tag(store.Commit)) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    if (self.value) |held| self.gpa.free(held);
-    self.value = loaded;
+    if (self.held) |held| self.gpa.free(held.value);
+    self.held = .{ .value = value, .storage = storage };
 }
 
 pub fn signedIn(self: *Key) bool {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    return self.value != null;
+    return self.held != null;
 }
 
 pub fn holds(self: *Key, value: []const u8) bool {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    const held = self.value orelse return false;
-    return std.mem.eql(u8, held, value);
+    const held = self.held orelse return false;
+    return std.mem.eql(u8, held.value, value);
 }
 
 pub fn copy(self: *Key, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    const held = self.value orelse return null;
-    return try gpa.dupe(u8, held);
+    const held = self.held orelse return null;
+    return try gpa.dupe(u8, held.value);
+}
+
+pub fn lockForModels(self: *Key) store.Error!?json_store.Transaction {
+    {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const held = self.held orelse return error.NotAuthenticated;
+        if (held.storage == .memory_only) return null;
+    }
+    return try store.lockSaved(store.ApiKey, self.gpa, self.io, &.{
+        .path = self.path,
+        .account = self.account,
+    });
 }
 
 pub fn stored(self: *Key, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
@@ -83,31 +100,33 @@ pub fn reload(self: *Key) error{OutOfMemory}!bool {
     const fresh = maybe_read orelse return false;
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    if (self.value) |held| {
-        if (std.mem.eql(u8, held, fresh)) {
+    if (self.held) |*held| {
+        if (std.mem.eql(u8, held.value, fresh)) {
+            held.storage = .saved;
             self.gpa.free(fresh);
             return false;
         }
-        self.gpa.free(held);
+        self.gpa.free(held.value);
     }
-    self.value = fresh;
+    self.held = .{ .value = fresh, .storage = .saved };
     return true;
 }
 
 pub fn commit(self: *Key, value: []const u8) error{OutOfMemory}!store.Commit {
     const owned = try self.gpa.dupe(u8, value);
-    {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.value) |held| self.gpa.free(held);
-        self.value = owned;
-    }
+    errdefer self.gpa.free(owned);
+    const committed = try self.save(value);
+    self.replace(owned, committed);
+    return committed;
+}
+
+fn save(self: *Key, value: []const u8) error{OutOfMemory}!store.Commit {
     const protection = self.io.swapCancelProtection(.blocked);
     defer _ = self.io.swapCancelProtection(protection);
     json_store.save(self.gpa, self.io, &.{
         .path = self.path,
         .key = self.account,
-    }, Entry{ .api_key = value }, .{}) catch |err| {
+    }, store.ApiKey{ .api_key = value }, .{}) catch |err| {
         const save_error: store.Error = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.CorruptStore => error.BadCredentials,
@@ -126,8 +145,8 @@ pub fn remove(self: *Key) store.Error!void {
             error.CorruptStore => return error.BadCredentials,
             else => |other| return other,
         };
-    if (self.value) |held| self.gpa.free(held);
-    self.value = null;
+    if (self.held) |held| self.gpa.free(held.value);
+    self.held = null;
 }
 
 pub fn credential(self: *Key) providers.Credential {

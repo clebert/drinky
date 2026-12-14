@@ -45,6 +45,8 @@ pub const Options = struct {
 
 pub const TokenError = wire.Error || Block;
 
+const AccountFile = struct { path: []const u8, account: []const u8 };
+
 const Block = error{
     BadCredentials,
     NotAuthenticated,
@@ -94,16 +96,50 @@ fn beforeGrantError(err: Error) TokenError {
     return if (err == error.StoreBusy) error.TokenServiceUnavailable else storageError(err);
 }
 
-fn storageError(err: Error) TokenError {
+pub fn storageError(err: Error) TokenError {
     return switch (err) {
         error.Canceled, error.OutOfMemory, error.NotAuthenticated => |known| known,
         else => error.CredentialStoreFailed,
     };
 }
 
+fn borrowEntry(
+    comptime Tokens: type,
+    entry: *const std.json.ObjectMap,
+) error{BadCredentials}!Tokens {
+    var tokens: Tokens = undefined;
+    const info = @typeInfo(Tokens).@"struct";
+    inline for (info.field_names, info.field_types) |name, field_type| {
+        const value = entry.getPtr(name);
+        @field(tokens, name) = if (comptime field_type == []const u8)
+            providers.json.string(value) orelse return error.BadCredentials
+        else
+            providers.json.integer(value) orelse return error.BadCredentials;
+    }
+    return tokens;
+}
+
+pub fn lockSaved(
+    comptime Tokens: type,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    location: *const AccountFile,
+) Error!json_store.Transaction {
+    var transaction = try json_store.Transaction.begin(gpa, io, &.{
+        .path = location.path,
+        .key = location.account,
+    }, .{});
+    errdefer transaction.deinit();
+    var file = try transaction.read() orelse return error.NotAuthenticated;
+    defer file.deinit();
+    const entry = try file.checkedEntry(location.account) orelse return error.NotAuthenticated;
+    _ = try borrowEntry(Tokens, entry);
+    return transaction;
+}
+
 pub fn refreshLockPath(
     gpa: std.mem.Allocator,
-    options: *const struct { path: []const u8, account: []const u8 },
+    options: *const AccountFile,
 ) error{OutOfMemory}![]u8 {
     return gpa.print("{s}.{s}.lock", .{ options.path, options.account });
 }
@@ -135,7 +171,10 @@ pub fn Store(comptime Flow: type) type {
 
         const Grant = union(enum) { pending, failed, received: *const Tokens };
 
-        const Status = union(enum) { ready, renew, access_only: Denial, blocked: Denial };
+        const Status = switch (Flow.secret) {
+            .api_key => enum { ready, memory_only },
+            .access_token => union(enum) { ready, renew, access_only: Denial, blocked: Denial },
+        };
 
         const Denial = enum {
             signed_out,
@@ -283,12 +322,27 @@ pub fn Store(comptime Flow: type) type {
             };
         }
 
+        pub fn lockForModels(self: *Self) Error!?json_store.Transaction {
+            switch (comptime Flow.secret) {
+                .access_token => {},
+                .api_key => {
+                    try self.lockForRequest();
+                    defer self.permit.post(self.io);
+                    if (self.status == .memory_only) return null;
+                },
+            }
+            return try lockSaved(Tokens, self.gpa, self.io, &.{
+                .path = self.path,
+                .account = self.account,
+            });
+        }
+
         pub fn modelToken(
             self: *Self,
             deadline: *const core.timeout.Deadline,
             secrets: *std.heap.ArenaAllocator,
             rejected: ?*const providers.Credential.Token,
-        ) TokenError!providers.Credential.Token {
+        ) TokenError!?providers.Credential.Token {
             var attempt: Attempt = .{ .rejected = rejected };
             const args = .{ self, secrets.allocator(), &attempt };
             return deadline.run(self.io, acquire, args, null) catch |err| {
@@ -302,17 +356,17 @@ pub fn Store(comptime Flow: type) type {
             gpa: std.mem.Allocator,
         ) TokenError!providers.Credential.Token {
             var attempt: Attempt = .{};
-            return self.acquire(gpa, &attempt);
+            return try self.acquire(gpa, &attempt) orelse error.NotAuthenticated;
         }
 
         fn acquire(
             self: *Self,
             gpa: std.mem.Allocator,
             attempt: *Attempt,
-        ) TokenError!providers.Credential.Token {
+        ) TokenError!?providers.Credential.Token {
             try self.lockForRequest();
             defer self.permit.post(self.io);
-            if (self.tokens == null) return error.NotAuthenticated;
+            if (self.tokens == null) return null;
             switch (comptime Flow.secret) {
                 .api_key => return .{ .value = try gpa.dupe(u8, self.tokens.?.api_key) },
                 .access_token => try self.prepare(attempt),
@@ -392,6 +446,7 @@ pub fn Store(comptime Flow: type) type {
                             error.CorruptStore => error.BadCredentials,
                             else => |other| other,
                         };
+                        self.status = .memory_only;
                         return .{ .memory_only = .{ .path = self.path, .save_error = save_error } };
                     };
                 },
@@ -516,8 +571,8 @@ pub fn Store(comptime Flow: type) type {
                 .api_key => .ready,
                 .access_token => try self.candidateStatus(entry) orelse return false,
             };
+            var tokens = try borrowEntry(Tokens, entry);
             const info = @typeInfo(Tokens).@"struct";
-            var tokens: Tokens = undefined;
             var filled: usize = 0;
             errdefer {
                 inline for (info.field_names, info.field_types, 0..) |name, field_type, index| {
@@ -527,14 +582,9 @@ pub fn Store(comptime Flow: type) type {
                 }
             }
             inline for (info.field_names, info.field_types, 0..) |name, field_type, index| {
-                const value = entry.get(name) orelse return error.BadCredentials;
-                @field(tokens, name) = if (comptime field_type == []const u8) switch (value) {
-                    .string => |string| try self.gpa.dupe(u8, string),
-                    else => return error.BadCredentials,
-                } else switch (value) {
-                    .integer => |integer| integer,
-                    else => return error.BadCredentials,
-                };
+                if (comptime field_type == []const u8) {
+                    @field(tokens, name) = try self.gpa.dupe(u8, @field(tokens, name));
+                }
                 filled = index + 1;
             }
             self.replace(tokens);
@@ -1064,6 +1114,7 @@ test "a sign-in whose save fails keeps its key in memory, and the next sign-in s
         .saved => return error.TestUnexpectedResult,
     }
     try expectKey("k1", &subject);
+    try std.testing.expect(try subject.lockForModels() == null);
 
     try tmp.dir.deleteFile(io, ".drinky/auth.json");
     switch (try subject.signIn(&context)) {

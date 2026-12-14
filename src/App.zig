@@ -969,7 +969,14 @@ fn applyEvent(self: *App, event: *const application.Event) !void {
         .paste_replayed => if (self.paste_edits == self.edits) self.clearDraft(),
         .sign_in_ended => |ended| self.postpone(.{ .sign_in = ended }),
         .fetch_ended => |ended| self.postpone(.{ .fetch = ended }),
-        .no_account => self.postpone(.no_account),
+        .no_account => |failure| {
+            if (failure) |unloaded| {
+                const message = try wording.accountUnloaded(self.gpa, unloaded);
+                defer message.deinit(self.gpa);
+                try self.screen.addStartupFailure(message.content);
+            }
+            self.postpone(.no_account);
+        },
         .session_moved => self.postpone(.resume_moved),
         .turn_ended => |*ended| self.unseen = unseenOfTurn(ended),
         .messages_returned => |texts| try self.returnDraft(texts),
@@ -4096,13 +4103,24 @@ test "the start reports each dropped config value and each notice" {
 }
 
 test "the start escapes a control character in an unknown config key" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai", "sk-openai" }},
-        .config = "{\"\\u001b[2J\":1}",
-    });
-    defer rig.deinit();
-    try rig.waitFor(&.{.{ .text = "Drinky ignored the unknown config key \"\\x1b[2J\" in " }});
+    for ([_]usize{ 160, 40 }) |columns| {
+        var rig: Rig = undefined;
+        try rig.init(&.{
+            .keys = &.{.{ "openai", "sk-openai" }},
+            .config = "{\"\\u001b[2J\":1}",
+            .window = .{ .columns = columns, .rows = 40 },
+        });
+        defer rig.deinit();
+        try rig.device.waitFrame(0);
+
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const snapshot = try rig.device.snapshot(arena.allocator());
+        const text = try std.mem.join(arena.allocator(), " ", snapshot.rows);
+        try testing.expectContains(text, "Drinky ignored the unknown config key \"\\x1b[2J\" in ");
+        const output = try rig.device.outputBytes(arena.allocator());
+        try std.testing.expect(std.mem.find(u8, output, "\x1b[2J") == null);
+    }
 }
 
 test "the start reports an unknown key and a skipped directory of the sandbox file" {

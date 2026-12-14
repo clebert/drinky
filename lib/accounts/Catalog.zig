@@ -28,6 +28,8 @@ metadata_unsaved: std.EnumSet(Metadata.Provider),
 servers: std.ArrayList(ServerList),
 mutex: std.Io.Mutex,
 
+const DropScope = enum { local, local_and_saved };
+
 const ServerList = struct {
     name: []u8,
     base_url: []u8,
@@ -279,19 +281,24 @@ pub fn setAccount(
     self.lists_unsaved.unset(index);
 }
 
-pub fn dropAccount(self: *Catalog, index: usize) void {
+pub fn dropAccount(self: *Catalog, index: usize, scope: DropScope) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     self.gpa.free(self.lists[index]);
     self.lists[index] = &.{};
-    self.lists_unsaved.unset(index);
+    self.lists_unsaved.set(index);
+    switch (scope) {
+        .local => return,
+        .local_and_saved => {},
+    }
     json_store.remove(self.gpa, self.io, &.{
         .path = self.models_path,
         .key = Account.table[index].id,
     }) catch |err| switch (err) {
         error.OutOfMemory => core.fatal.outOfMemory(),
-        else => self.lists_unsaved.set(index),
+        else => return,
     };
+    self.lists_unsaved.unset(index);
 }
 
 pub fn setServer(
@@ -314,21 +321,26 @@ pub fn setServer(
     hosted.unsaved = false;
 }
 
-pub fn dropServer(self: *Catalog, name: []const u8) void {
+pub fn dropServer(self: *Catalog, name: []const u8, scope: DropScope) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     const hosted = self.findServer(name).?;
     self.gpa.free(hosted.models);
     hosted.models = &.{};
-    hosted.unsaved = false;
+    hosted.unsaved = true;
+    switch (scope) {
+        .local => return,
+        .local_and_saved => {},
+    }
     var id_buffer: [Servers.id_bytes_max]u8 = undefined;
     json_store.remove(self.gpa, self.io, &.{
         .path = self.models_path,
         .key = Servers.entryId(&id_buffer, hosted.name),
     }) catch |err| switch (err) {
         error.OutOfMemory => core.fatal.outOfMemory(),
-        else => hosted.unsaved = true,
+        else => return,
     };
+    hosted.unsaved = false;
 }
 
 pub fn setMetadata(
@@ -542,7 +554,7 @@ test "a list makes an account nonempty, and a drop empties it" {
     const kept = [_]Model{vendorModel("kept", 10, .high)};
     try catalog.setAccount(testing.anthropic, &kept);
     try std.testing.expect(!catalog.isEmpty(testing.anthropic));
-    catalog.dropAccount(testing.anthropic);
+    catalog.dropAccount(testing.anthropic, .local_and_saved);
     try std.testing.expect(catalog.isEmpty(testing.anthropic));
 }
 
@@ -866,7 +878,7 @@ test "a stored model and a stored entry survive a round trip through both files"
     try std.testing.expect(stored.tools);
     try std.testing.expect(stored.protocols.eql(.initOne(.messages)));
 
-    read.dropAccount(testing.anthropic_claude);
+    read.dropAccount(testing.anthropic_claude, .local_and_saved);
     var reopened = try rig.open(gpa, std.testing.io);
     defer reopened.deinit();
     try std.testing.expect(reopened.isEmpty(testing.anthropic_claude));
@@ -1038,12 +1050,12 @@ test "a reload keeps a list or a drop that a locked cache refused until a write 
     try std.testing.expect(catalog.find(testing.anthropic, "claude-opus-4-8") != null);
     try std.testing.expect(catalog.find(testing.anthropic, "claude-older") == null);
 
-    catalog.dropAccount(testing.anthropic);
+    catalog.dropAccount(testing.anthropic, .local_and_saved);
     try catalog.reload();
     try std.testing.expect(catalog.isEmpty(testing.anthropic));
 
     held_models.close(io);
-    catalog.dropAccount(testing.anthropic);
+    catalog.dropAccount(testing.anthropic, .local_and_saved);
     try tmp.dir.writeFile(io, .{
         .sub_path = ".drinky/models.json",
         .data =
@@ -1140,7 +1152,7 @@ test "a server list carries its server name, holds with its base URL, and takes 
     try std.testing.expect(catalog.find(account, "llama/qwen4") != null);
     try std.testing.expect(catalog.find(account, "mlx/mlx-community/gemma") == null);
 
-    catalog.dropServer("llama");
+    catalog.dropServer("llama", .local_and_saved);
     try catalog.reload();
     try std.testing.expect(catalog.isEmpty(account));
 }
