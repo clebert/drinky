@@ -25,8 +25,16 @@ pub const File = struct {
         self.parsed.deinit();
     }
 
+    pub fn checkedEntry(
+        self: *const File,
+        key: []const u8,
+    ) error{CorruptStore}!?*const std.json.ObjectMap {
+        const value = self.parsed.value.object.getPtr(key) orelse return null;
+        return providers.json.object(value) orelse error.CorruptStore;
+    }
+
     pub fn entry(self: *const File, key: []const u8) ?*const std.json.ObjectMap {
-        return providers.json.object(self.parsed.value.object.getPtr(key));
+        return self.checkedEntry(key) catch null;
     }
 };
 
@@ -35,15 +43,11 @@ const Location = struct {
     key: []const u8,
 };
 
+pub const LockOptions = struct { wait_ms: ?u64 = null };
+
 const SaveOptions = struct {
     keys_max: ?usize = null,
     overwrite_corrupt: bool = false,
-};
-
-const Condition = struct {
-    key: []const u8,
-    field: []const u8,
-    expected: []const u8,
 };
 
 pub const Directories = struct {
@@ -87,11 +91,7 @@ pub fn openReadable(gpa: std.mem.Allocator, io: std.Io, path: []const u8) error{
 }
 
 pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) OpenError!?File {
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |err|
-        switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
+    const data = try readExisting(gpa, io, path) orelse return null;
     defer gpa.free(data);
     return try parse(gpa, data);
 }
@@ -114,82 +114,66 @@ pub fn save(
     entry: anytype,
     options: SaveOptions,
 ) SaveError!void {
-    try rewrite(gpa, io, location, entry, options);
+    var transaction = try Transaction.begin(gpa, io, location, .{});
+    defer transaction.deinit();
+    try transaction.write(entry, options);
 }
 
 pub fn remove(gpa: std.mem.Allocator, io: std.Io, location: *const Location) SaveError!void {
-    try rewrite(gpa, io, location, null, .{});
+    try save(gpa, io, location, null, .{});
 }
 
-pub fn saveMatchingString(
+pub const Transaction = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    path: []const u8,
-    condition: *const Condition,
-    entry: anytype,
-) SaveError!bool {
-    try ensureParent(io, path);
-    var lock_file = try lockFile(gpa, io, path);
-    defer lock_file.close(io);
+    location: Location,
+    lock_file: std.Io.File,
+    existing: ?[]const u8,
 
-    const existing = try readExisting(gpa, io, path);
-    defer if (existing) |data| gpa.free(data);
-    if (existing) |data| {
-        if (!try stringMatches(gpa, data, condition)) return false;
+    pub fn begin(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        location: *const Location,
+        options: LockOptions,
+    ) SaveError!Transaction {
+        const lock_path = try lockPath(gpa, location.path);
+        defer gpa.free(lock_path);
+        var lock_file = try lockFile(io, lock_path, options);
+        errdefer lock_file.close(io);
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .location = location.*,
+            .lock_file = lock_file,
+            .existing = try readExisting(gpa, io, location.path),
+        };
     }
 
-    const body = try serialize(gpa, existing, condition.key, entry, .{});
-    defer gpa.free(body);
-    try replaceFile(io, path, body);
-    return true;
-}
+    pub fn deinit(self: *Transaction) void {
+        if (self.existing) |data| self.gpa.free(data);
+        self.lock_file.close(self.io);
+    }
 
-pub fn removeMatchingString(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    condition: *const Condition,
-) SaveError!bool {
-    try ensureParent(io, path);
-    var lock_file = try lockFile(gpa, io, path);
-    defer lock_file.close(io);
+    pub fn read(self: *const Transaction) OpenError!?File {
+        const data = self.existing orelse return null;
+        return try parse(self.gpa, data);
+    }
 
-    const existing = (try readExisting(gpa, io, path)) orelse return false;
-    defer gpa.free(existing);
-    if (!try stringMatches(gpa, existing, condition)) return false;
-
-    const body = try serialize(gpa, existing, condition.key, null, .{});
-    defer gpa.free(body);
-    try replaceFile(io, path, body);
-    return true;
-}
-
-fn rewrite(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    location: *const Location,
-    entry: anytype,
-    options: SaveOptions,
-) !void {
-    const path = location.path;
-    try ensureParent(io, path);
-    var lock_file = try lockFile(gpa, io, path);
-    defer lock_file.close(io);
-
-    const existing = try readExisting(gpa, io, path);
-    defer if (existing) |data| gpa.free(data);
-    if (existing == null and @TypeOf(entry) == @TypeOf(null)) return;
-
-    const body = serialize(gpa, existing, location.key, entry, options) catch |err| switch (err) {
-        error.CorruptStore => if (options.overwrite_corrupt)
-            try serialize(gpa, null, location.key, entry, options)
-        else
-            return err,
-        error.OutOfMemory => return err,
-    };
-    defer gpa.free(body);
-    try replaceFile(io, path, body);
-}
+    pub fn write(self: *const Transaction, entry: anytype, options: SaveOptions) SaveError!void {
+        if (self.existing == null and @TypeOf(entry) == @TypeOf(null)) return;
+        const key = self.location.key;
+        const serialized = serialize(self.gpa, self.existing, key, entry, options);
+        const body = serialized catch |err| switch (err) {
+            error.CorruptStore => if (options.overwrite_corrupt)
+                try serialize(self.gpa, null, key, entry, options)
+            else
+                return err,
+            error.OutOfMemory => return err,
+        };
+        defer self.gpa.free(body);
+        try replaceFile(self.io, self.location.path, body);
+    }
+};
 
 fn ensureParent(io: std.Io, path: []const u8) !void {
     if (std.Io.Dir.path.dirname(path)) |directory| {
@@ -200,10 +184,13 @@ fn ensureParent(io: std.Io, path: []const u8) !void {
     }
 }
 
-fn lockFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !std.Io.File {
-    const lock_path = try lockPath(gpa, path);
-    defer gpa.free(lock_path);
-    for (0..lock_attempts_max) |attempt| {
+pub fn lockFile(io: std.Io, lock_path: []const u8, options: LockOptions) SaveError!std.Io.File {
+    try ensureParent(io, lock_path);
+    const attempts_max = if (options.wait_ms) |ms|
+        @divCeil(ms, lock_wait_ms) + 1
+    else
+        lock_attempts_max;
+    for (0..attempts_max) |attempt| {
         const file = std.Io.Dir.cwd().createFile(io, lock_path, .{
             .truncate = false,
             .lock = .exclusive,
@@ -211,7 +198,7 @@ fn lockFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !std.Io.File {
             .permissions = .fromMode(0o600),
         }) catch |err| switch (err) {
             error.WouldBlock => {
-                if (attempt + 1 == lock_attempts_max) return error.StoreBusy;
+                if (attempt + 1 == attempts_max) return error.StoreBusy;
                 try core.timeout.sleep(io, lock_wait_ms);
                 continue;
             },
@@ -227,18 +214,6 @@ fn readExisting(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
         error.FileNotFound => null,
         else => return err,
     };
-}
-
-fn stringMatches(
-    gpa: std.mem.Allocator,
-    existing: []const u8,
-    condition: *const Condition,
-) error{ OutOfMemory, CorruptStore }!bool {
-    var file = try parse(gpa, existing);
-    defer file.deinit();
-    const entry = file.entry(condition.key) orelse return false;
-    const value = providers.json.string(entry.getPtr(condition.field)) orelse return false;
-    return std.mem.eql(u8, value, condition.expected);
 }
 
 fn replaceFile(io: std.Io, path: []const u8, body: []const u8) !void {
@@ -481,12 +456,12 @@ test "a busy store lock fails after its bounded retry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [128]u8 = undefined;
-    const path = try testing.tmpPath(&path_buffer, &tmp, "auth.json");
-    try ensureParent(io, path);
-    var held = try lockFile(gpa, io, path);
+    const path = try testing.tmpPath(&path_buffer, &tmp, "auth.json.lock");
+    var held = try lockFile(io, path, .{});
     defer held.close(io);
 
-    try std.testing.expectError(error.StoreBusy, lockFile(gpa, clock.io(), path));
+    const busy = lockFile(clock.io(), path, .{});
+    try std.testing.expectError(error.StoreBusy, busy);
     try std.testing.expectEqual(@as(usize, lock_attempts_max - 1), clock.sleep_count);
     try std.testing.expectEqual(@as(u64, lock_wait_ms), clock.slept()[0]);
 }
@@ -545,45 +520,6 @@ test "remove drops only its key on disk, and a missing file opens as null" {
         "at",
         file.entry("anthropic-claude").?.get("access").?.string,
     );
-}
-
-test "a conditional removal keeps a replacement entry" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [128]u8 = undefined;
-    const path = try testing.tmpPath(&path_buffer, &tmp, "auth.json");
-    const original: TestEntry = .{ .access = "a1", .refresh = "r1", .expires_ms = 1 };
-    const replacement: TestEntry = .{ .access = "a2", .refresh = "r2", .expires_ms = 2 };
-
-    try save(gpa, io, &.{ .path = path, .key = "anthropic-claude" }, original, .{});
-    try save(gpa, io, &.{ .path = path, .key = "anthropic-claude" }, replacement, .{});
-    const replacement_removed = try removeMatchingString(gpa, io, path, &.{
-        .key = "anthropic-claude",
-        .field = "refresh",
-        .expected = "r1",
-    });
-    try std.testing.expect(!replacement_removed);
-
-    {
-        var file = (try open(gpa, io, path)).?;
-        defer file.deinit();
-        try std.testing.expectEqualStrings(
-            "r2",
-            file.entry("anthropic-claude").?.get("refresh").?.string,
-        );
-    }
-
-    const removed = try removeMatchingString(gpa, io, path, &.{
-        .key = "anthropic-claude",
-        .field = "refresh",
-        .expected = "r2",
-    });
-    try std.testing.expect(removed);
-    var file = (try open(gpa, io, path)).?;
-    defer file.deinit();
-    try std.testing.expect(file.entry("anthropic-claude") == null);
 }
 
 test "open, save, and remove refuse a corrupt file, leaving it intact on disk" {

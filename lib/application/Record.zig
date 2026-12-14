@@ -77,7 +77,6 @@ pub const Event = union(enum) {
     callback_unreplayed: AccountCause,
     sign_out_failed: []const u8,
     signed_out: SignedOut,
-    credential_unremoved: AccountCause,
     credential_reloaded: Reload,
     key_rejected: KeyRejection,
     key_unchecked: AccountCause,
@@ -166,7 +165,10 @@ pub const Event = union(enum) {
                 error.MissingApiKey,
                 => .failed,
                 inline else => |cause| failed: {
-                    comptime core.error_set.requireMember(accounts.oauth.login.NetworkError, cause);
+                    comptime core.error_set.requireMember(
+                        accounts.oauth.login.NetworkError || accounts.json_store.SaveError,
+                        cause,
+                    );
                     break :failed .failed;
                 },
             };
@@ -195,7 +197,6 @@ pub const Event = union(enum) {
     pub const SignedOut = struct {
         account: usize,
         server: ?[]const u8 = null,
-        rejected: bool,
         next: Next,
 
         pub const Next = union(enum) { unchanged, none, use: Use };
@@ -222,6 +223,7 @@ pub const Event = union(enum) {
         account: usize,
         server: ?[]const u8 = null,
         cause: []const u8,
+        credential_failure: ?accounts.Registry.Refresh.CredentialFailure = null,
         metadata_save_error: ?[]const u8 = null,
     };
     pub const Attempt = struct {
@@ -338,6 +340,7 @@ pub const Event = union(enum) {
             .account = account,
             .server = server,
             .cause = @errorName(err),
+            .credential_failure = refresh.credential_failure,
             .metadata_save_error = errorName(refresh.metadata_save_error),
         } };
         const failed = refresh.metadata_error != null or refresh.models_save_error != null or
@@ -594,7 +597,6 @@ fn checkEventCopy(gpa: std.mem.Allocator) !void {
         } } },
         .{ .signed_out = .{
             .account = 2,
-            .rejected = true,
             .next = .{ .use = .{ .model = .{ .account = 1, .model = "gpt-next" } } },
         } },
         .{ .instruction_report = .{

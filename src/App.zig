@@ -3469,7 +3469,7 @@ test "a sign-in shows its URL, and a pasted callback line reaches its listener" 
     });
 }
 
-test "a completed sign-in reports a memory-only save and opens the model step" {
+test "an unsaved OAuth login reports a failure and opens no model step" {
     const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{
@@ -3492,10 +3492,10 @@ test "a completed sign-in reports a memory-only save and opens the model step" {
     defer std.testing.allocator.free(line);
     try rig.keys(line);
     try rig.waitFor(&.{
-        .{ .text = "Drinky signed in to anthropic-claude." },
-        .{ .text = "Drinky could not save the credentials for anthropic-claude to " },
-        .{ .text = "The sign-in stays active until Drinky exits." },
-        .{ .text = "Model: anthropic-claude · ↑/↓" },
+        .{ .text = "Drinky could not sign in because of error " },
+        .{ .absent = "Drinky signed in to anthropic-claude." },
+        .{ .absent = "The sign-in stays active until Drinky exits." },
+        .{ .absent = "Model: anthropic-claude · ↑/↓" },
     });
 }
 
@@ -3876,25 +3876,81 @@ test "a pick of the server account lists its servers and opens the key step of t
     });
 }
 
-test "the key step keeps the draft aside and returns it when the step ends" {
-    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
+test "a second 401 stops the turn and Ctrl+N uses the credential saved before that 401" {
+    const io = std.testing.io;
+    var first: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var second: providers.testing.FakeTransport.Hold = .{ .io = io };
     var rig: Rig = undefined;
     try rig.init(&.{
         .store = accounts.testing.planStore("first"),
         .model = "gpt-5.6-sol",
         .model_accounts = &.{accounts.testing.openai_codex},
         .replies = &.{
-            .{ .status = .unauthorized, .body = "{\"error\":{}}", .hold = &hold },
-            .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
+            .{ .status = .unauthorized, .body = "{\"error\":{}}", .hold = &first },
+            .{ .status = .unauthorized, .body = "{\"error\":{}}", .hold = &second },
+            .{ .body = providers.testing.reply_stream },
         },
     });
     defer rig.deinit();
-    defer hold.released.set(std.testing.io);
+    defer first.released.set(io);
+    defer second.released.set(io);
     try rig.waitFor(&.{.{ .status = "Model: openai-codex/gpt-5.6-sol" }});
     try rig.keys("hello\r");
-    try hold.reached.wait(std.testing.io);
+    try first.reached.wait(io);
+    try expectRequested(&rig, "authorization: Bearer access-first\n");
+    try accounts.testing.writeStore(io, &rig.tmp, accounts.testing.planStore("second"));
+    first.released.set(io);
+    try second.reached.wait(io);
+    try expectRequested(&rig, "authorization: Bearer access-second\n");
+    try accounts.testing.writeStore(io, &rig.tmp, accounts.testing.planStore("third"));
     try rig.keys("draft");
-    hold.released.set(std.testing.io);
+    try rig.waitFor(&.{.{ .editor = "draft" }});
+    second.released.set(io);
+    try rig.waitFor(&.{
+        .{ .status = "Model: openai-codex/gpt-5.6-sol" },
+        .{ .editor = "draft" },
+        .{ .text = retry_caption_row },
+        .{ .activity = false },
+    });
+    try std.testing.expectEqual(2, rig.transport.requests.items.len);
+    try rig.expectSees(&.{.{ .text = "Retry to check for a saved replacement." }});
+    try rig.keys("\x0e");
+    try rig.waitFor(&.{ .{ .rows = &.{ resent_event, "done" } }, .{ .activity = false } });
+    try std.testing.expectEqual(3, rig.transport.requests.items.len);
+    try expectRequested(&rig, "authorization: Bearer access-third\n");
+}
+
+test "a corrupt credential store requires repair before a failed turn can continue" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .store = application.testing.expired_plan_store,
+        .model = "gpt-5.6-sol",
+        .model_accounts = &.{accounts.testing.openai_codex},
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .window = .{ .columns = 240, .rows = 40 },
+    });
+    defer rig.deinit();
+    try rig.waitFor(&.{.{ .status = "Model: openai-codex/gpt-5.6-sol" }});
+    try accounts.testing.writeStore(std.testing.io, &rig.tmp, "not json");
+    try rig.keys("hello\r");
+    try rig.waitFor(&.{.{ .text = retry_caption_row }});
+    try rig.expectSees(&.{
+        .{ .text = "Check that ~/.drinky/auth.json is a valid JSON object" },
+        .{ .text = "that Drinky can read and write." },
+    });
+    try std.testing.expectEqual(0, rig.transport.requests.items.len);
+    try accounts.testing.writeStore(std.testing.io, &rig.tmp, accounts.testing.planStore("second"));
+    try rig.keys("\x0e");
+    try rig.waitFor(&.{ .{ .rows = &.{ "hello", "done" } }, .{ .activity = false } });
+    try expectRequested(&rig, "authorization: Bearer access-second");
+}
+
+test "the key step keeps the draft aside and returns it when the step ends" {
+    var rig: Rig = undefined;
+    try rig.init(&.{ .start = false });
+    defer rig.deinit();
+    try rig.app.screen.setDraft("draft");
+    rig.run_future = try rig.clock.io().concurrent(Rig.runThenStop, .{&rig});
     try rig.waitFor(&.{.{ .text = "Sign in · ↑/↓" }});
     try rig.keys(core.text.repeat("\x1b[B", accounts.testing.xai) ++ "\r");
     try rig.waitFor(&.{ .{ .text = xai_key_caption }, .{ .editor = "" } });
@@ -4209,7 +4265,24 @@ test "a completed model fetch reopens its step with the fetched models" {
     });
 }
 
-test "a model fetch that signs out the last account opens the sign-in picker" {
+test "a model fetch reports a corrupt credential store before sign-in" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .store = application.testing.expired_plan_store,
+        .window = .{ .columns = 240, .rows = 40 },
+    });
+    defer rig.deinit();
+    try rig.waitFor(&.{.{ .status = "Model: openai-codex/none" }});
+    try rig.keys("/model\r");
+    try rig.waitFor(&.{.{ .text = "Model: openai-codex · ↑/↓" }});
+    try accounts.testing.writeStore(std.testing.io, &rig.tmp, "not json");
+    try rig.keys("\r");
+    try rig.waitFor(&.{.{ .text = "error CredentialStoreFailed." }});
+    try std.testing.expectEqual(0, rig.transport.requests.items.len);
+    try rig.expectSees(&.{.{ .text = "Check that ~/.drinky/auth.json is a valid JSON object" }});
+}
+
+test "a rejected model fetch suggests a retry and keeps the account until sign-out" {
     var rig: Rig = undefined;
     try rig.init(&.{
         .store = application.testing.expired_plan_store,
@@ -4218,18 +4291,24 @@ test "a model fetch that signs out the last account opens the sign-in picker" {
                 .status = .unauthorized,
                 .body = "{\"error\":{\"code\":\"refresh_token_reused\"}}",
             },
-            .{ .body = "{\"data\":[]}" },
         },
     });
     defer rig.deinit();
+    try rig.waitFor(&.{.{ .status = "Model: openai-codex/none" }});
     try rig.keys("/model\r");
     try rig.waitFor(&.{.{ .text = "Model: openai-codex · ↑/↓" }});
     try rig.keys("\r");
-    try rig.waitFor(&.{
-        .{ .text = "Sign in · ↑/↓" },
-        .{ .text = "Drinky signed out of openai-codex. Select an account to sign in." },
-        .{ .status = "Model: signed out" },
+    try rig.waitFor(&.{.{ .text = "error TokenGrantRejected." }});
+    try rig.expectSees(&.{
+        .{ .text = "Retry to check for a saved replacement." },
+        .{ .text = "/logout and then /login" },
+        .{ .status = "Model: openai-codex/none" },
+        .{ .absent = "Sign in · ↑/↓" },
     });
+    try rig.keys("/logout\r");
+    try rig.waitFor(&.{.{ .text = "Sign out · ↑/↓" }});
+    try rig.keys("\r");
+    try rig.startLoginOf(accounts.testing.openai_codex);
 }
 
 test "Esc on the models of an author returns to the author step at that author" {

@@ -2,6 +2,7 @@ const std = @import("std");
 
 const core = @import("core");
 
+const Credential = @import("Credential.zig");
 const Dialect = @import("Dialect.zig");
 const json = @import("json.zig");
 const testing = @import("testing.zig");
@@ -22,7 +23,7 @@ call_named: bool,
 pub const Options = struct {
     account: []const u8,
     endpoint: []const u8,
-    codex_account_id: []const u8 = "",
+    codex: bool = false,
     switches: Switches = .{},
     efforts: Efforts = effort_names,
 };
@@ -128,7 +129,7 @@ fn prepare(
     ptr: *anyopaque,
     arena: std.mem.Allocator,
     request: *const core.Provider.Request,
-    token: []const u8,
+    token: *const Credential.Token,
 ) error{OutOfMemory}!Transport.Request {
     const self: *Responses = @ptrCast(@alignCast(ptr));
     var prepared: Transport.Request = .{
@@ -138,8 +139,8 @@ fn prepare(
     };
     const session_id = request.cache_key;
     try identify(arena, &prepared, &.{
-        .token = token,
-        .codex_account_id = self.options.codex_account_id,
+        .token = token.value,
+        .codex_account_id = if (self.options.codex) token.account_id orelse "" else "",
         .session_id = if (Transport.validHeaderValue(session_id)) session_id else null,
     });
     return prepared;
@@ -1123,7 +1124,7 @@ test "a Codex request names a cache key that fits a header in the session header
     var codex: Responses = .init(std.testing.allocator, .{
         .account = "openai-codex",
         .endpoint = "https://chatgpt.com/backend-api/codex/responses",
-        .codex_account_id = "acct-1234",
+        .codex = true,
     });
     var api: Responses = .init(std.testing.allocator, test_options);
     const cases = [_]struct { responses: *Responses, cache_key: []const u8, sent: bool }{
@@ -1135,7 +1136,10 @@ test "a Codex request names a cache key that fits a header in the session header
     for (&cases) |*case| {
         var request = testRequest(&.{}, null);
         request.cache_key = case.cache_key;
-        const prepared = try case.responses.dialect().prepare(arena.allocator(), &request, "t");
+        const prepared = try case.responses.dialect().prepare(arena.allocator(), &request, &.{
+            .value = "t",
+            .account_id = "acct-1234",
+        });
         var maybe_session_id: ?[]const u8 = null;
         for (prepared.headers) |header| {
             if (std.mem.eql(u8, header.name, "session-id")) maybe_session_id = header.value;
@@ -1327,9 +1331,12 @@ test "prepare sends the bearer token, the event-stream accept, and the Codex ide
     var codex: Responses = .init(std.testing.allocator, .{
         .account = "openai-codex",
         .endpoint = "https://chatgpt.com/backend-api/codex/responses",
-        .codex_account_id = "acct-1234",
+        .codex = true,
     });
-    const prepared = try codex.dialect().prepare(arena.allocator(), &request, "secret-token");
+    const prepared = try codex.dialect().prepare(arena.allocator(), &request, &.{
+        .value = "secret-token",
+        .account_id = "acct-1234",
+    });
     try std.testing.expectEqualStrings(
         "https://chatgpt.com/backend-api/codex/responses",
         prepared.url,

@@ -124,14 +124,14 @@ pub const FakeCredential = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    fn token(ptr: *anyopaque, gpa: std.mem.Allocator) Credential.Error!?[]const u8 {
+    fn token(ptr: *anyopaque, gpa: std.mem.Allocator) Credential.Error!?Credential.Token {
         const self: *FakeCredential = @ptrCast(@alignCast(ptr));
         if (self.token_fail) |err| return err;
         const value = self.tokens[self.index] orelse return null;
-        return try gpa.dupe(u8, value);
+        return .{ .value = try gpa.dupe(u8, value) };
     }
 
-    fn renew(ptr: *anyopaque) Credential.Error!bool {
+    fn renew(ptr: *anyopaque, _: *const Credential.Token) Credential.Error!bool {
         const self: *FakeCredential = @ptrCast(@alignCast(ptr));
         self.renewals += 1;
         if (self.renew_fail) |err| return err;

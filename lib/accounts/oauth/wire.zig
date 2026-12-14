@@ -62,7 +62,7 @@ const Lifetime = struct {
 
 pub const Link = struct {
     transport: ?providers.Transport = null,
-    timeouts: providers.Transport.Timeouts = .{},
+    timeouts: ?providers.Transport.Timeouts = .{},
 };
 
 const BearerOptions = struct {
@@ -232,13 +232,20 @@ pub fn postBearer(
 }
 
 fn send(gpa: std.mem.Allocator, io: std.Io, link: *const Link, fetch: *const Fetch) Error![]u8 {
-    return core.timeout.run(
-        io,
-        link.timeouts.connect_ms,
-        fetchBody,
-        .{ gpa, io, link.transport, fetch },
-        releaseBody,
-    ) catch |err| return tokenTransportError(err);
+    const timeout_ms = if (link.timeouts) |timeouts| timeouts.connect_ms else 0;
+    var body: ?[]u8 = null;
+    const args = .{ gpa, io, link.transport, fetch, &body };
+    core.timeout.run(io, timeout_ms, fetchBody, args, null) catch |err| {
+        if (body) |received| {
+            if (link.timeouts == null and err == error.Canceled) {
+                io.recancel();
+                return received;
+            }
+            gpa.free(received);
+        }
+        return tokenTransportError(err);
+    };
+    return body.?;
 }
 
 fn tokenTransportError(err: TimedError) Error {
@@ -257,7 +264,8 @@ fn fetchBody(
     io: std.Io,
     transport: ?providers.Transport,
     fetch: *const Fetch,
-) FetchError![]u8 {
+    body: *?[]u8,
+) FetchError!void {
     const response = providers.Http.fetch(gpa, io, transport, &.{
         .url = fetch.url,
         .content_type = fetch.content_type,
@@ -269,11 +277,7 @@ fn fetchBody(
     };
     errdefer gpa.free(response.body);
     try checkResponse(gpa, response.status, response.body, fetch.error_body);
-    return response.body;
-}
-
-fn releaseBody(body: *const []u8, args: *const std.meta.ArgsTuple(@TypeOf(fetchBody))) void {
-    args[0].free(body.*);
+    body.* = response.body;
 }
 
 fn checkResponse(

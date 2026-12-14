@@ -157,6 +157,7 @@ pub const Rig = struct {
 
     pub const Options = struct {
         allocator: std.mem.Allocator = std.testing.allocator,
+        io: std.Io = std.testing.io,
         startup: Controller.Startup = .session,
         frontend: @FieldType(Controller.Options, "frontend") = frontend_default,
         replies: []const providers.testing.FakeTransport.Reply = &.{},
@@ -245,7 +246,7 @@ pub const Rig = struct {
             .mailbox = .{ .ptr = self, .vtable = &mailbox_vtable },
             .saving = options.saving,
         };
-        self.controller = try Controller.Handle.create(options.allocator, io, &self.created);
+        self.controller = try Controller.Handle.create(self.allocator, options.io, &self.created);
     }
     pub fn restart(self: *Rig, saving: @FieldType(Controller.Options, "saving")) !void {
         self.mail.close(std.testing.io);

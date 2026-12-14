@@ -452,6 +452,29 @@ test "the reference says that a run keeps the saved model list after a credentia
         "the saved model list.");
 }
 
+test "a subagent run reports a rejected grant and keeps the sign-in and the model list" {
+    const account = accounts.testing.openai_codex;
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{},
+        .store = application.testing.expired_plan_store,
+        .seeds = &.{.{ .account = account, .names = &.{"gpt-5.6-sol"} }},
+        .replies = &.{.{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" }},
+    });
+    defer rig.deinit();
+    var reports: Reports = undefined;
+    try reports.init();
+    defer reports.deinit();
+    try rig.reportTo(&reports.pipe);
+    try std.testing.expect(!try rig.ask(.high, "openai-codex/gpt-5.6-sol", "check"));
+    try reports.collect();
+    try std.testing.expectEqualStrings("", rig.stdout.written());
+    try testing.expectContains(rig.stderr.written(), "Retry to check for a saved replacement. " ++
+        "If no saved credential works, use /logout and then /login in the Drinky terminal.");
+    try std.testing.expect(try rig.listModels());
+    try testing.expectContains(rig.stdout.written(), "openai-codex/gpt-5.6-sol");
+}
+
 test "a run reports each change of its phase for the subagent tool" {
     var rig: Rig = undefined;
     try rig.init(&.{ .replies = &.{

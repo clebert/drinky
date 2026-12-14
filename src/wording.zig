@@ -10,6 +10,12 @@ const ui = @import("ui/root.zig");
 
 const WriteError = std.Io.Writer.Error || error{OutOfMemory};
 
+const retry_credential = "Retry to check for a saved replacement. If no saved credential works, " ++
+    "use " ++ reference.line(.logout) ++ " and then " ++ reference.line(.login) ++
+    " in the Drinky terminal. Skip " ++ reference.line(.logout) ++
+    " if the account is already signed out.";
+const check_credentials = "Check that ~/.drinky/auth.json is a valid JSON object that Drinky " ++
+    "can read and write. A repair cannot recover an unsaved refresh token. " ++ retry_credential;
 const metadata_unsaved = " Drinky could not save the public metadata because of error {s}.";
 const servers_key = application.support.config.keyPath("servers");
 const credential_reloaded = "Drinky reloaded the credential that another Drinky instance " ++
@@ -154,7 +160,6 @@ fn fileReport(value: *const application.Record.Event) bool {
         .callback_unreplayed,
         .sign_out_failed,
         .signed_out,
-        .credential_unremoved,
         .credential_reloaded,
         .key_rejected,
         .key_unchecked,
@@ -205,7 +210,6 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .credentials_unsaved,
         .callback_unreplayed,
         .sign_out_failed,
-        .credential_unremoved,
         .key_unchecked,
         .models_unfetched,
         .reply_truncated,
@@ -378,13 +382,6 @@ fn writeEvent(
             .{cause},
         ),
         .signed_out => |*signed_out| try writeSignedOut(writer, signed_out),
-        .credential_unremoved => |unremoved| try writer.print(
-            "Drinky could not remove the rejected credential for {f} because of error {s}.",
-            .{
-                format.Target{ .account = unremoved.account, .server = unremoved.server },
-                unremoved.cause,
-            },
-        ),
         .credential_reloaded => |reload| {
             try writer.writeAll(credential_reloaded);
             switch (reload.next) {
@@ -413,6 +410,10 @@ fn writeEvent(
                     unfetched.cause,
                 },
             );
+            if (unfetched.credential_failure) |failure| try writer.writeAll(switch (failure) {
+                .sign_in_required => " " ++ retry_credential,
+                .storage => " " ++ check_credentials,
+            });
             const cause = unfetched.metadata_save_error orelse return;
             try writer.print(metadata_unsaved ++ " The metadata serves this session.", .{cause});
         },
@@ -589,9 +590,7 @@ fn writeSignedOut(
         .{format.Target{ .account = signed_out.account, .server = signed_out.server }},
     );
     switch (signed_out.next) {
-        .unchanged => if (signed_out.rejected) try writer.writeAll(
-            " Use " ++ reference.line(.login) ++ " to sign in again.",
-        ),
+        .unchanged => {},
         .none => try writer.writeAll(" Select an account to sign in."),
         .use => |*use| {
             try writer.writeByte(' ');
@@ -894,6 +893,9 @@ fn writeSkillReport(
 fn failureSentence(reason: application.Failure.Reason) []const u8 {
     return switch (reason) {
         .unauthorized => "The credential is missing or invalid.",
+        .sign_in_required => "Drinky could not use the credential. " ++ retry_credential,
+        .credential_storage => "Drinky could not read or save the credential. " ++
+            check_credentials,
         .rate_limited => "The provider limits the request rate.",
         .quota_exhausted => "The account has no quota left.",
         .overloaded => "The provider is overloaded.",
@@ -1027,21 +1029,16 @@ test "an account change names the model, the model selection, or the model fetch
             .text = "Drinky now uses openai. Select a model of openai with /model.",
         },
         .{
-            .event = .{ .signed_out = .{ .account = plan, .rejected = false, .next = .unchanged } },
+            .event = .{ .signed_out = .{ .account = plan, .next = .unchanged } },
             .text = "Drinky signed out of openai-codex.",
         },
         .{
-            .event = .{ .signed_out = .{ .account = plan, .rejected = true, .next = .unchanged } },
-            .text = "Drinky signed out of openai-codex. Use /login to sign in again.",
-        },
-        .{
-            .event = .{ .signed_out = .{ .account = plan, .rejected = true, .next = .none } },
+            .event = .{ .signed_out = .{ .account = plan, .next = .none } },
             .text = "Drinky signed out of openai-codex. Select an account to sign in.",
         },
         .{
             .event = .{ .signed_out = .{
                 .account = plan,
-                .rejected = false,
                 .next = .{ .use = with_model },
             } },
             .text = "Drinky signed out of openai-codex. Drinky now uses openai/gpt-5.6-sol.",
@@ -1049,22 +1046,21 @@ test "an account change names the model, the model selection, or the model fetch
         .{
             .event = .{ .signed_out = .{
                 .account = plan,
-                .rejected = true,
                 .next = .{ .use = .{ .account = .{ .account = key, .step = .fetch_models } } },
             } },
             .text = "Drinky signed out of openai-codex. Drinky now uses openai. " ++
                 "Fetch the model list of openai with /model.",
         },
         .{
-            .event = .{ .credential_reloaded = .{ .account = plan, .next = .retry_turn } },
+            .event = .{ .credential_reloaded = .{ .account = key, .next = .retry_turn } },
             .text = credential_reloaded ++ "Try the turn again.",
         },
         .{
             .event = .{ .credential_reloaded = .{
-                .account = plan,
+                .account = key,
                 .next = .{ .step = .fetch_models },
             } },
-            .text = credential_reloaded ++ "Fetch the model list of openai-codex with /model.",
+            .text = credential_reloaded ++ "Fetch the model list of openai with /model.",
         },
         .{
             .event = .{ .key_rejected = .{ .account = key, .key = .saved } },
@@ -1098,7 +1094,6 @@ test "a server event names the server after its account" {
         &.{ .signed_out = .{
             .account = account,
             .server = "mlx",
-            .rejected = false,
             .next = .unchanged,
         } },
         .information,
@@ -1125,22 +1120,22 @@ test "a rejected or unchecked new key is a failure" {
     );
 }
 
-test "an unsaved credential names its path only when the store has one" {
-    const plan = accounts.testing.openai_codex;
+test "an unsaved key names its path only when the store has one" {
+    const key = accounts.testing.openai;
     const tail = " because of error AccessDenied. The sign-in stays active until Drinky exits.";
     try expectEvent(
-        &.{ .credentials_unsaved = .{ .account = plan, .path = null, .cause = "AccessDenied" } },
+        &.{ .credentials_unsaved = .{ .account = key, .path = null, .cause = "AccessDenied" } },
         .failure,
-        "Drinky could not save the credentials for openai-codex" ++ tail,
+        "Drinky could not save the credentials for openai" ++ tail,
     );
     try expectEvent(
         &.{ .credentials_unsaved = .{
-            .account = plan,
+            .account = key,
             .path = "/auth.json",
             .cause = "AccessDenied",
         } },
         .failure,
-        "Drinky could not save the credentials for openai-codex to /auth.json" ++ tail,
+        "Drinky could not save the credentials for openai to /auth.json" ++ tail,
     );
 }
 
@@ -1173,6 +1168,43 @@ test "a sign-in failure names its cause, and a canceled sign-in is information" 
     };
     for (&cases) |*case|
         try expectEvent(&.{ .sign_in_failed = case.failure }, case.severity, case.text);
+}
+
+test "OAuth failures ask for a retry before sign-out and storage failures explain the repair" {
+    const retry = "Retry to check for a saved replacement. If no saved credential works, " ++
+        "use /logout and then /login in the Drinky terminal. " ++
+        "Skip /logout if the account is already signed out.";
+    const repair = "Check that ~/.drinky/auth.json is a valid JSON object that Drinky can read " ++
+        "and write. A repair cannot recover an unsaved refresh token. " ++ retry;
+    const fetch = "Drinky could not fetch the model list of openai-codex because of error ";
+    try expectEvent(
+        &.{ .request_failed = .{ .reason = .sign_in_required, .details = null } },
+        .failure,
+        "Drinky could not use the credential. " ++ retry,
+    );
+    try expectEvent(
+        &.{ .models_unfetched = .{
+            .account = accounts.testing.openai_codex,
+            .cause = "ModelListUnauthorized",
+            .credential_failure = .sign_in_required,
+        } },
+        .failure,
+        fetch ++ "ModelListUnauthorized. " ++ retry,
+    );
+    try expectEvent(
+        &.{ .request_failed = .{ .reason = .credential_storage, .details = null } },
+        .failure,
+        "Drinky could not read or save the credential. " ++ repair,
+    );
+    try expectEvent(
+        &.{ .models_unfetched = .{
+            .account = accounts.testing.openai_codex,
+            .cause = "CredentialStoreFailed",
+            .credential_failure = .storage,
+        } },
+        .failure,
+        fetch ++ "CredentialStoreFailed. " ++ repair,
+    );
 }
 
 test "a failure and an attempt keep the reason sentence and add their details" {

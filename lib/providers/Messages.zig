@@ -2,6 +2,7 @@ const std = @import("std");
 
 const core = @import("core");
 
+const Credential = @import("Credential.zig");
 const Dialect = @import("Dialect.zig");
 const json = @import("json.zig");
 const testing = @import("testing.zig");
@@ -169,7 +170,7 @@ fn prepare(
     ptr: *anyopaque,
     arena: std.mem.Allocator,
     request: *const core.Provider.Request,
-    token: []const u8,
+    token: *const Credential.Token,
 ) error{OutOfMemory}!Transport.Request {
     const self: *Messages = @ptrCast(@alignCast(ptr));
     var prepared: Transport.Request = .{
@@ -178,7 +179,7 @@ fn prepare(
     };
     try identify(arena, &prepared, &.{
         .identity = self.options.identity,
-        .token = token,
+        .token = token.value,
         .streams_tool_input = true,
     });
     return prepared;
@@ -1087,7 +1088,9 @@ test "prepare posts to its endpoint, forks the headers by identity, and streams 
     const empty = testRequest(&.{}, null);
 
     var subscription: Messages = .init(std.testing.allocator, test_options);
-    const plan = try subscription.dialect().prepare(arena.allocator(), &empty, "tok");
+    const plan = try subscription.dialect().prepare(arena.allocator(), &empty, &.{
+        .value = "tok",
+    });
     try std.testing.expectEqualStrings(test_endpoint, plan.url);
     try std.testing.expectEqualStrings("Bearer tok", plan.authorization.?);
     try std.testing.expectEqualStrings("claude-cli/2.1.280", plan.user_agent.?);
@@ -1107,7 +1110,7 @@ test "prepare posts to its endpoint, forks the headers by identity, and streams 
         .endpoint = "https://messages.example/v1/messages",
         .identity = .api_key,
     });
-    const key = try keyed.dialect().prepare(arena.allocator(), &empty, "sk-key");
+    const key = try keyed.dialect().prepare(arena.allocator(), &empty, &.{ .value = "sk-key" });
     try std.testing.expectEqualStrings("https://messages.example/v1/messages", key.url);
     try std.testing.expectEqual(@as(?[]const u8, null), key.authorization);
     try std.testing.expectEqual(@as(?[]const u8, null), key.user_agent);

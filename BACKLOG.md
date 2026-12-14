@@ -6,9 +6,6 @@ Remove completed items.
 
 ## Open items
 
-- Investigate concurrent OAuth refreshes across sessions and subagents. Check for unnecessary
-  failures or lost credentials when the provider rejects a refresh before another instance saves the
-  replacement token.
 - Prevent blocked file system calls from freezing Drinky during startup or `/new`. Check macOS
   privacy prompts in particular.
 - Make `App` tests independent of CPU load when they check time limits across background work. See

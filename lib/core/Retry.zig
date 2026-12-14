@@ -22,6 +22,8 @@ pub fn delay(self: *const Retry, attempt: u32, failure: *const Provider.Failure)
     switch (failure.reason) {
         .network, .overloaded, .rate_limited, .invalid_reply, .empty_reply => {},
         .unauthorized,
+        .sign_in_required,
+        .credential_storage,
         .quota_exhausted,
         .invalid_request,
         .context_overflow,
@@ -87,6 +89,8 @@ test "a reply that a repeat can fix waits, and one that it cannot stops" {
 test "a failure that a repeat cannot fix stops at once" {
     for ([_]Provider.Failure.Reason{
         .unauthorized,
+        .sign_in_required,
+        .credential_storage,
         .quota_exhausted,
         .invalid_request,
         .context_overflow,

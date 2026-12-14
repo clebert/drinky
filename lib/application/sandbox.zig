@@ -98,6 +98,13 @@ pub fn policy(
             const path = try storePath(arena, io, &located, name);
             try files.append(arena, path);
             try files.append(arena, try accounts.json_store.lockPath(arena, path));
+            if (name == .auth) for (&accounts.Account.table) |*account| {
+                if (!accounts.Registry.refreshes(account)) continue;
+                try files.append(arena, try accounts.oauth.store.refreshLockPath(arena, &.{
+                    .path = path,
+                    .account = account.id,
+                }));
+            };
         },
         .protected => try appendLinkChain(
             arena,
@@ -361,6 +368,9 @@ test "the sandbox of a worktree holds its root, its Git directory, caches, and D
     const expected_files = [_][]const u8{
         try tree.path("home/.drinky/auth.json"),
         try tree.path("home/.drinky/auth.json.lock"),
+        try tree.path("home/.drinky/auth.json.anthropic-claude.lock"),
+        try tree.path("home/.drinky/auth.json.openai-codex.lock"),
+        try tree.path("home/.drinky/auth.json.xai-grok.lock"),
         try tree.path("home/.drinky/config.json"),
         try tree.path("home/.drinky/models.json"),
         try tree.path("home/.drinky/models.json.lock"),

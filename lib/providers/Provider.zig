@@ -20,6 +20,7 @@ io: std.Io,
 dialect: Dialect,
 transport: Transport,
 credential: Credential,
+attempted: ?Credential.Token = null,
 timeouts: Transport.Timeouts,
 bytes_max: usize,
 arena: std.heap.ArenaAllocator,
@@ -82,11 +83,16 @@ fn open(ptr: *anyopaque, request: *const core.Provider.Request) core.Provider.Er
     switch (try self.attempt(request)) {
         .streaming, .failed => return,
         .unauthorized => |failed| {
-            const renewed = self.credential.renew() catch |err| return self.credentialFailed(err);
+            const renewed = self.credential.renew(&self.attempted.?) catch |err|
+                return self.credentialFailed(err);
             if (!renewed) return self.fail(try self.dialect.failure(arena, &failed));
             switch (try self.attempt(request)) {
                 .streaming, .failed => return,
-                .unauthorized => |again| return self.fail(try self.dialect.failure(arena, &again)),
+                .unauthorized => |again| {
+                    var failure = try self.dialect.failure(arena, &again);
+                    failure.reason = .unauthorized;
+                    return self.fail(failure);
+                },
             }
         },
     }
@@ -94,7 +100,7 @@ fn open(ptr: *anyopaque, request: *const core.Provider.Request) core.Provider.Er
 
 fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
     const self: *Provider = @ptrCast(@alignCast(ptr));
-    if (self.take()) |event| return event;
+    if (try self.take()) |event| return event;
     if (self.ended) return null;
     const sse = &(self.sse orelse return null);
     const frames_max = sse.budget.remaining() + 1;
@@ -124,7 +130,7 @@ fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
         const decoded = try self.dialect.decode(arena, payload, &self.events);
         if (decoded == .progress) sse.renewIdleWindow();
         if (decoded == .done) self.ended = true;
-        if (self.take()) |event| return event;
+        if (try self.take()) |event| return event;
         if (self.ended) return null;
     }
     return self.endTooLarge();
@@ -142,17 +148,20 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
         return .failed;
     };
     const token = maybe_token orelse {
-        try self.fail(.{ .reason = .unauthorized, .message = "The account has no credential." });
+        try self.credentialFailed(error.NotAuthenticated);
         return .failed;
     };
-    if (!Transport.validHeaderValue(token)) {
+    self.attempted = token;
+    const id = token.account_id orelse "";
+    const valid_id = id.len == 0 or Transport.validHeaderValue(id);
+    if (!Transport.validHeaderValue(token.value) or !valid_id) {
         try self.fail(.{
             .reason = .unauthorized,
             .message = "The credential cannot be a header value.",
         });
         return .failed;
     }
-    var prepared = try self.dialect.prepare(arena, request, token);
+    var prepared = try self.dialect.prepare(arena, request, &token);
     prepared.timeout_ms = self.timeouts.connect_ms;
     const reply = self.transport.open(&prepared) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -189,9 +198,15 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
 }
 
 fn credentialFailed(self: *Provider, err: Credential.Error) core.Provider.Error!void {
+    self.attempted = null;
     switch (err) {
         error.Canceled => return error.Canceled,
         error.OutOfMemory => return error.OutOfMemory,
+        error.CredentialStoreFailed => try self.fail(.{ .reason = .credential_storage }),
+        error.NotAuthenticated => try self.fail(.{
+            .reason = .unauthorized,
+            .message = "The account has no credential.",
+        }),
         error.Rejected => try self.fail(.{
             .reason = .unauthorized,
             .message = "The provider rejected the credential.",
@@ -230,13 +245,13 @@ fn fail(self: *Provider, failure: core.Provider.Failure) error{OutOfMemory}!void
     try self.push(.{ .failed = failure });
 }
 
-fn end(self: *Provider, failure: core.Provider.Failure) error{OutOfMemory}!?core.Provider.Event {
+fn end(self: *Provider, failure: core.Provider.Failure) core.Provider.Error!?core.Provider.Event {
     self.ended = true;
     try self.fail(failure);
     return self.take();
 }
 
-fn endTooLarge(self: *Provider) error{OutOfMemory}!?core.Provider.Event {
+fn endTooLarge(self: *Provider) core.Provider.Error!?core.Provider.Event {
     const message = try self.frame_arena.allocator().print(
         "The reply exceeded {d} MiB.",
         .{self.bytes_max >> 20},
@@ -248,10 +263,15 @@ fn push(self: *Provider, event: core.Provider.Event) error{OutOfMemory}!void {
     try self.events.append(self.frame_arena.allocator(), event);
 }
 
-fn take(self: *Provider) ?core.Provider.Event {
+fn take(self: *Provider) std.Io.Cancelable!?core.Provider.Event {
     if (self.event_index >= self.events.items.len) return null;
     defer self.event_index += 1;
-    return self.events.items[self.event_index];
+    var event = self.events.items[self.event_index];
+    if (event == .failed and event.failed.reason == .unauthorized) {
+        const attempted = if (self.attempted) |*token| token else null;
+        if (try self.credential.reject(attempted)) event.failed.reason = .sign_in_required;
+    }
+    return event;
 }
 
 fn clearFrame(self: *Provider) void {
@@ -269,6 +289,7 @@ fn release(self: *Provider) void {
     if (self.sse) |*sse| sse.deinit();
     self.sse = null;
     self.closeTransport();
+    self.attempted = null;
     _ = self.arena.reset(.retain_capacity);
     self.clearFrame();
     self.ended = false;
@@ -442,6 +463,10 @@ test "a renewal that fails after a 401 reports the failure of the credential" {
         .{
             .failure = error.Rejected,
             .trace = "failed:unauthorized|-|The provider rejected the credential.\n",
+        },
+        .{
+            .failure = error.CredentialStoreFailed,
+            .trace = "failed:credential_storage|-|\n",
         },
         .{
             .failure = error.Network,
@@ -763,6 +788,8 @@ fn sessionOwns(reason: core.Provider.Failure.Reason) bool {
     return switch (reason) {
         .empty_reply, .too_many_tool_calls, .concurrency_unavailable, .interrupted => true,
         .unauthorized,
+        .sign_in_required,
+        .credential_storage,
         .rate_limited,
         .quota_exhausted,
         .overloaded,

@@ -2,6 +2,7 @@ const std = @import("std");
 
 const core = @import("core");
 
+const Credential = @import("Credential.zig");
 const Transport = @import("Transport.zig");
 
 const Dialect = @This();
@@ -14,7 +15,7 @@ pub const VTable = struct {
         ptr: *anyopaque,
         arena: std.mem.Allocator,
         request: *const core.Provider.Request,
-        token: []const u8,
+        token: *const Credential.Token,
     ) error{OutOfMemory}!Transport.Request,
     failure: *const fn (
         ptr: *anyopaque,
@@ -139,7 +140,7 @@ pub fn prepare(
     self: Dialect,
     arena: std.mem.Allocator,
     request: *const core.Provider.Request,
-    token: []const u8,
+    token: *const Credential.Token,
 ) error{OutOfMemory}!Transport.Request {
     return self.vtable.prepare(self.ptr, arena, request, token);
 }

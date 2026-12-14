@@ -1472,7 +1472,7 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome) !void {
                 const account = self.choice.account orelse return;
                 const target = self.registryTarget(account, self.activeServer(account)) orelse
                     return;
-                if (try self.rejectCredential(&target)) try self.recordEvent(&.{
+                if (try self.rejectKey(&target)) try self.recordEvent(&.{
                     .credential_reloaded = .{
                         .account = account,
                         .next = if (self.choice.model != null)
@@ -1497,42 +1497,9 @@ fn offerRetry(self: *Controller, failure: *const core.Provider.Failure) !void {
     self.offer = .{ .retry = request };
 }
 
-fn rejectCredential(self: *Controller, target: *const accounts.Registry.Target) !bool {
-    const account = target.account;
-    switch (accounts.Account.table[account].credential) {
-        .login => {},
-        .key => return self.rejectKey(target),
-    }
-    var maybe_removal_error: ?accounts.oauth.store.Error = null;
-    const recovered = self.account_registry.invalidate(account) catch |err| switch (err) {
-        error.AccountHasNoRefreshCredential => return false,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |removal_error| failure: {
-            maybe_removal_error = removal_error;
-            break :failure false;
-        },
-    };
-    const active = self.choice.isActive(account);
-    if (active) self.clients.close();
-    if (recovered) {
-        if (active) try self.sync();
-    } else {
-        if (maybe_removal_error) |removal_error| try self.recordEvent(&.{
-            .credential_unremoved = .{ .account = account, .cause = @errorName(removal_error) },
-        });
-        if (active) {
-            try self.handOff(account, .{ .rejected = true });
-        } else try self.recordEvent(&.{ .signed_out = .{
-            .account = account,
-            .rejected = true,
-            .next = .unchanged,
-        } });
-    }
-    return recovered;
-}
-
 fn rejectKey(self: *Controller, target: *const accounts.Registry.Target) !bool {
     const account = target.account;
+    if (accounts.Account.table[account].hasLogin()) return false;
     if (!try self.account_registry.reloadKey(target)) {
         try self.recordEvent(&.{ .key_rejected = .{ .account = account, .key = .saved } });
         return false;
@@ -1547,7 +1514,7 @@ fn rejectKey(self: *Controller, target: *const accounts.Registry.Target) !bool {
 fn handOff(
     self: *Controller,
     account: usize,
-    options: struct { rejected: bool, server: ?[]const u8 = null },
+    server: ?[]const u8,
 ) !void {
     const kept = self.account_registry.isAuthenticated(account);
     self.adopt(if (kept) account else self.account_registry.firstAuthenticated());
@@ -1558,8 +1525,7 @@ fn handOff(
         .{ .use = self.currentUse() };
     try self.recordEvent(&.{ .signed_out = .{
         .account = account,
-        .server = options.server,
-        .rejected = options.rejected,
+        .server = server,
         .next = next,
     } });
     if (next == .none) self.emit(&.no_account);
@@ -1739,20 +1705,20 @@ fn finishFetch(self: *Controller, ended: *const accounts.Registry.Event.FetchEnd
     if (fetch.account != ended.account or !sameServer(&fetch.server, &ended.server)) return;
     const server = nameText(&fetch.server);
     self.work = .idle;
-    if (self.choice.isActive(fetch.account)) {
+    const refresh = &ended.refresh;
+    if (refresh.credential_failure == null and self.choice.isActive(fetch.account)) {
         self.clients.close();
         try self.sync();
     }
     if (fetch.canceled) return self.endFetch(&fetch, false);
-    const refresh = &ended.refresh;
     if (refresh.models_error) |err| std.debug.assert(err != error.Canceled);
     if (Record.Event.fromRefresh(fetch.account, server, refresh)) |report|
         try self.recordEvent(&report);
     self.endFetch(&fetch, refresh.models_error == null);
     const err = refresh.models_error orelse return;
-    if (err != error.TokenGrantRejected and err != error.ModelListUnauthorized) return;
+    if (err != error.ModelListUnauthorized or refresh.credential_failure != null) return;
     const target: accounts.Registry.Target = .{ .account = fetch.account, .server = fetch.server };
-    if (try self.rejectCredential(&target)) try self.recordEvent(&.{ .credential_reloaded = .{
+    if (try self.rejectKey(&target)) try self.recordEvent(&.{ .credential_reloaded = .{
         .account = fetch.account,
         .next = .{ .step = self.stepOf(fetch.account) },
     } });
@@ -1770,13 +1736,12 @@ fn logoutAccount(self: *Controller, target: *const accounts.Registry.Target) !vo
     };
     const was_active = active and
         (serves_choice or !self.account_registry.isAuthenticated(account));
-    if (!was_active) return self.recordEvent(&.{ .signed_out = .{
+    if (was_active) return self.handOff(account, server);
+    try self.recordEvent(&.{ .signed_out = .{
         .account = account,
         .server = server,
-        .rejected = false,
         .next = .unchanged,
     } });
-    try self.handOff(account, .{ .rejected = false, .server = server });
 }
 
 fn setNotice(self: *Controller, event: *const Record.Event) !void {
@@ -3662,86 +3627,244 @@ fn expectRequest(rig: *const testing.Rig, index: usize, text: []const u8) !void 
     try testing.expectContains(rig.transport.requests.items[index], text);
 }
 
-test "a rejected plan credential selects the next account or reports no account" {
-    const key = accounts.testing.openai;
-    const cases = [_]struct {
-        authenticated: bool,
-        model: bool,
-        next: Record.Event.SignedOut.Next,
-    }{
-        .{
-            .authenticated = true,
-            .model = true,
-            .next = .{ .use = .{ .model = .{ .account = key, .model = "gpt-5.6-sol" } } },
-        },
-        .{
-            .authenticated = true,
-            .model = false,
-            .next = .{ .use = .{ .account = .{ .account = key, .step = .fetch_models } } },
-        },
-        .{ .authenticated = false, .model = false, .next = .none },
-    };
-    for (cases) |case| {
-        var options = plan_options;
-        options.authenticated = case.authenticated;
-        options.replies = &.{ rejected_reply, rejected_reply };
-        if (case.model) options.models = &.{
-            .{ .account = accounts.testing.openai_codex, .names = &.{"gpt-5.6-sol"} },
-            .{ .account = accounts.testing.openai, .names = &.{"gpt-5.6-sol"} },
-        };
-        var rig: testing.Rig = undefined;
-        try rig.init(&options);
-        defer rig.deinit();
-        try rig.tree.write(".drinky/auth.json", accounts.testing.planStore("second"));
-        _ = rig.send(&.{ .send_message = "hello" });
-        var no_account = false;
-        for (0..4096) |_| {
-            const event = try rig.next();
-            defer event.deinit(std.testing.allocator);
-            if (event == .no_account) no_account = true;
-            if (event == .turn_ended) break;
-        } else return error.TestExpectedEnd;
-        for (rig.events.items[rig.taken..]) |*event| {
-            if (event.* == .no_account) no_account = true;
+test "a Console 401 reports no rejection of a user-entered key" {
+    const account = accounts.testing.anthropic_console;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .selected_account = account,
+        .keys = &.{.{ "anthropic-console", "sk-a" }},
+        .models = &.{.{ .account = account, .names = &.{"claude-fable-5"} }},
+        .replies = &.{rejected_reply},
+    });
+    defer rig.deinit();
+    try std.testing.expect(rig.send(&.{ .send_message = "hello" }).accepted());
+    try rig.expectTurn(.failed);
+    const ended = try rig.snapshot();
+    defer ended.deinit(std.testing.allocator);
+    const failed = testing.eventOf(ended.records, .request_failed).?;
+    try std.testing.expectEqual(.unauthorized, failed.reason);
+    try std.testing.expect(testing.eventOf(ended.records, .key_rejected) == null);
+}
+
+test "xAI quota uses a fresh token and a failure keeps the reply, account, and models" {
+    const Clock = struct {
+        var stream: providers.testing.FakeTransport.Hold = undefined;
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .real) return std.testing.io.vtable.now(userdata, clock);
+            return .{ .nanoseconds = if (stream.reached.isSet()) std.time.ns_per_s else 0 };
         }
-        try std.testing.expectEqual(!case.authenticated, no_account);
-        const ended = try rig.snapshot();
-        defer ended.deinit(std.testing.allocator);
-        try std.testing.expectEqualDeep(Record.Event.SignedOut{
-            .account = accounts.testing.openai_codex,
-            .rejected = true,
-            .next = case.next,
-        }, testing.eventOf(ended.records, .signed_out).?);
-        try std.testing.expectEqual(
-            if (case.authenticated) @as(?usize, accounts.testing.openai) else null,
-            ended.state.choice.account,
-        );
-        try std.testing.expect((ended.state.choice.model != null) == case.model);
-        try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
-        try expectRequest(&rig, 0, "authorization: Bearer access-first\n");
-        try expectRequest(&rig, 1, "authorization: Bearer access-second\n");
+    };
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.xai_grok;
+    const Reading = enum { reported, grant_rejected, save_failed, billing_failed };
+    for (std.enums.values(Reading)) |reading| {
+        Clock.stream = .{ .io = std.testing.io, .released = .is_set };
+        var vtable = std.testing.io.vtable.*;
+        vtable.now = Clock.now;
+        if (reading == .save_failed) vtable.dirRename = refuseCredentialRename;
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{
+            .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable },
+            .selected_account = account,
+            .store =
+            \\{"xai-grok":{"access":"first","refresh":"stored","expires_ms":1000}}
+            ,
+            .models = &.{.{ .account = account, .names = &.{"grok"} }},
+            .replies = &.{
+                .{ .hold = &Clock.stream, .body = providers.testing.reply_stream },
+                if (reading == .grant_rejected)
+                    .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" }
+                else
+                    .{ .body = "{\"access_token\":\"fresh\",\"refresh_token\":\"next\"}" },
+                .{
+                    .status = if (reading == .billing_failed) .service_unavailable else .ok,
+                    .body = "{\"config\":{\"creditUsagePercent\":37}}",
+                },
+            },
+        });
+        defer rig.deinit();
+        const dir = rig.tree.tmp.dir;
+        const path = ".drinky/models.json";
+        const before = try dir.readFileAlloc(std.testing.io, path, gpa, .unlimited);
+        defer gpa.free(before);
+        try std.testing.expect(rig.send(&.{ .send_message = "hello" }).accepted());
+        const ended = try rig.turnEnd();
+        defer ended.outcome.deinit(gpa);
+        defer gpa.free(ended.answer);
+        try std.testing.expect(ended.outcome == .stopped);
+        try std.testing.expectEqualStrings("done", ended.answer);
+        const snapshot = try rig.snapshot();
+        defer snapshot.deinit(gpa);
+        try std.testing.expect(snapshot.state.choice.usesModel(account, "grok"));
+        const models = rig.controller.listModels(account);
+        try std.testing.expectEqual(1, models.len);
+        try std.testing.expectEqualStrings("grok", models[0].name);
+        const after = try dir.readFileAlloc(std.testing.io, path, gpa, .unlimited);
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
+        const requests = rig.transport.requests.items;
+        switch (reading) {
+            .reported, .billing_failed => {
+                try std.testing.expectEqual(3, requests.len);
+                try expectRequest(&rig, 2, "GET https://cli-chat-proxy.grok.com/v1/billing");
+                try expectRequest(&rig, 2, "authorization: Bearer fresh\n");
+            },
+            .grant_rejected, .save_failed => try std.testing.expectEqual(2, requests.len),
+        }
+        try expectRequest(&rig, 0, "authorization: Bearer first\n");
+        try expectRequest(&rig, 1, "POST https://auth.x.ai/oauth2/token\n");
+        const quota = snapshot.statistics.quota;
+        if (reading == .reported) {
+            try std.testing.expectEqual(37, quota.?.value.primary.?.used_percent);
+        } else try std.testing.expect(quota == null);
     }
 }
 
-test "a rejected refresh during a model fetch reports no account and allows a sign-in" {
+test "a failed OAuth refresh keeps the target and its models" {
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.openai_codex;
+    const body = try planRefreshBody(gpa);
+    defer gpa.free(body);
+    const Failure = enum { signed_out, rejected, spent, unreadable };
+    for (std.enums.values(Failure)) |failure| {
+        var vtable = std.testing.io.vtable.*;
+        if (failure == .spent) vtable.dirRename = refuseCredentialRename;
+        var options = plan_options;
+        options.io.vtable = &vtable;
+        options.authenticated = true;
+        options.store = testing.expired_plan_store;
+        const grant: providers.testing.FakeTransport.Reply = switch (failure) {
+            .signed_out, .unreadable => .{},
+            .rejected => .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
+            .spent => .{ .body = body },
+        };
+        options.replies = &.{grant};
+        var rig: testing.Rig = undefined;
+        try rig.init(&options);
+        defer rig.deinit();
+        switch (failure) {
+            .signed_out => try rig.tree.write(".drinky/auth.json", "{}"),
+            .unreadable => try rig.tree.write(".drinky/auth.json", "not json"),
+            .rejected, .spent => {},
+        }
+        try std.testing.expect(rig.send(&.{ .send_message = "hello" }).accepted());
+        try rig.expectTurn(.failed);
+        const ended = try rig.snapshot();
+        defer ended.deinit(gpa);
+        try std.testing.expectEqual(account, ended.state.choice.account);
+        try std.testing.expectEqualStrings("gpt-5.6-sol", ended.state.choice.modelName().?);
+        try std.testing.expect(testing.eventOf(ended.records, .signed_out) == null);
+        try std.testing.expectEqual(1, rig.controller.listModels(account).len);
+        const failed = testing.eventOf(ended.records, .request_failed).?;
+        try std.testing.expectEqual(switch (failure) {
+            .spent, .unreadable => core.Provider.Failure.Reason.credential_storage,
+            .rejected, .signed_out => .sign_in_required,
+        }, failed.reason);
+        const selection = rig.send(&.{ .select_account = account });
+        try std.testing.expect(selection.accepted() and selection.operation == null);
+    }
+}
+
+test "selecting the active login account keeps the resumed model for a retry" {
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.openai_codex;
     var options = plan_options;
+    options.config = testing.config_resume;
+    options.saving = .resumable;
+    options.models = &.{.{ .account = account, .names = &.{ "gpt-one", "gpt-two" } }};
     options.store = testing.expired_plan_store;
     options.replies = &.{
-        .{ .status = .unauthorized, .body = "{\"error\":{\"code\":\"refresh_token_reused\"}}" },
-        .{ .body = "{\"data\":[]}" },
+        .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .body = providers.testing.reply_stream },
     };
     var rig: testing.Rig = undefined;
     try rig.init(&options);
     defer rig.deinit();
-    const operation = try startPlanFetch(&rig);
-    try expectFetchEnd(&rig, operation, false);
-    const lost = try rig.eventOf(.no_account);
-    lost.deinit(std.testing.allocator);
-    const selection = rig.send(&.{ .select_account = accounts.testing.openai_codex });
-    try std.testing.expect(selection.accepted());
-    const signing_in = try rig.state(.sign_in);
-    defer signing_in.deinit(std.testing.allocator);
-    try std.testing.expectEqual(accounts.testing.openai_codex, signing_in.work.sign_in.account);
+    try std.testing.expect(rig.send(&.{ .send_message = "hello" }).accepted());
+    try rig.expectTurn(.failed);
+    const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(path);
+    var project_state = try accounts.State.open(gpa, std.testing.io, &.{
+        .directories = rig.created.directories,
+        .project = rig.tree.root,
+    });
+    defer project_state.deinit();
+    try project_state.record(account, "gpt-two", .high);
+    try rig.tree.write(".drinky/auth.json", accounts.testing.planStore("second"));
+    try rig.restart(.{ .@"resume" = path });
+    const remembered = rig.controller.listAccounts()[account].remembered.?;
+    try std.testing.expectEqualStrings("gpt-two", remembered.model);
+    const selection = rig.send(&.{ .select_account = account });
+    try std.testing.expect(selection.accepted() and selection.operation == null);
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.resumed);
+    try std.testing.expectEqual(account, resumed.state.notice.?.account_active);
+    try std.testing.expect(resumed.state.choice.usesModel(account, "gpt-one"));
+    try std.testing.expect(rig.send(&.retry).accepted());
+    try rig.expectTurn(.stopped);
+    try expectRequest(&rig, 1, "\"model\":\"gpt-one\"");
+    try expectRequest(&rig, 1, "authorization: Bearer access-second\n");
+}
+
+test "a fresh session can sign out and sign in after a rejected headless grant" {
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.openai_codex;
+    const access = try accounts.testing.fakeJwt(gpa,
+        \\{"exp":4102444800,"https://api.openai.com/auth":{"chatgpt_account_id":"new-id"}}
+    );
+    defer gpa.free(access);
+    const body = try gpa.print("{{\"access_token\":\"{s}\",\"refresh_token\":\"new\"}}", .{access});
+    defer gpa.free(body);
+    var options = plan_options;
+    options.startup = .{ .run = .{
+        .model = "openai-codex/gpt-5.6-sol",
+        .effort = .high,
+        .prompt = "check",
+    } };
+    options.store = testing.expired_plan_store;
+    options.authenticated = true;
+    options.selected_account = accounts.testing.openai;
+    options.replies = &.{
+        .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .body = body },
+    };
+    var rig: testing.Rig = undefined;
+    try rig.init(&options);
+    defer rig.deinit();
+    try rig.expectTurn(.failed);
+    rig.created.startup = .session;
+    try rig.restart(.unresumable);
+    const initial = try rig.snapshot();
+    defer initial.deinit(gpa);
+    try std.testing.expectEqual(accounts.testing.openai, initial.state.choice.account);
+    try std.testing.expectEqual(1, rig.controller.listModels(account).len);
+    try std.testing.expect(rig.send(&.{ .sign_out = .{ .account = account } }).accepted());
+    try std.testing.expectEqual(0, rig.controller.listModels(account).len);
+    const selection = rig.send(&.{ .select_account = account });
+    try std.testing.expect(selection.operation != null);
+    const callback = try rig.callbackUrl();
+    defer gpa.free(callback);
+    try std.testing.expect(rig.send(&.{ .submit_callback = .{
+        .operation = selection.operation.?,
+        .line = callback,
+    } }).accepted());
+    const ended = try rig.eventOf(.sign_in_ended);
+    try std.testing.expect(ended.sign_in_ended.signed_in);
+    try std.testing.expectEqual(account, ended.sign_in_ended.account);
+    try std.testing.expectEqual(0, rig.controller.listModels(account).len);
+}
+
+fn refuseCredentialRename(
+    userdata: ?*anyopaque,
+    source: std.Io.Dir,
+    old: []const u8,
+    target: std.Io.Dir,
+    new: []const u8,
+) std.Io.Dir.RenameError!void {
+    if (std.mem.endsWith(u8, new, "auth.json")) return error.AccessDenied;
+    return std.testing.io.vtable.dirRename(userdata, source, old, target, new);
 }
 
 test "a model fetch renews a rejected access token once and lists the models" {
@@ -3840,7 +3963,7 @@ test "a model fetch replacement updates the next turn after each outcome" {
     }
 }
 
-test "a model fetch that rejects the renewed token reports no account without another renewal" {
+test "a second model list rejection stops discovery and keeps the selected model" {
     const gpa = std.testing.allocator;
     const refresh_body = try planRefreshBody(gpa);
     defer gpa.free(refresh_body);
@@ -3849,19 +3972,28 @@ test "a model fetch that rejects the renewed token reports no account without an
         rejected_reply,
         .{ .body = refresh_body },
         rejected_reply,
-        .{ .body = "{\"data\":[]}" },
     };
     var rig: testing.Rig = undefined;
     try rig.init(&options);
     defer rig.deinit();
     const operation = try startPlanFetch(&rig);
     try expectFetchEnd(&rig, operation, false);
-    const lost = try rig.eventOf(.no_account);
-    lost.deinit(gpa);
+    try std.testing.expectEqual(3, rig.transport.requests.items.len);
+    try expectFetchEnd(&rig, try startPlanFetch(&rig), false);
+    try std.testing.expectEqual(3, rig.transport.requests.items.len);
     const ended = try rig.snapshot();
     defer ended.deinit(gpa);
-    try std.testing.expectEqual(@as(?usize, null), ended.state.choice.account);
-    try std.testing.expectEqual(@as(usize, 4), rig.transport.requests.items.len);
+    try std.testing.expectEqual(accounts.testing.openai_codex, ended.state.choice.account);
+    try std.testing.expectEqualStrings("gpt-5.6-sol", ended.state.choice.modelName().?);
+    try std.testing.expectEqualStrings(
+        "ModelListUnauthorized",
+        testing.eventOf(ended.records, .models_unfetched).?.cause,
+    );
+    try std.testing.expectEqual(1, rig.controller.listModels(accounts.testing.openai_codex).len);
+    try std.testing.expect(rig.send(&.{ .sign_out = .{
+        .account = accounts.testing.openai_codex,
+    } }).accepted());
+    try std.testing.expectEqual(0, rig.controller.listModels(accounts.testing.openai_codex).len);
 }
 
 test "an uncertain model-fetch refresh failure keeps the account and a later fetch recovers" {
@@ -3912,7 +4044,6 @@ test "a rejected model fetch of another account keeps the active account usable"
     };
     options.replies = &.{
         .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
-        .{ .body = "{\"data\":[]}" },
         .{ .body = providers.testing.reply_stream },
     };
     var rig: testing.Rig = undefined;
@@ -3926,43 +4057,14 @@ test "a rejected model fetch of another account keeps the active account usable"
         @as(?usize, accounts.testing.openai),
         ended.state.choice.account,
     );
-    try std.testing.expectEqualDeep(Record.Event.SignedOut{
-        .account = accounts.testing.openai_codex,
-        .rejected = true,
-        .next = .unchanged,
-    }, testing.eventOf(ended.records, .signed_out).?);
+    const failed = testing.eventOf(ended.records, .models_unfetched).?;
+    try std.testing.expectEqual(.sign_in_required, failed.credential_failure);
+    try std.testing.expectEqual(accounts.testing.openai_codex, failed.account);
+    try std.testing.expectEqualStrings("TokenGrantRejected", failed.cause);
+    try std.testing.expectEqual(1, rig.controller.listModels(failed.account).len);
     _ = rig.send(&.{ .send_message = "hello" });
     try rig.expectTurn(.stopped);
-    try expectRequest(&rig, 2, "authorization: Bearer sk-openai\n");
-}
-
-test "a rejected model fetch adopts a credential that another instance saved meanwhile" {
-    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
-    var options = plan_options;
-    options.store = testing.expired_plan_store;
-    options.replies = &.{
-        .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
-        .{ .body = "{\"data\":[]}", .hold = &hold },
-    };
-    var rig: testing.Rig = undefined;
-    try rig.init(&options);
-    defer rig.deinit();
-    defer hold.released.set(std.testing.io);
-    const operation = try startPlanFetch(&rig);
-    try hold.reached.wait(std.testing.io);
-    try rig.tree.write(".drinky/auth.json", accounts.testing.planStore("second"));
-    hold.released.set(std.testing.io);
-    try expectFetchEnd(&rig, operation, false);
-    const ended = try rig.snapshot();
-    defer ended.deinit(std.testing.allocator);
-    try std.testing.expectEqual(
-        @as(?usize, accounts.testing.openai_codex),
-        ended.state.choice.account,
-    );
-    try std.testing.expectEqual(Record.Event.Reload{
-        .account = accounts.testing.openai_codex,
-        .next = .{ .step = .fetch_models },
-    }, testing.eventOf(ended.records, .credential_reloaded).?);
+    try expectRequest(&rig, 1, "authorization: Bearer sk-openai\n");
 }
 
 test "a cancel ends the credential renewal of a model fetch and keeps the account" {
@@ -4289,32 +4391,87 @@ test "a model selection switches the account and the model without a picker" {
     } }, testing.eventOf(switched.records, .use_changed).?);
 }
 
-test "a rejected plan credential yields to the credential that another instance saved" {
-    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
-    var held_rejection = rejected_reply;
-    held_rejection.hold = &hold;
+test "a Codex retry refuses invalid headers without deleting the adopted grant" {
+    const gpa = std.testing.allocator;
+    inline for (.{
+        \\"access":"","account_id":"id"
+        ,
+        \\"access":"second","account_id":"id\r\nx-injected: 1"
+        ,
+    }) |fields| {
+        var options = plan_options;
+        options.replies = &.{rejected_reply};
+        var rig: testing.Rig = undefined;
+        try rig.init(&options);
+        defer rig.deinit();
+        try rig.tree.write(
+            ".drinky/auth.json",
+            "{\"openai-codex\":{\"refresh\":\"new\",\"expires_ms\":4102444800000," ++
+                fields ++ "}}",
+        );
+        try std.testing.expect(rig.send(&.{ .send_message = "hello" }).accepted());
+        try rig.expectTurn(.failed);
+        try std.testing.expectEqual(1, rig.transport.requests.items.len);
+        const ended = try rig.snapshot();
+        defer ended.deinit(gpa);
+        const failure = testing.eventOf(ended.records, .request_failed).?;
+        try std.testing.expectEqual(.sign_in_required, failure.reason);
+        var saved: accounts.testing.Rig = undefined;
+        try saved.init(gpa, std.testing.io, &.{ .home = rig.tree.root });
+        defer saved.deinit();
+        try std.testing.expect(saved.registry.isAuthenticated(accounts.testing.openai_codex));
+        try std.testing.expect(saved.registry.offersModel(accounts.testing.openai_codex));
+    }
+}
+
+test "a late second 401 cannot remove the grant of a concurrent refresh" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.openai_codex;
+    var rejection: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var late = rejected_reply;
+    late.hold = &rejection;
+    late.body = "{\"error\":{\"code\":\"server_error\"}}";
     var options = plan_options;
-    options.replies = &.{ rejected_reply, held_rejection };
+    options.replies = &.{ rejected_reply, late, .{ .body = providers.testing.reply_stream } };
     var rig: testing.Rig = undefined;
     try rig.init(&options);
     defer rig.deinit();
-    defer hold.released.set(std.testing.io);
-    try rig.tree.write(".drinky/auth.json", accounts.testing.planStore("second"));
-    _ = rig.send(&.{ .send_message = "hello" });
-    try hold.reached.wait(std.testing.io);
-    try rig.tree.write(".drinky/auth.json", accounts.testing.planStore("third"));
-    hold.released.set(std.testing.io);
-    try rig.expectTurn(.failed);
-    const snapshot = try rig.snapshot();
-    defer snapshot.deinit(std.testing.allocator);
-    try std.testing.expectEqual(
-        @as(?usize, accounts.testing.openai_codex),
-        snapshot.state.choice.account,
+    defer rejection.released.set(io);
+    try rig.tree.write(".drinky/auth.json",
+        \\{"openai-codex":{"access":"second","refresh":"new","expires_ms":4102444800000,
+        \\                 "account_id":"account-2"}}
     );
-    try std.testing.expectEqual(Record.Event.Reload{
-        .account = accounts.testing.openai_codex,
-        .next = .retry_turn,
-    }, testing.eventOf(snapshot.records, .credential_reloaded).?);
+    try std.testing.expect(rig.send(&.{ .send_message = "hello" }).accepted());
+    try rejection.reached.wait(io);
+
+    const body = try planRefreshBody(gpa);
+    defer gpa.free(body);
+    var grant: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var other: accounts.testing.Rig = undefined;
+    try other.init(gpa, io, &.{ .home = rig.tree.root, .replies = &.{
+        rejected_reply,
+        .{ .body = body, .hold = &grant },
+        .{ .body = testing.plan_models_body },
+        .{ .body = accounts.testing.metadataDocument("gpt-next", "responses") },
+    } });
+    defer other.deinit();
+    defer grant.released.set(io);
+    try other.registry.start();
+    try other.registry.send(&.{ .fetch = .{ .account = account } });
+    try grant.reached.wait(io);
+    rejection.released.set(io);
+    try rig.expectTurn(.failed);
+    try expectRequest(&rig, 0, "POST https://chatgpt.com/backend-api/codex/responses\n");
+    try expectRequest(&rig, 0, "authorization: Bearer access-first\n");
+    try expectRequest(&rig, 0, "chatgpt-account-id: account-1\n");
+    try expectRequest(&rig, 1, "authorization: Bearer second\n");
+    try expectRequest(&rig, 1, "chatgpt-account-id: account-2\n");
+    grant.released.set(io);
+    try other.recorder.expect("fetch_ended:openai-codex:1");
+    try std.testing.expect(rig.send(&.{ .send_message = "again" }).accepted());
+    try rig.expectTurn(.stopped);
+    try expectRequest(&rig, 2, "authorization: Bearer e30.");
 }
 
 test "a resume restores the conversation, the transcript, the choice, and the interface state" {

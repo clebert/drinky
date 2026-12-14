@@ -146,12 +146,14 @@ fn read(self: *Key, gpa: std.mem.Allocator) store.Error!?[]u8 {
     return try gpa.dupe(u8, value);
 }
 
-fn token(ptr: *anyopaque, gpa: std.mem.Allocator) providers.Credential.Error!?[]const u8 {
+fn token(
+    ptr: *anyopaque,
+    gpa: std.mem.Allocator,
+) providers.Credential.Error!?providers.Credential.Token {
     const self: *Key = @ptrCast(@alignCast(ptr));
-    return self.copy(gpa);
+    return .{ .value = try self.copy(gpa) orelse return null };
 }
 
-fn renew(ptr: *anyopaque) providers.Credential.Error!bool {
-    _ = ptr;
+fn renew(_: *anyopaque, _: *const providers.Credential.Token) providers.Credential.Error!bool {
     return false;
 }

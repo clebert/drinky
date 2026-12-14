@@ -9,7 +9,11 @@ const callback = @import("callback.zig");
 const login = @import("login.zig");
 const wire = @import("wire.zig");
 
-pub const SignInError = login.ReceiveError || wire.Error || error{StateMismatch};
+const refresh_lock_default: json_store.LockOptions = .{ .wait_ms = 5 * std.time.ms_per_s };
+const commit_lock_wait_ms = 2 * std.time.ms_per_s;
+
+pub const SignInError = login.ReceiveError || wire.Error || json_store.SaveError ||
+    error{StateMismatch};
 
 pub const Error = json_store.SaveError || error{ BadCredentials, NotAuthenticated };
 
@@ -39,54 +43,21 @@ pub const Options = struct {
     link: wire.Link,
 };
 
-pub const TokenError = wire.Error || error{NotAuthenticated};
+pub const TokenError = wire.Error || Block;
 
-fn Bearer(comptime Auth: type) type {
-    return struct {
-        const vtable: providers.Credential.VTable = .{
-            .token = bearerToken,
-            .renew = renewToken,
-        };
-
-        fn bearerToken(
-            ptr: *anyopaque,
-            gpa: std.mem.Allocator,
-        ) providers.Credential.Error!?[]const u8 {
-            const self: *Auth = @ptrCast(@alignCast(ptr));
-            return self.accessToken(gpa) catch |err| {
-                if (err == error.NotAuthenticated) return null;
-                return credentialError(err);
-            };
-        }
-
-        fn renewToken(ptr: *anyopaque) providers.Credential.Error!bool {
-            const self: *Auth = @ptrCast(@alignCast(ptr));
-            return self.renew() catch |err| credentialError(err);
-        }
-    };
-}
-
-fn Key(comptime Auth: type) type {
-    return struct {
-        const vtable: providers.Credential.VTable = .{ .token = apiKey, .renew = renewKey };
-
-        fn apiKey(ptr: *anyopaque, gpa: std.mem.Allocator) providers.Credential.Error!?[]const u8 {
-            const self: *Auth = @ptrCast(@alignCast(ptr));
-            return self.apiKey(gpa);
-        }
-
-        fn renewKey(ptr: *anyopaque) providers.Credential.Error!bool {
-            _ = ptr;
-            return false;
-        }
-    };
-}
+const Block = error{
+    BadCredentials,
+    NotAuthenticated,
+    TokenGrantRejected,
+    CredentialStoreFailed,
+};
 
 fn credentialError(failure: TokenError) providers.Credential.Error {
     return switch (failure) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
-        error.NotAuthenticated,
+        error.CredentialStoreFailed => error.CredentialStoreFailed,
+        error.NotAuthenticated => error.NotAuthenticated,
         error.BadCredentials,
         error.TokenGrantRejected,
         error.BadDeviceResponse,
@@ -119,6 +90,24 @@ fn openStore(gpa: std.mem.Allocator, io: std.Io, path: []const u8) Error!?json_s
     };
 }
 
+fn beforeGrantError(err: Error) TokenError {
+    return if (err == error.StoreBusy) error.TokenServiceUnavailable else storageError(err);
+}
+
+fn storageError(err: Error) TokenError {
+    return switch (err) {
+        error.Canceled, error.OutOfMemory, error.NotAuthenticated => |known| known,
+        else => error.CredentialStoreFailed,
+    };
+}
+
+pub fn refreshLockPath(
+    gpa: std.mem.Allocator,
+    options: *const struct { path: []const u8, account: []const u8 },
+) error{OutOfMemory}![]u8 {
+    return gpa.print("{s}.{s}.lock", .{ options.path, options.account });
+}
+
 pub fn Store(comptime Flow: type) type {
     return struct {
         gpa: std.mem.Allocator,
@@ -127,10 +116,8 @@ pub fn Store(comptime Flow: type) type {
         path: []const u8,
         account: []const u8,
         tokens: ?Tokens,
-        refresh_stored: ?[]const u8,
-        refresh_rejected: ?[]const u8,
-        save_pending: bool,
-        mutex: std.Io.Mutex,
+        status: Status,
+        permit: std.Io.Semaphore,
 
         const Self = @This();
 
@@ -141,9 +128,39 @@ pub fn Store(comptime Flow: type) type {
             .api_key => ApiKey,
         };
 
-        const credential_vtable = switch (Flow.secret) {
-            .access_token => Bearer(Self).vtable,
-            .api_key => Key(Self).vtable,
+        const Attempt = struct {
+            rejected: ?*const providers.Credential.Token = null,
+            failure: ?Block = null,
+        };
+
+        const Grant = union(enum) { pending, failed, received: *const Tokens };
+
+        const Status = union(enum) { ready, renew, access_only: Denial, blocked: Denial };
+
+        const Denial = enum {
+            signed_out,
+            access_rejected,
+            grant_rejected,
+            access_unsaved,
+            rotation_unsaved,
+
+            fn cause(self: Denial) Block {
+                return switch (self) {
+                    .signed_out => error.NotAuthenticated,
+                    .access_rejected => error.BadCredentials,
+                    .grant_rejected => error.TokenGrantRejected,
+                    .access_unsaved, .rotation_unsaved => error.CredentialStoreFailed,
+                };
+            }
+        };
+
+        const credential_vtable: providers.Credential.VTable = .{
+            .token = token,
+            .renew = renew,
+            .reject = switch (Flow.secret) {
+                .access_token => reject,
+                .api_key => null,
+            },
         };
 
         const DevicePoller = struct {
@@ -175,80 +192,175 @@ pub fn Store(comptime Flow: type) type {
                 .path = try json_store.locate(gpa, &options.directories, .auth),
                 .account = options.account,
                 .tokens = null,
-                .refresh_stored = null,
-                .refresh_rejected = null,
-                .save_pending = false,
-                .mutex = .init,
+                .status = .ready,
+                .permit = .{ .permits = 1 },
             };
         }
 
         pub fn deinit(self: *Self) void {
             if (self.tokens) |tokens| tokens.deinit(self.gpa);
-            self.forgetStored();
-            if (self.refresh_rejected) |rejected| self.gpa.free(rejected);
             self.gpa.free(self.path);
         }
 
         pub fn load(self: *Self) Error!bool {
             var file = (try openStore(self.gpa, self.io, self.path)) orelse return false;
             defer file.deinit();
-            return self.loadEntry(&file);
+            const entry = file.checkedEntry(self.account) catch return error.BadCredentials;
+            return self.loadEntry(entry orelse return false);
         }
 
         pub fn reload(self: *Self) Error!void {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.permit.waitUncancelable(self.io);
+            defer self.permit.post(self.io);
             _ = try self.load();
         }
 
         pub fn signedIn(self: *Self) bool {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.permit.waitUncancelable(self.io);
+            defer self.permit.post(self.io);
             return self.tokens != null;
+        }
+
+        fn lockForRequest(self: *Self) std.Io.Cancelable!void {
+            try self.io.checkCancel();
+            try self.permit.wait(self.io);
+        }
+
+        fn reject(
+            ptr: *anyopaque,
+            attempted: *const providers.Credential.Token,
+        ) std.Io.Cancelable!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.rejectBefore(&.unbounded, attempted);
+        }
+
+        pub fn rejectBefore(
+            self: *Self,
+            deadline: *const core.timeout.Deadline,
+            attempted: *const providers.Credential.Token,
+        ) std.Io.Cancelable!void {
+            switch (comptime Flow.secret) {
+                .api_key => unreachable,
+                .access_token => {},
+            }
+            try self.io.checkCancel();
+            if (deadline.expired(self.io)) return;
+            const timeout: std.Io.Timeout = if (deadline.at) |at|
+                .{ .deadline = .{ .clock = .awake, .raw = at } }
+            else
+                .none;
+            self.permit.waitTimeout(self.io, timeout) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Timeout => return,
+            };
+            defer self.permit.post(self.io);
+            if (!deadline.expired(self.io) and self.sameAccess(attempted))
+                self.invalidateAccess(.reject);
+        }
+
+        fn invalidateAccess(self: *Self, action: enum { reject, renew }) void {
+            self.status = switch (self.status) {
+                .access_only, .blocked => |denial| .{ .blocked = denial },
+                .ready, .renew => switch (action) {
+                    .reject => .{ .blocked = .access_rejected },
+                    .renew => .renew,
+                },
+            };
         }
 
         pub fn credential(self: *Self) providers.Credential {
             return .{ .ptr = self, .vtable = &credential_vtable };
         }
 
-        pub fn accessToken(self: *Self, gpa: std.mem.Allocator) TokenError![]const u8 {
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
-            if (self.save_pending) {
-                const protection = self.io.swapCancelProtection(.blocked);
-                defer _ = self.io.swapCancelProtection(protection);
-                self.save() catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
-                };
-            }
-            if (self.tokens == null) return error.NotAuthenticated;
-            if (self.expired()) try self.refresh();
-            return gpa.dupe(u8, self.tokens.?.access);
-        }
-
-        pub fn apiKey(self: *Self, gpa: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
-            return self.copyField("api_key", gpa);
-        }
-
-        pub fn copyField(
-            self: *Self,
-            comptime field: []const u8,
+        fn token(
+            ptr: *anyopaque,
             gpa: std.mem.Allocator,
-        ) error{OutOfMemory}!?[]const u8 {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            const tokens = self.tokens orelse return null;
-            return try gpa.dupe(u8, @field(tokens, field));
+        ) providers.Credential.Error!?providers.Credential.Token {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.accessToken(gpa) catch |err| {
+                if (err == error.NotAuthenticated) return null;
+                return credentialError(err);
+            };
         }
 
-        fn renew(self: *Self) !bool {
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
+        pub fn modelToken(
+            self: *Self,
+            deadline: *const core.timeout.Deadline,
+            secrets: *std.heap.ArenaAllocator,
+            rejected: ?*const providers.Credential.Token,
+        ) TokenError!providers.Credential.Token {
+            var attempt: Attempt = .{ .rejected = rejected };
+            const args = .{ self, secrets.allocator(), &attempt };
+            return deadline.run(self.io, acquire, args, null) catch |err| {
+                if (err == error.Timeout) return attempt.failure orelse err;
+                return err;
+            };
+        }
+
+        pub fn accessToken(
+            self: *Self,
+            gpa: std.mem.Allocator,
+        ) TokenError!providers.Credential.Token {
+            var attempt: Attempt = .{};
+            return self.acquire(gpa, &attempt);
+        }
+
+        fn acquire(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            attempt: *Attempt,
+        ) TokenError!providers.Credential.Token {
+            try self.lockForRequest();
+            defer self.permit.post(self.io);
+            if (self.tokens == null) return error.NotAuthenticated;
+            switch (comptime Flow.secret) {
+                .api_key => return .{ .value = try gpa.dupe(u8, self.tokens.?.api_key) },
+                .access_token => try self.prepare(attempt),
+            }
+            const tokens = &self.tokens.?;
+            const value = try gpa.dupe(u8, tokens.access);
+            errdefer gpa.free(value);
+            return .{
+                .value = value,
+                .account_id = if (@hasField(Tokens, "account_id"))
+                    try gpa.dupe(u8, tokens.account_id)
+                else
+                    null,
+            };
+        }
+
+        fn renew(
+            ptr: *anyopaque,
+            attempted: *const providers.Credential.Token,
+        ) providers.Credential.Error!bool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            switch (comptime Flow.secret) {
+                .api_key => return false,
+                .access_token => {},
+            }
+            try self.lockForRequest();
+            defer self.permit.post(self.io);
             if (self.tokens == null) return false;
-            if (try self.adoptStored()) return true;
-            try self.refresh();
+            var attempt: Attempt = .{ .rejected = attempted };
+            self.prepare(&attempt) catch |err| return credentialError(err);
             return true;
+        }
+
+        fn prepare(self: *Self, attempt: *Attempt) TokenError!void {
+            if (attempt.rejected) |rejected| {
+                if (self.sameAccess(rejected)) self.invalidateAccess(.renew);
+            }
+            if (self.status == .access_only and self.needsRefresh()) self.invalidateAccess(.renew);
+            if (self.status == .blocked) {
+                const loaded = self.load() catch |err| return storageError(err);
+                if (!loaded) return self.status.blocked.cause();
+            }
+            if (self.status == .access_only or !self.needsRefresh()) return;
+            const args = .{ self, &attempt.failure };
+            core.timeout.run(self.io, self.window(), refresh, args, null) catch |err| {
+                if (err != error.Timeout) return err;
+                return attempt.failure orelse error.TokenServiceUnavailable;
+            };
         }
 
         pub fn signIn(self: *Self, context: *const login.Context) SignInError!Commit {
@@ -256,12 +368,40 @@ pub fn Store(comptime Flow: type) type {
                 .callback => try self.receiveTokens(context),
                 .device => try self.pollTokens(context),
             };
-            return self.commit(tokens);
+            self.permit.wait(self.io) catch |err| {
+                tokens.deinit(self.gpa);
+                return err;
+            };
+            defer self.permit.post(self.io);
+            switch (comptime Flow.secret) {
+                .access_token => {
+                    errdefer tokens.deinit(self.gpa);
+                    var transaction = try self.begin(.{ .wait_ms = commit_lock_wait_ms });
+                    defer transaction.deinit();
+                    try transaction.write(tokens, .{});
+                    self.replace(tokens);
+                },
+                .api_key => {
+                    self.replace(tokens);
+                    json_store.save(self.gpa, self.io, &.{
+                        .path = self.path,
+                        .key = self.account,
+                    }, tokens, .{}) catch |err| {
+                        const save_error: Error = switch (err) {
+                            error.OutOfMemory => return err,
+                            error.CorruptStore => error.BadCredentials,
+                            else => |other| other,
+                        };
+                        return .{ .memory_only = .{ .path = self.path, .save_error = save_error } };
+                    };
+                },
+            }
+            return .{ .saved = self.path };
         }
 
         pub fn signOut(self: *Self) Error!void {
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
+            try self.permit.wait(self.io);
+            defer self.permit.post(self.io);
             json_store.remove(self.gpa, self.io, &.{
                 .path = self.path,
                 .key = self.account,
@@ -270,41 +410,112 @@ pub fn Store(comptime Flow: type) type {
                     error.CorruptStore => return error.BadCredentials,
                     else => |other| return other,
                 };
-            self.clear();
+            self.replace(null);
         }
 
-        pub fn invalidate(self: *Self) Error!bool {
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
-            const tokens = self.tokens orelse return error.NotAuthenticated;
-            const removed = json_store.removeMatchingString(self.gpa, self.io, self.path, &.{
-                .key = self.account,
-                .field = "refresh",
-                .expected = tokens.refresh,
-            }) catch |err| {
-                const rejected = try self.gpa.dupe(u8, tokens.refresh);
-                if (self.refresh_rejected) |old| self.gpa.free(old);
-                self.refresh_rejected = rejected;
-                self.clear();
-                return switch (err) {
-                    error.CorruptStore => error.BadCredentials,
-                    else => |other| other,
-                };
+        fn replace(self: *Self, tokens: ?Tokens) void {
+            if (self.tokens) |old| old.deinit(self.gpa);
+            self.tokens = tokens;
+            self.status = .ready;
+        }
+
+        fn matches(tokens: *const Tokens, entry: *const std.json.ObjectMap) bool {
+            const info = @typeInfo(Tokens).@"struct";
+            inline for (info.field_names, info.field_types) |name, field_type| {
+                const value = entry.get(name) orelse return false;
+                if (comptime field_type == []const u8) {
+                    if (value != .string or !std.mem.eql(u8, value.string, @field(tokens, name)))
+                        return false;
+                } else if (value != .integer or value.integer != @field(tokens, name)) return false;
+            }
+            return true;
+        }
+
+        fn sameAccess(self: *const Self, candidate: *const providers.Credential.Token) bool {
+            const current = if (self.tokens) |*tokens| tokens else return false;
+            if (!std.mem.eql(u8, current.access, candidate.value)) return false;
+            if (!@hasField(Tokens, "account_id")) return candidate.account_id == null;
+            return std.mem.eql(u8, current.account_id, candidate.account_id orelse return false);
+        }
+
+        fn adoptWinner(self: *Self, grant: Grant) TokenError!bool {
+            if (grant == .received) {
+                const kept = std.mem.eql(u8, self.tokens.?.refresh, grant.received.refresh);
+                self.status = .{ .blocked = if (kept) .access_unsaved else .rotation_unsaved };
+            }
+            const changed = self.compareAndSave(grant) catch |err| {
+                if (err == error.NotAuthenticated) self.status = .{ .blocked = .signed_out };
+                return if (grant == .pending) beforeGrantError(err) else storageError(err);
             };
-            self.clear();
-            if (removed) return false;
-            return self.load();
+            if (changed and self.status == .blocked) return self.status.blocked.cause();
+            return changed;
         }
 
-        fn rejects(self: *const Self, entry: *const std.json.ObjectMap) bool {
-            const rejected = self.refresh_rejected orelse return false;
-            const stored = providers.json.string(entry.getPtr("refresh")) orelse return false;
-            return std.mem.eql(u8, stored, rejected);
+        fn compareAndSave(self: *Self, grant: Grant) Error!bool {
+            var transaction = switch (grant) {
+                .pending => try self.begin(self.refreshLockOptions()),
+                .failed => {
+                    var file = try json_store.open(self.gpa, self.io, self.path) orelse
+                        return error.NotAuthenticated;
+                    defer file.deinit();
+                    return self.adoptChange(&file);
+                },
+                .received => try self.begin(.{ .wait_ms = commit_lock_wait_ms }),
+            };
+            defer transaction.deinit();
+            var file = try transaction.read() orelse return error.NotAuthenticated;
+            defer file.deinit();
+            if (try self.adoptChange(&file)) return true;
+            if (grant == .received) try transaction.write(grant.received.*, .{});
+            return false;
         }
 
-        fn loadEntry(self: *Self, file: *const json_store.File) Error!bool {
-            const entry = file.entry(self.account) orelse return false;
-            if (self.rejects(entry)) return false;
+        fn adoptChange(self: *Self, file: *const json_store.File) Error!bool {
+            const entry = try file.checkedEntry(self.account) orelse return error.NotAuthenticated;
+            if (matches(&self.tokens.?, entry)) return false;
+            _ = try self.loadEntry(entry);
+            return true;
+        }
+
+        fn candidateStatus(self: *const Self, entry: *const std.json.ObjectMap) Error!?Status {
+            if (self.status == .ready) return .ready;
+            const same_access = self.sameAccess(&.{
+                .value = providers.json.string(entry.getPtr("access")) orelse
+                    return error.BadCredentials,
+                .account_id = if (@hasField(Tokens, "account_id"))
+                    providers.json.string(entry.getPtr("account_id")) orelse
+                        return error.BadCredentials
+                else
+                    null,
+            });
+            const denial = switch (self.status) {
+                .ready => unreachable,
+                .renew => return if (same_access) .renew else .ready,
+                .blocked, .access_only => |denial| denial,
+            };
+            if (denial == .signed_out) return .ready;
+            const grant = providers.json.string(entry.getPtr("refresh")) orelse
+                return error.BadCredentials;
+            if (!std.mem.eql(u8, grant, self.tokens.?.refresh))
+                return if (same_access) .renew else .ready;
+            const expiry = providers.json.integer(entry.getPtr("expires_ms")) orelse
+                return error.BadCredentials;
+            if (same_access) return null;
+            return switch (denial) {
+                .access_rejected, .access_unsaved => .ready,
+                .grant_rejected, .rotation_unsaved => if (self.expired(expiry))
+                    null
+                else
+                    .{ .access_only = denial },
+                .signed_out => unreachable,
+            };
+        }
+
+        fn loadEntry(self: *Self, entry: *const std.json.ObjectMap) Error!bool {
+            const status: Status = switch (comptime Flow.secret) {
+                .api_key => .ready,
+                .access_token => try self.candidateStatus(entry) orelse return false,
+            };
             const info = @typeInfo(Tokens).@"struct";
             var tokens: Tokens = undefined;
             var filled: usize = 0;
@@ -326,64 +537,82 @@ pub fn Store(comptime Flow: type) type {
                 };
                 filled = index + 1;
             }
-            try self.markStored(&tokens);
-            if (self.tokens) |old| old.deinit(self.gpa);
-            self.tokens = tokens;
-            self.save_pending = false;
+            self.replace(tokens);
+            self.status = status;
             return true;
         }
 
-        fn expired(self: *const Self) bool {
-            const now_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-            return now_ms >= self.tokens.?.expires_ms;
+        fn expired(self: *const Self, expires_ms: i64) bool {
+            return std.Io.Timestamp.now(self.io, .real).toMilliseconds() >= expires_ms;
         }
 
-        fn refresh(self: *Self) !void {
-            const maybe_fresh: ?Tokens = Flow.refresh(
-                self.gpa,
-                self.io,
-                &self.link,
-                &self.tokens.?,
-            ) catch |first_error| switch (first_error) {
-                error.Canceled => return error.Canceled,
-                error.OutOfMemory => return error.OutOfMemory,
-                else => try self.refreshFromStore(first_error),
-            };
-            const fresh = maybe_fresh orelse return;
-            const protection = self.io.swapCancelProtection(.blocked);
-            defer _ = self.io.swapCancelProtection(protection);
-            self.tokens.?.deinit(self.gpa);
-            self.tokens = fresh;
-            self.save() catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
+        fn needsRefresh(self: *const Self) bool {
+            return self.status == .renew or self.expired(self.tokens.?.expires_ms);
+        }
+
+        fn window(self: *const Self) u64 {
+            return if (self.link.timeouts) |timeouts| timeouts.connect_ms else 0;
+        }
+
+        fn refreshLockOptions(self: *const Self) json_store.LockOptions {
+            const timeout_ms = self.window();
+            return if (timeout_ms == 0) refresh_lock_default else .{ .wait_ms = timeout_ms };
+        }
+
+        fn begin(
+            self: *const Self,
+            options: json_store.LockOptions,
+        ) json_store.SaveError!json_store.Transaction {
+            return json_store.Transaction.begin(self.gpa, self.io, &.{
+                .path = self.path,
+                .key = self.account,
+            }, options);
+        }
+
+        fn refresh(self: *Self, failure: *?Block) TokenError!void {
+            self.rotate() catch |err| {
+                failure.* = switch (err) {
+                    error.CredentialStoreFailed,
+                    error.TokenGrantRejected,
+                    error.NotAuthenticated,
+                    error.BadCredentials,
+                    => |cause| cause,
+                    else => null,
+                };
+                return err;
             };
         }
 
-        fn refreshFromStore(self: *Self, first_error: wire.Error) wire.Error!?Tokens {
-            if (!try self.adoptStored()) return first_error;
-            if (!self.expired()) return null;
-            return try Flow.refresh(self.gpa, self.io, &self.link, &self.tokens.?);
-        }
+        fn rotate(self: *Self) TokenError!void {
+            const path = try refreshLockPath(self.gpa, &.{
+                .path = self.path,
+                .account = self.account,
+            });
+            defer self.gpa.free(path);
+            const options = self.refreshLockOptions();
+            var lock = json_store.lockFile(self.io, path, options) catch |err|
+                return beforeGrantError(err);
+            defer lock.close(self.io);
+            _ = try self.adoptWinner(.pending);
+            if (!self.needsRefresh()) return;
 
-        fn adoptStored(self: *Self) error{OutOfMemory}!bool {
-            var stored = self.*;
-            stored.mutex = .init;
-            stored.tokens = null;
-            stored.refresh_stored = null;
-            defer stored.clear();
-            const loaded = stored.load() catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
-            };
-            if (!loaded) return false;
-            if (std.mem.eql(u8, self.tokens.?.refresh, stored.tokens.?.refresh)) return false;
-            self.clear();
-            self.tokens = stored.tokens;
-            self.refresh_stored = stored.refresh_stored;
-            stored.tokens = null;
-            stored.refresh_stored = null;
-            return true;
+            try self.io.checkCancel();
+            const link: wire.Link = .{ .transport = self.link.transport, .timeouts = null };
+            const result = Flow.refresh(self.gpa, self.io, &link, &self.tokens.?);
+            if (result) |fresh| {
+                const protection = self.io.swapCancelProtection(.blocked);
+                defer _ = self.io.swapCancelProtection(protection);
+                errdefer fresh.deinit(self.gpa);
+                if (!try self.adoptWinner(.{ .received = &fresh })) return self.replace(fresh);
+                fresh.deinit(self.gpa);
+            } else |err| {
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                try self.io.checkCancel();
+                if (err == error.TokenGrantRejected)
+                    self.status = .{ .blocked = .grant_rejected };
+                if (!try self.adoptWinner(.failed)) return err;
+            }
+            if (self.needsRefresh()) return error.TokenServiceUnavailable;
         }
 
         fn receiveTokens(self: *Self, context: *const login.Context) !Tokens {
@@ -413,74 +642,6 @@ pub fn Store(comptime Flow: type) type {
                 .poller = poller.poller(),
             });
         }
-
-        fn commit(self: *Self, tokens: Tokens) !Commit {
-            self.mutex.lock(self.io) catch |err| {
-                tokens.deinit(self.gpa);
-                return err;
-            };
-            defer self.mutex.unlock(self.io);
-            if (self.tokens) |old| old.deinit(self.gpa);
-            self.tokens = tokens;
-            self.forgetStored();
-            self.save() catch |save_error| switch (save_error) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .memory_only = .{
-                    .path = self.path,
-                    .save_error = save_error,
-                } },
-            };
-            return .{ .saved = self.path };
-        }
-
-        fn clear(self: *Self) void {
-            if (self.tokens) |tokens| tokens.deinit(self.gpa);
-            self.tokens = null;
-            self.forgetStored();
-            self.save_pending = false;
-        }
-
-        fn markStored(self: *Self, tokens: *const Tokens) error{OutOfMemory}!void {
-            const stored = switch (comptime Flow.secret) {
-                .access_token => try self.gpa.dupe(u8, tokens.refresh),
-                .api_key => return,
-            };
-            self.forgetStored();
-            self.refresh_stored = stored;
-        }
-
-        fn forgetStored(self: *Self) void {
-            if (self.refresh_stored) |stored| self.gpa.free(stored);
-            self.refresh_stored = null;
-        }
-
-        fn save(self: *Self) Error!void {
-            const tokens = self.tokens orelse return error.NotAuthenticated;
-            const written = self.write(&tokens) catch |err| {
-                self.save_pending = true;
-                return switch (err) {
-                    error.CorruptStore => error.BadCredentials,
-                    else => |other| other,
-                };
-            };
-            self.save_pending = false;
-            if (written) try self.markStored(&tokens);
-        }
-
-        fn write(self: *Self, tokens: *const Tokens) json_store.SaveError!bool {
-            const expected = self.refresh_stored orelse {
-                try json_store.save(self.gpa, self.io, &.{
-                    .path = self.path,
-                    .key = self.account,
-                }, tokens.*, .{});
-                return true;
-            };
-            return json_store.saveMatchingString(self.gpa, self.io, self.path, &.{
-                .key = self.account,
-                .field = "refresh",
-                .expected = expected,
-            }, tokens.*);
-        }
     };
 }
 
@@ -497,7 +658,6 @@ test "a credential keeps uncertain token failures separate from rejected grants"
     const cases = [_]struct { wire.Error, providers.Credential.Error }{
         .{ error.Canceled, error.Canceled },
         .{ error.OutOfMemory, error.OutOfMemory },
-        .{ error.TokenGrantRejected, error.Rejected },
         .{ error.TokenRequestFailed, error.Network },
         .{ error.TokenResponseTooLarge, error.Network },
         .{ error.BadTokenResponse, error.Network },
@@ -508,6 +668,7 @@ test "a credential keeps uncertain token failures separate from rejected grants"
         .{ error.TokenServiceUnavailable, error.Network },
         .{ error.ConnectionRefused, error.Network },
         .{ error.NameServerFailure, error.Network },
+        .{ error.TokenGrantRejected, error.Rejected },
     };
     for (cases) |case| {
         test_refresh = .{ .fail = case[0] };
@@ -516,19 +677,17 @@ test "a credential keeps uncertain token failures separate from rejected grants"
 }
 
 const test_account = "test-login";
+const old_token: providers.Credential.Token = .{ .value = "old" };
 
 const TestRefresh = union(enum) {
     fail: wire.Error,
     grant,
     grant_rotated,
-    reject_first_after_release,
-    grant_after_cancel,
     hold,
 };
 
 var test_refresh: TestRefresh = .{ .fail = error.TokenGrantRejected };
 var test_refresh_count: u32 = 0;
-var test_refresh_cancels: u32 = 0;
 var test_refresh_entered: std.Io.Event = .unset;
 var test_refresh_release: std.Io.Event = .unset;
 var test_verifier: @FieldType(wire.Pkce, "verifier") = undefined;
@@ -560,19 +719,7 @@ const TestFlow = struct {
             .grant_rotated => {
                 if (!std.mem.eql(u8, tokens.refresh, "rotated")) return error.TokenGrantRejected;
             },
-            .reject_first_after_release => if (test_refresh_count == 1) {
-                test_refresh_entered.set(io);
-                try test_refresh_release.wait(io);
-                return error.TokenGrantRejected;
-            },
-            .grant_after_cancel => {
-                var never: std.Io.Event = .unset;
-                if (never.wait(io)) |_| unreachable else |_| {
-                    test_refresh_cancels += 1;
-                    io.recancel();
-                }
-            },
-            .hold => {
+            .hold => if (test_refresh_count == 1) {
                 test_refresh_entered.set(io);
                 try test_refresh_release.wait(io);
             },
@@ -662,10 +809,14 @@ fn saveTokens(io: std.Io, tmp: *const std.testing.TmpDir, tokens: *const TestFlo
     }, tokens.*, .{});
 }
 
+fn renewOld(credential: providers.Credential) providers.Credential.Error!bool {
+    return credential.renew(&old_token);
+}
+
 fn expectAccess(expected: []const u8, subject: *Store(TestFlow)) !void {
     const access = try subject.accessToken(std.testing.allocator);
-    defer std.testing.allocator.free(access);
-    try std.testing.expectEqualStrings(expected, access);
+    defer access.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(expected, access.value);
 }
 
 fn expectField(
@@ -673,15 +824,13 @@ fn expectField(
     expected: []const u8,
     subject: *Store(TestFlow),
 ) !void {
-    const value = (try subject.copyField(field, std.testing.allocator)).?;
-    defer std.testing.allocator.free(value);
-    try std.testing.expectEqualStrings(expected, value);
+    try std.testing.expectEqualStrings(expected, @field(subject.tokens.?, field));
 }
 
 fn expectKey(expected: []const u8, subject: *Store(KeyFlow)) !void {
-    const key = (try subject.apiKey(std.testing.allocator)).?;
-    defer std.testing.allocator.free(key);
-    try std.testing.expectEqualStrings(expected, key);
+    const key = (try subject.credential().token(std.testing.allocator)).?;
+    defer key.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(expected, key.value);
 }
 
 fn expectStoredRefresh(io: std.Io, tmp: *const std.testing.TmpDir, expected: []const u8) !void {
@@ -796,20 +945,19 @@ test "a store takes its path from the home and its entry from the id of its row"
     try expectAccess("at", &subject);
 }
 
-test "a signed-out store refuses a token and holds no field" {
+test "a signed-out store refuses a token or renewal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var subject = try testSubject(TestFlow, std.testing.io, &tmp, .{});
     defer subject.deinit();
     try std.testing.expect(!try subject.load());
     try std.testing.expectError(error.NotAuthenticated, subject.accessToken(std.testing.allocator));
-    try std.testing.expect(try subject.copyField("refresh", std.testing.allocator) == null);
     try std.testing.expect(!subject.signedIn());
     try std.testing.expect(try subject.credential().token(std.testing.allocator) == null);
-    try std.testing.expect(!try subject.credential().renew());
+    try std.testing.expect(!try subject.credential().renew(&old_token));
 }
 
-test "an api key store reads its key and rejects an entry without one" {
+test "an API key store reads its key and rejects an entry without one" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -819,16 +967,14 @@ test "an api key store reads its key and rejects an entry without one" {
     var subject = try testSubject(KeyFlow, io, &tmp, .{});
     defer subject.deinit();
     try std.testing.expect(try subject.load());
-    const key = (try subject.credential().token(gpa)).?;
-    defer gpa.free(key);
-    try std.testing.expectEqualStrings("sk-x", key);
-    try std.testing.expect(!try subject.credential().renew());
+    try expectKey("sk-x", &subject);
+    try std.testing.expect(!try subject.credential().renew(&.{ .value = "sk-x" }));
 
     try testing.writeStore(io, &tmp, "{\"test-login\":{}}");
     var missing = try testSubject(KeyFlow, io, &tmp, .{});
     defer missing.deinit();
     try std.testing.expectError(error.BadCredentials, missing.load());
-    try std.testing.expect(try missing.apiKey(gpa) == null);
+    try std.testing.expect(try missing.credential().token(gpa) == null);
 }
 
 test "load ignores the marker keys that an earlier store wrote" {
@@ -846,15 +992,22 @@ test "load ignores the marker keys that an earlier store wrote" {
     try expectField("refresh", "r", &subject);
 }
 
-test "load rejects an entry missing a credential field" {
+test "load rejects a malformed entry even when it is not an object" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try testing.writeStore(io, &tmp, "{\"test-login\":{\"access\":\"a\"}}");
     var subject = try testSubject(TestFlow, io, &tmp, .{});
     defer subject.deinit();
-    try std.testing.expectError(error.BadCredentials, subject.load());
-    try std.testing.expect(!subject.signedIn());
+    for ([_][]const u8{
+        \\{"test-login":{"access":"a"}}
+        ,
+        \\{"test-login":false}
+        ,
+    }) |data| {
+        try testing.writeStore(io, &tmp, data);
+        try std.testing.expectError(error.BadCredentials, subject.load());
+        try std.testing.expect(!subject.signedIn());
+    }
 }
 
 test "a callback sign-in refuses the redirect of another sign-in before the exchange" {
@@ -923,6 +1076,197 @@ test "a sign-in whose save fails keeps its key in memory, and the next sign-in s
     try std.testing.expectEqualStrings("k2", file.entry(test_account).?.get("api_key").?.string);
 }
 
+test "Console and OAuth sign-ins save after a lock wait longer than the network window" {
+    const gpa = std.testing.allocator;
+    const anthropic = @import("../anthropic/root.zig");
+    inline for (.{ anthropic.console, anthropic.oauth }) |flow| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var watched: WatchedIo = undefined;
+        watched.init(gpa);
+        defer watched.threaded.deinit();
+        watched.vtable.sleep = WatchedIo.measureLockWait;
+        const io = watched.io();
+        try tmp.dir.createDirPath(io, ".drinky");
+        const held = try tmp.dir.createFile(io, ".drinky/auth.json.lock", .{ .lock = .exclusive });
+        defer held.close(io);
+        const wait_ms = switch (flow.secret) {
+            .api_key => 150,
+            .access_token => 600,
+        };
+        watched.writer = .{ .file = held, .release_ms = wait_ms };
+        var transport: providers.testing.FakeTransport = .{ .gpa = gpa, .replies = &.{
+            .{ .body = "{\"access_token\":\"token\",\"refresh_token\":\"grant\"}" },
+            .{ .body = "{\"raw_key\":\"sk-console\"}" },
+        } };
+        defer transport.deinit();
+        var subject = try testSubject(flow, io, &tmp, .{
+            .transport = transport.transport(),
+            .timeouts = .{ .connect_ms = 100 },
+        });
+        defer subject.deinit();
+        var scripted: ScriptedSignIn = .{};
+        const commit = try subject.signIn(&scripted.context());
+        try std.testing.expectEqual(wait_ms, watched.waited_ms);
+        try std.testing.expect(commit == .saved);
+        const token = try subject.accessToken(gpa);
+        defer token.deinit(gpa);
+        var file = (try json_store.open(gpa, io, subject.path)).?;
+        defer file.deinit();
+        const entry = file.entry(test_account).?;
+        switch (flow.secret) {
+            .api_key => {
+                try std.testing.expectEqualStrings("sk-console", token.value);
+                try std.testing.expectEqualStrings(token.value, entry.get("api_key").?.string);
+            },
+            .access_token => {
+                try std.testing.expectEqualStrings("token", token.value);
+                try std.testing.expectEqualStrings(token.value, entry.get("access").?.string);
+                try std.testing.expectEqualStrings("grant", entry.get("refresh").?.string);
+            },
+        }
+    }
+}
+
+test "a Console retry keeps the memory-only key after a 401 for each key" {
+    const gpa = std.testing.allocator;
+    var vtable = std.testing.io.vtable.*;
+    vtable.dirRename = WatchedIo.failRename;
+    var io = std.testing.io;
+    io.vtable = &vtable;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.writeStore(io, &tmp, "{\"test-login\":{\"api_key\":\"sk-a\"}}");
+    const rejected: providers.testing.FakeTransport.Reply = .{ .status = .unauthorized };
+    var transport: providers.testing.FakeTransport = .{ .gpa = gpa, .replies = &.{
+        rejected,
+        .{ .body = "{\"access_token\":\"token\"}" },
+        .{ .body = "{\"raw_key\":\"sk-b\"}" },
+        rejected,
+        rejected,
+    } };
+    defer transport.deinit();
+    var subject = try testSubject(@import("../anthropic/root.zig").console, io, &tmp, .{
+        .transport = transport.transport(),
+    });
+    defer subject.deinit();
+    try std.testing.expect(try subject.load());
+    var client: @import("../Client.zig") = undefined;
+    try client.init(gpa, io, &.{
+        .account = &@import("../Account.zig").table[testing.anthropic_console],
+        .access = .{ .credential = subject.credential() },
+        .transport = transport.transport(),
+    });
+    defer client.deinit();
+    const provider = client.provider();
+    for ([_][]const u8{ "sk-a", "sk-b", "sk-b" }, 0..) |key, index| {
+        if (index == 1) {
+            var scripted: ScriptedSignIn = .{};
+            const commit = try subject.signIn(&scripted.context());
+            try std.testing.expect(commit == .memory_only);
+        }
+        try provider.open(&providers.testing.empty_request);
+        defer provider.close();
+        try std.testing.expect((try provider.next()).? == .failed);
+        const request = transport.requests.last().?;
+        const header = "x-api-key: ";
+        const start = std.mem.find(u8, request, header).? + header.len;
+        try std.testing.expectEqualStrings(key, std.mem.sliceTo(request[start..], '\n'));
+    }
+    try std.testing.expectEqual(5, transport.requests.items.len);
+}
+
+test "a canceled or busy save keeps the previous OAuth sign-in but uses an issued Console key" {
+    const gpa = std.testing.allocator;
+    const anthropic = @import("../anthropic/root.zig");
+    const reply: providers.testing.FakeTransport.Reply = .{
+        .body = "{\"access_token\":\"a\",\"refresh_token\":\"r\"}",
+    };
+    inline for (.{ anthropic.console, anthropic.oauth }) |flow| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var watched: WatchedIo = undefined;
+        watched.init(gpa);
+        defer watched.threaded.deinit();
+        const io = watched.io();
+        switch (flow.secret) {
+            .api_key => try testing.writeStore(io, &tmp, "{\"test-login\":{\"api_key\":\"old\"}}"),
+            .access_token => try saveTokens(io, &tmp, &.{
+                .access = "previous",
+                .refresh = "stored",
+                .expires_ms = std.math.maxInt(i64),
+            }),
+        }
+        const held = try tmp.dir.createFile(io, ".drinky/auth.json.lock", .{ .lock = .exclusive });
+        defer held.close(io);
+        var transport: providers.testing.FakeTransport = .{
+            .gpa = gpa,
+            .replies = switch (flow.secret) {
+                .access_token => &.{ reply, reply },
+                .api_key => &.{
+                    reply, .{ .fail = error.Canceled },
+                    reply, .{ .body = "{\"raw_key\":\"issued\"}" },
+                    reply, .{ .body = "{\"raw_key\":\"next\"}" },
+                },
+            },
+        };
+        defer transport.deinit();
+        var subject = try testSubject(flow, io, &tmp, .{
+            .transport = transport.transport(),
+            .timeouts = .{ .connect_ms = 0 },
+        });
+        defer subject.deinit();
+        try std.testing.expect(try subject.load());
+        var scripted: ScriptedSignIn = .{};
+        const context = scripted.context();
+        switch (flow.secret) {
+            .access_token => {},
+            .api_key => {
+                try std.testing.expectError(error.Canceled, subject.signIn(&context));
+                const key = try subject.accessToken(gpa);
+                defer key.deinit(gpa);
+                try std.testing.expectEqualStrings("old", key.value);
+            },
+        }
+        for ([_]json_store.SaveError{ error.Canceled, error.StoreBusy }) |failure| {
+            const commit = if (failure == error.Canceled) canceled: {
+                watched.vtable.sleep = WatchedIo.waitForLock;
+                var future = try io.concurrent(@TypeOf(subject).signIn, .{ &subject, &context });
+                try watched.blocked.wait(io);
+                break :canceled future.cancel(io);
+            } else busy: {
+                watched.vtable.sleep = WatchedIo.measureLockWait;
+                break :busy subject.signIn(&context);
+            };
+            const token = try subject.accessToken(gpa);
+            defer token.deinit(gpa);
+            switch (flow.secret) {
+                .access_token => {
+                    try std.testing.expectError(failure, commit);
+                    try std.testing.expectEqualStrings("previous", token.value);
+                    try expectStoredRefresh(io, &tmp, "stored");
+                },
+                .api_key => {
+                    const result = try commit;
+                    try std.testing.expect(result == .memory_only);
+                    try std.testing.expectEqual(failure, result.memory_only.save_error);
+                    try std.testing.expectEqualStrings(subject.path, result.memory_only.path);
+                    const expected = if (failure == error.Canceled) "issued" else "next";
+                    try std.testing.expectEqualStrings(expected, token.value);
+                    var file = (try json_store.open(gpa, io, subject.path)).?;
+                    defer file.deinit();
+                    const stored = file.entry(test_account).?.get("api_key").?.string;
+                    try std.testing.expectEqualStrings("old", stored);
+                },
+            }
+        }
+        try std.testing.expectEqual(switch (flow.secret) {
+            .access_token => 2_000,
+            .api_key => 490,
+        }, watched.waited_ms);
+    }
+}
+
 test "a live access token is returned without a refresh" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -936,35 +1280,12 @@ test "a live access token is returned without a refresh" {
     try expectAccess("live", &subject);
 }
 
-test "a failed refresh leaves the stored credential intact" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    test_refresh = .{ .fail = error.TokenGrantRejected };
-    var subject = try signedInSubject(io, &tmp, &.{
-        .access = "stale",
-        .refresh = "keep",
-        .expires_ms = 0,
-    });
-    defer subject.deinit();
-
-    try std.testing.expectError(error.TokenGrantRejected, subject.accessToken(gpa));
-    try expectField("access", "stale", &subject);
-    try expectField("refresh", "keep", &subject);
-    try expectStoredRefresh(io, &tmp, "keep");
-
-    try tmp.dir.deleteFile(io, ".drinky/auth.json");
-    try std.testing.expectError(error.TokenGrantRejected, subject.accessToken(gpa));
-    try expectField("access", "stale", &subject);
-    try expectField("refresh", "keep", &subject);
-}
-
 test "a refresh token rotated by another instance recovers without a restart" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     test_refresh = .grant_rotated;
+    test_refresh_count = 0;
     var subject = try signedInSubject(io, &tmp, &.{
         .access = "stale",
         .refresh = "dead",
@@ -980,13 +1301,15 @@ test "a refresh token rotated by another instance recovers without a restart" {
     try expectAccess("fresh", &subject);
     try expectField("refresh", "next", &subject);
     try expectStoredRefresh(io, &tmp, "next");
+    try std.testing.expectEqual(@as(u32, 1), test_refresh_count);
 }
 
 test "a live credential from another instance is used without a refresh" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .{ .fail = error.TokenGrantRejected };
+    test_refresh = .grant;
+    test_refresh_count = 0;
     var subject = try signedInSubject(io, &tmp, &.{
         .access = "stale",
         .refresh = "dead",
@@ -1002,14 +1325,15 @@ test "a live credential from another instance is used without a refresh" {
     try expectAccess("saved_access", &subject);
     try expectField("refresh", "saved", &subject);
     try expectStoredRefresh(io, &tmp, "saved");
+    try std.testing.expectEqual(@as(u32, 0), test_refresh_count);
 }
 
-test "a retry that also fails keeps the credential the store holds" {
+test "an uncertain refresh failure preserves the latest saved credential" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .{ .fail = error.TokenGrantRejected };
+    test_refresh = .{ .fail = error.TokenServiceUnavailable };
     var subject = try signedInSubject(io, &tmp, &.{
         .access = "stale",
         .refresh = "dead",
@@ -1018,88 +1342,365 @@ test "a retry that also fails keeps the credential the store holds" {
     defer subject.deinit();
     try saveTokens(io, &tmp, &.{ .access = "stored_access", .refresh = "stored", .expires_ms = 0 });
 
-    try std.testing.expectError(error.TokenGrantRejected, subject.accessToken(gpa));
+    try std.testing.expectError(error.TokenServiceUnavailable, subject.accessToken(gpa));
     try expectField("access", "stored_access", &subject);
     try expectField("refresh", "stored", &subject);
     try expectStoredRefresh(io, &tmp, "stored");
 }
 
-test "a rejected access token takes the credential another instance saved" {
+test "concurrent stores share a single refresh and let another account save its key" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .{ .fail = error.TokenGrantRejected };
-    var subject = try signedInSubject(io, &tmp, &.{
-        .access = "revoked",
-        .refresh = "dead",
-        .expires_ms = std.math.maxInt(i64),
-    });
-    defer subject.deinit();
-    try saveTokens(io, &tmp, &.{
-        .access = "saved_access",
-        .refresh = "saved",
-        .expires_ms = std.math.maxInt(i64),
-    });
-
-    try std.testing.expect(try subject.credential().renew());
-    try expectField("refresh", "saved", &subject);
-    try expectAccess("saved_access", &subject);
-}
-
-test "a refresh that runs out of memory returns the failure before it adopts a stored credential" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    test_refresh = .{ .fail = error.OutOfMemory };
-    var subject = try signedInSubject(io, &tmp, &.{
-        .access = "expired",
-        .refresh = "old",
-        .expires_ms = 0,
-    });
-    defer subject.deinit();
-    try saveTokens(io, &tmp, &.{
-        .access = "saved_access",
-        .refresh = "saved",
-        .expires_ms = std.math.maxInt(i64),
-    });
-    try std.testing.expectError(error.OutOfMemory, subject.accessToken(std.testing.allocator));
-}
-
-test "a rejected renewal adopts the credential that a concurrent instance refreshed" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    test_refresh = .reject_first_after_release;
+    test_refresh = .hold;
     test_refresh_count = 0;
     test_refresh_entered = .unset;
     test_refresh_release = .unset;
     var first = try signedInSubject(io, &tmp, &.{
-        .access = "revoked",
+        .access = old_token.value,
         .refresh = "spent",
         .expires_ms = std.math.maxInt(i64),
     });
     defer first.deinit();
-    var second = try testSubject(TestFlow, io, &tmp, .{});
+    var watched: WatchedIo = undefined;
+    watched.init(std.testing.allocator);
+    defer watched.threaded.deinit();
+    watched.vtable.sleep = WatchedIo.waitForLock;
+    var second = try testSubject(TestFlow, watched.io(), &tmp, .{
+        .timeouts = .{ .connect_ms = 0 },
+    });
     defer second.deinit();
     try std.testing.expect(try second.load());
 
-    var renewal = try io.concurrent(providers.Credential.renew, .{first.credential()});
-    defer _ = renewal.cancel(io) catch {};
+    var winner = try io.concurrent(renewOld, .{first.credential()});
+    defer _ = winner.cancel(io) catch {};
     try test_refresh_entered.wait(io);
-    try std.testing.expect(try second.credential().renew());
+    const args = .{ &watched, second.credential() };
+    var contender = try watched.io().concurrent(WatchedIo.renew, args);
+    defer _ = contender.cancel(watched.io()) catch {};
+    try watched.blocked.wait(io);
+    var clock: core.testing.ClockIo = undefined;
+    clock.init(std.testing.allocator);
+    defer clock.deinit();
+    var home: [128]u8 = undefined;
+    try testing.saveKeys(std.testing.allocator, clock.io(), try testing.tmpHome(&home, &tmp), &.{
+        .{ "openai", "sk-openai" },
+    });
+    try std.testing.expectEqual(0, clock.sleep_count);
     test_refresh_release.set(io);
-    try std.testing.expect(try renewal.await(io));
-    try std.testing.expectEqual(@as(u32, 2), test_refresh_count);
-    try expectField("refresh", "next", &first);
+    try std.testing.expect(try winner.await(io));
+    watched.resume_wait.set(io);
+    const renewed = contender.await(watched.io());
+    try std.testing.expectEqual(@as(u32, 1), test_refresh_count);
+    try std.testing.expect(try renewed);
     try expectAccess("fresh", &first);
+    try expectAccess("fresh", &second);
     try expectStoredRefresh(io, &tmp, "next");
+    var file = (try json_store.open(std.testing.allocator, io, first.path)).?;
+    defer file.deinit();
+    const key = file.entry("openai").?.get("api_key").?.string;
+    try std.testing.expectEqualStrings("sk-openai", key);
 }
 
-test "a rejected access token refreshes although its own clock reads live" {
+test "a rotating grant waits for an unrelated writer but stops at the commit limit" {
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |release| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var watched: WatchedIo = undefined;
+        watched.init(std.testing.allocator);
+        defer watched.threaded.deinit();
+        watched.vtable.sleep = WatchedIo.pauseAfterHalfSecond;
+        const clock = watched.io();
+        try saveTokens(io, &tmp, &.{ .access = "old", .refresh = "stored", .expires_ms = 0 });
+        var subject = try testSubject(TestFlow, clock, &tmp, .{ .timeouts = null });
+        defer subject.deinit();
+        try std.testing.expect(try subject.load());
+        test_refresh = .hold;
+        test_refresh_count = 0;
+        test_refresh_entered = .unset;
+        test_refresh_release = .unset;
+        var request = try clock.concurrent(WatchedIo.renew, .{ &watched, subject.credential() });
+        defer _ = request.cancel(clock) catch {};
+        defer watched.resume_wait.set(io);
+        try test_refresh_entered.wait(io);
+        {
+            var writer = try json_store.Transaction.begin(std.testing.allocator, io, &.{
+                .path = subject.path,
+                .key = "openai",
+            }, .{});
+            defer writer.deinit();
+            try writer.write(.{ .api_key = "sk-other" }, .{});
+            test_refresh_release.set(io);
+            try watched.blocked.wait(io);
+            if (!release) {
+                watched.resume_wait.set(io);
+                try std.testing.expectError(error.CredentialStoreFailed, request.await(clock));
+                try std.testing.expectEqual(2_000, watched.waited_ms);
+            }
+        }
+        if (release) {
+            watched.resume_wait.set(io);
+            const renewed = request.await(clock);
+            try std.testing.expectEqual(500, watched.waited_ms);
+            try std.testing.expect(try renewed);
+            try expectAccess("fresh", &subject);
+        } else {
+            try std.testing.expectError(
+                error.CredentialStoreFailed,
+                subject.accessToken(std.testing.allocator),
+            );
+        }
+        try std.testing.expectEqual(1, test_refresh_count);
+        try expectStoredRefresh(io, &tmp, if (release) "next" else "stored");
+        var file = (try json_store.open(std.testing.allocator, io, subject.path)).?;
+        defer file.deinit();
+        const key = file.entry("openai").?.get("api_key").?.string;
+        try std.testing.expectEqualStrings("sk-other", key);
+    }
+}
+
+test "a read failure after a grant rejection reports a storage error and keeps the grant blocked" {
+    const StoreIo = struct {
+        fn openBeforeRefresh(
+            userdata: ?*anyopaque,
+            dir: std.Io.Dir,
+            path: []const u8,
+            options: std.Io.Dir.OpenFileOptions,
+        ) std.Io.File.OpenError!std.Io.File {
+            if (test_refresh_count != 0) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, options);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = StoreIo.openBeforeRefresh;
+    io.vtable = &vtable;
+    test_refresh = .{ .fail = error.TokenGrantRejected };
+    test_refresh_count = 0;
+    var subject = try signedInSubject(io, &tmp, &.{
+        .access = old_token.value,
+        .refresh = "rejected",
+        .expires_ms = 0,
+    });
+    defer subject.deinit();
+    const credential = subject.credential();
+    try std.testing.expectError(error.CredentialStoreFailed, credential.renew(&old_token));
+    vtable.dirOpenFile = std.testing.io.vtable.dirOpenFile;
+    try std.testing.expectError(error.Rejected, credential.token(std.testing.allocator));
+    try std.testing.expectEqual(1, test_refresh_count);
+}
+
+test "a canceled refresh body read neither waits for the auth lock nor rereads the store" {
+    try expectHeldWriter(.cancel);
+}
+
+test "a refresh keeps a 503 retryable while a writer holds the auth lock" {
+    try expectHeldWriter(.unavailable);
+}
+
+test "a refresh recovers a saved winner after a 503 before the writer unlocks" {
+    try expectHeldWriter(.winner);
+}
+
+fn expectHeldWriter(outcome: enum { cancel, unavailable, winner }) !void {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var watched: WatchedIo = undefined;
+    watched.init(gpa);
+    defer watched.threaded.deinit();
+    watched.vtable.sleep = WatchedIo.measureLockWait;
+    watched.vtable.dirOpenFile = WatchedIo.countReads;
+    const io = watched.io();
+    try saveTokens(io, &tmp, &.{ .access = "old", .refresh = "stored", .expires_ms = 0 });
+    var reply: PausedBody = .{
+        .io = io,
+        .status = if (outcome == .cancel) .ok else .service_unavailable,
+    };
+    var subject = try testSubject(@import("../anthropic/root.zig").oauth, io, &tmp, .{
+        .transport = .{ .ptr = &reply, .vtable = &PausedBody.vtable },
+    });
+    defer subject.deinit();
+    try std.testing.expect(try subject.load());
+    var request = try io.concurrent(renewOld, .{subject.credential()});
+    defer _ = request.cancel(io) catch {};
+    try reply.reached.wait(io);
+    var writer = try json_store.Transaction.begin(gpa, io, &.{
+        .path = subject.path,
+        .key = test_account,
+    }, .{});
+    defer writer.deinit();
+    switch (outcome) {
+        .cancel => {
+            const reads = watched.reads;
+            try std.testing.expectError(error.Canceled, request.cancel(io));
+            try std.testing.expect(reply.canceled);
+            try std.testing.expectEqual(reads, watched.reads);
+        },
+        .unavailable => {
+            reply.release.set(io);
+            try std.testing.expectError(error.Network, request.await(io));
+        },
+        .winner => {
+            try writer.write(.{
+                .access = "replacement",
+                .refresh = "winner",
+                .expires_ms = std.math.maxInt(i64),
+            }, .{});
+            reply.release.set(io);
+            try std.testing.expect(try request.await(io));
+            const token = try subject.accessToken(gpa);
+            defer token.deinit(gpa);
+            try std.testing.expectEqualStrings("replacement", token.value);
+        },
+    }
+    try std.testing.expectEqual(0, watched.waited_ms);
+    try std.testing.expectEqual(1, reply.requests);
+}
+
+const PausedBody = struct {
+    io: std.Io,
+    status: std.http.Status,
+    reached: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    canceled: bool = false,
+    requests: usize = 0,
+    reader: std.Io.Reader = .{
+        .vtable = &.{ .stream = stream },
+        .buffer = &.{},
+        .seek = 0,
+        .end = 0,
+    },
+
+    const vtable: providers.Transport.VTable = .{ .open = open, .close = close };
+
+    fn open(
+        ptr: *anyopaque,
+        _: *const providers.Transport.Request,
+    ) providers.Transport.Error!providers.Transport.Reply {
+        const self: *PausedBody = @ptrCast(@alignCast(ptr));
+        self.requests += 1;
+        return .{ .status = self.status, .headers = &.{}, .body = &self.reader };
+    }
+
+    fn stream(
+        reader: *std.Io.Reader,
+        _: *std.Io.Writer,
+        _: std.Io.Limit,
+    ) std.Io.Reader.StreamError!usize {
+        const self: *PausedBody = @fieldParentPtr("reader", reader);
+        self.reached.set(self.io);
+        self.release.wait(self.io) catch {
+            self.canceled = true;
+            return error.ReadFailed;
+        };
+        return error.EndOfStream;
+    }
+
+    fn close(_: *anyopaque) void {}
+};
+
+test "a sign-in or sign-out wins over a grant, a rejection, or a temporary failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const flow = @import("../anthropic/root.zig").oauth;
+    var clock: core.testing.ClockIo = undefined;
+    clock.init(gpa);
+    defer clock.deinit();
+    for ([_]bool{ true, false }) |sign_in| {
+        for ([_]std.http.Status{ .ok, .bad_request, .service_unavailable }) |status| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try saveTokens(io, &tmp, &.{ .access = "old", .refresh = "stored", .expires_ms = 0 });
+            var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+            var refresh: providers.testing.FakeTransport = .{ .gpa = gpa, .replies = &.{.{
+                .hold = &hold,
+                .status = status,
+                .body = if (status == .ok)
+                    \\{"access_token":"late","refresh_token":"spent"}
+                else
+                    \\{"error":"invalid_grant"}
+                ,
+            }} };
+            defer refresh.deinit();
+            var subject = try testSubject(flow, io, &tmp, .{ .transport = refresh.transport() });
+            defer subject.deinit();
+            try std.testing.expect(try subject.load());
+            var login_reply: providers.testing.FakeTransport = .{ .gpa = gpa, .replies = &.{.{
+                .body =
+                \\{"access_token":"replacement","refresh_token":"winner"}
+                ,
+            }} };
+            defer login_reply.deinit();
+            var other = try testSubject(flow, clock.io(), &tmp, .{
+                .transport = login_reply.transport(),
+                .timeouts = null,
+            });
+            defer other.deinit();
+            var request = try io.concurrent(renewOld, .{subject.credential()});
+            defer _ = request.cancel(io) catch {};
+            defer hold.released.set(io);
+            try hold.reached.wait(io);
+            if (sign_in) {
+                var scripted: ScriptedSignIn = .{};
+                _ = try other.signIn(&scripted.context());
+            } else try other.signOut();
+            hold.released.set(io);
+            const renewed = request.await(io);
+            if (sign_in) {
+                try expectStoredRefresh(io, &tmp, "winner");
+                try std.testing.expectEqual(true, renewed);
+                const token = try subject.accessToken(gpa);
+                defer token.deinit(gpa);
+                try std.testing.expectEqualStrings("replacement", token.value);
+            } else {
+                try std.testing.expect(!try other.load());
+                try std.testing.expectError(error.NotAuthenticated, renewed);
+                try std.testing.expectError(error.NotAuthenticated, subject.accessToken(gpa));
+            }
+        }
+    }
+}
+
+test "a concurrent change of expiry cannot revive a grant that just rotated" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .grant;
+    var subject = try signedInSubject(io, &tmp, &.{
+        .access = "old",
+        .refresh = "spent",
+        .expires_ms = 0,
+    });
+    defer subject.deinit();
+    test_refresh = .hold;
+    test_refresh_count = 0;
+    test_refresh_entered = .unset;
+    test_refresh_release = .unset;
+    var request = try io.concurrent(renewOld, .{subject.credential()});
+    defer _ = request.cancel(io) catch {};
+    try test_refresh_entered.wait(io);
+    try saveTokens(io, &tmp, &.{
+        .access = "old",
+        .refresh = "spent",
+        .expires_ms = std.math.maxInt(i64),
+    });
+    test_refresh_release.set(io);
+    const first = request.await(io);
+    const second = subject.credential().renew(&old_token);
+    try std.testing.expectEqual(1, test_refresh_count);
+    try std.testing.expectError(error.CredentialStoreFailed, first);
+    try std.testing.expectError(error.CredentialStoreFailed, second);
+    try expectStoredRefresh(io, &tmp, "spent");
+}
+
+test "a temporary renewal failure and a new expiry do not revive a rejected access token" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    test_refresh = .{ .fail = error.TokenServiceUnavailable };
     var subject = try signedInSubject(io, &tmp, &.{
         .access = "revoked",
         .refresh = "live",
@@ -1107,99 +1708,64 @@ test "a rejected access token refreshes although its own clock reads live" {
     });
     defer subject.deinit();
 
-    try std.testing.expect(try subject.credential().renew());
-    try expectField("refresh", "next", &subject);
+    try std.testing.expectError(
+        error.Network,
+        subject.credential().renew(&.{ .value = "revoked" }),
+    );
+    try saveTokens(io, &tmp, &.{
+        .access = "revoked",
+        .refresh = "live",
+        .expires_ms = std.math.maxInt(i64) - 1,
+    });
+    test_refresh = .grant;
     try expectAccess("fresh", &subject);
     try expectStoredRefresh(io, &tmp, "next");
 }
 
-test "invalidation preserves a newer refresh token from another instance" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var subject = try signedInSubject(io, &tmp, &.{
-        .access = "rejected_access",
-        .refresh = "rejected_refresh",
-        .expires_ms = 0,
-    });
-    defer subject.deinit();
-    try saveTokens(io, &tmp, &.{
-        .access = "new_access",
-        .refresh = "new_refresh",
-        .expires_ms = std.math.maxInt(i64),
-    });
-
-    try std.testing.expect(try subject.invalidate());
-    try expectField("refresh", "new_refresh", &subject);
-    try expectStoredRefresh(io, &tmp, "new_refresh");
-}
-
-test "a reload skips the rejected credential that a failed removal left, and takes a new one" {
+test "a refresh saves the new credential and releases every partial allocation" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var clock: core.testing.ClockIo = undefined;
-    clock.init(gpa);
-    defer clock.deinit();
-    var subject = try signedInSubject(clock.io(), &tmp, &.{
-        .access = "rejected_access",
-        .refresh = "rejected_refresh",
-        .expires_ms = std.math.maxInt(i64),
-    });
-    defer subject.deinit();
-
-    var path_buffer: [128]u8 = undefined;
-    const lock_path = try json_store.lockPath(gpa, try storePath(&path_buffer, &tmp));
-    defer gpa.free(lock_path);
-    {
-        var held = try std.Io.Dir.cwd().createFile(io, lock_path, .{
-            .truncate = false,
-            .lock = .exclusive,
-            .permissions = .fromMode(0o600),
-        });
-        defer held.close(io);
-        try std.testing.expectError(error.StoreBusy, subject.invalidate());
-    }
-    try subject.reload();
-    try std.testing.expect(!subject.signedIn());
-
-    try saveTokens(io, &tmp, &.{
-        .access = "new_access",
-        .refresh = "new_refresh",
-        .expires_ms = std.math.maxInt(i64),
-    });
-    try subject.reload();
-    try expectField("refresh", "new_refresh", &subject);
+    const jwt = try testing.fakeJwt(gpa, "{\"exp\":4102444800}");
+    defer gpa.free(jwt);
+    const body = try gpa.print("{{\"access_token\":\"{s}\",\"refresh_token\":\"next\"}}", .{jwt});
+    defer gpa.free(body);
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkRefresh,
+        .{ &tmp, body },
+    );
 }
 
-test "an expired access token is refreshed and saved again" {
+fn checkRefresh(gpa: std.mem.Allocator, tmp: *const std.testing.TmpDir, body: []const u8) !void {
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    test_refresh = .grant;
-    var subject = try signedInSubject(io, &tmp, &.{
-        .access = "stale",
-        .refresh = "old",
-        .expires_ms = 0,
+    try testing.writeStore(io, tmp,
+        \\{"test-login":{"access":"old","refresh":"stored","expires_ms":0,"account_id":"id"}}
+    );
+    var transport: providers.testing.FakeTransport = .{
+        .gpa = std.testing.allocator,
+        .replies = &.{.{ .body = body }},
+    };
+    defer transport.deinit();
+    var home: [128]u8 = undefined;
+    var subject = try Store(@import("../openai/root.zig").oauth).init(gpa, io, &.{
+        .directories = .{ .working_directory = ".", .home = try testing.tmpHome(&home, tmp) },
+        .account = test_account,
+        .link = .{ .transport = transport.transport() },
     });
     defer subject.deinit();
-
-    try expectAccess("fresh", &subject);
-    try expectField("refresh", "next", &subject);
-    try expectStoredRefresh(io, &tmp, "next");
-
-    var loaded = try testSubject(TestFlow, io, &tmp, .{});
-    defer loaded.deinit();
-    try std.testing.expect(try loaded.load());
-    try expectAccess("fresh", &loaded);
+    try std.testing.expect(try subject.load());
+    const token = try subject.accessToken(gpa);
+    defer token.deinit(gpa);
+    try std.testing.expectEqualStrings("id", token.account_id.?);
+    try expectStoredRefresh(io, tmp, "next");
 }
 
-test "a refresh uses its fresh token and keeps the sign-out or sign-in of another instance" {
-    const gpa = std.testing.allocator;
+test "a committed sign-out prevents a stale refresh even if the file is absent" {
     const io = std.testing.io;
     test_refresh = .grant;
-    {
+    test_refresh_count = 0;
+    for ([_]bool{ false, true }) |missing| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var subject = try signedInSubject(io, &tmp, &.{
@@ -1208,113 +1774,334 @@ test "a refresh uses its fresh token and keeps the sign-out or sign-in of anothe
             .expires_ms = 0,
         });
         defer subject.deinit();
-        var path_buffer: [128]u8 = undefined;
-        const path = try storePath(&path_buffer, &tmp);
-        try json_store.remove(gpa, io, &.{ .path = path, .key = test_account });
-
-        try expectAccess("fresh", &subject);
-        var file = (try json_store.open(gpa, io, path)).?;
-        defer file.deinit();
-        try std.testing.expect(file.entry(test_account) == null);
+        var other = try testSubject(TestFlow, io, &tmp, .{});
+        defer other.deinit();
+        try other.signOut();
+        if (missing) try tmp.dir.deleteFile(io, ".drinky/auth.json");
+        try std.testing.expectError(
+            error.NotAuthenticated,
+            subject.credential().renew(&.{ .value = "stale" }),
+        );
+        try std.testing.expect(!try other.load());
+        try std.testing.expectEqual(@as(u32, 0), test_refresh_count);
     }
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var subject = try signedInSubject(io, &tmp, &.{
-        .access = "stale",
-        .refresh = "old",
-        .expires_ms = 0,
-    });
-    defer subject.deinit();
-    try saveTokens(io, &tmp, &.{
-        .access = "other_access",
-        .refresh = "other",
-        .expires_ms = std.math.maxInt(i64),
-    });
-
-    try expectAccess("fresh", &subject);
-    try expectStoredRefresh(io, &tmp, "other");
 }
 
-test "a busy store retries a refreshed credential before the next request" {
+test "a refresh with no network timer waits for a store lock that clears after 500 ms" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try saveTokens(io, &tmp, &.{ .access = "old", .refresh = "stored", .expires_ms = 0 });
+    var watched: WatchedIo = undefined;
+    watched.init(std.testing.allocator);
+    defer watched.threaded.deinit();
+    watched.vtable.sleep = WatchedIo.pauseAfterHalfSecond;
+    const clock = watched.io();
+    var subject = try testSubject(TestFlow, clock, &tmp, .{ .timeouts = .{ .connect_ms = 0 } });
+    defer subject.deinit();
+    try std.testing.expect(try subject.load());
+    test_refresh = .grant;
+    test_refresh_count = 0;
+    const held = try tmp.dir.createFile(io, ".drinky/auth.json.lock", .{ .lock = .exclusive });
+    defer held.close(io);
+    var request = try clock.concurrent(WatchedIo.renew, .{ &watched, subject.credential() });
+    defer _ = request.cancel(clock) catch {};
+    try watched.blocked.wait(io);
+    held.unlock(io);
+    watched.resume_wait.set(io);
+    const renewed = request.await(clock);
+    try std.testing.expectEqual(500, watched.waited_ms);
+    try std.testing.expect(try renewed);
+    try std.testing.expectEqual(1, test_refresh_count);
+    try expectStoredRefresh(io, &tmp, "next");
+}
+
+test "either pre-grant lock wait honors cancellation and permits a retry after timeout" {
+    try expectLockWait(".drinky/auth.json.test-login.lock");
+    try expectLockWait(".drinky/auth.json.lock");
+}
+
+fn expectLockWait(path: []const u8) !void {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    test_refresh = .grant;
+    test_refresh_count = 0;
+    try saveTokens(io, &tmp, &.{ .access = "old", .refresh = "stored", .expires_ms = 0 });
+    const held = try tmp.dir.createFile(io, path, .{ .lock = .exclusive });
+    defer held.close(io);
+    for ([_]u64{ 0, WatchedIo.connect_ms }) |window| {
+        var watched: WatchedIo = undefined;
+        watched.init(std.testing.allocator);
+        defer watched.threaded.deinit();
+        watched.vtable.sleep = WatchedIo.waitForLock;
+        var subject = try testSubject(TestFlow, watched.io(), &tmp, .{
+            .timeouts = .{ .connect_ms = window },
+        });
+        defer subject.deinit();
+        try std.testing.expect(try subject.load());
+        const args = .{ &watched, subject.credential() };
+        var waiting = try watched.io().concurrent(WatchedIo.renew, args);
+        try watched.blocked.wait(io);
+        if (window == 0) {
+            try std.testing.expectError(error.Canceled, waiting.cancel(watched.io()));
+        } else {
+            try std.testing.expectError(error.Network, waiting.await(watched.io()));
+        }
+        try std.testing.expectEqual(@as(u32, 0), test_refresh_count);
+        try expectStoredRefresh(io, &tmp, "stored");
+    }
+    var clock: WatchedIo = undefined;
+    clock.init(std.testing.allocator);
+    defer clock.threaded.deinit();
+    clock.vtable.sleep = WatchedIo.pauseAfterHalfSecond;
+    clock.resume_wait.set(io);
+    var subject = try testSubject(TestFlow, clock.io(), &tmp, .{
+        .timeouts = .{ .connect_ms = 0 },
+    });
+    defer subject.deinit();
+    try std.testing.expect(try subject.load());
+    try std.testing.expectError(error.Network, subject.credential().renew(&old_token));
+    try std.testing.expectEqual(5_000, clock.waited_ms);
+    try std.testing.expectEqual(0, test_refresh_count);
+    try expectStoredRefresh(io, &tmp, "stored");
+    held.unlock(io);
+    try expectAccess("fresh", &subject);
+    try std.testing.expectEqual(1, test_refresh_count);
+}
+
+test "after an access rejection a different saved token can still use the same grant" {
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |expired| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        test_refresh = .grant;
+        test_refresh_count = 0;
+        var subject = try signedInSubject(io, &tmp, &.{
+            .access = old_token.value,
+            .refresh = "kept",
+            .expires_ms = std.math.maxInt(i64),
+        });
+        defer subject.deinit();
+        const credential = subject.credential();
+        try std.testing.expect(try credential.reject(&old_token));
+        try std.testing.expectError(error.Rejected, credential.token(std.testing.allocator));
+        try saveTokens(io, &tmp, &.{
+            .access = "replacement",
+            .refresh = "kept",
+            .expires_ms = if (expired) 0 else std.math.maxInt(i64),
+        });
+        try expectAccess(if (expired) "fresh" else "replacement", &subject);
+        try std.testing.expectEqual(@intFromBool(expired), test_refresh_count);
+        try expectStoredRefresh(io, &tmp, if (expired) "next" else "kept");
+    }
+}
+
+test "a failed partial refresh yields to a saved live access token with the same grant" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .grant;
-    var clock: core.testing.ClockIo = undefined;
-    clock.init(gpa);
-    defer clock.deinit();
-    var subject = try signedInSubject(clock.io(), &tmp, &.{
-        .access = "stale",
-        .refresh = "old",
-        .expires_ms = 0,
-    });
+    try saveTokens(io, &tmp, &.{ .access = "old", .refresh = "kept", .expires_ms = 0 });
+    var transport: providers.testing.FakeTransport = .{ .gpa = gpa, .replies = &.{
+        .{ .body = "{\"access_token\":\"unsaved\"}" },
+        .{ .body = "{\"access_token\":\"saved\"}" },
+        .{ .body = "{\"access_token\":\"later\",\"refresh_token\":\"rotated\"}" },
+    } };
+    defer transport.deinit();
+    const flow = @import("../anthropic/root.zig").oauth;
+    const link: wire.Link = .{ .transport = transport.transport() };
+    var vtable = io.vtable.*;
+    vtable.dirRename = WatchedIo.failRename;
+    const failing_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    var subject = try testSubject(flow, failing_io, &tmp, link);
     defer subject.deinit();
+    try std.testing.expect(try subject.load());
+    try std.testing.expectError(error.CredentialStoreFailed, subject.accessToken(gpa));
+    try std.testing.expectError(error.CredentialStoreFailed, subject.accessToken(gpa));
+    try std.testing.expectEqual(1, transport.requests.items.len);
 
-    var path_buffer: [128]u8 = undefined;
-    const path = try storePath(&path_buffer, &tmp);
-    const lock_path = try json_store.lockPath(gpa, path);
-    defer gpa.free(lock_path);
-    {
-        var held = try std.Io.Dir.cwd().createFile(io, lock_path, .{
-            .truncate = false,
-            .lock = .exclusive,
-            .permissions = .fromMode(0o600),
-        });
-        defer held.close(io);
-        try expectAccess("fresh", &subject);
-    }
-    try expectStoredRefresh(io, &tmp, "old");
+    var other = try testSubject(flow, io, &tmp, link);
+    defer other.deinit();
+    try std.testing.expect(try other.load());
+    try std.testing.expect(try other.credential().renew(&old_token));
+    try expectStoredRefresh(io, &tmp, "kept");
+    const token = try subject.accessToken(gpa);
+    defer token.deinit(gpa);
+    try std.testing.expectEqualStrings("saved", token.value);
+    try std.testing.expectEqual(2, transport.requests.items.len);
 
-    try expectAccess("fresh", &subject);
-    try expectStoredRefresh(io, &tmp, "next");
+    vtable.dirRename = io.vtable.dirRename;
+    try std.testing.expect(try subject.credential().renew(&token));
+    try expectStoredRefresh(io, &tmp, "rotated");
 }
 
-test "a renewal whose save fails keeps the fresh token and saves at the next request" {
+test "a file repair cannot revive a rejected or spent grant but a saved replacement works" {
+    try expectBlockedGrant(.grant, error.CredentialStoreFailed);
+    try expectBlockedGrant(.{ .fail = error.TokenGrantRejected }, error.Rejected);
+}
+
+fn expectBlockedGrant(reply: TestRefresh, failure: providers.Credential.Error) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .grant;
-    var subject = try signedInSubject(io, &tmp, &.{
+    var watched: WatchedIo = undefined;
+    watched.init(std.testing.allocator);
+    defer watched.threaded.deinit();
+    test_refresh = reply;
+    test_refresh_count = 0;
+    var subject = try signedInSubject(watched.io(), &tmp, &.{
         .access = "revoked",
         .refresh = "old",
         .expires_ms = std.math.maxInt(i64),
     });
     defer subject.deinit();
-    try testing.writeStore(io, &tmp, "not json");
+    watched.vtable.dirRename = WatchedIo.failRename;
+    try std.testing.expectError(failure, subject.credential().renew(&.{ .value = "revoked" }));
+    watched.vtable.dirRename = watched.backend.dirRename;
+    try std.testing.expectError(failure, subject.credential().token(std.testing.allocator));
+    try std.testing.expectError(failure, subject.credential().renew(&.{ .value = "revoked" }));
+    try std.testing.expectEqual(1, test_refresh_count);
+    try expectStoredRefresh(io, &tmp, "old");
 
-    try std.testing.expect(try subject.credential().renew());
-    try expectField("access", "fresh", &subject);
-
-    try tmp.dir.deleteFile(io, ".drinky/auth.json");
-    test_refresh = .{ .fail = error.TokenGrantRejected };
+    try saveTokens(io, &tmp, &.{
+        .access = "revoked",
+        .refresh = "old",
+        .expires_ms = std.math.maxInt(i64) - 1,
+    });
+    try std.testing.expectError(failure, subject.credential().token(std.testing.allocator));
+    try saveTokens(io, &tmp, &.{ .access = "expired", .refresh = "old", .expires_ms = 0 });
+    try std.testing.expectError(failure, subject.credential().token(std.testing.allocator));
+    try saveTokens(io, &tmp, &.{
+        .access = "replacement",
+        .refresh = "old",
+        .expires_ms = std.math.maxInt(i64),
+    });
+    try expectAccess("replacement", &subject);
+    try std.testing.expectError(failure, subject.credential().renew(&.{ .value = "replacement" }));
+    try std.testing.expectEqual(1, test_refresh_count);
+    test_refresh = .grant_rotated;
+    try saveTokens(io, &tmp, &.{
+        .access = "replacement",
+        .refresh = "rotated",
+        .expires_ms = std.math.maxInt(i64),
+    });
     try expectAccess("fresh", &subject);
+    try std.testing.expectEqual(2, test_refresh_count);
     try expectStoredRefresh(io, &tmp, "next");
 }
 
-test "a cancel landing at the save cannot lose the rotated credential" {
-    const gpa = std.testing.allocator;
+test "a successful token reply at cancellation commits before the caller exits" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .grant_after_cancel;
-    test_refresh_cancels = 0;
-    var subject = try signedInSubject(io, &tmp, &.{
-        .access = "stale",
-        .refresh = "old",
-        .expires_ms = 0,
+    var reply: LateGrant = .{};
+    try saveTokens(io, &tmp, &.{ .access = "old", .refresh = "stored", .expires_ms = 0 });
+    var subject = try testSubject(@import("../anthropic/root.zig").oauth, io, &tmp, .{
+        .transport = .{ .ptr = &reply, .vtable = &LateGrant.vtable },
     });
     defer subject.deinit();
-
-    var future = try io.concurrent(requestToken, .{ &subject, false });
-    const access = try future.cancel(io);
-    defer gpa.free(access);
-    try std.testing.expectEqualStrings("fresh", access);
-    try std.testing.expectEqual(@as(u32, 1), test_refresh_cancels);
-    try expectField("refresh", "next", &subject);
+    try std.testing.expect(try subject.load());
+    var future = try io.concurrent(renewOld, .{subject.credential()});
+    try reply.reached.wait(io);
+    try std.testing.expectError(error.Canceled, future.cancel(io));
     try expectStoredRefresh(io, &tmp, "next");
+    const token = try subject.accessToken(std.testing.allocator);
+    defer token.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("fresh", token.value);
 }
+
+test "a failed save of a grant at the deadline reports storage failure instead of a timeout" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try saveTokens(io, &tmp, &.{ .access = "old", .refresh = "stored", .expires_ms = 0 });
+    var watched: WatchedIo = undefined;
+    watched.init(std.testing.allocator);
+    defer watched.threaded.deinit();
+    watched.vtable.sleep = WatchedIo.waitForLock;
+    watched.vtable.dirRename = WatchedIo.failRename;
+    var reply: LateGrant = .{ .io = watched.io() };
+    var subject = try testSubject(@import("../anthropic/root.zig").oauth, watched.io(), &tmp, .{
+        .transport = .{ .ptr = &reply, .vtable = &LateGrant.vtable },
+        .timeouts = .{ .connect_ms = WatchedIo.connect_ms },
+    });
+    defer subject.deinit();
+    try std.testing.expect(try subject.load());
+    var future = try watched.io().concurrent(renewOld, .{subject.credential()});
+    try reply.reached.wait(io);
+    watched.blocked.set(io);
+    try std.testing.expectError(error.CredentialStoreFailed, future.await(watched.io()));
+    try expectStoredRefresh(io, &tmp, "stored");
+}
+
+test "the model fetch deadline reports a failed grant save instead of a timeout" {
+    const Deadline = struct {
+        clock: core.testing.StepClock,
+        reply: LateGrant,
+
+        const connect_ms = 4;
+
+        fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+            const clock: *core.testing.StepClock = @alignCast(@fieldParentPtr(
+                "threaded",
+                threaded,
+            ));
+            const self: *@This() = @fieldParentPtr("clock", clock);
+            if (timeout.duration.raw.toMilliseconds() < connect_ms)
+                return self.reply.reached.wait(clock.io());
+            var never: std.Io.Event = .unset;
+            return never.wait(clock.io());
+        }
+    };
+    var deadline: Deadline = undefined;
+    deadline.clock.init(std.testing.allocator, 2);
+    defer deadline.clock.deinit();
+    deadline.clock.vtable.sleep = Deadline.sleep;
+    deadline.clock.vtable.dirRename = WatchedIo.failRename;
+    const io = deadline.clock.io();
+    deadline.reply = .{ .io = io };
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, io, &.{
+        .store =
+        \\{"anthropic-claude":{"access":"old","refresh":"stored","expires_ms":0}}
+        ,
+        .transport = .{ .ptr = &deadline.reply, .vtable = &LateGrant.vtable },
+        .timeouts = .initFill(.{ .connect_ms = Deadline.connect_ms }),
+    });
+    defer rig.deinit();
+    try rig.registry.start();
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.anthropic_claude } });
+    try rig.recorder.expect("fetch_ended:anthropic-claude:0:CredentialStoreFailed");
+}
+
+const LateGrant = struct {
+    io: std.Io = std.testing.io,
+    reached: std.Io.Event = .unset,
+    reader: std.Io.Reader = .fixed(
+        \\{"access_token":"fresh","refresh_token":"next","expires_in":3600}
+    ),
+
+    const vtable: providers.Transport.VTable = .{ .open = open, .close = close };
+
+    fn open(
+        ptr: *anyopaque,
+        _: *const providers.Transport.Request,
+    ) providers.Transport.Error!providers.Transport.Reply {
+        const self: *LateGrant = @ptrCast(@alignCast(ptr));
+        const io = self.io;
+        self.reached.set(io);
+        var never: std.Io.Event = .unset;
+        never.wait(io) catch {
+            io.recancel();
+            return .{ .status = .ok, .headers = &.{}, .body = &self.reader };
+        };
+        unreachable;
+    }
+
+    fn close(_: *anyopaque) void {}
+};
 
 threadlocal var watched_task = false;
 
@@ -1323,6 +2110,12 @@ const WatchedIo = struct {
     backend: *const std.Io.VTable,
     vtable: std.Io.VTable,
     blocked: std.Io.Event,
+    resume_wait: std.Io.Event,
+    waited_ms: i64,
+    reads: usize,
+    writer: ?struct { file: std.Io.File, release_ms: i64 },
+
+    const connect_ms = 1234;
 
     fn init(self: *WatchedIo, gpa: std.mem.Allocator) void {
         self.threaded = .init(gpa, .{});
@@ -1330,6 +2123,76 @@ const WatchedIo = struct {
         self.vtable = self.backend.*;
         self.vtable.futexWait = futexWait;
         self.blocked = .unset;
+        self.resume_wait = .unset;
+        self.waited_ms = 0;
+        self.reads = 0;
+        self.writer = null;
+    }
+
+    fn countReads(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        path: []const u8,
+        options: std.Io.Dir.OpenFileOptions,
+    ) std.Io.File.OpenError!std.Io.File {
+        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+        const self: *WatchedIo = @fieldParentPtr("threaded", threaded);
+        self.reads += 1;
+        return self.backend.dirOpenFile(userdata, dir, path, options);
+    }
+
+    fn measureLockWait(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+        const self: *WatchedIo = @fieldParentPtr("threaded", threaded);
+        const ms = timeout.duration.raw.toMilliseconds();
+        if (ms >= 100) {
+            var never: std.Io.Event = .unset;
+            return never.wait(self.io());
+        }
+        self.waited_ms += ms;
+        if (self.writer) |writer| {
+            if (self.waited_ms == writer.release_ms) writer.file.unlock(self.io());
+        }
+    }
+
+    fn pauseAfterHalfSecond(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+        const self: *WatchedIo = @fieldParentPtr("threaded", threaded);
+        self.waited_ms += timeout.duration.raw.toMilliseconds();
+        if (self.waited_ms < 500) return;
+        self.blocked.set(self.io());
+        try self.resume_wait.wait(self.io());
+    }
+
+    fn renew(self: *WatchedIo, credential: providers.Credential) providers.Credential.Error!bool {
+        defer self.blocked.set(self.io());
+        return renewOld(credential);
+    }
+
+    fn next(self: *WatchedIo, provider: core.Provider) core.Provider.Error!?core.Provider.Event {
+        watched_task = true;
+        defer watched_task = false;
+        defer self.blocked.set(self.io());
+        return provider.next();
+    }
+
+    fn failRename(
+        _: ?*anyopaque,
+        _: std.Io.Dir,
+        _: []const u8,
+        _: std.Io.Dir,
+        _: []const u8,
+    ) std.Io.Dir.RenameError!void {
+        return error.AccessDenied;
+    }
+
+    fn waitForLock(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+        const self: *WatchedIo = @fieldParentPtr("threaded", threaded);
+        if (timeout.duration.raw.toMilliseconds() == connect_ms)
+            return self.blocked.wait(self.io());
+        self.blocked.set(self.io());
+        try self.resume_wait.wait(self.io());
     }
 
     fn io(self: *WatchedIo) std.Io {
@@ -1349,10 +2212,48 @@ const WatchedIo = struct {
     }
 };
 
-fn requestToken(subject: *Store(TestFlow), watched: bool) TokenError![]const u8 {
+fn requestToken(
+    subject: *Store(TestFlow),
+    watched: bool,
+) TokenError!providers.Credential.Token {
     watched_task = watched;
     defer watched_task = false;
     return subject.accessToken(std.testing.allocator);
+}
+
+test "a cancel ends a delayed 401 while another client refreshes the same credential" {
+    var watched: WatchedIo = undefined;
+    watched.init(std.testing.allocator);
+    defer watched.threaded.deinit();
+    const io = watched.io();
+    const denied: providers.testing.FakeTransport.Reply = .{ .status = .unauthorized };
+    var grant: providers.testing.FakeTransport.Stall = .{ .io = io };
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, io, &.{
+        .store = testing.planStore("first"),
+        .timeouts = .initFill(.{ .connect_ms = 0 }),
+        .replies = &.{ denied, denied, denied, .{ .stall = &grant } },
+    });
+    defer rig.deinit();
+    var first: @import("../Client.zig") = undefined;
+    try rig.registry.open(&first, testing.openai_codex);
+    defer first.deinit();
+    var second: @import("../Client.zig") = undefined;
+    try rig.registry.open(&second, testing.openai_codex);
+    defer second.deinit();
+    try testing.writeStore(io, &rig.tmp.?, testing.planStore("second"));
+    try first.provider().open(&providers.testing.empty_request);
+    defer first.provider().close();
+    var refresh_request = try io.concurrent(core.Provider.open, .{
+        second.provider(), &providers.testing.empty_request,
+    });
+    defer refresh_request.cancel(io) catch {};
+    try grant.reached.wait(io);
+    var reading = try io.concurrent(WatchedIo.next, .{ &watched, first.provider() });
+    try watched.blocked.wait(io);
+    try std.testing.expectError(error.Canceled, reading.cancel(io));
+    try std.testing.expectError(error.Canceled, refresh_request.cancel(io));
+    try std.testing.expect(grant.canceled);
 }
 
 test "a token request waits for the refresh that another task runs and refreshes nothing" {
@@ -1380,20 +2281,20 @@ test "a token request waits for the refresh that another task runs and refreshes
     try watched.blocked.wait(io);
     test_refresh_release.set(io);
     const first_token = try first.await(io);
-    defer gpa.free(first_token);
+    defer first_token.deinit(gpa);
     const second_token = try second.await(io);
-    defer gpa.free(second_token);
-    try std.testing.expectEqualStrings("fresh", first_token);
-    try std.testing.expectEqualStrings("fresh", second_token);
+    defer second_token.deinit(gpa);
+    try std.testing.expectEqualStrings("fresh", first_token.value);
+    try std.testing.expectEqualStrings("fresh", second_token.value);
     try std.testing.expectEqual(@as(u32, 1), test_refresh_count);
 }
 
-test "a cancel during a refresh ends the token request although another instance saved a token" {
-    const gpa = std.testing.allocator;
+test "a cancel during a refresh releases the credential lock without a write" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     test_refresh = .hold;
+    test_refresh_count = 0;
     test_refresh_entered = .unset;
     test_refresh_release = .unset;
     var subject = try signedInSubject(io, &tmp, &.{
@@ -1402,18 +2303,9 @@ test "a cancel during a refresh ends the token request although another instance
         .expires_ms = 0,
     });
     defer subject.deinit();
-    try saveTokens(io, &tmp, &.{
-        .access = "saved_access",
-        .refresh = "saved",
-        .expires_ms = std.math.maxInt(i64),
-    });
-
     var request = try io.concurrent(requestToken, .{ &subject, false });
     try test_refresh_entered.wait(io);
-    const token = request.cancel(io) catch |err| {
-        try std.testing.expectEqual(error.Canceled, err);
-        return;
-    };
-    gpa.free(token);
-    return error.TestExpectedCanceled;
+    try std.testing.expectError(error.Canceled, request.cancel(io));
+    try expectStoredRefresh(io, &tmp, "old");
+    try subject.signOut();
 }

@@ -278,9 +278,12 @@ pub const Event = union(enum) {
 pub const Refresh = struct {
     count: usize = 0,
     models_error: ?FetchError = null,
+    credential_failure: ?CredentialFailure = null,
     metadata_error: ?Metadata.FetchError = null,
     models_save_error: ?json_store.SaveError = null,
     metadata_save_error: ?json_store.SaveError = null,
+
+    pub const CredentialFailure = enum { sign_in_required, storage };
 };
 
 const FetchedMetadata = struct {
@@ -578,25 +581,12 @@ fn credential(self: *Registry, target: *const Target) ?providers.Credential {
 pub fn open(self: *Registry, client: *Client, index: usize) error{ SignedOut, OutOfMemory }!void {
     if (self.slots[index] == .servers) return self.openServers(client, index);
     const found = self.credential(&.{ .account = index }) orelse return error.SignedOut;
-    var options: Client.Options = .{
+    try client.init(self.gpa, self.io, &.{
         .account = &Account.table[index],
         .access = .{ .credential = found },
         .timeouts = self.timeoutsOf(index),
         .transport = self.transport,
-    };
-    var maybe_account_id: ?[]const u8 = null;
-    defer if (maybe_account_id) |account_id| self.gpa.free(account_id);
-    switch (self.slots[index]) {
-        .login => |*login| switch (login.*) {
-            .chatgpt => |*store| {
-                maybe_account_id = try store.copyField("account_id", self.gpa);
-                options.codex_account_id = maybe_account_id orelse "";
-            },
-            .claude, .console, .grok => {},
-        },
-        .key, .servers => {},
-    }
-    try client.init(self.gpa, self.io, &options);
+    });
 }
 
 fn openServers(
@@ -624,6 +614,18 @@ fn openServers(
 
 fn timeoutsOf(self: *const Registry, index: usize) providers.Transport.Timeouts {
     return self.timeouts.get(Account.table[index].vendor);
+}
+
+pub fn refreshes(account: *const Account) bool {
+    return switch (account.credential) {
+        .key => false,
+        .login => |login| switch (login) {
+            inline else => |tag| switch (@FieldType(Login, @tagName(tag)).flow.secret) {
+                .access_token => true,
+                .api_key => false,
+            },
+        },
+    };
 }
 
 pub fn takesPaste(account: *const Account) bool {
@@ -662,26 +664,6 @@ pub fn logout(self: *Registry, target: *const Target) oauth.store.Error!void {
     }
     self.load_errors[index] = null;
     self.catalog.dropAccount(index);
-}
-
-pub fn invalidate(
-    self: *Registry,
-    index: usize,
-) (oauth.store.Error || error{AccountHasNoRefreshCredential})!bool {
-    const login = switch (self.slots[index]) {
-        .login => |*login| login,
-        .key, .servers => return error.AccountHasNoRefreshCredential,
-    };
-    switch (login.*) {
-        inline else => |*store| switch (comptime @TypeOf(store.*).flow.secret) {
-            .access_token => {
-                defer self.catalog.dropAccount(index);
-                self.load_errors[index] = null;
-                return store.invalidate();
-            },
-            .api_key => return error.AccountHasNoRefreshCredential,
-        },
-    }
 }
 
 pub fn holdsKey(self: *Registry, target: *const Target, value: []const u8) bool {
@@ -1057,12 +1039,24 @@ fn refresh(self: *Registry, target: *const Target) Refresh {
     if (self.fetchModels(target, &deadline)) |discovered| {
         defer self.gpa.free(discovered);
         recordSave(&result.models_save_error, self.saveList(target, discovered));
+        if (result.models_save_error) |err| if (err == error.Canceled) return result;
     } else |err| {
-        if (err == error.OutOfMemory) core.fatal.outOfMemory();
         result.models_error = err;
+        result.credential_failure = switch (err) {
+            error.OutOfMemory => core.fatal.outOfMemory(),
+            error.Canceled => return result,
+            error.CredentialStoreFailed => .storage,
+            error.TokenGrantRejected,
+            error.NotAuthenticated,
+            error.BadCredentials,
+            => .sign_in_required,
+            error.ModelListUnauthorized,
+            error.BadModelListCredentials,
+            => if (refreshes(&Account.table[index])) .sign_in_required else null,
+            else => null,
+        };
+        if (result.credential_failure != null) return result;
     }
-    if (isCanceled(FetchError, result.models_error)) return result;
-    if (isCanceled(json_store.SaveError, result.models_save_error)) return result;
     const metadata = self.fetchMetadata(index, &deadline);
     self.finishRefresh(target, metadata, &result);
     return result;
@@ -1121,34 +1115,34 @@ fn recordSave(target: *?json_store.SaveError, outcome: json_store.SaveError!void
     };
 }
 
-fn isCanceled(comptime Set: type, maybe_error: ?Set) bool {
-    const err = maybe_error orelse return false;
-    return err == error.Canceled;
-}
-
 fn fetchModels(
     self: *Registry,
     target: *const Target,
     deadline: *const core.timeout.Deadline,
 ) FetchError![]Model {
+    const row = &Account.table[target.account];
+    if (row.model_source == .openrouter)
+        return openrouter.models.fetch(self.gpa, self.io, self.transport, deadline);
+    var secrets: std.heap.ArenaAllocator = .init(self.gpa);
+    defer secrets.deinit();
+    var token = try self.fetchToken(target, deadline, &secrets, null);
     for (0..2) |attempt| {
-        if (self.requestModels(target, deadline)) |models| {
-            return models;
-        } else |err| {
-            if (err != error.ModelListUnauthorized or attempt != 0) return err;
-            const found = self.credential(target) orelse return err;
-            const renewed = deadline.run(
-                self.io,
-                providers.Credential.renew,
-                .{found},
-                null,
-            ) catch |failure| return switch (failure) {
-                error.Rejected => error.TokenGrantRejected,
-                error.Network => error.TokenServiceUnavailable,
-                else => |other| other,
-            };
-            if (!renewed) return err;
-        }
+        return self.requestModels(target, deadline, &token) catch |err| {
+            if (!refreshes(row)) return err;
+            if (err == error.ModelListUnauthorized and attempt == 0) {
+                token = try self.fetchToken(target, deadline, &secrets, &token);
+                continue;
+            }
+            if (err == error.ModelListUnauthorized or err == error.BadModelListCredentials) {
+                switch (self.slots[target.account]) {
+                    .login => |*login| switch (login.*) {
+                        inline else => |*store| try store.rejectBefore(deadline, &token),
+                    },
+                    .key, .servers => unreachable,
+                }
+            }
+            return err;
+        };
     }
     unreachable;
 }
@@ -1157,51 +1151,26 @@ fn requestModels(
     self: *Registry,
     target: *const Target,
     deadline: *const core.timeout.Deadline,
+    token: *const providers.Credential.Token,
 ) FetchError![]Model {
-    const index = target.account;
-    const row = &Account.table[index];
-    const slot = &self.slots[index];
-    var secrets: std.heap.ArenaAllocator = .init(self.gpa);
-    defer secrets.deinit();
-    const copies = secrets.allocator();
-    switch (row.model_source) {
-        .messages => return self.requestMessages(
-            row.dialect.messages.identity,
-            deadline,
-            try self.fetchToken(index, deadline, copies),
-        ),
-        .tinker => return thinkingmachines.models.fetch(
+    const row = &Account.table[target.account];
+    return switch (row.model_source) {
+        .messages => self.requestMessages(row.dialect.messages.identity, deadline, token.value),
+        .tinker => thinkingmachines.models.fetch(
             self.gpa,
             self.io,
             self.transport,
             deadline,
-            try self.fetchToken(index, deadline, copies),
+            token.value,
         ),
-        .responses => return self.requestResponses(
-            fixedBase(row),
-            deadline,
-            try self.fetchToken(index, deadline, copies),
-            .ignored,
-        ),
-        .server => {
-            const key = self.keyOf(index, serverText(target)).?;
-            return self.requestResponses(
-                self.serverBase(target),
-                deadline,
-                (try key.copy(copies)) orelse return error.SignedOut,
-                .listed,
-            );
-        },
-        .codex => {
-            const token = try self.fetchToken(index, deadline, copies);
-            const account_id = (try slot.login.chatgpt.copyField("account_id", copies)) orelse "";
-            return openai.models.fetchSubscription(self.gpa, self.io, self.transport, deadline, &.{
-                .token = token,
-                .account_id = account_id,
-            });
-        },
-        .openrouter => return openrouter.models.fetch(self.gpa, self.io, self.transport, deadline),
-    }
+        .responses => self.requestResponses(fixedBase(row), deadline, token.value, .ignored),
+        .server => self.requestResponses(self.serverBase(target), deadline, token.value, .listed),
+        .codex => openai.models.fetchSubscription(self.gpa, self.io, self.transport, deadline, &.{
+            .token = token.value,
+            .account_id = token.account_id orelse "",
+        }),
+        .openrouter => unreachable,
+    };
 }
 
 fn requestMessages(
@@ -1234,25 +1203,20 @@ fn requestResponses(
 
 fn fetchToken(
     self: *Registry,
-    index: usize,
+    target: *const Target,
     deadline: *const core.timeout.Deadline,
-    copies: std.mem.Allocator,
-) ![]const u8 {
-    return switch (self.slots[index]) {
-        .key => |*key| (try key.copy(copies)) orelse error.SignedOut,
-        .login => |*login| switch (login.*) {
-            inline else => |*store| switch (comptime @TypeOf(store.*).flow.secret) {
-                .access_token => deadline.run(
-                    self.io,
-                    @TypeOf(store.*).accessToken,
-                    .{ store, copies },
-                    null,
-                ),
-                .api_key => (try store.apiKey(copies)) orelse error.SignedOut,
-            },
+    secrets: *std.heap.ArenaAllocator,
+    rejected: ?*const providers.Credential.Token,
+) FetchError!providers.Credential.Token {
+    switch (self.slots[target.account]) {
+        .key, .servers => {
+            const key = self.keyOf(target.account, serverText(target)).?;
+            return .{ .value = try key.copy(secrets.allocator()) orelse return error.SignedOut };
         },
-        .servers => unreachable,
-    };
+        .login => |*login| switch (login.*) {
+            inline else => |*store| return store.modelToken(deadline, secrets, rejected),
+        },
+    }
 }
 
 test "the saved keys authenticate their accounts, and a login account comes first" {
@@ -1285,8 +1249,9 @@ test "the saved keys authenticate their accounts, and a login account comes firs
     const anthropic_key: Target = .{ .account = testing.anthropic };
     try std.testing.expect(keys.registry.credential(&anthropic_key) != null);
     try std.testing.expect(keys.registry.credential(&.{ .account = testing.openai_codex }) == null);
-    try expectToken("sk-ant", keys.registry.credential(&anthropic_key).?);
-    try std.testing.expect(!try keys.registry.credential(&anthropic_key).?.renew());
+    const key = keys.registry.credential(&anthropic_key).?;
+    try expectToken("sk-ant", key);
+    try std.testing.expect(!try key.renew(&.{ .value = "sk-ant" }));
 
     try testing.writeStore(io, &tmp,
         \\{ "openai-codex":
@@ -1386,6 +1351,83 @@ test "a client opens for an authenticated account and not for a signed-out one" 
     );
 }
 
+test "a delayed 401 blocks only the access token and account that the client used" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const account = testing.openai_codex;
+    const denied: providers.testing.FakeTransport.Reply = .{ .status = .unauthorized };
+    for ([_][]const u8{
+        \\{"openai-codex":{"access":"access-third","refresh":"refresh-third",
+        \\                 "expires_ms":4102444800000,"account_id":"account-2"}}
+        ,
+        testing.planStore("second"),
+    }) |previous| {
+        var rig: testing.Rig = undefined;
+        try rig.init(gpa, io, &.{
+            .store = testing.planStore("first"),
+            .replies = &.{ denied, denied, denied, denied },
+        });
+        defer rig.deinit();
+        var first: Client = undefined;
+        try rig.registry.open(&first, account);
+        defer first.deinit();
+        var second: Client = undefined;
+        try rig.registry.open(&second, account);
+        defer second.deinit();
+        const held = rig.registry.credential(&.{ .account = account }).?;
+        try testing.writeStore(io, &rig.tmp.?, previous);
+        try first.provider().open(&providers.testing.empty_request);
+        defer first.provider().close();
+        try testing.writeStore(io, &rig.tmp.?, testing.planStore("third"));
+        try second.provider().open(&providers.testing.empty_request);
+        defer second.provider().close();
+        try std.testing.expectEqual(4, rig.transport.requests.items.len);
+        try std.testing.expect((try first.provider().next()).? == .failed);
+        try expectToken("access-third", held);
+        const failure = (try second.provider().next()).?.failed;
+        try std.testing.expectEqual(.sign_in_required, failure.reason);
+        try std.testing.expectError(error.Rejected, held.token(gpa));
+    }
+}
+
+test "a delayed model list 401 neither renews nor blocks a replacement" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const target: Target = .{ .account = testing.openai_codex };
+    for ([_]bool{ false, true }) |first| {
+        var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+        var rig: testing.Rig = undefined;
+        try rig.init(gpa, io, &.{
+            .store = testing.planStore("first"),
+            .replies = &.{
+                .{ .status = .unauthorized, .hold = if (first) &hold else null },
+                if (first)
+                    .{ .body = "{\"models\":[{\"slug\":\"model-a\"}]}" }
+                else
+                    .{ .status = .unauthorized, .hold = &hold },
+                .{ .body = testing.metadataDocument("model-a", "responses") },
+            },
+        });
+        defer rig.deinit();
+        defer hold.released.set(io);
+        const held = rig.registry.credential(&target).?;
+        try testing.writeStore(io, &rig.tmp.?, testing.planStore("second"));
+        try rig.registry.start();
+        try rig.registry.send(&.{ .fetch = target });
+        try hold.reached.wait(io);
+        const token = (try held.token(gpa)).?;
+        defer token.deinit(gpa);
+        try testing.writeStore(io, &rig.tmp.?, testing.planStore("third"));
+        try std.testing.expect(try held.renew(&token));
+        hold.released.set(io);
+        try rig.recorder.expect(if (first)
+            "fetch_ended:openai-codex:1"
+        else
+            "fetch_ended:openai-codex:0:ModelListUnauthorized");
+        try expectToken("access-third", held);
+    }
+}
+
 test "new timeouts limit the token requests of a sign-in store" {
     const gpa = std.testing.allocator;
     var clock: core.testing.ClockIo = undefined;
@@ -1439,63 +1481,6 @@ test "an account has a callback listener exactly when it has a callback login" {
     );
 }
 
-test "invalidation refuses each account without a refresh token" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
-    var rig: testing.Rig = undefined;
-    try rig.init(gpa, io, &.{ .home = home, .keys = &.{.{ "anthropic", "sk-ant" }} });
-    defer rig.deinit();
-    for ([_]usize{
-        testing.anthropic_console,
-        testing.anthropic,
-        testing.openai,
-        testing.xai,
-        testing.openrouter,
-        testing.deepseek,
-        testing.thinkingmachines,
-        testing.server,
-    }) |index| {
-        try std.testing.expectError(
-            error.AccountHasNoRefreshCredential,
-            rig.registry.invalidate(index),
-        );
-    }
-}
-
-test "invalidation forgets a rejected credential when store removal fails" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
-    try testing.writeStore(io, &tmp,
-        \\{ "anthropic-claude":
-        \\    { "access": "a", "refresh": "r", "expires_ms": 4102444800000 } }
-    );
-
-    var rig: testing.Rig = undefined;
-    try rig.init(gpa, io, &.{ .home = home });
-    defer rig.deinit();
-    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_claude));
-    try rig.seed(testing.anthropic_claude, &.{"claude-opus-5"});
-    try std.testing.expect(rig.registry.offersModel(testing.anthropic_claude));
-
-    try tmp.dir.writeFile(io, .{ .sub_path = ".drinky/auth.json", .data = "not json" });
-    try std.testing.expectError(
-        error.BadCredentials,
-        rig.registry.invalidate(testing.anthropic_claude),
-    );
-    try std.testing.expect(!rig.registry.isAuthenticated(testing.anthropic_claude));
-    const plan: Target = .{ .account = testing.anthropic_claude };
-    try std.testing.expect(rig.registry.credential(&plan) == null);
-    try std.testing.expect(!rig.registry.offersModel(testing.anthropic_claude));
-}
-
 test "Anthropic and Thinking Machines keep the shared window, and every other stream waits longer" {
     const shared: providers.Transport.Timeouts = .{};
     try std.testing.expectEqual(shared, timeouts_default.get(.anthropic));
@@ -1522,46 +1507,6 @@ test "the model list of a Responses account is the models sibling of its base" {
         defer gpa.free(url);
         try std.testing.expectEqualStrings(case.url, url);
     }
-}
-
-test "invalidation reloads a replacement without its model list and drops the account on a match" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
-    try testing.writeStore(io, &tmp,
-        \\{ "xai-grok":
-        \\    { "access": "old_access", "refresh": "old_refresh", "expires_ms": 4102444800000 } }
-    );
-
-    var rig: testing.Rig = undefined;
-    try rig.init(gpa, io, &.{ .home = home });
-    defer rig.deinit();
-    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_grok));
-    try rig.seed(testing.xai_grok, &.{"grok-4.6"});
-    try std.testing.expect(rig.registry.offersModel(testing.xai_grok));
-
-    try tmp.dir.writeFile(io, .{
-        .sub_path = ".drinky/auth.json",
-        .data =
-        \\{ "xai-grok":
-        \\    { "access": "new_access", "refresh": "new_refresh", "expires_ms": 4102444800000 } }
-        ,
-    });
-    try std.testing.expect(try rig.registry.invalidate(testing.xai_grok));
-    try std.testing.expect(rig.registry.isAuthenticated(testing.xai_grok));
-    try expectToken("new_access", rig.registry.credential(&.{ .account = testing.xai_grok }).?);
-    try std.testing.expect(!rig.registry.offersModel(testing.xai_grok));
-
-    try std.testing.expect(!try rig.registry.invalidate(testing.xai_grok));
-    try std.testing.expect(!rig.registry.isAuthenticated(testing.xai_grok));
-    var path_buffer: [160]u8 = undefined;
-    const store_path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
-    var file = (try json_store.open(gpa, io, store_path)).?;
-    defer file.deinit();
-    try std.testing.expect(file.entry("xai-grok") == null);
 }
 
 test "a logout removes the store entry and the model list" {
@@ -2112,6 +2057,166 @@ test "an expired window ends both parts of a fetch without a request" {
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
+test "a model fetch times out before another client finishes a rejected refresh" {
+    try expectFetchDeadline(.stalled);
+}
+
+test "a final model list 401 keeps its result at the fetch deadline during another refresh" {
+    try expectFetchDeadline(.rejected);
+}
+
+fn expectFetchDeadline(outcome: enum { stalled, rejected }) !void {
+    const Deadline = struct {
+        clock: core.testing.StepClock,
+        expire: std.Io.Event,
+        grant: providers.testing.FakeTransport.Hold,
+        credential_lock: *const u32,
+
+        const connect_ms = 1000;
+
+        fn from(userdata: ?*anyopaque) *@This() {
+            const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+            const clock: *core.testing.StepClock = @alignCast(@fieldParentPtr(
+                "threaded",
+                threaded,
+            ));
+            return @fieldParentPtr("clock", clock);
+        }
+
+        fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self = from(userdata);
+            if (timeout.duration.raw.toMilliseconds() < connect_ms)
+                return self.expire.wait(self.clock.io());
+            var never: std.Io.Event = .unset;
+            return never.wait(self.clock.io());
+        }
+
+        fn wait(
+            userdata: ?*anyopaque,
+            ptr: *const u32,
+            expected: u32,
+            timeout: std.Io.Timeout,
+        ) std.Io.Cancelable!void {
+            const self = from(userdata);
+            if (ptr == self.credential_lock) {
+                if (timeout.toTimestamp(self.clock.io())) |end| {
+                    self.clock.now_ns = end.raw.nanoseconds;
+                    return;
+                }
+                self.finishGrant();
+            }
+            const backend = self.clock.threaded.io();
+            return backend.vtable.futexWait(userdata, ptr, expected, timeout);
+        }
+
+        fn finishGrant(self: *@This()) void {
+            self.clock.now_ns = 1800 * std.time.ns_per_ms;
+            self.grant.released.set(self.clock.io());
+        }
+    };
+    var deadline: Deadline = undefined;
+    deadline.expire = .unset;
+    deadline.clock.init(std.testing.allocator, 2);
+    defer deadline.clock.deinit();
+    deadline.clock.vtable.sleep = Deadline.sleep;
+    const io = deadline.clock.io();
+    deadline.grant = .{ .io = io };
+    var list: providers.testing.FakeTransport.Stall = .{ .io = io };
+    var retry: providers.testing.FakeTransport.Hold = .{ .io = io };
+    const replies = [_]providers.testing.FakeTransport.Reply{
+        .{ .status = .unauthorized },
+        switch (outcome) {
+            .stalled => .{ .stall = &list },
+            .rejected => .{ .status = .unauthorized, .hold = &retry },
+        },
+        .{ .status = .unauthorized },
+        .{
+            .hold = &deadline.grant,
+            .status = .bad_request,
+            .body = "{\"error\":\"invalid_grant\"}",
+        },
+    };
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, io, &.{
+        .store = testing.planStore("first"),
+        .timeouts = .initFill(.{ .connect_ms = Deadline.connect_ms }),
+        .replies = if (outcome == .stalled) replies[1..] else &replies,
+    });
+    defer rig.deinit();
+    defer retry.released.set(io);
+    if (outcome == .rejected) try testing.writeStore(io, &rig.tmp.?, testing.planStore("second"));
+    const account = testing.openai_codex;
+    const permit = &rig.registry.slots[account].login.chatgpt.permit;
+    deadline.credential_lock = &permit.cond.epoch.raw;
+    deadline.clock.vtable.futexWait = Deadline.wait;
+    var client: Client = undefined;
+    try rig.registry.open(&client, account);
+    defer client.deinit();
+    try rig.registry.start();
+    try rig.registry.send(&.{ .fetch = .{ .account = account } });
+    switch (outcome) {
+        .stalled => try list.reached.wait(io),
+        .rejected => try retry.reached.wait(io),
+    }
+    deadline.clock.step_ns = 0;
+    deadline.clock.now_ns = 900 * std.time.ns_per_ms;
+    var request = try io.concurrent(core.Provider.open, .{
+        client.provider(), &providers.testing.empty_request,
+    });
+    defer request.cancel(io) catch {};
+    defer deadline.grant.released.set(io);
+    try deadline.grant.reached.wait(io);
+    switch (outcome) {
+        .stalled => {
+            deadline.clock.now_ns = Deadline.connect_ms * std.time.ns_per_ms;
+            deadline.expire.set(io);
+            try rig.recorder.expect("fetch_ended:openai-codex:0:Timeout:metadata:Timeout");
+            try std.testing.expect(list.canceled);
+        },
+        .rejected => {
+            deadline.clock.now_ns = 950 * std.time.ns_per_ms;
+            retry.released.set(io);
+            try rig.recorder.expect("fetch_ended:openai-codex:0:ModelListUnauthorized");
+            const end_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+            try std.testing.expectEqual(Deadline.connect_ms, end_ms);
+        },
+    }
+    try std.testing.expect(!deadline.grant.released.isSet());
+    deadline.finishGrant();
+    try request.await(io);
+    defer client.provider().close();
+    try std.testing.expectEqual(.sign_in_required, (try client.provider().next()).?.failed.reason);
+}
+
+test "a canceled model fetch ends while another client refreshes the same credential" {
+    const io = std.testing.io;
+    var list: providers.testing.FakeTransport.Stall = .{ .io = io };
+    var grant: providers.testing.FakeTransport.Stall = .{ .io = io };
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, io, &.{
+        .store = testing.planStore("first"),
+        .timeouts = .initFill(.{ .connect_ms = 0 }),
+        .replies = &.{ .{ .stall = &list }, .{ .status = .unauthorized }, .{ .stall = &grant } },
+    });
+    defer rig.deinit();
+    var client: Client = undefined;
+    try rig.registry.open(&client, testing.openai_codex);
+    defer client.deinit();
+    try rig.registry.start();
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai_codex } });
+    try list.reached.wait(io);
+    var refresh_request = try io.concurrent(core.Provider.open, .{
+        client.provider(), &providers.testing.empty_request,
+    });
+    defer refresh_request.cancel(io) catch {};
+    try grant.reached.wait(io);
+    try rig.registry.send(&.cancel);
+    try rig.recorder.expect("fetch_ended:openai-codex:0:Canceled");
+    try std.testing.expect(list.canceled);
+    try std.testing.expectError(error.Canceled, refresh_request.cancel(io));
+    try std.testing.expect(grant.canceled);
+}
+
 test "a canceled list ends the fetch before the metadata request" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
@@ -2128,6 +2233,27 @@ test "a canceled list ends the fetch before the metadata request" {
     try rig.recorder.expect("fetch_ended:anthropic:0:Canceled");
     try std.testing.expect(stall.canceled);
     try std.testing.expectEqual(@as(usize, 1), rig.transport.requests.items.len);
+}
+
+test "a 401 for a key or Console keeps the saved models and still requests metadata" {
+    inline for (.{ testing.anthropic, testing.anthropic_console }) |account| {
+        const id = Account.table[account].id;
+        var rig: testing.Rig = undefined;
+        try rig.init(std.testing.allocator, std.testing.io, &.{
+            .keys = &.{.{ id, "sk-ant" }},
+            .replies = &.{
+                .{ .status = .unauthorized },
+                .{ .status = .service_unavailable },
+            },
+        });
+        defer rig.deinit();
+        try rig.seed(account, &.{"claude-fable-5"});
+        try rig.registry.start();
+        try rig.registry.send(&.{ .fetch = .{ .account = account } });
+        try rig.recorder.expect("fetch_ended:" ++ id ++
+            ":1:ModelListUnauthorized:metadata:MetadataRequestFailed");
+        try std.testing.expect(rig.registry.isAuthenticated(account));
+    }
 }
 
 test "a refused list still asks for the metadata of the provider" {
@@ -2285,23 +2411,6 @@ test "a callback sign-in completes through a pasted redirect and saves the token
     try std.testing.expectEqual(@as(?u16, null), rig.loopback.listening());
 }
 
-test "a sign-in whose store save fails keeps its tokens in memory" {
-    var rig: testing.Rig = undefined;
-    try rig.init(std.testing.allocator, std.testing.io, &.{
-        .replies = &.{.{ .body = token_body }},
-    });
-    defer rig.deinit();
-    var blocked = try rig.tmp.?.dir.createDirPathOpen(std.testing.io, ".drinky/auth.json", .{});
-    blocked.close(std.testing.io);
-    try rig.registry.start();
-
-    try rig.registry.send(&.{ .login = testing.anthropic_claude });
-    try pasteClaudeRedirect(&rig);
-    try rig.recorder.expect("paste_replayed");
-    try rig.recorder.expect("login_ended:anthropic-claude:memory_only");
-    try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_claude));
-}
-
 test "a paste that the listener refuses keeps the sign-in waiting until a cancel" {
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{});
@@ -2401,6 +2510,6 @@ fn expectRequestLine(rig: *testing.Rig, client: *Client, line: []const u8) !void
 
 fn expectToken(expected: []const u8, held: providers.Credential) !void {
     const token = (try held.token(std.testing.allocator)).?;
-    defer std.testing.allocator.free(token);
-    try std.testing.expectEqualStrings(expected, token);
+    defer token.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(expected, token.value);
 }

@@ -95,7 +95,7 @@ const sandbox_rules = std.fmt.comptimePrint(
     \\  caches there.
     \\- `~/.cache/zig` and `~/.npm`.
     \\- The directories in the sandbox file `~/.drinky/sandbox.json`.
-    \\- `auth.json` and `models.json` in `~/.drinky/`.
+    \\- `auth.json`, `models.json`, and their lock files in `~/.drinky/`.
     \\- `config.json` in `~/.drinky/`, so that the agent can change the config file for the user.
     \\
     \\A command fails with `Operation not permitted` when it writes elsewhere, and the `write` and
@@ -144,10 +144,20 @@ const accounts_head =
 const accounts_tail =
     \\
     \\Drinky saves the tokens of each login and each key in `~/.drinky/auth.json`. No account reads
-    \\a credential from the environment. Drinky checks a new key with the provider before it saves
-    \\the key. A saved key that the provider later rejects stays saved until a replacement or a
-    \\sign-out. A sign-out removes the credentials and the saved model list of the account.
-    \\Drinky ignores an entry of `auth.json` under an unknown account identifier and keeps it.
+    \\a credential from the environment. Drinky ignores an entry under an unknown account identifier
+    \\and keeps it. A sign-out removes the credentials and the saved model list of the account.
+    \\
+    \\Drinky must save a login with a refresh token before it can use the credential. If the
+    \\credential becomes unusable, Drinky stops the turn or model fetch. It keeps the account,
+    \\model, saved credential, and saved model list. If `auth.json` exists, it must contain a valid
+    \\JSON object that Drinky can read and write.
+    \\
+    \\If the provider replaces a refresh token and Drinky cannot save the new credential, Drinky
+    \\discards the new credential. The old refresh token can be invalid. Even after a file system
+    \\repair, you must sign in again if no saved credential works.
+    \\
+    \\Drinky checks a new key with the provider before it saves the key. A saved key that the
+    \\provider later rejects stays saved until a replacement or a sign-out.
     \\
 ;
 
@@ -286,6 +296,10 @@ fn writeFiles(writer: *std.Io.Writer) !void {
         try writer.print("- `{s}`: {s}", .{ file_name, purpose });
         if (saved)
             try writer.print(" Drinky saves it under the lock file `{s}.lock`.", .{file_name});
+        if (name == .auth) try writer.print(
+            " Drinky uses `{s}.<account>.lock` to refresh one login at a time for that account.",
+            .{file_name},
+        );
         try writer.writeByte('\n');
     }
     try writer.writeAll(files_tail);

@@ -27,7 +27,6 @@ pub const Options = struct {
     account: *const Account,
     access: Access,
     timeouts: providers.Transport.Timeouts = .{},
-    codex_account_id: []const u8 = "",
     transport: ?providers.Transport = null,
 };
 
@@ -136,14 +135,10 @@ fn initRoute(
                 },
             };
             const endpoint = try arena.print("{s}/responses", .{base_url});
-            const codex_account_id = if (responses.codex)
-                try arena.dupe(u8, options.codex_account_id)
-            else
-                "";
             break :responses .{ .responses = .init(self.gpa, .{
                 .account = account.id,
                 .endpoint = endpoint,
-                .codex_account_id = codex_account_id,
+                .codex = responses.codex,
                 .switches = responses.switches,
                 .efforts = efforts,
             }) };
@@ -250,10 +245,10 @@ fn usage(self: *Client, route: *const Route) core.Provider.Error!?core.Provider.
         .xai_billing, .openrouter_credits, .deepseek_balance => |url| url,
     };
     const token = (try settle(route.credential.token(self.gpa))) orelse return null;
-    defer self.gpa.free(token);
+    defer token.deinit(self.gpa);
     const body = (try settle(net.getJson(self.gpa, self.io, self.transport, &.{
         .url = url,
-        .bearer = token,
+        .bearer = token.value,
     }))) orelse return null;
     defer self.gpa.free(body);
     return switch (self.account.usage) {
@@ -290,7 +285,7 @@ fn settle(fetched: anytype) core.Provider.Error!@typeInfo(@TypeOf(fetched)).erro
     };
 }
 
-test "a client of a usage source reports the pool before the stop, and a failed read reports none" {
+test "a client reports credits before the stop and keeps the reply after a failed usage read" {
     const gpa = std.testing.allocator;
     const account = &Account.table[testing.deepseek];
     var transport: providers.testing.FakeTransport = .{
@@ -344,37 +339,6 @@ test "a client of a usage source reports the pool before the stop, and a failed 
     , second);
 }
 
-const HeldCredential = struct {
-    io: std.Io,
-    calls: u32 = 0,
-    reached: std.Io.Event = .unset,
-    canceled: bool = false,
-
-    const token_vtable: providers.Credential.VTable = .{ .token = token, .renew = renew };
-
-    fn credential(self: *HeldCredential) providers.Credential {
-        return .{ .ptr = self, .vtable = &token_vtable };
-    }
-
-    fn token(ptr: *anyopaque, gpa: std.mem.Allocator) providers.Credential.Error!?[]const u8 {
-        const self: *HeldCredential = @ptrCast(@alignCast(ptr));
-        self.calls += 1;
-        if (self.calls == 1) return try gpa.dupe(u8, "sk-deepseek");
-        self.reached.set(self.io);
-        var never: std.Io.Event = .unset;
-        never.wait(self.io) catch |err| {
-            self.canceled = true;
-            return err;
-        };
-        unreachable;
-    }
-
-    fn renew(ptr: *anyopaque) providers.Credential.Error!bool {
-        _ = ptr;
-        return false;
-    }
-};
-
 fn traceReply(gpa: std.mem.Allocator, client: *Client) providers.testing.TraceError![]u8 {
     return providers.testing.trace(gpa, client.provider(), &providers.testing.empty_request);
 }
@@ -382,12 +346,13 @@ fn traceReply(gpa: std.mem.Allocator, client: *Client) providers.testing.TraceEr
 test "a cancel during the usage read ends the reply without its stop" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
+    var stall: providers.testing.FakeTransport.Stall = .{ .io = io };
     var transport: providers.testing.FakeTransport = .{
         .gpa = gpa,
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .replies = &.{ .{ .body = providers.testing.reply_stream }, .{ .stall = &stall } },
     };
     defer transport.deinit();
-    var credential: HeldCredential = .{ .io = io };
+    var credential: providers.testing.FakeCredential = .{ .tokens = &.{"sk-deepseek"} };
     var client: Client = undefined;
     try client.init(gpa, io, &.{
         .account = &Account.table[testing.deepseek],
@@ -397,11 +362,10 @@ test "a cancel during the usage read ends the reply without its stop" {
     defer client.deinit();
 
     var reading = try io.concurrent(traceReply, .{ gpa, &client });
-    try credential.reached.wait(io);
+    try stall.reached.wait(io);
     const text = reading.cancel(io) catch |err| {
         try std.testing.expectEqual(error.Canceled, err);
-        try std.testing.expect(credential.canceled);
-        try std.testing.expectEqual(@as(u32, 2), credential.calls);
+        try std.testing.expect(stall.canceled);
         return;
     };
     gpa.free(text);
@@ -623,35 +587,4 @@ const tinker_stream = frame(
 
 fn frame(comptime payload: []const u8) []const u8 {
     return "data: " ++ providers.testing.oneLine(payload) ++ "\n\n";
-}
-
-test "a Codex client names the account in its header" {
-    const gpa = std.testing.allocator;
-    var transport: providers.testing.FakeTransport = .{
-        .gpa = gpa,
-        .replies = &.{.{ .body = "data: [DONE]\n\n" }},
-    };
-    defer transport.deinit();
-    var credential: providers.testing.FakeCredential = .{ .tokens = &.{"token"} };
-
-    var codex: Client = undefined;
-    try codex.init(gpa, std.testing.io, &.{
-        .account = &Account.table[testing.openai_codex],
-        .access = .{ .credential = credential.credential() },
-        .codex_account_id = "account-1",
-        .transport = transport.transport(),
-    });
-    defer codex.deinit();
-    const codex_trace = try traceReply(gpa, &codex);
-    defer gpa.free(codex_trace);
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        transport.requests.items[0],
-        "POST https://chatgpt.com/backend-api/codex/responses\n",
-    ));
-    try std.testing.expect(std.mem.find(
-        u8,
-        transport.requests.items[0],
-        "chatgpt-account-id: account-1\n",
-    ) != null);
 }

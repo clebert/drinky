@@ -93,6 +93,10 @@ const sign_in = std.fmt.comptimePrint(
     \\When the browser cannot reach Drinky after a callback login, the user pastes the callback URL
     \\into the editor and presses Enter. A device-code login shows the code instead.
     \\
+    \\If an OAuth credential fails, retry to check for a replacement that another Drinky instance
+    \\saved. If no saved credential works, use `{[logout]s}` and then `{[login]s}` to sign in
+    \\again. Skip `{[logout]s}` if the account is already signed out.
+    \\
     \\A pick of an account with a key opens the key step, and the editor holds the saved key.
     \\Enter saves a new or changed key after a successful check, and then opens the model step.
     \\Enter on an empty editor warns first and removes the saved key on the second press.

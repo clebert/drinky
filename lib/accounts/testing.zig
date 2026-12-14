@@ -149,6 +149,7 @@ pub const Rig = struct {
         keys: []const [2][]const u8 = &.{},
         variables: []const [2][]const u8 = &.{},
         replies: []const providers.testing.FakeTransport.Reply = &.{},
+        transport: ?providers.Transport = null,
         timeouts: Registry.Timeouts = Registry.timeouts_default,
         servers: []const Servers.Server = &.{},
     };
@@ -179,7 +180,7 @@ pub const Rig = struct {
             .sink = self.recorder.sink(),
             .timeouts = options.timeouts,
             .servers = options.servers,
-            .transport = self.transport.transport(),
+            .transport = options.transport orelse self.transport.transport(),
             .browser = self.browser.browser(),
             .loopback = self.loopback.loopback(),
         });
