@@ -38,9 +38,9 @@ separated safely. Never assume that all pending changes belong to this task.
 ## Decide before assigning work
 
 Keep a short brief in the conversation. Record the goal, normal cases, acceptance tests, accepted
-limitations, exclusions, unresolved decisions and stopping condition. Distinguish explicit decisions
-from inferences. Update this brief when evidence changes it. Do not create a planning file by
-default.
+limits, exclusions, open decisions and stopping condition. Update the brief when the evidence
+changes. Keep user decisions, external requirements, engineering choices and inferences distinct in
+the brief and in assignments. Do not create a planning file by default.
 
 Use the approved `judgment` skill if available. Look for `../evaluate-sessions/local/decisions.md`
 relative to this skill. Give a fresh agent the path and the relevant trade-off, not just the
@@ -57,13 +57,17 @@ implementation:
 2. Give the user representative the questions, facts, approved preferences and relevant past
    decisions. Omit the recommendations of the supervisor and interviewer. Request likely answers,
    reasons, confidence and circumstances that change each answer.
-3. Evaluate the choices together. Which responsibilities can disappear? Which cases need the same
-   rule? What breaks if a mechanism goes? Check the total cost, not just each local benefit.
+3. Check the combined cost. Which cases need the same rule? Which responsibilities can disappear?
+
+Before implementation, check how similar features behave. For each material difference, ask: Which
+requirement forces it? What fails with the existing behavior? Which responsibilities does the change
+add? An inferred benefit is not a requirement.
 
 One clear past explanation can settle a choice when its reasoning transfers. A routine assent or a
 simulated answer alone cannot. Resolve well-supported choices within the task. For material
-uncertainty, ask the user one question with a recommendation and its downstream costs. Ask before
-reversing an explicit requirement. Never present an inference as user approval.
+uncertainty, ask the user one question with a recommendation and its downstream costs. Include the
+existing behavior as an option when viable. Ask before you reverse an explicit requirement. Never
+present an inference as user approval.
 
 ## Delegate and verify
 
@@ -91,22 +95,12 @@ Include intended behavior and accepted limits. Omit the implementation story. Re
 sequence, expected and actual results, location and baseline comparison for each finding. Prohibit
 edits to the checkout.
 
-Validate findings before action. Track each open finding through resolution. Have the writer fix
-incomplete requirements and new regressions. Separate older defects, disputed assumptions and
-optional improvements. Report other bugs with evidence and ask before any separate fix.
+## Blind review
 
-Reconsider the design when a choice causes unexpected costs. If related defects recur or the scope
-grows without progress, stop the repair cycle. Give a fresh strategy assessor the goal, constraints,
-change size, outcomes and pattern of findings. Ask for an independent diagnosis. Compare
-continuation, removal of responsibilities, a smaller change and a restart. Require evidence before
-another attempt. Preserve existing work. Ask before a restart that could displace it.
-
-## Final blind review
-
-Require passing checks and a complete contract review. Verify the review scope against the actual
-changes, including new files. Start a fresh `subagent`. Use this exact prompt. Replace only the
-baseline and scope with revision identifiers, paths and mechanical diff boundaries. Include no goal,
-profile, instructions about the desired verdict, prior findings or design rationale.
+Require a full blind review after the checks and the complete contract review pass. Verify the scope
+against the actual changes, including new files. Start a fresh `subagent` with this exact prompt.
+Replace only the baseline and scope with revision identifiers, paths and mechanical diff boundaries.
+Include no goal, profile, desired verdict, prior findings or design rationale.
 
 ```text
 Independently review the complete change against the baseline.
@@ -122,24 +116,50 @@ Distinguish existing defects from defects in the change. State any limits of the
 If you find no blockers in the change, say so plainly.
 ```
 
-Send every disputed blind finding to a fresh `subagent` for independent adjudication. Give the agent
-the original finding, baseline, change, applicable rules, requirements and evidence. Include
-contrary evidence. Omit your verdict. Require a reasoned decision without edits. Only the
-adjudicator or the user can dismiss a finding. Escalate unresolved disagreements to the user. Report
-every disposition. Never repeat an unchanged review to obtain a favorable verdict.
+## Resolve findings
 
-After a correction, repeat the relevant checks, contract review and final blind review. Keep
-unresolved findings even if a later reviewer omits them. A failed, incomplete or canceled review
-cannot pass.
+Keep open findings even if a later reviewer omits them. Reuse prior decisions unless the relevant
+code, requirement, evidence or sequence of events changes.
 
-## Finish
+Validate each new or reopened finding. If you dispute a blind finding, ask a fresh `subagent` for a
+reasoned decision without edits. Supply the original finding, baseline, change, rules, requirements
+and evidence for and against it. Omit your verdict. Only the adjudicator or the user can dismiss a
+blind finding. Escalate unresolved disagreements to the user. Never repeat an unchanged review to
+obtain a favorable verdict.
 
-Stop when the agreed outcome passes its checks and reviews with no unresolved blocker. Compare the
-final state with the reviewed state. Report the result, evidence, remaining limits, inferred
-decisions, review dispositions and actual Git state. State what remains unverified if work stops
-early.
+Pause corrections if findings challenge the design, related failures recur or the scope grows
+without progress. Check which requirement justifies the cost and who set it. Give a fresh
+`readonly_subagent` only the original goal, explicit requirements, constraints, existing behavior
+and observed failures. Present assumptions as open questions. Omit the implementation history,
+previous recommendations and proposed fixes. Ask the agent:
 
-Keep other defects separate. Recommend continuation only for significant practical consequences
-under realistic conditions. Require stronger justification for each further batch. Give any
-authorized follow-up its own baseline, acceptance criteria and endpoint. Do not start another
-general search.
+```text
+Use only this brief. Do not use tools.
+What is the simplest way to meet the goal? Which responsibilities can go?
+What must the user decide before further edits?
+```
+
+Compare continuation, a smaller change and a restart. Preserve existing work. Ask before a restart
+that could displace it.
+
+Justify each correction by its practical impact and the risk of leaving the finding unresolved.
+Require stronger justification for each further round. Have the writer meet all requirements and fix
+new regressions. Report optional improvements and extra test coverage separately. Neither alone
+warrants another round. Report other bugs with evidence and ask before any separate fix.
+
+## Verify corrections and finish
+
+Before each correction round, preserve a reproducible baseline of the changes, including new files,
+without changing the index. Repeat the required checks after corrections. Repeat both full reviews
+only if a substantial change invalidates earlier conclusions. Otherwise, have a fresh `subagent`
+verify only the corrections and affected interactions against that baseline. Prohibit edits. For
+concurrency or lifecycle changes, verify the operations together under contention and cancellation.
+After the full blind review, this focused verification can be the last review.
+
+A failed, incomplete or canceled review cannot pass. Stop when the agreed outcome passes its checks
+and reviews with no unresolved blocker. Compare the final state with the reviewed state. Report the
+result, evidence, remaining limits, inferred decisions, each disposition and actual Git state. State
+what remains unverified if work stops early.
+
+Give any authorized follow-up its own baseline, acceptance criteria and endpoint. Do not start
+another general search.
