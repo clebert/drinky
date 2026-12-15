@@ -2914,6 +2914,7 @@ test "Bash gets a dedicated line at the stop threshold and drops the timeout fir
     try std.testing.expect(!rig.screen.showsCommand(rig.time.awake_ms));
     rig.time.awake_ms = 21_000;
     try std.testing.expect(rig.screen.showsCommand(rig.time.awake_ms));
+    const hint = ui.paint.separator ++ reference.stop_command_hint;
     for ([_]bool{ true, false }) |verbose| {
         rig.screen.setVerbose(verbose);
         const verbose_head = "Work: agent runs bash · Time: 5s";
@@ -2921,27 +2922,63 @@ test "Bash gets a dedicated line at the stop threshold and drops the timeout fir
         const wide = try rig.paintPlain(120);
         defer gpa.free(wide);
         try expectSummary(wide, header);
-        try expectSummary(wide, if (verbose)
-            "Bash: Find slow tests · Timeout: 1m 55s"
+        const wide_expected = if (verbose)
+            "Bash: Find slow tests · Timeout: 1m 55s" ++ hint
         else
-            "Bash: Find slow tests · Time: 5s · Timeout: 1m 55s");
+            "Bash: Find slow tests · Time: 5s · Timeout: 1m 55s" ++ hint;
+        try expectSummary(wide, wide_expected);
         const narrow = try rig.paintPlain(40);
         defer gpa.free(narrow);
         try expectSummary(narrow, header);
-        try expectSummary(narrow, if (verbose)
-            "Bash: Find slow tests"
-        else
-            "Bash: Find slow tests · Time: 5s");
+        try expectSummary(narrow, "Bash: Find slow tests" ++ hint);
     }
+    rig.screen.setVerbose(false);
+    const middle = try rig.paintPlain(47);
+    defer gpa.free(middle);
+    try expectSummary(middle, "Bash: Find slow tests · Time: 5s" ++ hint);
     rig.time.awake_ms = 135_001;
     const last = try rig.paintPlain(120);
     defer gpa.free(last);
-    try expectSummary(last, "Bash: Find slow tests · Time: 1m 59s · Timeout: 1s");
+    try expectSummary(last, "Bash: Find slow tests · Time: 1m 59s · Timeout: 1s" ++ hint);
     try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{ .content = "ok" } } });
     const done = try rig.paintPlain(120);
     defer gpa.free(done);
     try std.testing.expect(std.mem.find(u8, done, "Bash: ") == null);
     try std.testing.expect(!rig.screen.showsCommand(rig.time.awake_ms));
+}
+
+test "a narrow Bash row keeps the stop hint before the timeout" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.screen.setVerbose(true);
+    try rig.start("Run a short command.");
+    const call: core.Tool.Call = .{
+        .id = "c1",
+        .name = "bash",
+        .arguments = "{\"command\":\"true\",\"description\":\"ls\"}",
+    };
+    try rig.apply(&.{ .tool_call_started = call.name });
+    rig.time.awake_ms = 16_000;
+    try rig.apply(&.{ .tool_started = call });
+    try rig.apply(&.{ .tool_progress = .{ .call_id = call.id, .progress = .{ .bash = .{
+        .timing = .{ .started_ms = 16_000, .deadline_ms = 22_000 },
+        .output_bytes = 0,
+    } } } });
+    rig.time.awake_ms = 21_000;
+    const hint = ui.paint.separator ++ reference.stop_command_hint;
+    const cases = [_]struct { columns: usize, row: []const u8 }{
+        .{ .columns = 41, .row = "Bash: ls · Timeout: 1s" ++ hint },
+        .{ .columns = 40, .row = "Bash: ls" ++ hint },
+        .{ .columns = 19, .row = "Bash" ++ hint },
+        .{ .columns = 18, .row = "Bash: ls" },
+    };
+    for (cases) |case| {
+        const painted = try rig.paintPlain(case.columns);
+        defer gpa.free(painted);
+        try expectSummary(painted, case.row);
+    }
 }
 
 test "a Bash clock tick keeps scrollback when only the gap above work is outside the window" {
@@ -2961,7 +2998,11 @@ test "a Bash clock tick keeps scrollback when only the gap above work is outside
         .output_bytes = 0,
     } } } });
     const size: terminal.View.Size = .{ .columns = 80, .rows = 8 };
-    const caption: ?ui.Caption = .{ .controls = "Ctrl+K: Stop bash · Esc: Cancel turn" };
+    const caption: ?ui.Caption = .{
+        .title = "Waiting message",
+        .controls = "Ctrl+N: Edit · Esc: Cancel turn",
+        .rows_max = editor_caption_rows_max,
+    };
     rig.time.awake_ms = 5_000;
     try rig.screen.paint(size, rig.time, &caption);
     try testing.expectContains(rig.out.written(), "Time: 5s");
@@ -3152,6 +3193,7 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
     try expectSummary(early, "Task: Fix the retry delay");
     try std.testing.expect(std.mem.find(u8, early, "Run retry tests") == null);
     rig.time.awake_ms = 70_000;
+    const hint = ui.paint.separator ++ reference.stop_command_hint;
     for ([_]bool{ true, false }) |verbose| {
         rig.screen.setVerbose(verbose);
         const mobile = try rig.paintPlain(40);
@@ -3161,13 +3203,13 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
         else
             "Work: subagent runs bash · Total: 1m 10s");
         try expectSummary(mobile, "Task: Fix the retry delay");
-        try expectSummary(mobile, "Bash: Run retry tests · Time: 5s");
+        try expectSummary(mobile, "Bash: Run retry tests" ++ hint);
     }
     const desktop = try rig.paintPlain(120);
     defer gpa.free(desktop);
     try expectSummary(desktop, "Work: subagent runs bash · Total: 1m 10s · " ++
         "Context: 45% · Model: openai/gpt-5.6-sol · Effort: high");
-    try expectSummary(desktop, "Bash: Run retry tests · Time: 5s · Timeout: 1m 55s");
+    try expectSummary(desktop, "Bash: Run retry tests · Time: 5s · Timeout: 1m 55s" ++ hint);
     try rig.apply(&.{ .tool_progress = .{ .call_id = call.id, .progress = .{ .subagent = .{
         .agent = agent,
         .phase = .writing,

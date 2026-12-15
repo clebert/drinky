@@ -137,7 +137,7 @@ fn controls(self: *const Page) []const u8 {
 
 fn caption(self: *const Page) Caption {
     return .{
-        .title = .{ .text = self.title },
+        .title = self.title,
         .controls = self.controls(),
         .rows_max = 1,
     };

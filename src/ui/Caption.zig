@@ -9,14 +9,9 @@ const testing = @import("testing.zig");
 
 const Caption = @This();
 
-title: ?Title = null,
+title: []const u8,
 controls: []const u8,
 rows_max: usize = std.math.maxInt(usize),
-
-pub const Title = struct {
-    text: []const u8,
-    keep_first_control: bool = false,
-};
 
 const Layout = struct {
     rows: usize = 0,
@@ -46,20 +41,17 @@ pub fn render(self: *const Caption, placement: *const paint.Placement) !usize {
     const sink = placement.sink;
     for (0..arrangement.rows) |index| {
         const line = placement.base + index;
-        const maybe_title = if (index == 0) self.title else null;
-        const controls = if (maybe_title != null)
-            arrangement.inline_controls
-        else
-            arrangement.lines.next().?;
+        const first = index == 0;
+        const controls = if (first) arrangement.inline_controls else arrangement.lines.next().?;
         if (!placement.begin(line)) continue;
-        if (maybe_title) |title| {
+        if (first) {
             try role.apply(sink, .accent);
-            try writeHeadText(sink, title.text, placement.columns);
+            try writeHeadText(sink, self.title, placement.columns);
             try attribute.apply(sink, .reset);
         }
         if (controls.len != 0) {
             try role.apply(sink, .muted);
-            if (maybe_title != null) try sink.text(paint.separator);
+            if (first) try sink.text(paint.separator);
             try writeHeadText(sink, controls, placement.columns - sink.columns_written);
             try attribute.apply(sink, .reset);
         }
@@ -71,23 +63,16 @@ pub fn render(self: *const Caption, placement: *const paint.Placement) !usize {
 fn layout(self: *const Caption, columns: usize) Layout {
     var result: Layout = .{ .lines = .{ .rest = self.controls, .columns = columns } };
     if (self.rows_max == 0) return result;
-    if (self.title) |title| {
-        result.rows = 1;
-        const gap = terminal.width.ofText(paint.separator);
-        const room = columns -| terminal.width.ofText(title.text) -| gap;
-        const inline_controls = if (std.mem.findScalar(u8, title.text, '\n') == null)
-            packedSpan(self.controls, room)
-        else
-            "";
-        if (self.rows_max == 1 or inline_controls.len == self.controls.len) {
-            result.inline_controls = inline_controls;
-            return result;
-        }
-        if (title.keep_first_control and inline_controls.len != 0) {
-            const end = std.mem.find(u8, self.controls, paint.separator).?;
-            result.inline_controls = self.controls[0..end];
-            result.lines.rest = self.controls[end + paint.separator.len ..];
-        }
+    result.rows = 1;
+    const gap = terminal.width.ofText(paint.separator);
+    const room = columns -| terminal.width.ofText(self.title) -| gap;
+    const inline_controls = if (std.mem.findScalar(u8, self.title, '\n') == null)
+        packedSpan(self.controls, room)
+    else
+        "";
+    if (self.rows_max == 1 or inline_controls.len == self.controls.len) {
+        result.inline_controls = inline_controls;
+        return result;
     }
     var lines = result.lines;
     while (result.rows < self.rows_max and lines.next() != null) result.rows += 1;
@@ -108,7 +93,7 @@ fn writeHeadText(sink: *terminal.View.Sink, text: []const u8, columns_max: usize
 test "a wide caption keeps its accent title and muted controls on one row" {
     const gpa = std.testing.allocator;
     const caption: Caption = .{
-        .title = .{ .text = "Effort" },
+        .title = "Effort",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
     };
     try std.testing.expectEqual(@as(usize, 1), caption.rows(80));
@@ -140,7 +125,7 @@ fn plainRendered(gpa: std.mem.Allocator, caption: *const Caption, columns: usize
 test "the first overflow separates the title from the complete control legend" {
     const gpa = std.testing.allocator;
     const caption: Caption = .{
-        .title = .{ .text = "Effort" },
+        .title = "Effort",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
     };
     try std.testing.expectEqual(@as(usize, 2), caption.rows(40));
@@ -155,7 +140,7 @@ test "the first overflow separates the title from the complete control legend" {
 test "a narrow caption cuts its one-row title and packs whole controls" {
     const gpa = std.testing.allocator;
     const caption: Caption = .{
-        .title = .{ .text = "Model: anthropic-claude" },
+        .title = "Model: anthropic-claude",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
     };
     try std.testing.expectEqual(@as(usize, 4), caption.rows(14));
@@ -170,7 +155,7 @@ test "a narrow caption cuts its one-row title and packs whole controls" {
 test "a lone overwide control segment cuts and never wraps on" {
     const gpa = std.testing.allocator;
     const caption: Caption = .{
-        .title = .{ .text = "Effort" },
+        .title = "Effort",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
     };
     try std.testing.expectEqual(@as(usize, 4), caption.rows(8));
@@ -185,7 +170,7 @@ test "a lone overwide control segment cuts and never wraps on" {
 test "a bounded split drops the control segments past its row bound" {
     const gpa = std.testing.allocator;
     const caption: Caption = .{
-        .title = .{ .text = "Model: anthropic-claude" },
+        .title = "Model: anthropic-claude",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
         .rows_max = 3,
     };
@@ -201,7 +186,7 @@ test "a bounded split drops the control segments past its row bound" {
 test "a bounded caption keeps one title row before the controls" {
     const gpa = std.testing.allocator;
     const caption: Caption = .{
-        .title = .{ .text = "Model: anthropic-claude" },
+        .title = "Model: anthropic-claude",
         .controls = "Esc: Close",
         .rows_max = 2,
     };
@@ -214,7 +199,7 @@ test "a bounded caption keeps one title row before the controls" {
 test "a one-row caption drops whole segments and keeps the title longest" {
     const gpa = std.testing.allocator;
     const caption: Caption = .{
-        .title = .{ .text = "System prompt" },
+        .title = "System prompt",
         .controls = "Esc: Close · M: Source · ↑/↓: Scroll · PgUp/PgDn: Page · Home/End: Jump",
         .rows_max = 1,
     };

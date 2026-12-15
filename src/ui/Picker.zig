@@ -301,7 +301,7 @@ pub fn render(
 
 fn caption(self: *const Picker, rows_max: usize) Caption {
     return .{
-        .title = .{ .text = self.title },
+        .title = self.title,
         .controls = switch (self.body) {
             .list => |*list| listControls(list),
             .wait => hint_cancel,

@@ -548,7 +548,7 @@ fn look(self: *const Block) Look {
     };
     return switch (self.content) {
         .intro => |list| .{ .caption = .{
-            .title = .{ .text = "Drinky" },
+            .title = "Drinky",
             .controls = list.items,
             .rows_max = 1,
         } },

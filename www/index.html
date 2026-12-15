@@ -218,8 +218,7 @@
       }
 
       .work:has(.activity:empty),
-      .work > [hidden],
-      .command-controls[hidden] {
+      .work > [hidden] {
         display: block;
         visibility: hidden;
         order: 1;
@@ -397,12 +396,10 @@
                 <span class="dim accent">Task: </span>Review the changes
               </div>
               <div class="row command" hidden>
-                <span class="dim accent">Bash: </span><span class="description"></span
-                ><span class="dim timing"></span>
+                <span class="dim accent command-label">Bash: </span><span class="description"></span
+                ><span class="dim timing"></span
+                ><span class="dim command-hint">&nbsp;· Ctrl+K: Stop</span>
               </div>
-            </div>
-            <div class="dim command-controls" hidden>
-              Ctrl+K: Stop bash<span class="cancel"> · Esc: Cancel turn</span>
             </div>
             <div class="edge top"></div>
             <div class="editor"><span class="cursor"></span></div>
@@ -528,8 +525,8 @@ zig build -Doptimize=safe
       const activity = document.querySelector(".activity");
       const task = document.querySelector(".task");
       const command = document.querySelector(".command");
-      const commandControls = document.querySelector(".command-controls");
-      const cancel = document.querySelector(".cancel");
+      const commandLabel = document.querySelector(".command-label");
+      const commandHint = document.querySelector(".command-hint");
       const timing = document.querySelector(".timing");
       const description = document.querySelector(".description");
       const elapsed = document.querySelector(".elapsed");
@@ -673,23 +670,36 @@ zig build -Doptimize=safe
           if (available) room -= length;
         }
         task.hidden = !subagent;
-        command.hidden = commandControls.hidden = !phase.description || phaseMs < 5000;
-        const split = columns < "Ctrl+K: Stop bash · Esc: Cancel turn".length;
-        const hint = split ? "Esc: Cancel turn" : " · Esc: Cancel turn";
-        if (cancel.textContent !== hint) {
-          cancel.textContent = hint;
-          cancel.style.display = split ? "block" : "inline";
-        }
+        command.hidden = !phase.description || phaseMs < 5000;
         if (command.hidden) return;
         const age = ` · Time: ${duration(phaseMs)}`;
         const timeout = ` · Timeout: ${duration(120000 - Math.floor(phaseMs / 1000) * 1000)}`;
-        const space = columns - "Bash: ".length;
-        const showAge = age.length < space;
-        const value = cut(phase.description, Math.max(1, space - (showAge ? age.length : 0)));
-        const full = columns > 40 && value.length + age.length + timeout.length <= space;
-        const fields = full ? age + timeout : showAge ? age : "";
-        if (description.textContent !== value) description.textContent = value;
-        if (timing.textContent !== fields) timing.textContent = fields;
+        const hint = "\u00a0· Ctrl+K: Stop";
+        const hintShown = columns >= "Bash".length + hint.length;
+        let fields = "";
+        let bodyRoom = 0;
+        if (columns >= "Bash: ".length + (hintShown ? hint.length : 0)) {
+          const room = columns - "Bash: ".length - (hintShown ? hint.length : 0);
+          bodyRoom = room;
+          if (columns > 40 && phase.description.length + age.length + timeout.length <= room) {
+            fields = age + timeout;
+            bodyRoom = room - fields.length;
+          } else if (phase.description.length + age.length <= room) {
+            fields = age;
+            bodyRoom = room - fields.length;
+          }
+        }
+        const value = bodyRoom > 0 ? cut(phase.description, bodyRoom) : "";
+        const showDescription =
+          bodyRoom > 0 && (phase.description.length <= bodyRoom || bodyRoom >= 2);
+        const labelText = showDescription ? "Bash: " : "Bash";
+        if (commandLabel.textContent !== labelText) commandLabel.textContent = labelText;
+        if (description.textContent !== (showDescription ? value : ""))
+          description.textContent = showDescription ? value : "";
+        if (timing.textContent !== (showDescription ? fields : ""))
+          timing.textContent = showDescription ? fields : "";
+        if (commandHint.textContent !== (hintShown ? hint : ""))
+          commandHint.textContent = hintShown ? hint : "";
       }
 
       function drawSegment(columns, tick, quietTicks) {
