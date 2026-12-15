@@ -531,7 +531,7 @@ test "the prompt and turn tails show the editor caption above the editor" {
 }
 
 const editor_caption: ui.Caption = .{
-    .title = "Sign in: anthropic-claude",
+    .title = .{ .text = "Sign in: anthropic-claude" },
     .controls = "Enter: Replay callback URL · Esc: Cancel",
 };
 

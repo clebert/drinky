@@ -2961,7 +2961,7 @@ test "a Bash clock tick keeps scrollback when only the gap above work is outside
         .output_bytes = 0,
     } } } });
     const size: terminal.View.Size = .{ .columns = 80, .rows = 8 };
-    const caption: ?ui.Caption = .{ .title = "Ctrl+K: Stop bash", .controls = "Esc: Cancel turn" };
+    const caption: ?ui.Caption = .{ .controls = "Ctrl+K: Stop bash · Esc: Cancel turn" };
     rig.time.awake_ms = 5_000;
     try rig.screen.paint(size, rig.time, &caption);
     try testing.expectContains(rig.out.written(), "Time: 5s");

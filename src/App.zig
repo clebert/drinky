@@ -28,20 +28,20 @@ const login_callback_controls = "Enter: Replay callback URL · Esc: Cancel";
 const key_controls = "Enter: Save key · Esc: Cancel";
 const cancel_controls = "Esc: Cancel";
 const retry_caption: ui.Caption = .{
-    .title = "Failed turn",
+    .title = .{ .text = "Failed turn" },
     .controls = "Ctrl+N: Try again · Esc: Dismiss",
     .rows_max = Screen.editor_caption_rows_max,
 };
 const removal_caption: ui.Caption = .{
-    .title = "Canceled turn",
+    .title = .{ .text = "Canceled turn" },
     .controls = "Ctrl+N: Remove and edit · Esc: Keep turn",
     .rows_max = Screen.editor_caption_rows_max,
 };
-const waiting_controls = "Ctrl+N: Edit · Esc: Cancel turn";
+const edit_hint = "Ctrl+N: Edit";
 const stop_hint = "Ctrl+K: Stop bash";
 const cancel_hint = "Esc: Cancel turn";
+const waiting_controls = edit_hint ++ ui.paint.separator ++ cancel_hint;
 const command_controls = stop_hint ++ ui.paint.separator ++ cancel_hint;
-const edit_hint = "Ctrl+N: Edit";
 const edit_suffix = ui.paint.separator ++ edit_hint;
 const intro_text = blk: {
     var line: []const u8 = "";
@@ -109,7 +109,7 @@ directory_label: []const u8 = "",
 project_row: bool,
 work_title: [work_title_bytes_max]u8 = undefined,
 work_title_length: usize = 0,
-command_title: [work_title_bytes_max + edit_suffix.len]u8 = undefined,
+short_waiting_title: [work_title_bytes_max]u8 = undefined,
 resume_owner: ?ResumeOwner = null,
 quitting: bool = false,
 kept: ?Kept = null,
@@ -864,17 +864,17 @@ fn nowNs(self: *App) i96 {
 fn caption(self: *App, size: terminal.View.Size, now_ms: i64) ?ui.Caption {
     return switch (self.mode()) {
         .sign_in => |sign_in| .{
-            .title = self.work_title[0..self.work_title_length],
+            .title = .{ .text = self.work_title[0..self.work_title_length] },
             .controls = if (sign_in.callback) login_callback_controls else cancel_controls,
             .rows_max = Screen.editor_caption_rows_max,
         },
         .sign_out => .{
-            .title = self.work_title[0..self.work_title_length],
+            .title = .{ .text = self.work_title[0..self.work_title_length] },
             .controls = reference.sign_out_controls,
             .rows_max = Screen.editor_caption_rows_max,
         },
         .key => .{
-            .title = self.work_title[0..self.work_title_length],
+            .title = .{ .text = self.work_title[0..self.work_title_length] },
             .controls = key_controls,
             .rows_max = Screen.editor_caption_rows_max,
         },
@@ -891,24 +891,25 @@ fn turnCaption(self: *App, size: terminal.View.Size, now_ms: i64) ?ui.Caption {
     const waiting = waitingOf(&self.work);
     const waiting_title = self.work_title[0..self.work_title_length];
     if (!self.screen.showsCommand(now_ms)) return if (waiting > 0) .{
-        .title = waiting_title,
+        .title = .{ .text = waiting_title },
         .controls = waiting_controls,
         .rows_max = Screen.editor_caption_rows_max,
     } else null;
     if (waiting == 0) return .{
-        .title = stop_hint,
-        .controls = cancel_hint,
+        .controls = command_controls,
         .rows_max = Screen.editor_caption_rows_max,
     };
-    const title = if (terminal.width.ofText(waiting_title) +
-        terminal.width.ofText(edit_suffix) <= size.columns)
-        std.fmt.bufPrint(&self.command_title, "{s}" ++ edit_suffix, .{waiting_title})
+    const room = size.columns -| terminal.width.ofText(edit_suffix);
+    const title = if (terminal.width.ofText(waiting_title) <= room)
+        waiting_title
     else
-        std.fmt.bufPrint(&self.command_title, "Waiting: {d}" ++ edit_suffix, .{waiting});
-    const shown = title catch unreachable;
+        std.fmt.bufPrint(&self.short_waiting_title, "Waiting: {d}", .{waiting}) catch unreachable;
     return .{
-        .title = if (terminal.width.ofText(shown) <= size.columns) shown else edit_hint,
-        .controls = command_controls,
+        .title = if (terminal.width.ofText(title) <= room) .{
+            .text = title,
+            .keep_first_control = true,
+        } else null,
+        .controls = edit_hint ++ ui.paint.separator ++ command_controls,
         .rows_max = Screen.editor_caption_rows_max,
     };
 }
@@ -2327,8 +2328,8 @@ fn expectRequested(rig: *const Rig, needle: []const u8) !void {
     return error.TestExpectedNeedle;
 }
 
-const retry_caption_row = retry_caption.title ++ " · " ++ retry_caption.controls;
-const removal_caption_row = removal_caption.title ++ " · " ++ removal_caption.controls;
+const retry_caption_row = retry_caption.title.?.text ++ " · " ++ retry_caption.controls;
+const removal_caption_row = removal_caption.title.?.text ++ " · " ++ removal_caption.controls;
 const canceled_turn_event = "You canceled the turn.";
 const resent_event = "ℹ Drinky sent the conversation again.";
 const overloaded_event = "⚠ The provider is overloaded. Details: 500 Internal Server Error: down";
@@ -2879,6 +2880,15 @@ const sleep_call_stream =
     "\\\"description\\\":\\\"Wait ten minutes\\\"}\"}}\n\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
 
+fn expectCaptionPaint(rig: *Rig, offset: *usize, expected: []const u8) !void {
+    const output = try rig.device.outputBytes(std.testing.allocator);
+    defer std.testing.allocator.free(output);
+    const painted = output[offset.*..];
+    try ui.testing.expectShows(painted, &.{expected});
+    try ui.testing.expectHides(painted, &.{ "\x1b[22;36mCtrl+", "\x1b[22;36mEsc:" });
+    offset.* = output.len;
+}
+
 test "the caption offers a stop of a long command, and Ctrl+K stops only the command" {
     var rig: Rig = undefined;
     try rig.init(&.{
@@ -2893,26 +2903,45 @@ test "the caption offers a stop of a long command, and Ctrl+K stops only the com
     try rig.keys("check\r");
     try rig.waitFor(&.{.{ .text = "Work: agent runs bash" }});
     try rig.expectSees(&.{ .{ .absent = stop_hint }, .{ .absent = "Wait ten minutes" } });
-    try rig.keys("Also.\r");
-    try rig.waitFor(&.{.{ .text = "Waiting message · " ++ waiting_controls }});
+    const accent = "\x1b[22;36m";
+    const muted = "\x1b[2;39m";
+    const next_row = "\x1b[0m\r\n" ++ muted;
+    const edit = "\x1b[0m" ++ muted ++ edit_suffix;
+    var offset: usize = 0;
     rig.clock.advance(reference.command_caption_delay_ms - Rig.frame_interval_ms);
-    const title = "Waiting message" ++ edit_suffix;
     try rig.waitFor(&.{
         .{ .text = "Bash: Wait ten minutes" },
-        .{ .line = title ++ ui.paint.separator ++ command_controls },
+        .{ .line = command_controls },
     });
+    try expectCaptionPaint(&rig, &offset, muted ++ command_controls);
+
+    try rig.keys("Also.\r");
+    const first_row = "Waiting message · Ctrl+N: Edit";
+    const waiting = accent ++ "Waiting message" ++ edit;
+    try rig.waitFor(&.{.{ .line = first_row ++ ui.paint.separator ++ command_controls }});
+    try expectCaptionPaint(&rig, &offset, waiting ++ " · " ++ command_controls);
+
     try rig.device.resize(.{ .columns = 40, .rows = 30 });
-    try rig.waitFor(&.{ .{ .line = command_controls }, .{ .line = title } });
+    try rig.waitFor(&.{ .{ .line = command_controls }, .{ .line = first_row } });
+    try expectCaptionPaint(&rig, &offset, waiting ++ next_row ++ command_controls);
+
     try rig.keys("And this.\r");
     try rig.waitFor(&.{.{ .line = "Waiting messages: 2" ++ edit_suffix }});
+    try expectCaptionPaint(&rig, &offset, accent ++ "Waiting messages: 2" ++ edit);
+
     try rig.device.resize(.{ .columns = 28, .rows = 30 });
     try rig.waitFor(&.{
         .{ .line = "Waiting: 2 · Ctrl+N: Edit" },
         .{ .line = stop_hint },
         .{ .line = cancel_hint },
     });
+    const split = next_row ++ stop_hint ++ next_row ++ cancel_hint;
+    try expectCaptionPaint(&rig, &offset, accent ++ "Waiting: 2" ++ edit ++ split);
+
     try rig.device.resize(.{ .columns = 24, .rows = 30 });
     try rig.waitFor(&.{ .{ .line = edit_hint }, .{ .line = stop_hint }, .{ .line = cancel_hint } });
+    try expectCaptionPaint(&rig, &offset, muted ++ edit_hint ++ split);
+
     try rig.keys("\x0b");
     try rig.waitFor(&.{
         .{ .text = "done" },
