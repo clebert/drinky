@@ -14,6 +14,7 @@ const Surface = @This();
 gpa: std.mem.Allocator,
 io: std.Io,
 sink: Controller.Sink,
+tool_registry: *const tools.Registry,
 transcript: Transcript,
 turn: ?Turn = null,
 statistics: Statistics = .{},
@@ -135,10 +136,16 @@ pub const Call = struct {
     bytes: usize = 0,
     opened_ms: i64,
     description: tools.Registry.Description = .{ .subject = null },
-    command_description: ?[]const u8 = null,
+    purpose: ?tools.Registry.Purpose = null,
     progress: ?core.Tool.Progress = null,
 
-    pub const Phase = union(enum) { streaming, queued, running: Running, done };
+    pub const Phase = union(enum) {
+        streaming,
+        queued,
+        running: Running,
+        awaiting_peers: Live.Call.Finished,
+        done,
+    };
     const Running = struct { started_ms: i64 };
 
     pub fn init(gpa: std.mem.Allocator, options: *const struct {
@@ -159,7 +166,7 @@ pub const Call = struct {
         gpa.free(self.name);
         gpa.free(self.id);
         self.description.deinit(gpa);
-        if (self.command_description) |text| gpa.free(text);
+        if (self.purpose) |*purpose| purpose.deinit(gpa);
         if (self.progress) |*progress| progress.deinit(gpa);
     }
 
@@ -171,6 +178,11 @@ pub const Call = struct {
         const kept = try progress.dupe(gpa);
         if (self.progress) |*previous| previous.deinit(gpa);
         self.progress = kept;
+    }
+
+    pub fn isTask(self: *const Call) bool {
+        const purpose = self.purpose orelse return false;
+        return purpose == .task;
     }
 
     fn agent(self: *const Call) ?core.Tool.Agent {
@@ -185,12 +197,14 @@ pub fn init(
     gpa: std.mem.Allocator,
     io: std.Io,
     sink: Controller.Sink,
+    tool_registry: *const tools.Registry,
     choice: Choice,
 ) Surface {
     return .{
         .gpa = gpa,
         .io = io,
         .sink = sink,
+        .tool_registry = tool_registry,
         .choice = choice,
         .transcript = .init(gpa),
         .live_hash = hashLive(&.{}),
@@ -232,8 +246,9 @@ pub fn live(self: *Surface) Live {
         const call = if (block.call) |*call| call else continue;
         const phase: Live.Call.Phase = switch (call.phase) {
             .streaming, .queued => .pending,
-            .running => .{ .running = .{
-                .command_description = call.command_description,
+            .awaiting_peers => |finished| .{ .finished = finished },
+            .running => |running| .{ .running = .{
+                .started_ms = running.started_ms,
                 .progress = call.progress,
             } },
             .done => continue,
@@ -241,6 +256,7 @@ pub fn live(self: *Surface) Live {
         self.live_calls.appendAssumeCapacity(.{
             .name = call.name,
             .argument_bytes = call.bytes,
+            .purpose = call.purpose,
             .opened_ms = call.opened_ms,
             .phase = phase,
         });
@@ -257,13 +273,20 @@ fn hashLive(state: *const Live) u64 {
         std.hash.autoHash(&hasher, .{ call.argument_bytes, call.opened_ms, call.name.len });
         hasher.update(call.name);
         std.hash.autoHash(&hasher, std.meta.activeTag(call.phase));
-        switch (call.phase) {
-            .pending => {},
-            .running => |running| {
-                if (running.command_description) |text| {
+        if (call.purpose) |purpose| {
+            std.hash.autoHash(&hasher, std.meta.activeTag(purpose));
+            switch (purpose) {
+                inline else => |text| {
                     std.hash.autoHash(&hasher, text.len);
                     hasher.update(text);
-                }
+                },
+            }
+        }
+        switch (call.phase) {
+            .pending => {},
+            .finished => |finished| std.hash.autoHash(&hasher, finished),
+            .running => |running| {
+                std.hash.autoHash(&hasher, running.started_ms);
                 if (running.progress) |*progress| hashProgress(&hasher, progress);
             },
         }
@@ -306,14 +329,14 @@ pub fn chosenModel(self: *const Surface) ?*const accounts.Model {
 
 pub fn describeCall(self: *Surface, call: *Call, tool_call: *const core.Tool.Call) !void {
     const description = try tools.Registry.describe(self.gpa, tool_call);
-    const command_description = tools.Registry.commandDescription(self.gpa, tool_call) catch |err| {
+    const purpose = self.tool_registry.purpose(self.gpa, tool_call) catch |err| {
         description.deinit(self.gpa);
         return err;
     };
     call.description.deinit(self.gpa);
     call.description = description;
-    if (call.command_description) |text| self.gpa.free(text);
-    call.command_description = command_description;
+    if (call.purpose) |*previous| previous.deinit(self.gpa);
+    call.purpose = purpose;
     if (!std.mem.eql(u8, call.name, tool_call.name)) {
         const name = try self.gpa.dupe(u8, tool_call.name);
         self.gpa.free(call.name);
@@ -353,7 +376,7 @@ pub fn appendCallResult(
                 options.now_ms - running.started_ms
             else
                 null,
-            .streaming, .queued, .done => null,
+            .streaming, .queued, .awaiting_peers, .done => null,
         },
         .started_ms = call.opened_ms,
         .agent = call.agent(),

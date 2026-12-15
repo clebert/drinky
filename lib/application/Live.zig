@@ -1,8 +1,11 @@
 const std = @import("std");
 
 const core = @import("core");
+const tools = @import("tools");
 
 const Live = @This();
+
+pub const subagents_max = tools.Registry.subagents_max;
 
 calls: []const Call = &.{},
 thinking: bool = false,
@@ -12,49 +15,65 @@ pub const Call = struct {
     argument_bytes: usize,
     opened_ms: i64,
     phase: Phase,
+    purpose: ?tools.Registry.Purpose = null,
 
     pub const Phase = union(enum) {
         pending,
         running: Running,
+        finished: Finished,
     };
 
     pub const Running = struct {
-        command_description: ?[]const u8,
+        started_ms: i64,
         progress: ?core.Tool.Progress = null,
+    };
+
+    pub const Finished = struct {
+        started_ms: i64,
+        status: enum { complete, partial, canceled, failed },
     };
 
     pub fn dupe(self: *const Call, gpa: std.mem.Allocator) error{OutOfMemory}!Call {
         const name = try gpa.dupe(u8, self.name);
         errdefer gpa.free(name);
-        const phase: Phase = switch (self.phase) {
-            .pending => .pending,
-            .running => |running| running: {
-                const command_description: ?[]const u8 =
-                    if (running.command_description) |text| try gpa.dupe(u8, text) else null;
-                errdefer if (command_description) |text| gpa.free(text);
-                break :running .{ .running = .{
-                    .command_description = command_description,
-                    .progress = if (running.progress) |*progress| try progress.dupe(gpa) else null,
-                } };
-            },
-        };
-        return .{
-            .name = name,
-            .argument_bytes = self.argument_bytes,
-            .opened_ms = self.opened_ms,
-            .phase = phase,
-        };
+        const purpose = if (self.purpose) |*value| try value.dupe(gpa) else null;
+        errdefer if (purpose) |*value| value.deinit(gpa);
+        var copy = self.*;
+        copy.name = name;
+        copy.purpose = purpose;
+        if (copy.phase == .running) {
+            if (copy.phase.running.progress) |*progress| progress.* = try progress.dupe(gpa);
+        }
+        return copy;
     }
 
     pub fn deinit(self: *const Call, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
-        switch (self.phase) {
-            .pending => {},
-            .running => |running| {
-                if (running.command_description) |text| gpa.free(text);
-                if (running.progress) |*progress| progress.deinit(gpa);
-            },
+        if (self.purpose) |*value| value.deinit(gpa);
+        if (self.phase == .running) {
+            if (self.phase.running.progress) |*progress| progress.deinit(gpa);
         }
+    }
+
+    pub fn task(self: *const Call) ?[]const u8 {
+        const purpose = self.purpose orelse return null;
+        return switch (purpose) {
+            .task => |text| text,
+            .command => null,
+        };
+    }
+
+    fn command(self: *const Call) ?core.Tool.Progress.Command {
+        const purpose = self.purpose orelse return null;
+        if (purpose != .command or self.phase != .running) return null;
+        const progress = self.phase.running.progress;
+        return .{
+            .description = purpose.command,
+            .timing = if (progress) |value| switch (value) {
+                .bash => |bash| bash.timing,
+                .subagent => null,
+            } else null,
+        };
     }
 };
 
@@ -86,7 +105,8 @@ pub fn activity(self: *const Live, names: [][]const u8) ?core.Tool.Progress.Phas
     for (self.calls) |*call| {
         switch (call.phase) {
             .pending => if (running) continue,
-            .running => |*started| command = command orelse commandOf(started),
+            .finished => continue,
+            .running => command = command orelse call.command(),
         }
         const listed = for (names[0..count]) |name| {
             if (std.mem.eql(u8, name, call.name)) break true;
@@ -102,29 +122,20 @@ pub fn activity(self: *const Live, names: [][]const u8) ?core.Tool.Progress.Phas
 pub fn runningCommand(self: *const Live) ?core.Tool.Progress.Command {
     for (self.calls) |*call| {
         const running = switch (call.phase) {
-            .pending => continue,
+            .pending, .finished => continue,
             .running => |*running| running,
         };
-        if (commandOf(running)) |command| return command;
+        if (call.command()) |command| return command;
         const progress = running.progress orelse continue;
         switch (progress) {
             .bash => {},
             .subagent => |*subagent| switch (subagent.phase) {
-                .running => |*tools| if (tools.command) |command| return command,
+                .running => |*group| if (group.command) |command| return command,
                 .starting, .waiting, .thinking, .writing, .retrying, .calling => {},
             },
         }
     }
     return null;
-}
-
-fn commandOf(running: *const Call.Running) ?core.Tool.Progress.Command {
-    const description = running.command_description orelse return null;
-    const progress = running.progress orelse return .{ .description = description };
-    return .{ .description = description, .timing = switch (progress) {
-        .bash => |bash| bash.timing,
-        .subagent => null,
-    } };
 }
 
 test "a live copy releases every partial allocation" {
@@ -138,11 +149,15 @@ test "a live copy releases every partial allocation" {
 fn checkCopyAllocations(gpa: std.mem.Allocator) !void {
     const live: Live = .{ .calls = &.{
         .{ .name = "read", .argument_bytes = 4, .opened_ms = 1, .phase = .pending },
-        .{ .name = "bash", .argument_bytes = 9, .opened_ms = 2, .phase = .{ .running = .{
-            .command_description = "Push the branch",
-        } } },
+        .{
+            .name = "bash",
+            .argument_bytes = 9,
+            .opened_ms = 2,
+            .purpose = .{ .command = "Push the branch" },
+            .phase = .{ .running = .{ .started_ms = 3 } },
+        },
         .{ .name = "subagent", .argument_bytes = 9, .opened_ms = 3, .phase = .{ .running = .{
-            .command_description = null,
+            .started_ms = 0,
             .progress = .{ .subagent = .{
                 .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
                 .phase = .{ .running = .{
@@ -158,17 +173,16 @@ fn checkCopyAllocations(gpa: std.mem.Allocator) !void {
     defer copy.deinit(gpa);
     try std.testing.expectEqualStrings(
         "Push the branch",
-        copy.calls[1].phase.running.command_description.?,
+        copy.calls[1].purpose.?.command,
     );
 }
 
 test "a live activity puts thinking first and names only the running calls while a call runs" {
     const pending_read = liveCall("read", .pending);
     const pending_grep = liveCall("grep", .pending);
-    const running_read = liveCall("read", .{ .running = .{ .command_description = null } });
-    const running_bash = liveCall("bash", .{ .running = .{
-        .command_description = "Build the project",
-    } });
+    const running_read = liveCall("read", .{ .running = .{ .started_ms = 0 } });
+    var running_bash = liveCall("bash", .{ .running = .{ .started_ms = 0 } });
+    running_bash.purpose = .{ .command = "Build the project" };
     const cases = [_]struct {
         live: Live,
         names_max: usize = 4,
@@ -211,13 +225,14 @@ test "a live activity puts thinking first and names only the running calls while
 test "the running command of the agent or of its subagent carries the timing of its bash call" {
     const timing: core.Tool.Progress.Timing = .{ .started_ms = 1_000, .deadline_ms = 9_000 };
     const agent: core.Tool.Agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high };
-    const read = liveCall("read", .{ .running = .{ .command_description = null } });
-    const bash = liveCall("bash", .{ .running = .{
-        .command_description = "Build the project",
+    const read = liveCall("read", .{ .running = .{ .started_ms = 0 } });
+    var bash = liveCall("bash", .{ .running = .{
+        .started_ms = 0,
         .progress = .{ .bash = .{ .timing = timing, .output_bytes = 3 } },
     } });
+    bash.purpose = .{ .command = "Build the project" };
     const subagent = liveCall("subagent", .{ .running = .{
-        .command_description = null,
+        .started_ms = 0,
         .progress = .{ .subagent = .{
             .agent = agent,
             .phase = .{ .running = .{
@@ -229,7 +244,7 @@ test "the running command of the agent or of its subagent carries the timing of 
         } },
     } });
     const thinking = liveCall("subagent", .{ .running = .{
-        .command_description = null,
+        .started_ms = 0,
         .progress = .{ .subagent = .{
             .agent = agent,
             .phase = .thinking,

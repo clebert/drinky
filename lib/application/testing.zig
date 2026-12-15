@@ -2,6 +2,7 @@ const std = @import("std");
 const accounts = @import("accounts");
 const core = @import("core");
 const providers = @import("providers");
+const tools = @import("tools");
 const Choice = @import("Choice.zig");
 const Controller = @import("Controller.zig");
 const Record = @import("Record.zig");
@@ -452,12 +453,21 @@ pub const Reduction = struct {
     events: std.ArrayList(Controller.Event) = .empty,
     published: State,
 
+    const tool_registry: tools.Registry = .{
+        .host = .{ .io = std.testing.io, .executable = "/drinky" },
+    };
     const vtable: Controller.Sink.VTable = .{ .emit = publish };
     const changes_vtable: Controller.Sink.VTable = .{ .emit = emit };
 
     pub fn init(self: *Reduction, gpa: std.mem.Allocator, choice: Choice) void {
         self.* = .{
-            .surface = .init(gpa, std.testing.io, .{ .ptr = self, .vtable = &vtable }, choice),
+            .surface = .init(
+                gpa,
+                std.testing.io,
+                .{ .ptr = self, .vtable = &vtable },
+                &tool_registry,
+                choice,
+            ),
             .published = .{ .choice = choice },
         };
     }

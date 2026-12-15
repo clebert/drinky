@@ -8,3 +8,4 @@ pub const Picker = @import("Picker.zig");
 pub const paint = @import("paint.zig");
 pub const status = @import("status.zig");
 pub const testing = @import("testing.zig");
+pub const WorkDetails = @import("WorkDetails.zig");

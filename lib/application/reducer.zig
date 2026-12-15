@@ -194,7 +194,29 @@ fn settleCall(
         .now_ms = now_ms,
         .canceled = result.output.conditions.contains(.canceled),
     });
+    const previous = call.phase;
     call.phase = .done;
+    if (previous != .running or !call.isTask()) return;
+    for (turn.blocks.items) |*other| {
+        const peer = if (other.call) |*peer| peer else continue;
+        if (peer.phase != .running or !peer.isTask()) continue;
+        call.phase = .{ .awaiting_peers = .{
+            .started_ms = previous.running.started_ms,
+            .status = if (result.output.conditions.contains(.canceled))
+                .canceled
+            else if (result.output.hasFailure())
+                .failed
+            else if (result.output.conditions.contains(.incomplete))
+                .partial
+            else
+                .complete,
+        } };
+        return;
+    }
+    for (turn.blocks.items) |*other| {
+        const peer = if (other.call) |*peer| peer else continue;
+        if (peer.phase == .awaiting_peers) peer.phase = .done;
+    }
 }
 
 fn discardTail(self: *Surface, turn: *Surface.Turn, count: usize) !void {
@@ -286,11 +308,10 @@ test "a tool call is pending while it streams and describes its command once it 
     _ = try reduction.apply(&.{ .tool_started = call }, time);
     const running = lastLive(&reduction).?;
     try std.testing.expectEqual(1, running.calls.len);
+    try std.testing.expectEqualStrings("Push the branch", running.calls[0].purpose.?.command);
     switch (running.calls[0].phase) {
-        .pending => return error.TestUnexpectedResult,
-        .running => |state| {
-            try std.testing.expectEqualStrings("Push the branch", state.command_description.?);
-        },
+        .pending, .finished => return error.TestUnexpectedResult,
+        .running => |state| try std.testing.expectEqual(1, state.started_ms),
     }
 }
 

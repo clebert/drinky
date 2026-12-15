@@ -16,7 +16,7 @@ const capture_bytes_max = 8 << 20;
 
 const read_buffer_bytes = 4096;
 
-const read_only_calls_max = 4;
+pub const read_only_calls_max = 4;
 
 const common_description = "The subagent answers one prompt in its own conversation. " ++
     "It sees no part of this conversation, so the prompt must hold the whole task. " ++
@@ -49,6 +49,13 @@ pub const spec: core.Tool = .{
             .description = "The complete task for the subagent",
         },
         .{
+            .name = "description",
+            .type = .string,
+            .required = true,
+            .description = "Describe the task in at most 8 words. Drinky shows this description " ++
+                "to the user while the subagent runs.",
+        },
+        .{
             .name = "model",
             .type = .string,
             .description = "The account/model value (default: the model of this session)",
@@ -64,6 +71,7 @@ pub const spec: core.Tool = .{
 };
 
 const Input = struct {
+    description: parse.Description,
     prompt: []const u8,
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
@@ -566,7 +574,7 @@ test "the subagent refuses an unknown effort level and a session without a model
         .variables = &.{.{ .name = Context.effort_variable, .value = "high" }},
     };
     const unknown = try run(&context,
-        \\{"prompt":"Review.","model":"a/b","effort":"extreme"}
+        \\{"description":"Review the change","prompt":"Review.","model":"a/b","effort":"extreme"}
     );
     defer unknown.deinit(gpa);
     try testing.expectConditions(&unknown, &.{.invalid_arguments});
@@ -576,7 +584,7 @@ test "the subagent refuses an unknown effort level and a session without a model
         unknown.content,
     );
     const missing = try run(&context,
-        \\{"prompt":"Review."}
+        \\{"description":"Review the change","prompt":"Review."}
     );
     defer missing.deinit(gpa);
     try testing.expectConditions(&missing, &.{.invalid_arguments});
@@ -622,7 +630,7 @@ test "the subagent starts the run with the session values and reports its phases
         .variables = &variables,
     };
     const result = try run(&context,
-        \\{"prompt":"Review the change."}
+        \\{"description":"Review the change","prompt":"Review the change."}
     );
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings("All good.", result.content);
@@ -679,17 +687,20 @@ test "the subagent forwards the quota and the credits of a run on the session ac
     const inherited = [_:null]?[*:0]const u8{"PATH=/bin:/usr/bin"};
     const variables = Context.sessionVariables("openai-codex/gpt-5.6-sol", .high);
     const cases = [_]struct { input: []const u8, forwarded: bool }{
-        .{ .input = "{\"prompt\":\"Review.\"}", .forwarded = true },
+        .{ .input = "{\"description\":\"Review\",\"prompt\":\"Review.\"}", .forwarded = true },
         .{
-            .input = "{\"prompt\":\"Review.\",\"model\":\"openai-codex/gpt-5.6-luna\"}",
+            .input = "{\"description\":\"Review\",\"prompt\":\"Review.\"," ++
+                "\"model\":\"openai-codex/gpt-5.6-luna\"}",
             .forwarded = true,
         },
         .{
-            .input = "{\"prompt\":\"Review.\",\"model\":\"openai/gpt-5.6-sol\"}",
+            .input = "{\"description\":\"Review\",\"prompt\":\"Review.\"," ++
+                "\"model\":\"openai/gpt-5.6-sol\"}",
             .forwarded = false,
         },
         .{
-            .input = "{\"prompt\":\"Review.\",\"model\":\"anthropic/claude-opus-5\"}",
+            .input = "{\"description\":\"Review\",\"prompt\":\"Review.\"," ++
+                "\"model\":\"anthropic/claude-opus-5\"}",
             .forwarded = false,
         },
     };
@@ -756,7 +767,7 @@ test "the subagent progress shows the last context reading of its run across pha
         .sink = events.sink(),
         .variables = &variables,
     };
-    const result = try run(&context, "{\"prompt\":\"Review.\"}");
+    const result = try run(&context, "{\"description\":\"Review\",\"prompt\":\"Review.\"}");
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings("Done.", result.content);
     const expected = [_]?core.Tool.Progress.Context{ null, null, reading, reading };
@@ -805,7 +816,7 @@ test "a cancel stops the subagent process and keeps its credit reading" {
         &events,
         run,
         &context,
-        "{\"prompt\":\"Wait.\"}",
+        "{\"description\":\"Review\",\"prompt\":\"Wait.\"}",
     });
     var joined = false;
     defer if (!joined) {
@@ -860,7 +871,7 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
         &events,
         run,
         &context,
-        "{\"prompt\":\"Wait.\"}",
+        "{\"description\":\"Review\",\"prompt\":\"Wait.\"}",
     });
     var joined = false;
     defer if (!joined) {

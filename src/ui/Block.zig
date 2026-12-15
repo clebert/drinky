@@ -30,7 +30,6 @@ pub const Work = struct {
     summary: Row = .{},
 
     const identity_prefix = "Work: ";
-    const description_marker = ": ";
 
     pub const End = struct {
         time_ms: i64,
@@ -39,11 +38,13 @@ pub const Work = struct {
 
     pub const Summary = struct {
         elapsed_ms: i64,
+        columns: usize = std.math.maxInt(usize),
+        verbose: bool = false,
         state: State,
 
         pub const State = union(enum) {
             open: Open,
-            parallel: Parallel,
+            parallel: usize,
             closed: Closed,
         };
 
@@ -53,7 +54,7 @@ pub const Work = struct {
 
             pub const Actor = union(enum) {
                 agent,
-                subagent: Subagent,
+                subagent: ?Subagent,
             };
 
             pub const Subagent = struct {
@@ -62,58 +63,34 @@ pub const Work = struct {
             };
         };
 
-        const Parallel = struct {
-            count: usize = 0,
-            phases: std.enums.EnumArray(Phase, usize) = .initFill(0),
-
-            const Phase = std.meta.Tag(application.ToolProgress.Phase);
-
-            fn write(self: *const Parallel, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-                for (std.enums.values(Phase)) |phase| {
-                    const count = self.phases.get(phase);
-                    if (count == 0) continue;
-                    const label = switch (phase) {
-                        .starting => "Starting",
-                        .waiting => "Waiting",
-                        .thinking => "Thinking",
-                        .writing => "Writing text",
-                        .retrying => "Retrying",
-                        .calling => "Calling tools",
-                        .running => "Running tools",
-                    };
-                    try writer.print("{s}{s}: {d}", .{ paint.separator, label, count });
-                }
-            }
-        };
-
         pub const Closed = struct {
             status: application.Record.Work.Status,
             tool_call_count: usize,
         };
 
         pub fn active(live: *const application.Live, names: [][]const u8) State {
-            var parallel: Parallel = .{};
-            var single: ?*const application.ToolProgress.Subagent = null;
+            var count: usize = 0;
+            var single: Open = .{ .actor = .{ .subagent = null }, .phase = .starting };
             for (live.calls) |*call| {
+                if (call.task() != null) count += 1;
                 const running = switch (call.phase) {
-                    .pending => continue,
+                    .pending, .finished => continue,
                     .running => |*running| running,
                 };
                 const progress = if (running.progress) |*progress| progress else continue;
-                switch (progress.*) {
-                    .bash => {},
-                    .subagent => |*subagent| {
-                        single = subagent;
-                        parallel.count += 1;
-                        parallel.phases.getPtr(std.meta.activeTag(subagent.phase)).* += 1;
-                    },
-                }
+                if (progress.* != .subagent) continue;
+                if (call.purpose == null) count += 1;
+                const subagent = &progress.subagent;
+                single = .{
+                    .actor = .{ .subagent = .{
+                        .agent = subagent.agent,
+                        .context = subagent.context,
+                    } },
+                    .phase = subagent.phase,
+                };
             }
-            if (parallel.count > 1) return .{ .parallel = parallel };
-            if (single) |subagent| return .{ .open = .{
-                .actor = .{ .subagent = .{ .agent = subagent.agent, .context = subagent.context } },
-                .phase = subagent.phase,
-            } };
+            if (count > 1) return .{ .parallel = count };
+            if (count == 1) return .{ .open = single };
             return .{ .open = .{ .actor = .agent, .phase = live.activity(names) orelse .waiting } };
         }
 
@@ -122,28 +99,30 @@ pub const Work = struct {
             writer: *std.Io.Writer,
             layout: *Layout,
         ) std.Io.Writer.Error!void {
-            var maybe_detail: ?paint.Metadata.Identity.Detail = null;
+            var time_buffer: [24]u8 = undefined;
+            const time = format.durationSeconds(&time_buffer, self.elapsed_ms);
+            const label = if (self.verbose) "Time" else "Total";
             switch (self.state) {
                 .open => |*open| {
                     try writer.print("{s}{t} ", .{ identity_prefix, open.actor });
-                    maybe_detail = try writeActivity(writer, &open.phase);
+                    const clock = terminal.width.ofText(paint.separator) + label.len + 2 + time.len;
+                    const used = writer.buffered().len + clock;
+                    try writeActivity(writer, &open.phase, self.columns -| used);
                 },
-                .parallel => |*parallel| try writer.print("{s}{d} subagents", .{
-                    identity_prefix, parallel.count,
+                .parallel => |count| try writer.print(identity_prefix ++ "{d} subagents", .{
+                    count,
                 }),
                 .closed => |*closed| {
                     try writer.print("{s}{t}", .{ identity_prefix, closed.status });
                 },
             }
-            layout.* = .{ .identity_end = writer.buffered().len, .detail = maybe_detail };
-            var time_buffer: [24]u8 = undefined;
-            const time = format.durationSeconds(&time_buffer, self.elapsed_ms);
-            try writer.print("{s}Time: {s}", .{ paint.separator, time });
+            layout.* = .{ .identity_end = writer.buffered().len };
+            try writer.print("{s}{s}: {s}", .{ paint.separator, label, time });
             layout.appendField(.{ .end = writer.buffered().len });
             switch (self.state) {
                 .open => |*open| switch (open.actor) {
                     .agent => {},
-                    .subagent => |*subagent| {
+                    .subagent => |*maybe_subagent| if (maybe_subagent.*) |*subagent| {
                         if (subagent.context) |context| {
                             try writer.writeAll(paint.separator);
                             const accent = try gauge.writeContext(writer, &.{
@@ -154,13 +133,9 @@ pub const Work = struct {
                         }
                         const fields = try agent.write(writer, &subagent.agent);
                         for (fields) |field| layout.appendField(field);
-                        if (layout.detail) |*detail| detail.fields_outranked = fields.len;
                     },
                 },
-                .parallel => |*parallel| {
-                    try parallel.write(writer);
-                    layout.appendField(.{ .end = writer.buffered().len });
-                },
+                .parallel => {},
                 .closed => |*closed| {
                     try writer.print(
                         "{s}Tool calls: {d}",
@@ -174,8 +149,9 @@ pub const Work = struct {
         fn writeActivity(
             writer: *std.Io.Writer,
             phase: *const application.ToolProgress.Phase,
-        ) std.Io.Writer.Error!?paint.Metadata.Identity.Detail {
-            try writer.writeAll(switch (phase.*) {
+            room: usize,
+        ) std.Io.Writer.Error!void {
+            const verb: []const u8 = switch (phase.*) {
                 .starting => "starts",
                 .waiting => "waits for the model",
                 .thinking => "thinks",
@@ -183,30 +159,14 @@ pub const Work = struct {
                 .retrying => "retries the request",
                 .calling => "calls",
                 .running => "runs",
-            });
-            const tools = switch (phase.*) {
-                .starting, .waiting, .thinking, .writing, .retrying => return null,
-                .calling => |names| {
-                    try writeNames(writer, names);
-                    return null;
-                },
-                .running => |*tools| tools,
             };
-            try writeNames(writer, tools.names);
-            const command = tools.command orelse return null;
-            const start = writer.buffered().len;
-            try writer.writeAll(description_marker);
-            const emphasis_start = writer.buffered().len;
-            try format.writeSingleLine(writer, command.description);
-            if (writer.buffered().len == emphasis_start) {
-                writer.undo(description_marker.len);
-                return null;
+            const first = std.mem.findScalar(u8, verb, ' ') orelse verb.len;
+            try writer.writeAll(if (verb.len > room) verb[0..first] else verb);
+            switch (phase.*) {
+                .starting, .waiting, .thinking, .writing, .retrying => {},
+                .calling => |names| try writeNames(writer, names),
+                .running => |*tools| try writeNames(writer, tools.names),
             }
-            return .{
-                .start = start,
-                .emphasis_start = emphasis_start,
-                .end = writer.buffered().len,
-            };
         }
 
         fn writeNames(writer: *std.Io.Writer, names: []const []const u8) std.Io.Writer.Error!void {
@@ -234,7 +194,6 @@ pub const Work = struct {
 
     pub const Layout = struct {
         identity_end: usize = 0,
-        detail: ?paint.Metadata.Identity.Detail = null,
         field_buffer: [4]paint.Metadata.Field = @splat(.{ .end = 0 }),
         field_count: usize = 0,
 
@@ -274,7 +233,6 @@ pub const Work = struct {
                 .identity = .{
                     .end = layout.identity_end,
                     .value = .{ .start = identity_prefix.len, .end = layout.identity_end },
-                    .detail = layout.detail,
                     .role = if (maybe_status) |status| switch (status) {
                         .complete => .success,
                         .canceled, .truncated => .warning,
@@ -1385,11 +1343,11 @@ test "a work summary reduces to one row and takes the color of its state" {
         .state = .{ .closed = .{ .status = .complete, .tool_call_count = 1 } },
     });
     const cases = [_]struct { columns: usize, expected: []const u8 }{
-        .{ .columns = 80, .expected = "Work: complete · Time: 3s · Tool calls: 1" },
-        .{ .columns = 41, .expected = "Work: complete · Time: 3s · Tool calls: 1" },
-        .{ .columns = 40, .expected = "Work: complete · Time: 3s" },
-        .{ .columns = 25, .expected = "Work: complete · Time: 3s" },
-        .{ .columns = 24, .expected = "Work: complete" },
+        .{ .columns = 80, .expected = "Work: complete · Total: 3s · Tool calls: 1" },
+        .{ .columns = 42, .expected = "Work: complete · Total: 3s · Tool calls: 1" },
+        .{ .columns = 41, .expected = "Work: complete · Total: 3s" },
+        .{ .columns = 26, .expected = "Work: complete · Total: 3s" },
+        .{ .columns = 25, .expected = "Work: complete" },
         .{ .columns = 14, .expected = "Work: complete" },
         .{ .columns = 13, .expected = "Work: comple…" },
         .{ .columns = 7, .expected = "Work: …" },
@@ -1420,14 +1378,14 @@ test "a work summary reduces to one row and takes the color of its state" {
     const plain = try terminal.testing.plainText(gpa, running);
     defer gpa.free(plain);
     try std.testing.expectEqualStrings(
-        "Work: agent waits for the model · Time: 0s",
+        "Work: agent waits for the model · Total: 0s",
         std.mem.trimEnd(u8, plain, " "),
     );
     try testing.expectShows(running, &.{"\x1b[36m\x1b[2mWork: agent waits for the model"});
 }
 
-test "an open work summary words each phase with a verb and keeps a command description" {
-    const fields = " · Time: 0s · Model: a/m · Effort: low";
+test "the header names the phase and leaves the command description to its own line" {
+    const fields = " · Total: 0s · Model: a/m · Effort: low";
     const cases = [_]struct { phase: application.ToolProgress.Phase, expected: []const u8 }{
         .{ .phase = .starting, .expected = "Work: subagent starts" ++ fields },
         .{ .phase = .waiting, .expected = "Work: subagent waits for the model" ++ fields },
@@ -1443,7 +1401,7 @@ test "an open work summary words each phase with a verb and keeps a command desc
                 .names = &.{"bash"},
                 .command = .{ .description = " Run the\n tests " },
             } },
-            .expected = "Work: subagent runs bash: Run the tests" ++ fields,
+            .expected = "Work: subagent runs bash" ++ fields,
         },
         .{
             .phase = .{ .running = .{

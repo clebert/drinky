@@ -151,15 +151,7 @@ pub const Metadata = struct {
     pub const Identity = struct {
         end: usize,
         value: ?Box.Range = null,
-        detail: ?Detail = null,
         role: ?role.Name = null,
-
-        pub const Detail = struct {
-            start: usize,
-            emphasis_start: usize,
-            end: usize,
-            fields_outranked: usize = 0,
-        };
     };
 
     pub const Field = struct {
@@ -440,29 +432,10 @@ pub fn boxRows(body: *const Box, columns: usize) usize {
     return count;
 }
 
-const identity_bytes_max = 1024;
-
-const Fitted = struct { whole: bool, kept: ?usize };
-
-fn fitMetadata(text: []const u8, metadata: *const Metadata, columns: usize) Fitted {
-    const whole = keptFields(text, metadata, .{ .columns = columns, .whole = true });
-    const detail = metadata.identity.detail orelse return .{ .whole = true, .kept = whole };
-    const outranking = metadata.fields.len - detail.fields_outranked;
-    if (whole) |kept| if (kept >= outranking) return .{ .whole = true, .kept = kept };
-    const kept = keptFields(text, metadata, .{ .columns = columns, .whole = false }) orelse
-        return .{ .whole = false, .kept = null };
-    return .{ .whole = false, .kept = @min(kept, outranking) };
-}
-
-fn keptFields(text: []const u8, metadata: *const Metadata, options: struct {
-    columns: usize,
-    whole: bool,
-}) ?usize {
-    var buffer: [identity_bytes_max]u8 = undefined;
-    const shown = shownIdentity(&buffer, text, &metadata.identity, options.whole);
-    const identity_columns = terminal.width.ofText(shown.text);
-    if (identity_columns > options.columns) return null;
-    var room = options.columns - identity_columns;
+fn keptFields(text: []const u8, metadata: *const Metadata, columns: usize) ?usize {
+    const identity_columns = terminal.width.ofText(text[0..metadata.identity.end]);
+    if (identity_columns > columns) return null;
+    var room = columns - identity_columns;
     for (metadata.fields, 0..) |field, index| {
         const field_text = text[metadata.fieldStart(index)..field.end];
         const field_columns = terminal.width.ofText(field_text);
@@ -470,30 +443,6 @@ fn keptFields(text: []const u8, metadata: *const Metadata, options: struct {
         room -= field_columns;
     }
     return metadata.fields.len;
-}
-
-const ShownIdentity = struct { text: []const u8, identity: Metadata.Identity };
-
-fn shownIdentity(
-    buffer: *[identity_bytes_max]u8,
-    text: []const u8,
-    identity: *const Metadata.Identity,
-    whole: bool,
-) ShownIdentity {
-    const full: ShownIdentity = .{ .text = text[0..identity.end], .identity = identity.* };
-    if (whole) return full;
-    const detail = identity.detail orelse return full;
-    var writer: std.Io.Writer = .fixed(buffer);
-    writer.writeAll(text[0..detail.start]) catch {};
-    writer.writeAll(text[detail.end..identity.end]) catch {};
-    const joined = writer.buffered();
-    const removed = detail.end - detail.start;
-    var shown: Metadata.Identity = .{ .end = joined.len, .role = identity.role };
-    if (identity.value) |value| {
-        const end = if (value.end >= detail.end) value.end - removed else value.end;
-        shown.value = .{ .start = @min(value.start, joined.len), .end = @min(end, joined.len) };
-    }
-    return .{ .text = joined, .identity = shown };
 }
 
 fn identityCut(text: []const u8, identity: *const Metadata.Identity, columns: usize) Cut {
@@ -520,15 +469,15 @@ fn metadataCells(sink: *terminal.View.Sink, metadata: *const Metadata, options: 
     role: role.Name,
 }) !void {
     const text = options.text;
-    const fitted = fitMetadata(text, metadata, options.columns);
-    var buffer: [identity_bytes_max]u8 = undefined;
-    const identity = shownIdentity(&buffer, text, &metadata.identity, fitted.whole);
-    const kept = fitted.kept orelse {
-        const shown = identityCut(identity.text, &identity.identity, options.columns);
-        return dimCut(sink, &shown, &.{ .role = identity.identity.role, .base = options.role });
+    const kept = keptFields(text, metadata, options.columns);
+    const identity = &metadata.identity;
+    const shown: Cut = if (kept == null) identityCut(text, identity, options.columns) else .{
+        .kept = text[0..identity.end],
+        .shortened = false,
     };
-    try identityCells(sink, &identity, options.role);
-    for (metadata.fields[0..kept], 0..) |field, index| {
+    try dimCut(sink, &shown, &.{ .role = identity.role, .base = options.role });
+    const count = kept orelse return;
+    for (metadata.fields[0..count], 0..) |field, index| {
         const start = metadata.fieldStart(index);
         const accent = field.accent orelse {
             try sink.text(text[start..field.end]);
@@ -541,42 +490,17 @@ fn metadataCells(sink: *terminal.View.Sink, metadata: *const Metadata, options: 
     }
 }
 
-fn identityCells(sink: *terminal.View.Sink, shown: *const ShownIdentity, base: role.Name) !void {
-    const text = shown.text;
-    const name = shown.identity.role;
-    const detail = shown.identity.detail orelse return dimCut(
-        sink,
-        &.{ .kept = text, .shortened = false },
-        &.{ .role = name, .base = base },
-    );
-    const parts = [_]struct { start: usize, end: usize, emphasized: bool }{
-        .{ .start = 0, .end = detail.emphasis_start, .emphasized = false },
-        .{ .start = detail.emphasis_start, .end = detail.end, .emphasized = true },
-        .{ .start = detail.end, .end = text.len, .emphasized = false },
-    };
-    for (parts) |part| {
-        if (part.start == part.end) continue;
-        try dimCut(sink, &.{ .kept = text[part.start..part.end], .shortened = false }, &.{
-            .role = name,
-            .base = base,
-            .emphasized = part.emphasized,
-        });
-    }
-}
-
 fn dimCut(sink: *terminal.View.Sink, shown: *const Cut, options: *const struct {
     role: ?role.Name,
     base: role.Name,
-    emphasized: bool = false,
 }) !void {
     if (options.role) |name| {
         try role.apply(sink, name);
         try attribute.apply(sink, .dim);
     }
-    if (options.emphasized) try attribute.apply(sink, .underline);
     try sink.text(shown.kept);
     try shown.writeEllipsis(sink);
-    if (options.role == null and !options.emphasized) return;
+    if (options.role == null) return;
     try attribute.apply(sink, .reset);
     try role.apply(sink, options.base);
 }
@@ -747,7 +671,7 @@ fn noticeHead(placement: *const Placement, style: *const NoticeStyle, options: *
     const label = terminal.width.truncate(style.prefix, columns);
     const room = columns -| terminal.width.ofText(label);
     const overflows = if (options.metadata.*) |*metadata|
-        fitMetadata(text, metadata, 0).kept == null
+        keptFields(text, metadata, 0) == null
     else
         headCut(text, 0).shortened;
     const filled = room == 0 and overflows;

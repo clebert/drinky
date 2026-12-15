@@ -19,6 +19,8 @@ const write = @import("write.zig");
 
 const Registry = @This();
 
+pub const subagents_max = subagent.read_only_calls_max;
+
 host: Context.Host,
 read_only: bool = false,
 skill_guard: ?*SkillGuard = null,
@@ -47,6 +49,23 @@ pub const Description = struct {
 
     pub fn deinit(self: *const Description, gpa: std.mem.Allocator) void {
         if (self.subject) |subject| gpa.free(subject.text);
+    }
+};
+
+pub const Purpose = union(enum) {
+    command: []const u8,
+    task: []const u8,
+
+    pub fn dupe(self: *const Purpose, gpa: std.mem.Allocator) error{OutOfMemory}!Purpose {
+        return switch (self.*) {
+            inline else => |text, tag| @unionInit(Purpose, @tagName(tag), try gpa.dupe(u8, text)),
+        };
+    }
+
+    pub fn deinit(self: *const Purpose, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            inline else => |text| gpa.free(text),
+        }
     }
 };
 
@@ -132,6 +151,10 @@ fn offeredCount(self: *const Registry) usize {
     return if (self.host.executable == null) run_entries.len else entries.len;
 }
 
+fn offeredEntry(self: *const Registry, name: []const u8) ?*const Entry {
+    return entryNamed(entries[0..self.offeredCount()], name);
+}
+
 fn run(
     ptr: *anyopaque,
     gpa: std.mem.Allocator,
@@ -141,8 +164,7 @@ fn run(
     sink: core.Runner.Sink,
 ) core.Runner.Error!core.Tool.Output {
     const self: *Registry = @ptrCast(@alignCast(ptr));
-    const available = entries[0..self.offeredCount()];
-    const entry = entryNamed(available, call.name) orelse return output.failure(
+    const entry = self.offeredEntry(call.name) orelse return output.failure(
         gpa,
         .unknown_tool,
         "Drinky does not recognize the tool {s}.",
@@ -227,21 +249,27 @@ pub fn describe(
     return .{ .subject = .{ .kind = subject.kind, .text = try gpa.dupe(u8, text) } };
 }
 
-pub fn commandDescription(
+pub fn purpose(
+    self: *const Registry,
     gpa: std.mem.Allocator,
     call: *const core.Tool.Call,
-) error{OutOfMemory}!?[]u8 {
-    const entry = entryNamed(&entries, call.name) orelse return null;
+) error{OutOfMemory}!?Purpose {
+    const entry = self.offeredEntry(call.name) orelse return null;
     const subject = entry.subject orelse return null;
-    switch (subject.kind) {
-        .command => {},
-        .path, .pattern, .prompt => return null,
-    }
+    const kind: std.meta.Tag(Purpose) = switch (subject.kind) {
+        .command => .command,
+        .prompt => .task,
+        .path, .pattern => return null,
+    };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const arguments = (try parseArguments(arena.allocator(), call.arguments)) orelse return null;
     const text = stringArgument(&arguments, "description") orelse return null;
-    return try gpa.dupe(u8, text);
+    const owned = try gpa.dupe(u8, text);
+    return switch (kind) {
+        .command => .{ .command = owned },
+        .task => .{ .task = owned },
+    };
 }
 
 fn entryNamed(available: []const Entry, name: []const u8) ?*const Entry {
@@ -308,7 +336,7 @@ test "the registry limits read-only subagents to four and keeps mutating tools e
     }
 }
 
-test "the runner refuses every tool outside the offer of a run or a read-only host" {
+test "the registry refuses unoffered tools and gives them no live purpose" {
     const gpa = std.testing.allocator;
     const names = [_][]const u8{ "read", "find", "grep", "describe_drinky" };
     for ([_]bool{ false, true }) |read_only| {
@@ -321,9 +349,17 @@ test "the runner refuses every tool outside the offer of a run or a read-only ho
         for (names, available[0..names.len]) |name, spec|
             try std.testing.expectEqualStrings(name, spec.name);
         for (specs[available.len..]) |spec| {
+            const call: core.Tool.Call = .{
+                .id = "1",
+                .name = spec.name,
+                .arguments = "{\"description\":\"Review the change\"}",
+            };
+            const shown = try registry.purpose(gpa, &call);
+            defer if (shown) |*value| value.deinit(gpa);
+            try std.testing.expect(shown == null);
             const refused = try registry.runner().run(
                 gpa,
-                &.{ .id = "1", .name = spec.name, .arguments = "{}" },
+                &call,
                 &.{},
                 &.{},
                 testing.discard_sink,
@@ -331,6 +367,30 @@ test "the runner refuses every tool outside the offer of a run or a read-only ho
             defer refused.deinit(gpa);
             try testing.expectConditions(&refused, &.{.unknown_tool});
         }
+    }
+}
+
+test "Bash and both subagent tools reject a byte array as a description" {
+    const gpa = std.testing.allocator;
+    var registry: Registry = .{ .host = .{ .io = std.testing.io, .executable = "/drinky" } };
+    inline for (.{ "subagent", "readonly_subagent", "bash" }) |name| {
+        const call: core.Tool.Call = .{
+            .id = "1",
+            .name = name,
+            .arguments =
+            \\{"description":[65],"prompt":"Review.","command":":"}
+            ,
+        };
+        const shown = try registry.purpose(gpa, &call);
+        defer if (shown) |*value| value.deinit(gpa);
+        try std.testing.expect(shown == null);
+        const result = try registry.runner().run(gpa, &call, &.{}, &.{}, testing.discard_sink);
+        defer result.deinit(gpa);
+        try testing.expectConditions(&result, &.{.invalid_arguments});
+        try std.testing.expectEqualStrings(
+            "Drinky received invalid arguments for the " ++ name ++ " tool.",
+            result.content,
+        );
     }
 }
 
@@ -627,8 +687,9 @@ test describe {
     }
 }
 
-test "only a command call with a text description describes its command" {
+test "commands and tasks carry their short purpose separately from the input" {
     const gpa = std.testing.allocator;
+    const registry: Registry = .{ .host = .{ .io = std.testing.io, .executable = "/drinky" } };
     const cases = [_]struct { name: []const u8, input: []const u8, expected: ?[]const u8 }{
         .{
             .name = "bash",
@@ -641,21 +702,29 @@ test "only a command call with a text description describes its command" {
         .{
             .name = "subagent",
             .input = "{\"prompt\":\"Review.\",\"description\":\"Review the changes\"}",
-            .expected = null,
+            .expected = "Review the changes",
+        },
+        .{
+            .name = "readonly_subagent",
+            .input = "{\"description\":\"Check timing\"}",
+            .expected = "Check timing",
         },
         .{ .name = "nonesuch", .input = "{\"description\":\"Run the tests\"}", .expected = null },
     };
     for (cases) |case| {
-        const shown = try commandDescription(gpa, &.{
+        const shown = try registry.purpose(gpa, &.{
             .id = "",
             .name = case.name,
             .arguments = case.input,
         });
-        defer if (shown) |text| gpa.free(text);
+        defer if (shown) |*value| value.deinit(gpa);
         const expected = case.expected orelse {
             try std.testing.expect(shown == null);
             continue;
         };
-        try std.testing.expectEqualStrings(expected, shown orelse return error.TestExpectedText);
+        const value = shown orelse return error.TestExpectedText;
+        if (std.mem.eql(u8, case.name, "bash")) {
+            try std.testing.expectEqualStrings(expected, value.command);
+        } else try std.testing.expectEqualStrings(expected, value.task);
     }
 }

@@ -67,7 +67,7 @@ pub const spec: core.Tool = .{
 
 const Input = struct {
     command: []const u8,
-    description: []const u8,
+    description: parse.Description,
     timeout_seconds: ?u64 = null,
 };
 

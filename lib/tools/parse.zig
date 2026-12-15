@@ -2,6 +2,18 @@ const std = @import("std");
 
 const core = @import("core");
 
+pub const Description = struct {
+    pub fn jsonParse(
+        _: std.mem.Allocator,
+        source: *std.json.Scanner,
+        _: std.json.ParseOptions,
+    ) !Description {
+        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+        try source.skipValue();
+        return .{};
+    }
+};
+
 pub fn input(
     comptime Args: type,
     gpa: std.mem.Allocator,
@@ -48,7 +60,7 @@ fn typeMatches(comptime Field: type, comptime parameter_type: core.Tool.Paramete
         else => Field,
     };
     return switch (parameter_type) {
-        .string => Value == []const u8,
+        .string => Value == []const u8 or Value == Description,
         .integer => @typeInfo(Value) == .int,
         .boolean => Value == bool,
     };

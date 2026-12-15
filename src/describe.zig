@@ -83,7 +83,7 @@ const keys_tail =
     \\- After a canceled turn, Ctrl+N removes the turn from the conversation. Its line and each
     \\  message that joined it return to the editor. Tool changes stay. A canceled retry offers no
     \\  removal.
-    \\- Ctrl+K stops the long `bash` command that the caption names. The model receives the output
+    \\- Ctrl+K stops only the long `bash` command. The model receives the output
     \\  so far and a note of the stop, and the turn continues.
     \\
 ;

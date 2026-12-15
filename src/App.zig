@@ -38,12 +38,11 @@ const removal_caption: ui.Caption = .{
     .rows_max = Screen.editor_caption_rows_max,
 };
 const waiting_controls = "Ctrl+N: Edit · Esc: Cancel turn";
-const command_controls = "Ctrl+K: Stop · Esc: Cancel turn";
-const command_waiting_controls = "Ctrl+K: Stop · Ctrl+N: Edit · Esc: Cancel turn";
-const command_label = "Command: bash";
-const duration_bytes_max = 24;
-const command_title_bytes_max = command_label.len + 3 * ui.paint.separator.len + "Time: ".len +
-    "Timeout: ".len + 2 * duration_bytes_max + work_title_bytes_max;
+const stop_hint = "Ctrl+K: Stop bash";
+const cancel_hint = "Esc: Cancel turn";
+const command_controls = stop_hint ++ ui.paint.separator ++ cancel_hint;
+const edit_hint = "Ctrl+N: Edit";
+const edit_suffix = ui.paint.separator ++ edit_hint;
 const intro_text = blk: {
     var line: []const u8 = "";
     for (reference.key_hints) |hint| line = line ++ hint ++ ui.paint.separator;
@@ -110,7 +109,7 @@ directory_label: []const u8 = "",
 project_row: bool,
 work_title: [work_title_bytes_max]u8 = undefined,
 work_title_length: usize = 0,
-command_title: [command_title_bytes_max]u8 = undefined,
+command_title: [work_title_bytes_max + edit_suffix.len]u8 = undefined,
 resume_owner: ?ResumeOwner = null,
 quitting: bool = false,
 kept: ?Kept = null,
@@ -842,7 +841,7 @@ fn refresh(self: *App) !void {
     try self.device.setAlternateScreen(self.mode() == .page);
     try self.device.setMouseReport(self.mode() == .picker);
     const time = self.screenTime();
-    try self.screen.paint(size, time, &self.caption(time.awake_ms));
+    try self.screen.paint(size, time, &self.caption(size, time.awake_ms));
     self.painted_boot_ms = time.boot_ms;
 }
 
@@ -862,7 +861,7 @@ fn nowNs(self: *App) i96 {
     return std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
 }
 
-fn caption(self: *App, now_ms: i64) ?ui.Caption {
+fn caption(self: *App, size: terminal.View.Size, now_ms: i64) ?ui.Caption {
     return switch (self.mode()) {
         .sign_in => |sign_in| .{
             .title = self.work_title[0..self.work_title_length],
@@ -884,55 +883,34 @@ fn caption(self: *App, now_ms: i64) ?ui.Caption {
             .retry => retry_caption,
             .removal => removal_caption,
         },
-        .turn => self.turnCaption(now_ms),
+        .turn => self.turnCaption(size, now_ms),
         .picker, .picker_fetch, .page => null,
     };
 }
-fn turnCaption(self: *App, now_ms: i64) ?ui.Caption {
-    const waiting = waitingOf(&self.work) > 0;
+fn turnCaption(self: *App, size: terminal.View.Size, now_ms: i64) ?ui.Caption {
+    const waiting = waitingOf(&self.work);
     const waiting_title = self.work_title[0..self.work_title_length];
-    const timing = self.shownCommandTiming(now_ms) orelse return if (waiting) .{
+    if (!self.screen.showsCommand(now_ms)) return if (waiting > 0) .{
         .title = waiting_title,
         .controls = waiting_controls,
         .rows_max = Screen.editor_caption_rows_max,
     } else null;
-    var writer: std.Io.Writer = .fixed(&self.command_title);
-    if (waiting) writer.print("{s}{s}", .{ waiting_title, ui.paint.separator }) catch unreachable;
-    writeCommandTitle(&writer, timing, now_ms) catch unreachable;
-    return .{
-        .title = writer.buffered(),
-        .controls = if (waiting) command_waiting_controls else command_controls,
+    if (waiting == 0) return .{
+        .title = stop_hint,
+        .controls = cancel_hint,
         .rows_max = Screen.editor_caption_rows_max,
     };
-}
-fn shownCommandTiming(self: *const App, now_ms: i64) ?application.ToolProgress.Timing {
-    switch (self.mode()) {
-        .turn => {},
-        .prompt, .picker, .picker_fetch, .page, .sign_in, .sign_out, .key => return null,
-    }
-    const running = self.screen.runningCommand() orelse return null;
-    const timing = running.timing orelse return null;
-    if (now_ms - timing.started_ms < reference.command_caption_delay_ms) return null;
-    return timing;
-}
-fn writeCommandTitle(
-    writer: *std.Io.Writer,
-    timing: application.ToolProgress.Timing,
-    now_ms: i64,
-) std.Io.Writer.Error!void {
-    var time_buffer: [duration_bytes_max]u8 = undefined;
-    const time = format.durationSeconds(&time_buffer, now_ms - timing.started_ms);
-    const left_ms = @max(timing.deadline_ms - now_ms, 0);
-    const left_seconds = @divCeil(left_ms, std.time.ms_per_s);
-    var timeout_buffer: [duration_bytes_max]u8 = undefined;
-    const timeout = format.durationSeconds(&timeout_buffer, left_seconds * std.time.ms_per_s);
-    try writer.print("{s}{s}Time: {s}{s}Timeout: {s}", .{
-        command_label,
-        ui.paint.separator,
-        time,
-        ui.paint.separator,
-        timeout,
-    });
+    const title = if (terminal.width.ofText(waiting_title) +
+        terminal.width.ofText(edit_suffix) <= size.columns)
+        std.fmt.bufPrint(&self.command_title, "{s}" ++ edit_suffix, .{waiting_title})
+    else
+        std.fmt.bufPrint(&self.command_title, "Waiting: {d}" ++ edit_suffix, .{waiting});
+    const shown = title catch unreachable;
+    return .{
+        .title = if (terminal.width.ofText(shown) <= size.columns) shown else edit_hint,
+        .controls = command_controls,
+        .rows_max = Screen.editor_caption_rows_max,
+    };
 }
 fn waitingOf(work: *const application.State.Work) usize {
     return switch (work.*) {
@@ -1585,7 +1563,7 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
                         .picker, .picker_fetch, .page, .sign_out => unreachable,
                     },
                     'k' => switch (self.mode()) {
-                        .turn => |operation| if (self.shownCommandTiming(self.nowMs()) != null) {
+                        .turn => |operation| if (self.screen.showsCommand(self.nowMs())) {
                             _ = try self.send(&.{ .stop_command = operation });
                         },
                         .prompt, .sign_in, .key => {},
@@ -1814,7 +1792,7 @@ test "raw scrollback preserves source lines, shows the tool state, and keeps the
     defer rig.deinit();
     try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
     try rig.keys(prompt ++ "\r");
-    const summary = "Work: complete · Time: 0s · Tool calls: 1";
+    const summary = "Work: complete · Total: 0s · Tool calls: 1";
     try rig.waitFor(&.{ .{ .text = "final item" }, .{ .line = summary }, .{ .activity = false } });
 
     try rig.keysUntilIdle("/raw\r");
@@ -2913,41 +2891,36 @@ test "the caption offers a stop of a long command, and Ctrl+K stops only the com
     });
     defer rig.deinit();
     try rig.keys("check\r");
-    try rig.waitFor(&.{.{ .text = "Work: agent runs bash: Wait ten minutes" }});
+    try rig.waitFor(&.{.{ .text = "Work: agent runs bash" }});
+    try rig.expectSees(&.{ .{ .absent = stop_hint }, .{ .absent = "Wait ten minutes" } });
     try rig.keys("Also.\r");
     try rig.waitFor(&.{.{ .text = "Waiting message · " ++ waiting_controls }});
     rig.clock.advance(reference.command_caption_delay_ms - Rig.frame_interval_ms);
-    const title = "Waiting message · " ++ command_label ++ " · Time: ";
-    try rig.waitFor(&.{.{ .text = title }});
-    try rig.expectSees(&.{.{ .text = " · " ++ command_waiting_controls }});
-    try rig.device.resize(.{ .columns = 48, .rows = 30 });
-    try rig.waitFor(&.{ .{ .line = command_waiting_controls }, .{ .text = title } });
+    const title = "Waiting message" ++ edit_suffix;
+    try rig.waitFor(&.{
+        .{ .text = "Bash: Wait ten minutes" },
+        .{ .line = title ++ ui.paint.separator ++ command_controls },
+    });
+    try rig.device.resize(.{ .columns = 40, .rows = 30 });
+    try rig.waitFor(&.{ .{ .line = command_controls }, .{ .line = title } });
+    try rig.keys("And this.\r");
+    try rig.waitFor(&.{.{ .line = "Waiting messages: 2" ++ edit_suffix }});
+    try rig.device.resize(.{ .columns = 28, .rows = 30 });
+    try rig.waitFor(&.{
+        .{ .line = "Waiting: 2 · Ctrl+N: Edit" },
+        .{ .line = stop_hint },
+        .{ .line = cancel_hint },
+    });
+    try rig.device.resize(.{ .columns = 24, .rows = 30 });
+    try rig.waitFor(&.{ .{ .line = edit_hint }, .{ .line = stop_hint }, .{ .line = cancel_hint } });
     try rig.keys("\x0b");
     try rig.waitFor(&.{
         .{ .text = "done" },
         .{ .activity = false },
-        .{ .absent = command_label },
+        .{ .absent = stop_hint },
     });
     try expectRequested(&rig, "The user stopped the command after ");
     try expectRequested(&rig, "Also.");
-}
-
-test "a command title names its time and the rounded-up time to its limit" {
-    const timing: application.ToolProgress.Timing = .{
-        .started_ms = 1_000,
-        .deadline_ms = 121_000,
-    };
-    const cases = [_]struct { now_ms: i64, expected: []const u8 }{
-        .{ .now_ms = 43_400, .expected = "Command: bash · Time: 42s · Timeout: 1m 18s" },
-        .{ .now_ms = 120_001, .expected = "Command: bash · Time: 1m 59s · Timeout: 1s" },
-        .{ .now_ms = 125_000, .expected = "Command: bash · Time: 2m 4s · Timeout: 0s" },
-    };
-    for (cases) |case| {
-        var buffer: [command_title_bytes_max]u8 = undefined;
-        var writer: std.Io.Writer = .fixed(&buffer);
-        try writeCommandTitle(&writer, timing, case.now_ms);
-        try std.testing.expectEqualStrings(case.expected, writer.buffered());
-    }
 }
 
 test "a picker turns on mouse reports, rotates on a wheel step, and ends the reports on Esc" {

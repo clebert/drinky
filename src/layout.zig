@@ -51,6 +51,7 @@ pub const Tail = union(enum) {
 pub const Work = struct {
     box: ui.paint.Box,
     track: *Track,
+    details: *const ui.WorkDetails = &.{},
 };
 
 pub const Track = struct {
@@ -62,10 +63,11 @@ const EditorPresentation = struct {
     editor: *const ui.Editor,
     activity: ?ui.paint.Activity,
     caption: ?ui.Caption,
+    extra_rows: usize = 0,
 
     fn rows(self: *const EditorPresentation, size: terminal.View.Size) usize {
         const caption_rows = if (self.caption) |caption| caption.rows(size.columns) else 0;
-        return caption_rows + self.editor.rows(size, editorRows(size.rows));
+        return caption_rows + self.editor.rows(size, editorRows(size.rows -| self.extra_rows));
     }
 
     fn render(
@@ -82,13 +84,13 @@ const EditorPresentation = struct {
         try self.editor.render(&editor_placement, &.{
             .viewport_rows = viewport_rows,
             .activity = self.activity,
-        }, editorRows(viewport_rows));
+        }, editorRows(viewport_rows -| self.extra_rows));
     }
 };
 
 const Component = union(enum) {
     block: *ui.Block,
-    work: ui.paint.Box,
+    work: Work,
     editor: EditorPresentation,
     picker: Tail.Picking,
     status: *const ui.status.Info,
@@ -96,7 +98,7 @@ const Component = union(enum) {
     fn measure(self: *const Component, size: terminal.View.Size) usize {
         return switch (self.*) {
             .block => |block| block.rows(size.columns),
-            .work => |box| ui.paint.boxRows(&box, size.columns),
+            .work => |*work| 1 + work.details.count,
             .editor => |presentation| presentation.rows(size),
             .status => status_rows,
             .picker => |picking| picking.picker.rows(size, pickerRows(size.rows)),
@@ -111,7 +113,10 @@ const Component = union(enum) {
     ) !void {
         switch (self.*) {
             .block => |block| try block.render(gpa, placement),
-            .work => |box| try ui.paint.box(placement, .text, &box),
+            .work => |*work| {
+                try ui.paint.box(placement, .text, &work.box);
+                try work.details.render(placement);
+            },
             .status => |info| try ui.status.render(placement, info),
             .editor => |presentation| try presentation.render(placement, viewport_rows),
             .picker => |picking| try picking.picker.render(placement, &.{
@@ -126,6 +131,11 @@ const Slot = struct { component: Component, id: usize, leading_blank: bool };
 
 pub fn pickerRows(viewport_rows: usize) usize {
     return @max(viewport_rows -| status_rows, 1);
+}
+
+pub fn extraRows(work: ?Work, caption: ?ui.Caption, columns: usize) usize {
+    const details = if (work) |value| value.details.count else 0;
+    return details + if (caption) |value| value.rows(columns) else 0;
 }
 
 pub fn editorRows(viewport_rows: usize) usize {
@@ -189,7 +199,8 @@ fn projectConversation(
         repaint = true;
     };
     if (skip > 0 and slotRewritten(scene, start, epoch)) {
-        repaint = true;
+        const first = slotAt(scene, .{ .index = start, .columns = size.columns });
+        if (skip > @intFromBool(first.leading_blank)) repaint = true;
     }
     var measured_all = scene.repaint;
     for (0..2) |_| {
@@ -274,11 +285,11 @@ fn slotAt(
         .leading_blank = index > 0 and scene.transcript[index].rows(options.columns) > 0,
     };
     const offset = index - scene.transcript.len;
-    if (offset < tailCount(&scene.tail)) return tailSlot(&scene.tail, offset);
+    if (offset < tailCount(&scene.tail)) return tailSlot(&scene.tail, offset, options.columns);
     return .{ .component = .{ .status = scene.status }, .id = id_status, .leading_blank = false };
 }
 
-fn tailSlot(tail: *const Tail, offset: usize) Slot {
+fn tailSlot(tail: *const Tail, offset: usize, columns: usize) Slot {
     switch (tail.*) {
         .prompt => |prompt| return editorSlot(&.{
             .editor = prompt.editor,
@@ -292,7 +303,7 @@ fn tailSlot(tail: *const Tail, offset: usize) Slot {
         },
         .turn => |turn| {
             if (workAt(tail, offset)) |work| return .{
-                .component = .{ .work = work.box },
+                .component = .{ .work = work },
                 .id = id_work,
                 .leading_blank = true,
             };
@@ -300,6 +311,7 @@ fn tailSlot(tail: *const Tail, offset: usize) Slot {
                 .editor = turn.editor,
                 .activity = turn.activity,
                 .caption = turn.caption,
+                .extra_rows = extraRows(turn.work, turn.caption, columns),
             });
         },
     }

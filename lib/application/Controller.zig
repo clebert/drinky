@@ -681,6 +681,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
         gpa,
         io,
         .{ .ptr = self, .vtable = &surface_sink_vtable },
+        &self.harness.tool_registry,
         self.choice,
     );
     self.surface.muted = true;
@@ -5171,7 +5172,8 @@ test "parallel read-only subagents keep a finished reply on cancel" {
                 "\"id\":\"fc_" ++ name ++ "\",\"type\":\"function_call\"," ++
                 "\"status\":\"completed\"," ++
                 "\"call_id\":\"" ++ name ++ "\",\"name\":\"readonly_subagent\"," ++
-                "\"arguments\":\"{\\\"prompt\\\":\\\"" ++ name ++ "\\\"}\"}}\n\n";
+                "\"arguments\":\"{\\\"description\\\":\\\"Review\\\"," ++
+                "\\\"prompt\\\":\\\"" ++ name ++ "\\\"}\"}}\n\n";
         }
         break :stream text ++
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
@@ -5198,13 +5200,19 @@ test "parallel read-only subagents keep a finished reply on cancel" {
     for (0..256) |_| {
         const event = try rig.eventOf(.live);
         defer event.deinit(std.testing.allocator);
-        if (event.live.calls.len != 2) continue;
-        for (event.live.calls) |call| {
+        if (event.live.calls.len != 3 or event.live.calls[1].phase != .finished) continue;
+        for (event.live.calls, 0..) |call, index| {
+            if (index == 1) continue;
             if (call.phase != .running) break;
             const progress = call.phase.running.progress orelse break;
             if (progress.subagent.phase != .thinking) break;
         } else break;
     } else return error.TestExpectedSubagents;
+    const active = try rig.snapshot();
+    defer active.deinit(std.testing.allocator);
+    try std.testing.expectEqual(3, active.live.calls.len);
+    try std.testing.expectEqualStrings("Review", active.live.calls[1].purpose.?.task);
+    try std.testing.expectEqual(.complete, active.live.calls[1].phase.finished.status);
     try expectRefusal(rig.send(&.{ .stop_command = operation }), .stale);
     try std.testing.expect(rig.send(&.{ .cancel = operation }).accepted());
     try rig.expectTurn(.canceled);
@@ -5263,7 +5271,7 @@ fn waitCommandOutput(rig: *testing.Rig) !void {
         defer event.deinit(std.testing.allocator);
         if (event != .live) continue;
         for (event.live.calls) |*call| switch (call.phase) {
-            .pending => {},
+            .pending, .finished => {},
             .running => |*running| {
                 const progress = running.progress orelse continue;
                 switch (progress) {
