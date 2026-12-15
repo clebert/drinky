@@ -20,8 +20,18 @@ Remove completed items.
 - Analyze retained sessions for delays, failures, and repeated work by model. Rank recurring
   problems and link to example turns. See
   [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/).
-- Add an `openai-chatgpt` account with
-  [ChatGPT token sharing](https://developers.openai.com/siwc/token-sharing-open-source).
+- Keep model lists consistent across Drinky instances. On reload, discard a local copy if another
+  instance removed the saved list. If sign-out cannot remove the saved list, warn the user without
+  restoring the credentials.
+- Compare the models, usage, and quota of `openai-chatgpt` and `openai-codex` in live use. Then
+  decide whether to keep both accounts.
+- Bring `openai-chatgpt` into compliance with the
+  [Sign in with ChatGPT Terms](https://openai.com/policies/sign-in-with-chatgpt-terms/).
+  - Section 2.1: Keep multiple registrations and reuse each client ID after sign-out. If a sign-in
+    lacks plan access, keep the verified identity and offer reauthorization. Follow the
+    [interface guidelines](https://developers.openai.com/siwc/ui-ux-guidelines).
+  - Section 2.3: Show a privacy notice before Drinky processes personal data.
+  - Section 3.1: Get explicit consent before Drinky uses the plan in the background.
 
 ## Ideas
 

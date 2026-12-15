@@ -75,7 +75,7 @@ pub const Event = union(enum) {
     callback_invalid: usize,
     callback_received: usize,
     callback_unreplayed: AccountCause,
-    sign_out_failed: []const u8,
+    sign_out_failed: SignOutFailure,
     signed_out: SignedOut,
     credential_reloaded: Reload,
     key_rejected: KeyRejection,
@@ -134,6 +134,7 @@ pub const Event = union(enum) {
             not_authorized,
             device_code_expired,
             state_mismatch,
+            invalid_saved_entry,
             grant_rejected,
             service_unavailable,
             failed,
@@ -148,9 +149,12 @@ pub const Event = union(enum) {
                 error.AuthorizationFailed, error.AuthorizationDenied => .not_authorized,
                 error.DeviceCodeExpired => .device_code_expired,
                 error.StateMismatch => .state_mismatch,
+                error.InvalidSavedEntry => .invalid_saved_entry,
                 error.TokenGrantRejected => .grant_rejected,
                 error.TokenServiceUnavailable => .service_unavailable,
                 error.OutOfMemory,
+                error.EntropyUnavailable,
+                error.InvalidClientConfiguration,
                 error.TokenResponseTooLarge,
                 error.TokenRequestFailed,
                 error.AuthorizationPending,
@@ -194,9 +198,19 @@ pub const Event = union(enum) {
             };
         }
     };
+    pub const SignOutFailure = union(enum) {
+        local: []const u8,
+        registration: struct {
+            account: usize,
+            cause: []const u8,
+            revocation: accounts.oauth.store.Revocation,
+        },
+    };
     pub const SignedOut = struct {
         account: usize,
         server: ?[]const u8 = null,
+        local: accounts.Registry.LogoutResult.Release = .removed,
+        revocation: ?accounts.oauth.store.Revocation = null,
         next: Next,
 
         pub const Next = union(enum) { unchanged, none, use: Use };

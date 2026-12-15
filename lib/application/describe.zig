@@ -147,6 +147,24 @@ const accounts_tail =
     \\a credential from the environment. Drinky ignores an entry under an unknown account identifier
     \\and keeps it. A sign-out removes the credentials and the saved model list of the account.
     \\
+    \\The `openai-chatgpt` account uses the ChatGPT plan through the OpenAI API. A replacement
+    \\login in `auth.json` can belong to a different user or workspace. An ordinary request
+    \\can use that login when the current access token expires. A retry, a resumed session,
+    \\or a subagent can also use it.
+    \\
+    \\Drinky saves the host ID in `auth.json` before it opens the browser. A sign-out keeps
+    \\the host ID.
+    \\
+    \\Logins with the same issued client ID and verified subject share a registration.
+    \\When you sign out, Drinky tries to revoke the latest saved refresh token for that
+    \\registration, even after reauthorization. Drinky then removes the local registration
+    \\even if revocation fails. If Drinky cannot confirm revocation, you can disconnect
+    \\Drinky in ChatGPT Settings.
+    \\
+    \\If `auth.json` no longer holds that registration, Drinky releases only the copy in
+    \\this instance. The same rule applies if the saved refresh token changes during revocation.
+    \\In both cases, Drinky leaves `auth.json` and the saved model list unchanged.
+    \\
     \\If Drinky gets an error when it loads the credential of the saved account at startup, it keeps
     \\the saved choice. Drinky selects no other account.
     \\
@@ -283,7 +301,7 @@ fn writeFiles(writer: *std.Io.Writer) !void {
     for (std.enums.values(accounts.json_store.Name)) |name| {
         const purpose: []const u8, const saved: bool = switch (name) {
             .auth => .{
-                "The credentials of the accounts, such as the tokens of a login and each key.",
+                "The account credentials and the host ID for `openai-chatgpt`.",
                 true,
             },
             .config => .{ "The config file.", false },
@@ -305,7 +323,8 @@ fn writeFiles(writer: *std.Io.Writer) !void {
         if (saved)
             try writer.print(" Drinky saves it under the lock file `{s}.lock`.", .{file_name});
         if (name == .auth) try writer.print(
-            " Drinky uses `{s}.<account>.lock` to refresh one login at a time for that account.",
+            " Drinky uses `{s}.<account>.lock` to refresh one login at a time for that account." ++
+                " A sign-out of `openai-chatgpt` uses the same lock.",
             .{file_name},
         );
         try writer.writeByte('\n');
@@ -399,6 +418,7 @@ test "the account section names the sign-in method of each account" {
     const text = output.written();
     const rows = [_][]const u8{
         "- `anthropic-claude`: an OAuth login in the browser.\n",
+        "- `openai-chatgpt`: an OAuth login in the browser.\n",
         "- `openai`: a key that the user enters.\n",
         "- `server`: a key that the user enters.\n",
     };

@@ -9,10 +9,12 @@ const testing = @import("testing.zig");
 const Transport = @import("Transport.zig");
 
 const Responses = @This();
+const tool_namespace = "drinky";
 
 gpa: std.mem.Allocator,
 options: Options,
 reply: Dialect.Reply,
+request_id: ?[]const u8 = null,
 incomplete_message: bool,
 open_part: ?Part,
 completed_item_ids: std.StringHashMapUnmanaged(void),
@@ -29,6 +31,7 @@ pub const Options = struct {
 };
 
 pub const Switches = struct {
+    chatgpt: bool = false,
     plain_reasoning: bool = false,
     require_parameters: bool = false,
     system_message: bool = false,
@@ -45,7 +48,7 @@ pub const effort_names: Efforts = names: {
 
 const IdentifyOptions = struct {
     token: []const u8,
-    codex_account_id: []const u8 = "",
+    codex_account_id: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
 };
 
@@ -80,7 +83,8 @@ const Role = enum { developer, user, assistant };
 const vtable: Dialect.VTable = .{
     .prepare = prepare,
     .failure = failure,
-    .quota = quota,
+    .keepDetailsOnRejection = keepDetailsOnRejection,
+    .readHead = readHead,
     .reset = reset,
     .decode = decode,
 };
@@ -115,6 +119,7 @@ pub fn init(gpa: std.mem.Allocator, options: Options) Responses {
 }
 
 pub fn deinit(self: *Responses) void {
+    if (self.request_id) |id| self.gpa.free(id);
     self.clearItemIds();
     self.completed_item_ids.deinit(self.gpa);
     self.call_item_id.deinit(self.gpa);
@@ -140,10 +145,15 @@ fn prepare(
     const session_id = request.cache_key;
     try identify(arena, &prepared, &.{
         .token = token.value,
-        .codex_account_id = if (self.options.codex) token.account_id orelse "" else "",
+        .codex_account_id = if (self.options.codex) codexAccountId(token) else null,
         .session_id = if (Transport.validHeaderValue(session_id)) session_id else null,
     });
     return prepared;
+}
+
+pub fn codexAccountId(token: *const Credential.Token) ?[]const u8 {
+    const id = token.account_id orelse return null;
+    return if (id.len == 0) null else id;
 }
 
 pub fn identify(
@@ -153,9 +163,9 @@ pub fn identify(
 ) error{OutOfMemory}!void {
     request.authorization = try arena.print("Bearer {s}", .{options.token});
     request.user_agent = Transport.client_name;
-    if (options.codex_account_id.len == 0) return;
+    const account_id = options.codex_account_id orelse return;
     request.headers = try std.mem.concat(arena, std.http.Header, &.{ request.headers, &.{
-        .{ .name = "chatgpt-account-id", .value = options.codex_account_id },
+        .{ .name = "chatgpt-account-id", .value = account_id },
         .{ .name = "originator", .value = Transport.client_name },
     } });
     const session_id = options.session_id orelse return;
@@ -204,7 +214,22 @@ fn writeBody(
     if (request.tools.len > 0) {
         try stringify.objectField("tools");
         try stringify.beginArray();
+        if (self.options.switches.chatgpt) {
+            try stringify.beginObject();
+            try stringify.objectField("type");
+            try stringify.write("namespace");
+            try stringify.objectField("name");
+            try stringify.write(tool_namespace);
+            try stringify.objectField("description");
+            try stringify.write("Drinky tools for work in the local project.");
+            try stringify.objectField("tools");
+            try stringify.beginArray();
+        }
         for (request.tools) |*tool| try writeTool(&stringify, tool);
+        if (self.options.switches.chatgpt) {
+            try stringify.endArray();
+            try stringify.endObject();
+        }
         try stringify.endArray();
         try stringify.objectField("tool_choice");
         try stringify.write("auto");
@@ -251,7 +276,7 @@ fn writeItem(
             const stored = (try Dialect.decodeProof(Stored, arena, account, proof)) orelse return;
             if (stored.replayable(&self.options.switches)) try writeReasoning(stringify, &stored);
         },
-        .tool_call => |*call| try writeToolCall(stringify, call),
+        .tool_call => |*call| try self.writeToolCall(stringify, call),
         .tool_result => |*result| try writeToolResult(arena, stringify, result),
     }
 }
@@ -311,10 +336,18 @@ fn writeReasoning(stringify: *std.json.Stringify, stored: *const Stored) !void {
     try stringify.endObject();
 }
 
-fn writeToolCall(stringify: *std.json.Stringify, call: *const core.Tool.Call) !void {
+fn writeToolCall(
+    self: *const Responses,
+    stringify: *std.json.Stringify,
+    call: *const core.Tool.Call,
+) !void {
     try stringify.beginObject();
     try stringify.objectField("type");
     try stringify.write("function_call");
+    if (self.options.switches.chatgpt) {
+        try stringify.objectField("namespace");
+        try stringify.write(tool_namespace);
+    }
     try stringify.objectField("call_id");
     try stringify.write(call.id);
     try stringify.objectField("name");
@@ -363,27 +396,42 @@ fn failure(
     arena: std.mem.Allocator,
     failed: *const Dialect.Failed,
 ) error{OutOfMemory}!core.Provider.Failure {
-    _ = ptr;
+    const self: *Responses = @ptrCast(@alignCast(ptr));
     var parsed: Dialect.Failed.Parsed = .{};
     if (try json.parseObject(arena, failed.body)) |object| {
-        const error_detail = json.object(object.getPtr("error")) orelse object;
+        const detail = if (self.options.switches.chatgpt)
+            errorDetail(object)
+        else
+            json.object(object.getPtr("error")) orelse object;
         parsed = .{
-            .reason = errorReason(error_detail),
-            .retry_after_ms = resetHint(error_detail),
-            .detail = try errorDescription(arena, object),
+            .reason = self.errorReason(detail),
+            .retry_after_ms = resetHint(detail),
+            .detail = try self.errorDescription(arena, object, failed.body),
         };
+    } else if (self.request_id) |id| {
+        parsed.detail = try diagnostics(arena, failed.body, &.{.{ "request ID", id }});
     }
     return failed.failure(arena, &parsed);
 }
 
-fn quota(
+fn keepDetailsOnRejection(ptr: *anyopaque) bool {
+    const self: *const Responses = @ptrCast(@alignCast(ptr));
+    return self.options.switches.chatgpt;
+}
+
+fn readHead(
     ptr: *anyopaque,
-    headers: []const std.http.Header,
+    reply: *const Transport.Reply,
     now_seconds: i64,
-) ?core.Provider.Quota {
-    _ = ptr;
+) error{OutOfMemory}!?core.Provider.Quota {
     _ = now_seconds;
-    return parseQuota(headers);
+    const self: *Responses = @ptrCast(@alignCast(ptr));
+    if (self.options.switches.chatgpt) {
+        const next = if (reply.header("x-request-id")) |id| try self.gpa.dupe(u8, id) else null;
+        if (self.request_id) |id| self.gpa.free(id);
+        self.request_id = next;
+    }
+    return parseQuota(reply.headers);
 }
 
 fn reset(ptr: *anyopaque) void {
@@ -415,7 +463,7 @@ fn decode(
     const kind = json.string(object.getPtr("type")) orelse return .ignored;
 
     if (std.mem.eql(u8, kind, "error") or std.mem.eql(u8, kind, "response.failed")) {
-        try events.append(arena, .{ .failed = try streamedFailure(arena, object) });
+        try events.append(arena, .{ .failed = try self.streamedFailure(arena, object) });
         return .progress;
     }
     if (std.mem.eql(u8, kind, "response.refusal.delta") or
@@ -519,10 +567,19 @@ fn recordCompletedItem(self: *Responses, id: []const u8) !bool {
     return true;
 }
 
+fn acceptsCall(self: *const Responses, item: *const std.json.ObjectMap) bool {
+    if (!self.options.switches.chatgpt) return true;
+    const namespace = json.string(item.getPtr("namespace")) orelse return false;
+    return std.mem.eql(u8, namespace, tool_namespace);
+}
+
 fn markTerminalItemRejection(self: *Responses, item: *const std.json.ObjectMap) void {
     const kind = json.string(item.getPtr("type")) orelse return self.reply.reject(.invalid);
-    if (std.mem.eql(u8, kind, "reasoning") or
-        std.mem.eql(u8, kind, "function_call")) return;
+    if (std.mem.eql(u8, kind, "reasoning")) return;
+    if (std.mem.eql(u8, kind, "function_call")) {
+        if (!self.acceptsCall(item)) self.reply.reject(.unsupported);
+        return;
+    }
     if (!std.mem.eql(u8, kind, "message")) return self.reply.reject(.unsupported);
     const content = json.array(item.getPtr("content")) orelse return self.reply.reject(.invalid);
     for (content.items) |*value| {
@@ -656,6 +713,7 @@ fn outputItem(
         self.call_item_id.clearRetainingCapacity();
         self.call_output_index = null;
         self.call_named = false;
+        if (!self.acceptsCall(item)) return reply.reject(.unsupported);
         if (status != .completed) return reply.reject(.invalid);
         const call_id = json.string(item.getPtr("call_id")) orelse return reply.reject(.invalid);
         const name = json.string(item.getPtr("name")) orelse return reply.reject(.invalid);
@@ -727,6 +785,10 @@ fn addedItem(
     const item = json.object(object.getPtr("item")) orelse return .progress;
     const kind = json.string(item.getPtr("type")) orelse return .progress;
     if (!std.mem.eql(u8, kind, "function_call")) return .progress;
+    if (!self.acceptsCall(item)) {
+        self.reply.reject(.unsupported);
+        return .progress;
+    }
 
     self.call_item_id.clearRetainingCapacity();
     if (json.string(item.getPtr("id"))) |id| try self.call_item_id.appendSlice(self.gpa, id);
@@ -774,14 +836,15 @@ fn callArguments(
 }
 
 fn streamedFailure(
+    self: *const Responses,
     arena: std.mem.Allocator,
     object: *const std.json.ObjectMap,
 ) error{OutOfMemory}!core.Provider.Failure {
     const detail = errorDetail(object);
     return .{
-        .reason = errorReason(detail) orelse .invalid_request,
+        .reason = self.errorReason(detail) orelse .invalid_request,
         .retry_after_ms = resetHint(detail),
-        .message = (try errorDescription(arena, object)) orelse "",
+        .message = try self.errorDescription(arena, object, ""),
     };
 }
 
@@ -793,10 +856,19 @@ fn errorDetail(object: *const std.json.ObjectMap) *const std.json.ObjectMap {
     return object;
 }
 
-fn errorReason(detail: *const std.json.ObjectMap) ?core.Provider.Failure.Reason {
-    if (json.string(detail.getPtr("type"))) |kind| {
-        if (std.mem.eql(u8, kind, "usage_limit_reached")) return .quota_exhausted;
+fn errorReason(
+    self: *const Responses,
+    detail: *const std.json.ObjectMap,
+) ?core.Provider.Failure.Reason {
+    if (self.options.switches.chatgpt) {
+        if (json.string(detail.getPtr("code"))) |code| {
+            if (std.mem.eql(u8, code, "subscription_sharing_usage_limit_exceeded"))
+                return .usage_limit_reached;
+            if (std.mem.eql(u8, code, "subscription_sharing_usage_unavailable") or
+                std.mem.eql(u8, code, "subscription_sharing_user_unavailable")) return .overloaded;
+        }
     }
+    if (hasUsageLimitType(detail)) return .quota_exhausted;
     const code = json.string(detail.getPtr("code")) orelse return null;
     if (std.mem.eql(u8, code, "server_error")) return .overloaded;
     if (std.mem.eql(u8, code, "rate_limit_exceeded")) return .rate_limited;
@@ -838,16 +910,74 @@ fn upstreamText(arena: std.mem.Allocator, detail: *const std.json.ObjectMap) !?[
     return errorMessage(body_object) orelse text;
 }
 
-fn errorDescription(arena: std.mem.Allocator, object: *const std.json.ObjectMap) !?[]const u8 {
+fn errorDescription(
+    self: *const Responses,
+    arena: std.mem.Allocator,
+    object: *const std.json.ObjectMap,
+    fallback: []const u8,
+) ![]const u8 {
+    if (self.options.switches.chatgpt) {
+        const detail = errorDetail(object);
+        const response = json.object(object.getPtr("response")) orelse object;
+        const reason = self.errorReason(detail);
+        const plan_limit = reason == .quota_exhausted and hasUsageLimitType(detail);
+        const supplied = json.string(detail.getPtr("message")) orelse errorMessage(object);
+        const has_message = if (supplied) |text| text.len > 0 else false;
+        const message = if (plan_limit and !has_message)
+            try usageLimitText(arena, detail)
+        else
+            supplied orelse fallback;
+        const id = self.request_id orelse json.string(detail.getPtr("request_id")) orelse
+            json.string(response.getPtr("request_id")) orelse
+            json.string(object.getPtr("request_id"));
+        const limited = reason == .usage_limit_reached or (plan_limit and has_message);
+        const maybe_seconds = if (limited)
+            json.unsigned(detail.getPtr("resets_in_seconds"))
+        else
+            null;
+        return diagnostics(arena, message, &.{
+            .{ "code", json.string(detail.getPtr("code")) },
+            .{ "param", json.string(detail.getPtr("param")) },
+            .{ "request ID", id },
+            .{ "plan_type", if (limited) json.string(detail.getPtr("plan_type")) else null },
+            .{
+                "resets_in_seconds",
+                if (maybe_seconds) |seconds| try arena.print("{d}", .{seconds}) else null,
+            },
+        });
+    }
     const detail = json.object(object.getPtr("error")) orelse object;
-    if (try usageLimitText(arena, detail)) |text| return text;
+    if (hasUsageLimitType(detail)) return usageLimitText(arena, detail);
     if (try upstreamText(arena, detail)) |text| return text;
-    return errorMessage(object);
+    return errorMessage(object) orelse fallback;
 }
 
-fn usageLimitText(arena: std.mem.Allocator, detail: *const std.json.ObjectMap) !?[]const u8 {
-    const kind = json.string(detail.getPtr("type")) orelse return null;
-    if (!std.mem.eql(u8, kind, "usage_limit_reached")) return null;
+fn diagnostics(
+    arena: std.mem.Allocator,
+    message: []const u8,
+    fields: []const struct { []const u8, ?[]const u8 },
+) error{OutOfMemory}![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (fields) |field| {
+        const name, const maybe_value = field;
+        const value = maybe_value orelse continue;
+        if (text.items.len == 0) {
+            try text.appendSlice(arena, message);
+            try text.appendSlice(arena, if (message.len == 0) "[" else " [");
+        } else try text.appendSlice(arena, ", ");
+        try text.print(arena, "{s}: {s}", .{ name, value });
+    }
+    if (text.items.len == 0) return message;
+    try text.append(arena, ']');
+    return text.items;
+}
+
+fn hasUsageLimitType(detail: *const std.json.ObjectMap) bool {
+    const kind = json.string(detail.getPtr("type")) orelse return false;
+    return std.mem.eql(u8, kind, "usage_limit_reached");
+}
+
+fn usageLimitText(arena: std.mem.Allocator, detail: *const std.json.ObjectMap) ![]const u8 {
     const plan = json.string(detail.getPtr("plan_type")) orelse "";
     const subject = if (plan.len == 0)
         "The subscription"
@@ -861,7 +991,7 @@ fn usageLimitText(arena: std.mem.Allocator, detail: *const std.json.ObjectMap) !
         try arena.print(" It resets in {s}.", .{try resetText(arena, seconds)})
     else
         "";
-    return try arena.print(
+    return arena.print(
         "{s} reached its usage limit.{s}",
         .{ subject, reset_text },
     );
@@ -1355,6 +1485,13 @@ test "prepare sends the bearer token, the event-stream accept, and the Codex ide
     try std.testing.expectEqualStrings("originator", prepared.headers[2].name);
     try std.testing.expectEqualStrings(Transport.client_name, prepared.headers[2].value);
     try std.testing.expect(std.mem.startsWith(u8, prepared.body, "{\"model\":\"gpt-5.6-sol\""));
+
+    const anonymous = try codex.dialect().prepare(arena.allocator(), &request, &.{
+        .value = "secret-token",
+        .account_id = "",
+    });
+    try std.testing.expectEqual(1, anonymous.headers.len);
+    try std.testing.expectEqualStrings("accept", anonymous.headers[0].name);
 }
 
 test "an empty terminal output snapshot does not reject the streamed reply" {
@@ -2322,4 +2459,129 @@ test "decoding frees its state at every allocation-failure point" {
         \\"id":"msg_2","content":[{"type":"output_text","text":"two"}]}]}}
         ,
     });
+}
+
+const chatgpt_options: Options = .{
+    .account = "openai-chatgpt",
+    .endpoint = "https://api.openai.com/v1/responses",
+    .switches = .{ .chatgpt = true },
+};
+
+test "ChatGPT replays calls from any account but only its own encrypted proofs" {
+    const items = [_]core.Conversation.Item{
+        try proofItem("openai-codex", &.{ .id = "rs_old", .encrypted_content = "foreign" }),
+        .{ .tool_call = .{ .id = "prior", .name = "read", .arguments = "{}" } },
+        .{ .tool_result = .{ .call_id = "prior", .output = .{ .content = "old" } } },
+        try proofItem("openai-chatgpt", &.{ .id = "rs_new", .encrypted_content = "local" }),
+    };
+    defer freeProofs(&items);
+    var request = testRequest(&items, null);
+    request.tools = &testing.tools;
+    const parsed = try Rig.body(chatgpt_options, &request);
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expect(root.get("stream").?.bool and !root.get("store").?.bool);
+    try std.testing.expectEqualStrings("be terse", root.get("instructions").?.string);
+    try std.testing.expect(!root.contains("previous_response_id"));
+    const tools = root.get("tools").?.array.items;
+    try std.testing.expectEqual(1, tools.len);
+    const namespace = tools[0].object;
+    try std.testing.expectEqualStrings("namespace", namespace.get("type").?.string);
+    try std.testing.expectEqualStrings("drinky", namespace.get("name").?.string);
+    try std.testing.expect(namespace.get("description").?.string.len > 0);
+    const tool = namespace.get("tools").?.array.items[0].object;
+    try std.testing.expectEqualStrings("function", tool.get("type").?.string);
+    try std.testing.expectEqualStrings("read", tool.get("name").?.string);
+    try std.testing.expect(tool.contains("parameters") and !tool.contains("defer_loading"));
+    const input = root.get("input").?.array.items;
+    try std.testing.expectEqual(3, input.len);
+    try std.testing.expectEqualStrings("drinky", input[0].object.get("namespace").?.string);
+    try std.testing.expectEqualStrings("read", input[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("prior", input[0].object.get("call_id").?.string);
+    try std.testing.expectEqualStrings("prior", input[1].object.get("call_id").?.string);
+    try std.testing.expect(!input[1].object.contains("namespace"));
+    try std.testing.expectEqualStrings("local", input[2].object.get("encrypted_content").?.string);
+}
+
+test "ChatGPT refuses a function outside the declared namespace" {
+    for ([_][]const u8{ "", "\"namespace\":\"foreign\",", "\"namespace\":null," }) |field| {
+        var rig: Rig = undefined;
+        rig.init(chatgpt_options);
+        defer rig.deinit();
+        const done = try std.testing.allocator.print(
+            "{{\"type\":\"response.output_item.done\",\"item\":{{\"type\":\"function_call\"," ++
+                "{s}\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\"," ++
+                "\"arguments\":\"{{}}\"}}}}",
+            .{field},
+        );
+        defer std.testing.allocator.free(done);
+        try rig.frames.feed(&.{ done, "{\"type\":\"response.completed\",\"response\":{}}" });
+        try rig.frames.expect(
+            "failed:unsupported_reply|-|The reply holds content that Drinky cannot keep.\n",
+        );
+    }
+}
+
+test "ChatGPT describes a plan limit with or without a message before and during a stream" {
+    const fallback = "The Pro plan reached its usage limit. It resets in 10 minutes.";
+    const cases = [_]struct { field: []const u8, text: []const u8 }{
+        .{ .field = "", .text = fallback },
+        .{
+            .field = "\"message\":\"Limit reached\",",
+            .text = "Limit reached [plan_type: pro, resets_in_seconds: 600]",
+        },
+        .{ .field = "\"message\":\"\",", .text = fallback },
+    };
+    inline for (cases) |case| {
+        const payload = "{\"error\":{\"type\":\"usage_limit_reached\"," ++ case.field ++
+            "\"plan_type\":\"pro\",\"resets_in_seconds\":600}}";
+        const prefix = "failed:quota_exhausted|600000|";
+        try Rig.expectFailure(chatgpt_options, &.{
+            .status = .too_many_requests,
+            .retry_after_ms = null,
+            .body = payload,
+        }, prefix ++ "429 Too Many Requests: " ++ case.text);
+        var rig: Rig = undefined;
+        rig.init(chatgpt_options);
+        defer rig.deinit();
+        try rig.frames.feed(&.{"{\"type\":\"response.failed\",\"response\":" ++ payload ++ "}"});
+        try rig.frames.expect(prefix ++ case.text ++ "\n");
+    }
+}
+
+test "ChatGPT distinguishes a usage limit from temporary failures before and during a stream" {
+    const cases = [_]struct { code: []const u8, status: std.http.Status, reason: []const u8 }{
+        .{
+            .code = "subscription_sharing_usage_limit_exceeded",
+            .status = .too_many_requests,
+            .reason = "usage_limit_reached",
+        },
+        .{
+            .code = "subscription_sharing_usage_unavailable",
+            .status = .service_unavailable,
+            .reason = "overloaded",
+        },
+        .{
+            .code = "subscription_sharing_user_unavailable",
+            .status = .service_unavailable,
+            .reason = "overloaded",
+        },
+    };
+    inline for (cases) |case| {
+        const payload = "{\"error\":{\"code\":\"" ++ case.code ++ "\",\"message\":\"plan\"}}";
+        const prefix = "failed:" ++ case.reason ++ "|-|";
+        const status = comptime std.fmt.comptimePrint("{d} {s}", .{
+            @backingInt(case.status), case.status.phrase().?,
+        });
+        try Rig.expectFailure(chatgpt_options, &.{
+            .status = case.status,
+            .retry_after_ms = null,
+            .body = payload,
+        }, prefix ++ status ++ ": plan [code: " ++ case.code ++ "]");
+        var rig: Rig = undefined;
+        rig.init(chatgpt_options);
+        defer rig.deinit();
+        try rig.frames.feed(&.{"{\"type\":\"response.failed\",\"response\":" ++ payload ++ "}"});
+        try rig.frames.expect(prefix ++ "plan [code: " ++ case.code ++ "]\n");
+    }
 }

@@ -119,6 +119,7 @@ pub const Target = struct {
 
 const Command = union(enum) {
     login: usize,
+    logout: usize,
     fetch: Target,
     check_key: KeyCheck,
     paste: []const u8,
@@ -134,7 +135,7 @@ const Command = union(enum) {
                 .key = try gpa.dupe(u8, check.key),
             } },
             .paste => |line| .{ .paste = try gpa.dupe(u8, line) },
-            .login, .fetch, .cancel => self.*,
+            .login, .logout, .fetch, .cancel => self.*,
         };
     }
 
@@ -142,7 +143,7 @@ const Command = union(enum) {
         switch (self.*) {
             .check_key => |check| gpa.free(check.key),
             .paste => |line| gpa.free(line),
-            .login, .fetch, .cancel => {},
+            .login, .logout, .fetch, .cancel => {},
         }
     }
 };
@@ -154,14 +155,15 @@ pub const Event = union(enum) {
     paste_replayed,
     paste_refused: Paste,
     login_ended: LoginEnd,
+    logout_ended: LogoutEnd,
     fetch_ended: FetchEnd,
     key_checked: KeyEnd,
 
     pub const Refusal = struct {
         account: usize,
         server: ?Servers.Name = null,
-        command: enum { login, fetch, check },
-        reason: enum { busy, no_login, no_key, signed_out },
+        command: enum { login, logout, fetch, check },
+        reason: enum { busy, no_login, no_revocation, no_key, signed_out },
     };
 
     pub const Authorization = struct {
@@ -197,6 +199,11 @@ pub const Event = union(enum) {
     pub const LoginEnd = struct {
         account: usize,
         outcome: oauth.store.SignInError!oauth.store.Commit,
+    };
+
+    pub const LogoutEnd = struct {
+        account: usize,
+        outcome: LogoutResult,
     };
 
     pub const FetchEnd = struct {
@@ -235,6 +242,7 @@ pub const Event = union(enum) {
             .browser_launch_failed,
             .paste_replayed,
             .paste_refused,
+            .logout_ended,
             .fetch_ended,
             => self.*,
         };
@@ -249,6 +257,7 @@ pub const Event = union(enum) {
             .browser_launch_failed,
             .paste_replayed,
             .paste_refused,
+            .logout_ended,
             .fetch_ended,
             => {},
         }
@@ -273,6 +282,13 @@ pub const Event = union(enum) {
             .memory_only => |failure| gpa.free(failure.path),
         }
     }
+};
+
+pub const LogoutResult = struct {
+    local: oauth.store.Error!Release,
+    remote: oauth.store.Revocation,
+
+    pub const Release = enum { removed, released_stale };
 };
 
 pub const Refresh = struct {
@@ -310,29 +326,34 @@ const Slot = union(enum) {
 const Login = union(Account.Login) {
     claude: oauth.Store(anthropic.oauth),
     console: oauth.Store(anthropic.console),
-    chatgpt: oauth.Store(openai.oauth),
+    chatgpt: oauth.Store(openai.chatgpt),
+    codex: oauth.Store(openai.oauth),
     grok: oauth.Store(xai.oauth),
 };
 
 const Mail = union(enum) {
     command: Command,
-    shown: Event.Authorization,
+    shown: struct {
+        authorization: Event.Authorization,
+        registration_state: ?@FieldType(oauth.wire.Pkce, "state"),
+    },
     browser_launch_failed: usize,
     login_ended: oauth.store.SignInError!oauth.store.Commit,
+    logout_ended: LogoutResult,
     fetch_ended: error{SignedOut}!Refresh,
     key_checked: CheckError!Event.Checked,
 
     pub fn deinit(self: *const Mail, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .command => |*command| command.deinit(gpa),
-            .shown => |*authorization| authorization.deinit(gpa),
-            .browser_launch_failed, .login_ended, .fetch_ended, .key_checked => {},
+            .shown => |*shown| shown.authorization.deinit(gpa),
+            .browser_launch_failed, .login_ended, .logout_ended, .fetch_ended, .key_checked => {},
         }
     }
 };
 
 const Worker = struct {
-    kind: enum { login, fetch, check },
+    kind: union(enum) { login: ?@FieldType(oauth.wire.Pkce, "state"), logout, fetch, check },
     target: Target,
 };
 
@@ -350,9 +371,10 @@ const Prompt = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    fn showAuthorization(ptr: *anyopaque, url: []const u8) error{OutOfMemory}!void {
+    fn showAuthorization(ptr: *anyopaque, wait: *const oauth.login.Wait) error{OutOfMemory}!void {
         const self: *Prompt = @ptrCast(@alignCast(ptr));
-        try self.post(&.{ .account = self.account, .url = url, .code = null });
+        const state = if (wait.expected.registration != null) wait.expected.state else null;
+        try self.post(&.{ .account = self.account, .url = wait.url, .code = null }, state);
     }
 
     fn showDeviceCode(
@@ -361,7 +383,7 @@ const Prompt = struct {
         code: []const u8,
     ) error{OutOfMemory}!void {
         const self: *Prompt = @ptrCast(@alignCast(ptr));
-        try self.post(&.{ .account = self.account, .url = url, .code = code });
+        try self.post(&.{ .account = self.account, .url = url, .code = code }, null);
     }
 
     fn showBrowserLaunchFailed(ptr: *anyopaque) void {
@@ -369,8 +391,16 @@ const Prompt = struct {
         self.registry.post(.{ .browser_launch_failed = self.account });
     }
 
-    fn post(self: *Prompt, authorization: *const Event.Authorization) error{OutOfMemory}!void {
-        self.registry.post(.{ .shown = try authorization.dupe(self.registry.gpa) });
+    fn post(
+        self: *Prompt,
+        authorization: *const Event.Authorization,
+        registration_state: ?[]const u8,
+    ) error{OutOfMemory}!void {
+        const length = @sizeOf(@FieldType(oauth.wire.Pkce, "state"));
+        self.registry.post(.{ .shown = .{
+            .authorization = try authorization.dupe(self.registry.gpa),
+            .registration_state = if (registration_state) |state| state[0..length].* else null,
+        } });
     }
 };
 
@@ -647,14 +677,33 @@ fn callbackPort(account: *const Account) ?u16 {
         inline else => |tag| {
             const flow = @FieldType(Login, @tagName(tag)).flow;
             return switch (flow.sign_in) {
-                .callback => flow.callback_port,
+                .callback, .registration => flow.callback_port,
                 .device => null,
             };
         },
     }
 }
 
-pub fn logout(self: *Registry, target: *const Target) oauth.store.Error!void {
+fn registration(self: *Registry, index: usize) ?*oauth.Store(openai.chatgpt) {
+    return switch (self.slots[index]) {
+        .key, .servers => null,
+        .login => |*login| switch (login.*) {
+            .chatgpt => |*store| store,
+            .claude, .console, .codex, .grok => null,
+        },
+    };
+}
+
+pub fn startLogout(self: *Registry, target: *const Target) oauth.store.Error!bool {
+    if (self.registration(target.account) != null) {
+        try self.send(&.{ .logout = target.account });
+        return true;
+    }
+    try self.logout(target);
+    return false;
+}
+
+fn logout(self: *Registry, target: *const Target) oauth.store.Error!void {
     const index = target.account;
     var auth = switch (self.slots[index]) {
         .servers => {
@@ -665,6 +714,7 @@ pub fn logout(self: *Registry, target: *const Target) oauth.store.Error!void {
             return self.catalog.dropServer(entry.server.name, .local_and_saved);
         },
         .login => |*login| switch (login.*) {
+            .chatgpt => unreachable,
             inline else => |*store| try store.signOutLocked(),
         },
         .key => |*key| try key.removeLocked(),
@@ -707,22 +757,30 @@ pub fn reloadKey(self: *Registry, target: *const Target) error{OutOfMemory}!bool
 }
 
 pub fn reloadCredentials(self: *Registry) error{OutOfMemory}!void {
-    for (&self.slots, &self.load_errors, 0..) |*slot, *load_error, index| {
-        if (self.isAuthenticated(index)) continue;
-        const loaded: oauth.store.Error!void = switch (slot.*) {
-            .servers => continue,
-            .key => |*key| key.load(),
-            .login => |*login| switch (login.*) {
-                inline else => |*store| store.reload(),
-            },
-        };
-        load_error.* = null;
-        loaded catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => load_error.* = err,
-        };
-    }
+    for (0..self.slots.len) |index| try self.reloadCredential(index);
     try self.servers.reload();
+}
+
+pub fn reloadRegistration(self: *Registry, index: usize) error{OutOfMemory}!void {
+    const store = self.registration(index) orelse return;
+    try self.reloadCredential(index);
+    if (store.signedIn()) try self.reloadModels();
+}
+
+fn reloadCredential(self: *Registry, index: usize) error{OutOfMemory}!void {
+    if (self.isAuthenticated(index)) return;
+    const loaded: oauth.store.Error!void = switch (self.slots[index]) {
+        .servers => return,
+        .key => |*key| key.load(),
+        .login => |*login| switch (login.*) {
+            inline else => |*store| store.reload(),
+        },
+    };
+    self.load_errors[index] = null;
+    loaded catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => self.load_errors[index] = err,
+    };
 }
 
 pub fn reloadModels(self: *Registry) error{OutOfMemory}!void {
@@ -788,12 +846,17 @@ fn serve(self: *Registry) core.actor.Mailbox(Mail, mail_capacity).Error!void {
     while (true) {
         switch (try self.mailbox.receive(self.io)) {
             .command => |command| self.handle(command),
-            .shown => |*authorization| {
-                defer authorization.deinit(self.gpa);
-                self.emit(&.{ .authorization = authorization.* });
+            .shown => |*shown| {
+                defer shown.authorization.deinit(self.gpa);
+                self.worker.?.kind.login = shown.registration_state;
+                self.emit(&.{ .authorization = shown.authorization });
             },
             .browser_launch_failed => |account| self.emit(&.{ .browser_launch_failed = account }),
             .login_ended => |outcome| self.endLogin(outcome),
+            .logout_ended => |outcome| {
+                const target = self.reap() orelse continue;
+                self.emit(&.{ .logout_ended = .{ .account = target.account, .outcome = outcome } });
+            },
             .fetch_ended => |outcome| self.endFetch(outcome),
             .key_checked => |outcome| self.endCheck(outcome),
         }
@@ -803,6 +866,7 @@ fn serve(self: *Registry) core.actor.Mailbox(Mail, mail_capacity).Error!void {
 fn handle(self: *Registry, command: Command) void {
     switch (command) {
         .login => |index| self.startLogin(index),
+        .logout => |index| self.startRevocation(index),
         .fetch => |target| self.startFetch(&target),
         .check_key => |check| self.startCheck(check),
         .paste => |line| {
@@ -817,8 +881,21 @@ fn startLogin(self: *Registry, index: usize) void {
     const target: Target = .{ .account = index };
     if (self.worker != null) return self.refuse(&target, .login, .busy);
     if (!Account.table[index].hasLogin()) return self.refuse(&target, .login, .no_login);
-    self.startWorker(.login, &target, runLogin, .{ self, index }) catch |err|
+    self.startWorker(.{ .login = null }, &target, runLogin, .{ self, index }) catch |err|
         self.emit(&.{ .login_ended = .{ .account = index, .outcome = err } });
+}
+
+fn startRevocation(self: *Registry, index: usize) void {
+    const target: Target = .{ .account = index };
+    if (self.worker != null) return self.refuse(&target, .logout, .busy);
+    const store = self.registration(index) orelse
+        return self.refuse(&target, .logout, .no_revocation);
+    if (!store.signedIn()) return self.refuse(&target, .logout, .signed_out);
+    self.startWorker(.logout, &target, runLogout, .{ self, index, store }) catch
+        self.emit(&.{ .logout_ended = .{
+            .account = index,
+            .outcome = self.releaseRegistration(index, store, .local),
+        } });
 }
 
 fn startFetch(self: *Registry, target: *const Target) void {
@@ -853,7 +930,7 @@ fn startCheck(self: *Registry, check: Command.KeyCheck) void {
 
 fn startWorker(
     self: *Registry,
-    kind: @FieldType(Worker, "kind"),
+    comptime kind: @FieldType(Worker, "kind"),
     target: *const Target,
     comptime work: anytype,
     args: std.meta.ArgsTuple(@TypeOf(work)),
@@ -894,6 +971,32 @@ fn runLogin(self: *Registry, index: usize) Mail {
     };
     if (outcome) |_| {} else |err| if (err == error.OutOfMemory) core.fatal.outOfMemory();
     return .{ .login_ended = outcome };
+}
+
+fn runLogout(self: *Registry, index: usize, store: *oauth.Store(openai.chatgpt)) Mail {
+    return .{ .logout_ended = self.releaseRegistration(index, store, .revoke) };
+}
+
+fn releaseRegistration(
+    self: *Registry,
+    index: usize,
+    store: *oauth.Store(openai.chatgpt),
+    comptime mode: enum { local, revoke },
+) LogoutResult {
+    var remote: oauth.store.Revocation = undefined;
+    const removal = store.removeRegistrationLocked(mode == .revoke, &remote) catch |err| {
+        if (err == error.OutOfMemory) core.fatal.outOfMemory();
+        return .{ .local = err, .remote = remote };
+    };
+    var auth = removal orelse {
+        self.catalog.dropAccount(index, .forget);
+        return .{ .local = .released_stale, .remote = remote };
+    };
+    const protection = self.io.swapCancelProtection(.blocked);
+    defer _ = self.io.swapCancelProtection(protection);
+    defer auth.deinit();
+    self.catalog.dropAccount(index, .local_and_saved);
+    return .{ .local = .removed, .remote = remote };
 }
 
 fn runFetch(self: *Registry, target: Target) Mail {
@@ -941,7 +1044,7 @@ fn checkKey(
             &deadline,
             candidate,
         ),
-        .codex => unreachable,
+        .chatgpt, .codex => unreachable,
     };
     defer if (listed) |models| self.gpa.free(models) else |_| {};
     if (listed) |_| {} else |err| switch (err) {
@@ -1029,9 +1132,15 @@ fn paste(self: *Registry, line: []const u8) void {
     const account = worker.target.account;
     const port = callbackPort(&Account.table[account]) orelse
         return self.emit(&.{ .paste_refused = .not_waiting });
-    if (!oauth.callback.holdsStateRedirect(line)) {
-        return self.emit(&.{ .paste_refused = .{ .not_a_redirect = account } });
-    }
+    const valid = if (worker.kind.login) |*state|
+        oauth.callback.holdsRegistrationRedirect(&.{
+            .target = line,
+            .uri = openai.chatgpt.redirect_uri,
+            .state = state,
+        })
+    else
+        self.registration(account) == null and oauth.callback.holdsStateRedirect(line);
+    if (!valid) return self.emit(&.{ .paste_refused = .{ .not_a_redirect = account } });
     self.loopbackOf().replay(port, line) catch |err| {
         return self.emit(&.{ .paste_refused = .{ .replay_failed = err } });
     };
@@ -1057,7 +1166,10 @@ fn refresh(self: *Registry, target: *const Target) error{SignedOut}!Refresh {
         result.credential_failure = switch (err) {
             error.OutOfMemory => core.fatal.outOfMemory(),
             error.SignedOut => return error.SignedOut,
-            error.Canceled, error.CredentialChanged => return result,
+            error.Canceled,
+            error.CredentialChanged,
+            error.InvalidClientConfiguration,
+            => return result,
             error.CredentialStoreFailed => .storage,
             error.TokenGrantRejected,
             error.NotAuthenticated,
@@ -1230,9 +1342,13 @@ fn requestModels(
         ),
         .responses => self.requestResponses(fixedBase(row), deadline, token.value, .ignored),
         .server => self.requestResponses(self.serverBase(target), deadline, token.value, .listed),
+        .chatgpt => openai.models.fetchSubscription(self.gpa, self.io, self.transport, deadline, &.{
+            .token = token.value,
+            .route = .{ .chatgpt = fixedBase(row) },
+        }),
         .codex => openai.models.fetchSubscription(self.gpa, self.io, self.transport, deadline, &.{
             .token = token.value,
-            .account_id = token.account_id orelse "",
+            .route = .{ .codex = providers.Responses.codexAccountId(token) },
         }),
         .openrouter => unreachable,
     };
@@ -1526,7 +1642,7 @@ test "an account has a callback listener exactly when it has a callback login" {
         const callback_login = switch (account.credential) {
             .key => false,
             .login => |flow| switch (flow) {
-                .claude, .console, .chatgpt => true,
+                .claude, .console, .chatgpt, .codex => true,
                 .grok => false,
             },
         };
@@ -2789,7 +2905,7 @@ fn expectFetchDeadline(outcome: enum { stalled, rejected }) !void {
     defer retry.released.set(io);
     if (outcome == .rejected) try testing.writeStore(io, &rig.tmp.?, testing.planStore("second"));
     const account = testing.openai_codex;
-    const permit = &rig.registry.slots[account].login.chatgpt.permit;
+    const permit = &rig.registry.slots[account].login.codex.permit;
     deadline.credential_lock = &permit.cond.epoch.raw;
     deadline.clock.vtable.futexWait = Deadline.wait;
     var client: Client = undefined;
@@ -2978,6 +3094,10 @@ test "a command without its account or its sign-in is refused" {
     try rig.recorder.expect("refused:server/llama:fetch:signed_out");
     try rig.registry.send(&.{ .login = testing.xai });
     try rig.recorder.expect("refused:xai:login:no_login");
+    try rig.registry.send(&.{ .logout = testing.xai });
+    try rig.recorder.expect("refused:xai:logout:no_revocation");
+    try rig.registry.send(&.{ .logout = testing.openai_chatgpt });
+    try rig.recorder.expect("refused:openai-chatgpt:logout:signed_out");
     try rig.registry.send(&.{ .check_key = .{ .account = testing.xai_grok, .key = "xai" } });
     try rig.recorder.expect("refused:xai-grok:check:no_key");
     try rig.registry.send(&.{ .paste = "code=a&state=b" });
@@ -3014,6 +3134,8 @@ test "a fetch runs as a child task that a cancel ends, and a command meanwhile i
     try stall.reached.wait(std.testing.io);
     try rig.registry.send(&.{ .login = testing.anthropic_claude });
     try rig.recorder.expect("refused:anthropic-claude:login:busy");
+    try rig.registry.send(&.{ .logout = testing.openai_chatgpt });
+    try rig.recorder.expect("refused:openai-chatgpt:logout:busy");
     try rig.registry.send(&.{ .fetch = .{ .account = testing.openai } });
     try rig.recorder.expect("refused:openai:fetch:busy");
     try rig.registry.send(&.{ .check_key = .{ .account = testing.xai, .key = "xai" } });
@@ -3024,17 +3146,33 @@ test "a fetch runs as a child task that a cancel ends, and a command meanwhile i
     try std.testing.expect(!rig.registry.offersModel(testing.openai));
 }
 
-test "a worker task that cannot start ends its fetch or its sign-in with the failure" {
+test "a failure to start the logout worker, timer or request leaves revocation unavailable" {
+    const gpa = std.testing.allocator;
+    for (1..4) |limit| {
+        var threaded: std.Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(limit) });
+        defer threaded.deinit();
+        var rig: testing.Rig = undefined;
+        try rig.init(gpa, threaded.io(), &.{
+            .store = testing.ChatGpt.saved(.{ .generation = "old" }),
+        });
+        defer rig.deinit();
+        try rig.registry.start();
+        try rig.registry.send(&.{ .logout = testing.openai_chatgpt });
+        try rig.recorder.expect("logout_ended:openai-chatgpt:removed:unavailable");
+        try rig.registry.reloadCredentials();
+        try std.testing.expect(!rig.registry.isAuthenticated(testing.openai_chatgpt));
+        try std.testing.expectEqual(0, rig.transport.requests.items.len);
+    }
+}
+
+test "a worker startup failure ends the operation" {
     const gpa = std.testing.allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(1) });
     defer threaded.deinit();
     var rig: testing.Rig = undefined;
-    try rig.init(gpa, threaded.io(), &.{
-        .keys = &.{.{ "openai", "sk-openai" }},
-    });
+    try rig.init(gpa, threaded.io(), &.{ .keys = &.{.{ "openai", "sk-openai" }} });
     defer rig.deinit();
     try rig.registry.start();
-
     try rig.registry.send(&.{ .fetch = .{ .account = testing.openai } });
     try rig.recorder.expect("fetch_ended:openai:0:ConcurrencyUnavailable");
     try rig.registry.send(&.{ .login = testing.anthropic_claude });
@@ -3047,20 +3185,29 @@ test "a worker task that cannot start ends its fetch or its sign-in with the fai
 
 const token_body = "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600}";
 
-fn pasteRedirect(rig: *testing.Rig, comptime account: usize) !void {
+fn callbackUrl(rig: *testing.Rig, comptime account: usize) ![]u8 {
     const id = Account.table[account].id;
     const shown = try rig.recorder.next();
-    defer rig.gpa.free(shown);
+    errdefer rig.gpa.free(shown);
     try std.testing.expect(std.mem.startsWith(u8, shown, "authorization:" ++ id ++ ":https://"));
     try rig.recorder.expect("browser_launch_failed:" ++ id);
-    const state_at = std.mem.find(u8, shown, "state=").? + "state=".len;
-    const rest = shown[state_at..];
-    const state = rest[0 .. std.mem.findScalar(u8, rest, '&') orelse rest.len];
+    return shown;
+}
+
+fn parameter(url: []const u8, comptime name: []const u8) []const u8 {
+    const prefix = name ++ "=";
+    const offset = std.mem.find(u8, url, prefix).? + prefix.len;
+    return url[offset .. std.mem.findScalarPos(u8, url, offset, '&') orelse url.len];
+}
+
+fn pasteRedirect(rig: *testing.Rig, comptime account: usize) !void {
+    const url = try callbackUrl(rig, account);
+    defer rig.gpa.free(url);
     var line_buffer: [256]u8 = undefined;
     const line = try std.mem.print(
         &line_buffer,
         "http://localhost:{d}/callback?code=abc&state={s}",
-        .{ callbackPort(&Account.table[account]).?, state },
+        .{ callbackPort(&Account.table[account]).?, parameter(url, "state") },
     );
     try rig.registry.send(&.{ .paste = line });
 }
@@ -3082,6 +3229,31 @@ test "a callback sign-in completes through a pasted redirect and saves the token
         std.mem.find(u8, rig.transport.requests.items[0], "\"code\":\"abc\"") != null,
     );
     try std.testing.expectEqual(@as(?u16, null), rig.loopback.listening());
+}
+
+test "a pasted ChatGPT callback accepts escaped field names and values" {
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{ .replies = &.{.{ .body = "{}" }} });
+    defer rig.deinit();
+    try rig.registry.start();
+    try rig.registry.send(&.{ .login = testing.openai_chatgpt });
+    const url = try callbackUrl(&rig, testing.openai_chatgpt);
+    defer rig.gpa.free(url);
+    try pasteChatGpt(&rig, url);
+    try rig.recorder.expect("login_ended:openai-chatgpt:failed:AuthorizationDenied");
+    const request = rig.transport.requests.items[0];
+    try std.testing.expect(std.mem.find(u8, request, "&code=a%2Bb&") != null);
+}
+
+fn pasteChatGpt(rig: *testing.Rig, url: []const u8) !void {
+    var buffer: [256]u8 = undefined;
+    const line = try std.mem.print(
+        &buffer,
+        "http://127.0.0.1:1455/auth/callback?st%61te={s}&c%6Fde=a%2Bb&client%5Fid=issued",
+        .{parameter(url, "state")},
+    );
+    try rig.registry.send(&.{ .paste = line });
+    try rig.recorder.expect("paste_replayed");
 }
 
 test "a paste that the listener refuses keeps the sign-in waiting until a cancel" {
@@ -3185,4 +3357,496 @@ fn expectToken(expected: []const u8, held: providers.Credential) !void {
     const token = (try held.token(std.testing.allocator)).?;
     defer token.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(expected, token.value);
+}
+
+const rotation =
+    \\{"access_token":"access-new","refresh_token":"new+grant","expires_in":3600,
+    \\ "scope":"chatgpt.tokens.use.direct offline_access"}
+;
+
+test "ChatGPT renews through the issued client, saves the replacement and reports head quota" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, io, &.{
+        .store = testing.ChatGpt.saved(.{ .generation = "a+b&c" }),
+        .replies = &.{
+            .{ .status = .unauthorized },
+            .{ .body = rotation },
+            .{ .body = providers.testing.reply_stream, .headers = &.{
+                .{ .name = "x-codex-primary-used-percent", .value = "23" },
+                .{ .name = "x-codex-primary-window-minutes", .value = "300" },
+            } },
+        },
+    });
+    defer rig.deinit();
+    var client: Client = undefined;
+    try rig.registry.open(&client, testing.openai_chatgpt);
+    defer client.deinit();
+    const trace = try providers.testing.trace(
+        gpa,
+        client.provider(),
+        &providers.testing.empty_request,
+    );
+    defer gpa.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "quota:23/300m") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "stopped:complete") != null);
+    const requests = rig.transport.requests.items;
+    try std.testing.expectEqual(3, requests.len);
+    try std.testing.expectEqualStrings(
+        "POST https://auth.openai.com/api/accounts/oauth/token\n" ++
+            "content-type: application/x-www-form-urlencoded\n\n" ++
+            "grant_type=refresh_token&client_id=issued&refresh_token=refresh-a%2Bb%26c" ++
+            "&resource=https%3A%2F%2Fapi.openai.com%2Fv1",
+        requests[1],
+    );
+    const bearer = "authorization: Bearer access-new";
+    try std.testing.expect(std.mem.find(u8, requests[2], bearer) != null);
+    var file = (try json_store.open(gpa, io, rig.registry.auth_path)).?;
+    defer file.deinit();
+    const saved = file.entry("openai-chatgpt").?;
+    try std.testing.expectEqualStrings("new+grant", saved.get("refresh").?.string);
+    try std.testing.expectEqualStrings("issued", saved.get("client_id").?.string);
+    try std.testing.expectEqualStrings("subject", saved.get("subject").?.string);
+    try std.testing.expectEqualStrings(
+        "chatgpt.tokens.use.direct offline_access",
+        saved.get("scope").?.string,
+    );
+}
+
+const invalid_user: providers.testing.FakeTransport.Reply = .{
+    .status = .unauthorized,
+    .headers = &.{.{ .name = "x-request-id", .value = "original" }},
+    .body =
+    \\{"error":{"code":"subscription_sharing_invalid_user","message":"User invalid."}}
+    ,
+};
+
+const invalid_user_detail = "401 Unauthorized: User invalid. " ++
+    "[code: subscription_sharing_invalid_user, request ID: original]\n";
+
+test "ChatGPT keeps the 401 details and the grant when the client configuration fails" {
+    const gpa = std.testing.allocator;
+    const account = testing.openai_chatgpt;
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, std.testing.io, &.{
+        .store = testing.ChatGpt.saved(.{ .generation = "old" }),
+        .replies = &.{
+            invalid_user,
+            .{ .status = .bad_request, .body =
+            \\{"error":"invalid_client","error_description":"secret"}
+            },
+            .{ .body = rotation },
+        },
+    });
+    defer rig.deinit();
+    var client: Client = undefined;
+    try rig.registry.open(&client, account);
+    defer client.deinit();
+    const trace = try providers.testing.trace(
+        gpa,
+        client.provider(),
+        &providers.testing.empty_request,
+    );
+    defer gpa.free(trace);
+    try std.testing.expectEqualStrings(
+        "failed:client_configuration|-|" ++ invalid_user_detail,
+        trace,
+    );
+    try std.testing.expectEqual(2, rig.transport.requests.items.len);
+    try expectToken("access-new", rig.registry.credential(&.{ .account = account }).?);
+}
+
+test "ChatGPT keeps the 401 details for sign-in after a rejected renewal" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, std.testing.io, &.{
+        .store = testing.ChatGpt.saved(.{ .generation = "old" }),
+        .replies = &.{
+            invalid_user,
+            .{
+                .status = .bad_request,
+                .headers = &.{.{ .name = "x-request-id", .value = "renewal" }},
+                .body =
+                \\{"error":"invalid_grant","error_description":"secret"}
+                ,
+            },
+        },
+    });
+    defer rig.deinit();
+    var client: Client = undefined;
+    try rig.registry.open(&client, testing.openai_chatgpt);
+    defer client.deinit();
+    const trace = try providers.testing.trace(
+        gpa,
+        client.provider(),
+        &providers.testing.empty_request,
+    );
+    defer gpa.free(trace);
+    try std.testing.expectEqualStrings("failed:sign_in_required|-|" ++ invalid_user_detail, trace);
+    try std.testing.expectEqual(2, rig.transport.requests.items.len);
+}
+
+test "a rejected ChatGPT grant stops requests until a saved replacement" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const target: Target = .{ .account = testing.openai_chatgpt };
+    for ([_]providers.testing.FakeTransport.Reply{
+        .{ .status = .bad_request, .body = "{\"error\":\"invalid_refresh_token\"}" },
+        .{ .status = .unauthorized, .body = "{\"error\":{\"code\":\"token_expired\"}}" },
+        .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .body = "{\"access_token\":\"another\",\"scope\":\"openid\"}" },
+    }) |denied| {
+        var rig: testing.Rig = undefined;
+        try rig.init(gpa, io, &.{
+            .store = testing.ChatGpt.saved(.{ .generation = "old" }),
+            .replies = &.{denied},
+        });
+        defer rig.deinit();
+        const held = rig.registry.credential(&target).?;
+        const attempted = (try held.token(gpa)).?;
+        defer attempted.deinit(gpa);
+        try std.testing.expectError(error.Rejected, held.renew(&attempted));
+        try std.testing.expectError(error.Rejected, held.token(gpa));
+        const replacement = testing.ChatGpt.saved(.{ .client = "b", .generation = "new" });
+        try testing.writeStore(io, &rig.tmp.?, replacement);
+        try expectToken("access-new", held);
+        try std.testing.expectEqual(1, rig.transport.requests.items.len);
+    }
+}
+
+test "a ChatGPT fetch publishes only for the login that made the successful request" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const account = testing.openai_chatgpt;
+    const target: Target = .{ .account = account };
+    const list = "{\"models\":[{\"slug\":\"late\",\"visibility\":\"list\"}]}";
+    const metadata: providers.testing.FakeTransport.Reply = .{
+        .body = testing.metadataDocument("late", "responses"),
+    };
+    const Change = enum { client, subject, rotation, retry };
+    for (std.enums.values(Change)) |change| {
+        var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+        var rig: testing.Rig = undefined;
+        try rig.init(gpa, io, &.{
+            .store = testing.ChatGpt.saved(.{ .generation = "old" }),
+            .timeouts = .initFill(.{ .connect_ms = 0 }),
+            .replies = if (change == .retry) &.{
+                .{ .status = .unauthorized, .hold = &hold }, .{ .body = list }, metadata,
+            } else &.{ .{ .body = list, .hold = &hold }, metadata },
+        });
+        defer rig.deinit();
+        defer hold.released.set(io);
+        const held = rig.registry.credential(&target).?;
+        const attempted = (try held.token(gpa)).?;
+        defer attempted.deinit(gpa);
+        try rig.registry.start();
+        try rig.registry.send(&.{ .fetch = target });
+        try hold.reached.wait(io);
+        try testing.writeStore(io, &rig.tmp.?, switch (change) {
+            .client, .retry => testing.ChatGpt.saved(.{ .client = "b", .generation = "new" }),
+            .subject => testing.ChatGpt.saved(.{ .subject = "b", .generation = "new" }),
+            .rotation => testing.ChatGpt.saved(.{ .generation = "new" }),
+        });
+        var buffer: [128]u8 = undefined;
+        const home = try testing.tmpHome(&buffer, &rig.tmp.?);
+        var other: testing.Rig = undefined;
+        try other.init(gpa, io, &.{ .home = home });
+        defer other.deinit();
+        try other.seed(account, &.{"current"});
+        if (change == .client or change == .rotation) {
+            try std.testing.expect(try held.renew(&attempted));
+            try expectToken("access-new", held);
+        }
+        hold.released.set(io);
+        const publishes = change == .rotation or change == .retry;
+        try rig.recorder.expect(if (publishes)
+            "fetch_ended:openai-chatgpt:1"
+        else
+            "fetch_ended:openai-chatgpt:0:CredentialChanged");
+        if (change == .retry) {
+            const retry = rig.transport.requests.items[1];
+            try std.testing.expect(std.mem.find(u8, retry, "Bearer access-new") != null);
+        }
+        try rig.registry.reloadModels();
+        const expected = if (publishes) "late" else "current";
+        try std.testing.expect(rig.registry.findModel(account, expected) != null);
+    }
+}
+
+test "ChatGPT logout targets the latest token but preserves a new grant during revocation" {
+    try expectConcurrentLogout(.revoke);
+    try expectConcurrentLogout(.cancel);
+    try expectConcurrentLogout(.sign_in);
+}
+
+fn expectConcurrentLogout(action: enum { revoke, cancel, sign_in }) !void {
+    const Clock = struct {
+        var wait: providers.testing.FakeTransport.Hold = undefined;
+
+        fn sleep(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            if (!wait.reached.isSet()) {
+                wait.reached.set(wait.io);
+                return wait.released.wait(wait.io);
+            }
+            var never: std.Io.Event = .unset;
+            return never.wait(wait.io);
+        }
+    };
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    Clock.wait = .{ .io = io };
+    var vtable = io.vtable.*;
+    vtable.sleep = Clock.sleep;
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, .{ .userdata = io.userdata, .vtable = &vtable }, &.{
+        .store = if (action == .sign_in)
+            testing.ChatGpt.saved(.{ .generation = "a" })
+        else
+            testing.ChatGpt.saved(.{ .generation = "old", .client = "id&x" }),
+    });
+    defer rig.deinit();
+    try rig.registry.start();
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var other: testing.Rig = undefined;
+    var buffer: [128]u8 = undefined;
+    try other.init(gpa, io, &.{
+        .home = try testing.tmpHome(&buffer, &rig.tmp.?),
+        .replies = &.{.{ .body = if (action == .sign_in) "" else rotation, .hold = &hold }},
+    });
+    defer other.deinit();
+    const target: Target = .{ .account = testing.openai_chatgpt };
+    if (action == .sign_in) {
+        defer hold.released.set(io);
+        try other.registry.start();
+        try other.registry.send(&.{ .logout = target.account });
+        try hold.reached.wait(io);
+        try rig.registry.send(&.{ .logout = target.account });
+        try Clock.wait.reached.wait(io);
+        try rig.registry.send(&.cancel);
+        try rig.recorder.expect("logout_ended:openai-chatgpt:removed:unconfirmed");
+        try std.testing.expectEqual(0, rig.transport.requests.items.len);
+        try signInAgain(&rig);
+        try rig.seed(target.account, &.{"replacement"});
+        hold.released.set(io);
+        const ended = try other.recorder.next();
+        defer gpa.free(ended);
+        try std.testing.expectEqual(1, other.transport.requests.items.len);
+        try std.testing.expect(std.mem.endsWith(
+            u8,
+            other.transport.requests.items[0],
+            "token=refresh-a&token_type_hint=refresh_token&client_id=issued",
+        ));
+        try std.testing.expect(!other.registry.signedIn(&target));
+        try other.registry.reloadModels();
+        try std.testing.expect(other.registry.findModel(target.account, "replacement") != null);
+        var saved = (try json_store.open(gpa, io, other.registry.auth_path)).?;
+        defer saved.deinit();
+        const entry = saved.entry("openai-chatgpt").?;
+        try std.testing.expectEqualStrings("refresh-b", entry.get("refresh").?.string);
+        try std.testing.expectEqualStrings(
+            "logout_ended:openai-chatgpt:released_stale:confirmed",
+            ended,
+        );
+        return;
+    }
+    const held = other.registry.credential(&target).?;
+    const attempted = (try held.token(gpa)).?;
+    defer attempted.deinit(gpa);
+    var renewal = try io.concurrent(providers.Credential.renew, .{ held, &attempted });
+    defer _ = renewal.cancel(io) catch {};
+    defer hold.released.set(io);
+    try hold.reached.wait(io);
+    try std.testing.expect(try rig.registry.startLogout(&target));
+    try Clock.wait.reached.wait(io);
+    if (action == .cancel) {
+        try rig.registry.send(&.cancel);
+        try rig.recorder.expect("logout_ended:openai-chatgpt:removed:unconfirmed");
+        try std.testing.expectEqual(0, rig.transport.requests.items.len);
+        hold.released.set(io);
+        try std.testing.expectError(error.NotAuthenticated, renewal.await(io));
+        try rig.registry.reloadCredentials();
+        try std.testing.expect(!rig.registry.signedIn(&target));
+        return;
+    }
+    hold.released.set(io);
+    try std.testing.expect(try renewal.await(io));
+    Clock.wait.released.set(io);
+    try rig.recorder.expect("logout_ended:openai-chatgpt:removed:confirmed");
+    try std.testing.expectEqual(1, rig.transport.requests.items.len);
+    try std.testing.expectEqualStrings(
+        "POST https://auth.openai.com/api/accounts/oauth/revoke\n" ++
+            "content-type: application/x-www-form-urlencoded\n\n" ++
+            "token=new%2Bgrant&token_type_hint=refresh_token&client_id=id%26x",
+        rig.transport.requests.items[0],
+    );
+    const rotated = try held.token(gpa) orelse return error.TestExpectedToken;
+    defer rotated.deinit(gpa);
+    try std.testing.expectEqualStrings("access-new", rotated.value);
+    try std.testing.expectError(error.NotAuthenticated, held.renew(&rotated));
+}
+
+fn signInAgain(rig: *testing.Rig) !void {
+    try rig.registry.send(&.{ .login = testing.openai_chatgpt });
+    const url = try callbackUrl(rig, testing.openai_chatgpt);
+    defer rig.gpa.free(url);
+    const token = try testing.ChatGpt.issue(rig.gpa, parameter(url, "nonce"));
+    defer rig.gpa.free(token);
+    const grant = try rig.gpa.print(
+        "{{\"id_token\":\"{s}\",\"access_token\":\"access-b\",\"refresh_token\":\"refresh-b\"," ++
+            "\"scope\":\"chatgpt.tokens.use.direct\",\"expires_in\":3600}}",
+        .{token},
+    );
+    defer rig.gpa.free(grant);
+    rig.transport.replies = &.{ .{ .body = grant }, .{ .body = testing.ChatGpt.keys } };
+    defer rig.transport.replies = &.{};
+    try pasteChatGpt(rig, url);
+    try rig.recorder.expect("login_ended:openai-chatgpt:saved");
+}
+
+test "ChatGPT logout requires an empty 200 and retries only a network or server failure once" {
+    const Clock = struct {
+        var backoffs: usize = 0;
+        var stalled: ?*providers.testing.FakeTransport.Stall = null;
+
+        fn sleep(_: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            if (timeout.duration.raw.toMilliseconds() == 200) {
+                backoffs += 1;
+                return;
+            }
+            if (stalled) |stall| return stall.reached.wait(stall.io);
+            var never: std.Io.Event = .unset;
+            return never.wait(std.testing.io);
+        }
+    };
+    const unavailable: providers.testing.FakeTransport.Reply = .{ .status = .service_unavailable };
+    const reset: providers.testing.FakeTransport.Reply = .{ .fail = error.ConnectionResetByPeer };
+    var reader: std.Io.Reader = .failing;
+    const unreadable: providers.testing.FakeTransport.Reply = .{ .reader = &reader };
+    const truncated: providers.testing.FakeTransport.Reply = .{
+        .headers = &.{.{ .name = "Content-Length", .value = "1" }},
+    };
+    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
+    const cases = [_]struct {
+        replies: []const providers.testing.FakeTransport.Reply,
+        confirmed: bool,
+    }{
+        .{ .replies = &.{.{ .fail = error.TooManyHttpRedirects }}, .confirmed = false },
+        .{ .replies = &.{.{ .fail = error.HttpHeadersInvalid }}, .confirmed = false },
+        .{ .replies = &.{.{ .fail = error.InvalidHostName }}, .confirmed = false },
+        .{ .replies = &.{.{ .fail = error.Canceled }}, .confirmed = false },
+        .{ .replies = &.{.{ .status = .found }}, .confirmed = false },
+        .{ .replies = &.{ truncated, truncated }, .confirmed = false },
+        .{ .replies = &.{.{
+            .headers = &.{.{ .name = "content-length", .value = "0" }},
+        }}, .confirmed = true },
+        .{ .replies = &.{.{
+            .headers = &.{.{ .name = "content-length", .value = "0" }},
+            .body = "x",
+        }}, .confirmed = false },
+        .{ .replies = &.{.{
+            .headers = &.{.{ .name = "content-length", .value = "+0" }},
+        }}, .confirmed = false },
+        .{ .replies = &.{ unreadable, unreadable }, .confirmed = false },
+        .{ .replies = &.{.{ .body = "<html>Sign in</html>" }}, .confirmed = false },
+        .{ .replies = &.{ unavailable, .{} }, .confirmed = true },
+        .{ .replies = &.{ .{ .fail = error.TlsInitializationFailed }, .{} }, .confirmed = true },
+        .{ .replies = &.{ reset, unavailable }, .confirmed = false },
+        .{ .replies = &.{.{ .status = .bad_request }}, .confirmed = false },
+        .{ .replies = &.{.{ .status = .no_content }}, .confirmed = false },
+        .{ .replies = &.{ .{ .stall = &stall }, reset }, .confirmed = false },
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.sleep = Clock.sleep;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    for (cases) |case| {
+        Clock.backoffs = 0;
+        Clock.stalled = case.replies[0].stall;
+        var rig: testing.Rig = undefined;
+        const account = testing.openai_chatgpt;
+        try rig.init(std.testing.allocator, io, &.{
+            .store = testing.ChatGpt.saved(.{ .generation = "a" }),
+            .replies = case.replies,
+            .timeouts = .initFill(.{ .connect_ms = 0 }),
+        });
+        defer rig.deinit();
+        try rig.seed(account, &.{"old"});
+        try rig.registry.start();
+        try std.testing.expect(try rig.registry.startLogout(&.{ .account = account }));
+        try rig.recorder.expect(if (case.confirmed)
+            "logout_ended:openai-chatgpt:removed:confirmed"
+        else
+            "logout_ended:openai-chatgpt:removed:unconfirmed");
+        try std.testing.expectEqual(case.replies.len, rig.transport.requests.items.len);
+        try std.testing.expectEqual(case.replies.len - 1, Clock.backoffs);
+        try std.testing.expectEqual(0, rig.transport.open_count);
+        try rig.registry.reloadCredentials();
+        try rig.registry.reloadModels();
+        try std.testing.expect(!rig.registry.isAuthenticated(account));
+        try std.testing.expect(!rig.registry.offersModel(account));
+    }
+    try std.testing.expect(stall.canceled);
+}
+
+test "a late ChatGPT refresh adopts the saved login without overwriting its grant" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const target: Target = .{ .account = testing.openai_chatgpt };
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, io, &.{
+        .store = testing.ChatGpt.saved(.{ .generation = "old" }),
+        .timeouts = .initFill(.{ .connect_ms = 0 }),
+        .replies = &.{.{ .body = rotation, .hold = &hold }},
+    });
+    defer rig.deinit();
+    const held = rig.registry.credential(&target).?;
+    const attempted = (try held.token(gpa)).?;
+    defer attempted.deinit(gpa);
+    var future = try io.concurrent(providers.Credential.renew, .{ held, &attempted });
+    defer _ = future.cancel(io) catch {};
+    defer hold.released.set(io);
+    try hold.reached.wait(io);
+    try testing.writeStore(io, &rig.tmp.?, testing.ChatGpt.saved(.{
+        .client = "b",
+        .generation = "winner",
+    }));
+    hold.released.set(io);
+    try std.testing.expect(try future.await(io));
+    try expectToken("access-winner", held);
+    var saved = (try json_store.open(gpa, io, rig.registry.auth_path)).?;
+    defer saved.deinit();
+    const entry = saved.entry("openai-chatgpt").?;
+    try std.testing.expectEqualStrings("refresh-winner", entry.get("refresh").?.string);
+}
+
+test "the ChatGPT list keeps provider facts and uses public metadata only to fill gaps" {
+    const gpa = std.testing.allocator;
+    const account = testing.openai_chatgpt;
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, std.testing.io, &.{
+        .store = testing.ChatGpt.saved(.{ .generation = "first" }),
+        .replies = &.{
+            .{ .body =
+            \\{"models":[{"slug":"first","visibility":"list","max_context_window":8000,
+            \\ "supported_reasoning_levels":[{"effort":"medium"}]},
+            \\ {"slug":"second","visibility":"list"},{"visibility":"list"}]}
+            },
+            .{ .body =
+            \\{"models":{"first":{"type":"chat","id":"first","limit":{"context":100}},
+            \\ "second":{"type":"chat","id":"second","limit":{"context":3000},
+            \\ "capabilities":{"reasoning":{"supported":true,"effort":["high"]}}}}}
+            },
+        },
+    });
+    defer rig.deinit();
+    try rig.registry.start();
+    try rig.registry.send(&.{ .fetch = .{ .account = account } });
+    try rig.recorder.expect("fetch_ended:openai-chatgpt:2");
+    const first = rig.registry.findModel(account, "first").?;
+    const second = rig.registry.findModel(account, "second").?;
+    try std.testing.expectEqual(8000, first.context_window.?);
+    try std.testing.expectEqual(.medium, first.fold(.high).?);
+    try std.testing.expectEqual(3000, second.context_window.?);
+    try std.testing.expectEqual(.high, second.fold(.low).?);
 }

@@ -132,7 +132,7 @@ pub fn modelOf(account: usize, model: *const accounts.Model) Model {
 fn originOf(account: usize, name: []const u8) Origin {
     const server = switch (accounts.Account.table[account].model_source) {
         .server => accounts.Servers.serverOf(name),
-        .messages, .codex, .responses, .tinker, .openrouter => null,
+        .messages, .chatgpt, .codex, .responses, .tinker, .openrouter => null,
     };
     const listed = if (server) |prefix| name[prefix.len + 1 ..] else name;
     return .{ .author = accounts.Model.authorOf(listed), .server = server };

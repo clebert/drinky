@@ -84,7 +84,7 @@ fn open(ptr: *anyopaque, request: *const core.Provider.Request) core.Provider.Er
         .streaming, .failed => return,
         .unauthorized => |failed| {
             const renewed = self.credential.renew(&self.attempted.?) catch |err|
-                return self.credentialFailed(err);
+                return self.credentialFailed(err, &failed);
             if (!renewed) return self.fail(try self.dialect.failure(arena, &failed));
             switch (try self.attempt(request)) {
                 .streaming, .failed => return,
@@ -144,11 +144,11 @@ fn close(ptr: *anyopaque) void {
 fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider.Error!Attempt {
     const arena = self.arena.allocator();
     const maybe_token = self.credential.token(arena) catch |err| {
-        try self.credentialFailed(err);
+        try self.credentialFailed(err, null);
         return .failed;
     };
     const token = maybe_token orelse {
-        try self.credentialFailed(error.NotAuthenticated);
+        try self.credentialFailed(error.NotAuthenticated, null);
         return .failed;
     };
     self.attempted = token;
@@ -175,7 +175,7 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
         },
     };
     self.transport_open = true;
-    if (self.dialect.quota(reply.headers, self.nowSeconds())) |quota| {
+    if (try self.dialect.readHead(&reply, self.nowSeconds())) |quota| {
         try self.push(.{ .quota = quota });
     }
     if (reply.status == .ok) {
@@ -197,19 +197,33 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
     return .failed;
 }
 
-fn credentialFailed(self: *Provider, err: Credential.Error) core.Provider.Error!void {
+fn credentialFailed(
+    self: *Provider,
+    err: Credential.Error,
+    original: ?*const Dialect.Failed,
+) core.Provider.Error!void {
     self.attempted = null;
     switch (err) {
         error.Canceled => return error.Canceled,
         error.OutOfMemory => return error.OutOfMemory,
         error.CredentialStoreFailed => try self.fail(.{ .reason = .credential_storage }),
+        error.InvalidClientConfiguration => try self.fail(.{
+            .reason = .client_configuration,
+            .message = if (original) |failed|
+                (try self.dialect.failure(self.arena.allocator(), failed)).message
+            else
+                "",
+        }),
         error.NotAuthenticated => try self.fail(.{
             .reason = .unauthorized,
             .message = "The account has no credential.",
         }),
         error.Rejected => try self.fail(.{
             .reason = .unauthorized,
-            .message = "The provider rejected the credential.",
+            .message = if (original != null and self.dialect.keepDetailsOnRejection())
+                (try self.dialect.failure(self.arena.allocator(), original.?)).message
+            else
+                "The provider rejected the credential.",
         }),
         error.Network => try self.fail(.{
             .reason = .network,
@@ -540,6 +554,37 @@ test "a failed head reports the quota it carries, then the failure with its hint
     try std.testing.expectEqual(@as(usize, 0), rig.credential.renewals);
 }
 
+test "ChatGPT keeps the original limit message and supplied HTTP and stream diagnostics" {
+    const code = "subscription_sharing_usage_limit_exceeded";
+    const message = "App limit. See https://example.test/usage?app=a&view=b";
+    const detail = "{\"type\":\"usage_limit_reached\",\"code\":\"" ++ code ++
+        "\",\"param\":\"model\",\"message\":\"" ++ message ++ "\"";
+    const plan = ",\"plan_type\":\"pro\"";
+    const reset = ",\"resets_in_seconds\":61";
+    const text = message ++ " [code: " ++ code ++ ", param: model, request ID: ";
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{ .replies = &.{
+        .{
+            .status = .too_many_requests,
+            .headers = &.{.{ .name = "X-Request-ID", .value = "http-id" }},
+            .body = "{\"error\":" ++ detail ++ plan ++ reset ++ "}}",
+        },
+        .{
+            .headers = &.{.{ .name = "x-request-id", .value = "stream-id" }},
+            .body = "data: {\"type\":\"error\",\"error\":" ++ detail ++ plan ++ "}}\n\n",
+        },
+        .{ .body = "data: {\"type\":\"response.failed\",\"request_id\":\"body-id\"," ++
+            "\"response\":{\"error\":" ++ detail ++ reset ++ "}}}\n\n" },
+    } });
+    defer rig.deinit();
+    rig.responses.options.switches.chatgpt = true;
+    const prefix = "failed:usage_limit_reached|";
+    try rig.expectTrace(prefix ++ "61000|429 Too Many Requests: " ++ text ++
+        "http-id, plan_type: pro, resets_in_seconds: 61]\n");
+    try rig.expectTrace(prefix ++ "-|" ++ text ++ "stream-id, plan_type: pro]\n");
+    try rig.expectTrace(prefix ++ "61000|" ++ text ++ "body-id, resets_in_seconds: 61]\n");
+}
+
 test "a failed body is read up to the cap and cut at a UTF-8 boundary" {
     const body = core.text.repeat("x", error_body_bytes_max - 1) ++ "€" ++
         core.text.repeat("y", 100);
@@ -790,8 +835,10 @@ fn sessionOwns(reason: core.Provider.Failure.Reason) bool {
         .unauthorized,
         .sign_in_required,
         .credential_storage,
+        .client_configuration,
         .rate_limited,
         .quota_exhausted,
+        .usage_limit_reached,
         .overloaded,
         .invalid_request,
         .context_overflow,

@@ -30,12 +30,12 @@ reaches them only through `application`.
 - `lib/application` owns the shared controller, workflows, canonical transcript, work state, turn
   boundaries, accounts, saved choices, session files, and statistics. It owns their lifetimes. A
   session file holds a copy of the draft of the client. The controller validates commands and owns
-  the workflow rules. Work stays exclusive across turns, sign-ins, and model fetches. Record changes
-  use stable ids. Events and snapshots carry typed facts, not terminal layout, navigation, editor
-  instructions, control bindings, or text for the user. The `interface` preferences are the
-  exception. The application also owns the config, discovery, shared model instructions, tools, and
-  the writable paths of the sandbox. Config schemas, defaults, validation, and neutral descriptions
-  stay with the application.
+  the workflow rules. Work stays exclusive across turns, sign-ins, sign-outs, and model fetches.
+  Record changes use stable ids. Events and snapshots carry typed facts, not terminal layout,
+  navigation, editor instructions, control bindings, or text for the user. The `interface`
+  preferences are the exception. The application also owns the config, discovery, shared model
+  instructions, tools, and the writable paths of the sandbox. Config schemas, defaults, validation,
+  and neutral descriptions stay with the application.
 - `src` owns the native clients, terminal controls, editor, pages, drafts, confirmation policy, and
   text for the user. The terminal loop hosts the controller. Each native client supplies the words
   of every typed fact. The screen keeps a disposable presentation copy. Native clients use only

@@ -15,7 +15,7 @@ const body_bytes_max = 4 * 1024 * 1024;
 
 const Subscription = struct {
     token: []const u8,
-    account_id: []const u8,
+    route: union(enum) { codex: ?[]const u8, chatgpt: []const u8 },
 };
 
 pub fn fetchSubscription(
@@ -46,17 +46,26 @@ fn requestSubscription(
     defer arena.deinit();
     var list: providers.Transport.Request = .{
         .method = .GET,
-        .url = codex_endpoint,
+        .url = switch (subscription.route) {
+            .codex => codex_endpoint,
+            .chatgpt => |base| try arena.allocator().print("{s}/models", .{base}),
+        },
         .headers = &.{net.accept_json},
     };
     try providers.Responses.identify(arena.allocator(), &list, &.{
         .token = subscription.token,
-        .codex_account_id = subscription.account_id,
+        .codex_account_id = switch (subscription.route) {
+            .codex => |id| id,
+            .chatgpt => null,
+        },
     });
     const body = try net.getBody(gpa, io, transport, &list, body_bytes_max);
     defer gpa.free(body);
 
-    return parseSubscription(gpa, body);
+    return switch (subscription.route) {
+        .codex => parseSubscription(gpa, body, decodeSubscription),
+        .chatgpt => parseSubscription(gpa, body, decodeListed),
+    };
 }
 
 fn releaseSubscription(
@@ -68,20 +77,30 @@ fn releaseSubscription(
 
 fn validSubscriptionCredentials(subscription: *const Subscription) bool {
     if (!providers.Transport.validHeaderValue(subscription.token)) return false;
-    return subscription.account_id.len == 0 or
-        providers.Transport.validHeaderValue(subscription.account_id);
+    const id = switch (subscription.route) {
+        .codex => |account_id| account_id orelse return true,
+        .chatgpt => return true,
+    };
+    return providers.Transport.validHeaderValue(id);
 }
 
 fn parseSubscription(
     gpa: std.mem.Allocator,
     body: []const u8,
+    comptime decode: fn (*const std.json.Value) ?Model,
 ) error{ OutOfMemory, BadModelList }![]Model {
     const envelope = try json.envelope(gpa, body, &.{
         .field = "models",
         .entries_max = paging.entries_max,
     });
     defer envelope.deinit();
-    return json.models(gpa, envelope.entries, decodeSubscription);
+    return json.models(gpa, envelope.entries, decode);
+}
+
+fn decodeListed(value: *const std.json.Value) ?Model {
+    const object = providers.json.object(value) orelse return null;
+    if (providers.json.string(object.getPtr("visibility")) == null) return null;
+    return decodeSubscription(value);
 }
 
 fn decodeSubscription(value: *const std.json.Value) ?Model {
@@ -117,7 +136,7 @@ test "an expired deadline refuses the list without a request" {
         error.Timeout,
         fetchSubscription(std.testing.allocator, io, transport.transport(), &expired, &.{
             .token = "token",
-            .account_id = "account",
+            .route = .{ .codex = "account" },
         }),
     );
     try std.testing.expectEqual(@as(usize, 0), transport.requests.items.len);
@@ -158,7 +177,7 @@ test "the Codex list asks as a client version above the minimum of every model" 
         std.testing.io,
         transport.transport(),
         &.unbounded,
-        &.{ .token = "token", .account_id = "" },
+        &.{ .token = "token", .route = .{ .codex = null } },
     );
     defer gpa.free(models);
     var lines = std.mem.splitScalar(u8, transport.requests.items[0], '\n');
@@ -178,7 +197,7 @@ test "the Codex list sends the Codex identity and omits the account headers with
 
     const named = try fetchSubscription(gpa, std.testing.io, transport.transport(), &.unbounded, &.{
         .token = "token",
-        .account_id = "account",
+        .route = .{ .codex = "account" },
     });
     defer gpa.free(named);
     try std.testing.expectEqualStrings(
@@ -192,7 +211,7 @@ test "the Codex list sends the Codex identity and omits the account headers with
         std.testing.io,
         transport.transport(),
         &.unbounded,
-        &.{ .token = "token", .account_id = "" },
+        &.{ .token = "token", .route = .{ .codex = null } },
     );
     defer gpa.free(anonymous);
     try std.testing.expectEqualStrings(
@@ -202,17 +221,21 @@ test "the Codex list sends the Codex identity and omits the account headers with
     );
 }
 
-test "the Codex guard accepts a credential that names no account" {
+test "the Codex guard accepts an absent account ID but rejects an empty header value" {
     const cases = [_]struct { subscription: Subscription, valid: bool }{
-        .{ .subscription = .{ .token = "token", .account_id = "account" }, .valid = true },
-        .{ .subscription = .{ .token = "token", .account_id = "" }, .valid = true },
-        .{ .subscription = .{ .token = "", .account_id = "account" }, .valid = false },
+        .{ .subscription = .{ .token = "token", .route = .{ .codex = "account" } }, .valid = true },
+        .{ .subscription = .{ .token = "token", .route = .{ .codex = null } }, .valid = true },
+        .{ .subscription = .{ .token = "token", .route = .{ .codex = "" } }, .valid = false },
+        .{ .subscription = .{ .token = "", .route = .{ .codex = "account" } }, .valid = false },
         .{
-            .subscription = .{ .token = "token\r\nx-injected: 1", .account_id = "account" },
+            .subscription = .{
+                .token = "token\r\nx-injected: 1",
+                .route = .{ .codex = "account" },
+            },
             .valid = false,
         },
         .{
-            .subscription = .{ .token = "token", .account_id = "account\nx-injected: 1" },
+            .subscription = .{ .token = "token", .route = .{ .codex = "account\nx-injected: 1" } },
             .valid = false,
         },
     };
@@ -223,7 +246,7 @@ test "the Codex guard accepts a credential that names no account" {
 
 test "the Codex list prefers the maximum context window and keeps supported efforts" {
     const gpa = std.testing.allocator;
-    const models = try parseSubscription(gpa, codex_sample);
+    const models = try parseSubscription(gpa, codex_sample, decodeSubscription);
     defer gpa.free(models);
 
     try std.testing.expectEqual(@as(usize, 3), models.len);
@@ -250,7 +273,7 @@ test "a malformed entry is skipped" {
     const gpa = std.testing.allocator;
     const models = try parseSubscription(gpa,
         \\{ "models": [ { "slug": "kept" }, { "display_name": "no slug" }, 7 ] }
-    );
+    , decodeSubscription);
     defer gpa.free(models);
     try std.testing.expectEqual(@as(usize, 1), models.len);
     try std.testing.expectEqualStrings("kept", models[0].name());
@@ -263,7 +286,7 @@ test "a row that the Codex picker hides stays out of the list" {
         \\{ "models": [ { "slug": "listed", "visibility": "list" },
         \\  { "slug": "unlisted", "visibility": "none" },
         \\  { "slug": "hidden", "visibility": "hide" }, { "slug": "unstated" } ] }
-    );
+    , decodeSubscription);
     defer gpa.free(models);
     try std.testing.expectEqual(@as(usize, 2), models.len);
     try std.testing.expectEqualStrings("listed", models[0].name());

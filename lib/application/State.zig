@@ -16,6 +16,7 @@ pub const Work = union(enum) {
     idle,
     turn: Turn,
     sign_in: SignIn,
+    sign_out: SignOut,
     fetch: u64,
 
     pub fn operation(self: *const Work) ?u64 {
@@ -23,11 +24,13 @@ pub const Work = union(enum) {
             .idle => null,
             .turn => |turn| turn.operation,
             .sign_in => |sign_in| sign_in.operation,
+            .sign_out => |sign_out| sign_out.operation,
             .fetch => |id| id,
         };
     }
 };
 pub const Turn = struct { operation: u64, waiting: usize };
+pub const SignOut = struct { operation: u64, account: usize };
 pub const SignIn = struct {
     operation: u64,
     account: usize,

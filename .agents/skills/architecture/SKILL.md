@@ -21,9 +21,9 @@ helpers. A timed call with a zero timeout window starts its task without a timer
 For `lib/core`, an account is an opaque id. A reasoning proof holds that id and opaque payload
 bytes. The session is an actor with one command loop and one child task for a turn.
 
-The account registry is an actor with a child task for a sign-in, a key check, or a model fetch. A
-row is an index into the account table. The `Client` in `lib/accounts` builds the provider of one
-row. It reports its usage source before the stop of every reply.
+The account registry is an actor with a child task for a sign-in, a remote sign-out, a key check, or
+a model fetch. A row is an index into the account table. The `Client` in `lib/accounts` builds the
+provider of one row. It reports its usage source before the stop of every reply.
 
 ## Controller
 

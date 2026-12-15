@@ -207,7 +207,6 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .effort_changed,
         .signed_in,
         .callback_received,
-        .signed_out,
         .credential_reloaded,
         .key_check_canceled,
         .conversation_resent,
@@ -246,6 +245,13 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .sandbox_report,
         .reports_omitted,
         => .failure,
+        .signed_out => |*signed_out| switch (signed_out.local) {
+            .released_stale => .warning,
+            .removed => switch (signed_out.revocation orelse return .information) {
+                .not_targeted, .confirmed => .information,
+                .unconfirmed, .unavailable => .warning,
+            },
+        },
         .sign_in_failed => |sign_in| if (sign_in.reason == .canceled) .information else .failure,
         .key_rejected => |rejection| switch (rejection.key) {
             .new => .failure,
@@ -397,10 +403,22 @@ fn writeEvent(
                 "because of error {s}.",
             .{ application.query.accountId(unreplayed.account), unreplayed.cause },
         ),
-        .sign_out_failed => |cause| try writer.print(
-            "Drinky could not sign out because of error {s}.",
-            .{cause},
-        ),
+        .sign_out_failed => |*failure| switch (failure.*) {
+            .local => |cause| try writer.print(
+                "Drinky could not sign out because of error {s}.",
+                .{cause},
+            ),
+            .registration => |*registration| {
+                try writer.print(
+                    "Drinky could not remove the local registration for {s} because of error {s}.",
+                    .{ application.query.accountId(registration.account), registration.cause },
+                );
+                if (registration.revocation == .confirmed)
+                    try writer.writeAll("\nDrinky confirmed revocation.")
+                else
+                    try writeRevocationWarning(writer, registration.revocation);
+            },
+        },
         .signed_out => |*signed_out| try writeSignedOut(writer, signed_out),
         .credential_reloaded => |reload| {
             try writer.writeAll(credential_reloaded);
@@ -605,10 +623,14 @@ fn writeSignedOut(
     writer: *std.Io.Writer,
     signed_out: *const application.Record.Event.SignedOut,
 ) std.Io.Writer.Error!void {
-    try writer.print(
-        "Drinky signed out of {f}.",
-        .{format.Target{ .account = signed_out.account, .server = signed_out.server }},
-    );
+    const target: format.Target = .{ .account = signed_out.account, .server = signed_out.server };
+    switch (signed_out.local) {
+        .removed => try writer.print("Drinky signed out of {f}.", .{target}),
+        .released_stale => try writer.print(
+            "This instance released only the old registration for {f}.",
+            .{target},
+        ),
+    }
     switch (signed_out.next) {
         .unchanged => {},
         .none => try writer.writeAll(" Select an account to sign in."),
@@ -616,6 +638,21 @@ fn writeSignedOut(
             try writer.writeByte(' ');
             try writeUse(writer, use);
         },
+    }
+    try writeRevocationWarning(writer, signed_out.revocation);
+}
+
+fn writeRevocationWarning(
+    writer: *std.Io.Writer,
+    revocation: @FieldType(application.Record.Event.SignedOut, "revocation"),
+) std.Io.Writer.Error!void {
+    const disconnect = " You can disconnect in ChatGPT Settings.";
+    switch (revocation orelse return) {
+        .not_targeted, .confirmed => {},
+        .unconfirmed => try writer.writeAll("\nDrinky cannot confirm revocation." ++ disconnect),
+        .unavailable => try writer.writeAll(
+            "\nDrinky could not start a task for revocation." ++ disconnect,
+        ),
     }
 }
 
@@ -638,6 +675,13 @@ fn writeSignInFailure(
         .device_code_expired => "Drinky stopped the sign-in because the authorization did " ++
             "not arrive in time.",
         .state_mismatch => "The response belongs to another sign-in. Start the sign-in again.",
+        .invalid_saved_entry => return writer.print(
+            "The {s} entry in ~/.drinky/auth.json is invalid. " ++
+                "Close all Drinky instances before you edit the file. Back up the file. " ++
+                "Rename only that key to an unused name. Reopen Drinky and retry " ++
+                reference.line(.login) ++ ".",
+            .{application.query.accountId(sign_in.account)},
+        ),
         .grant_rejected => "The provider rejected the authorization. Start the sign-in again.",
         .service_unavailable => "The provider credential service is not available. " ++
             "Try the sign-in again later.",
@@ -916,8 +960,11 @@ fn failureSentence(reason: application.Failure.Reason) []const u8 {
         .sign_in_required => "Drinky could not use the credential. " ++ retry_credential,
         .credential_storage => "Drinky could not read or save the credential. " ++
             check_credentials,
+        .client_configuration => "The provider rejected the OAuth client configuration " ++
+            "(invalid_client).",
         .rate_limited => "The provider limits the request rate.",
         .quota_exhausted => "The account has no quota left.",
+        .usage_limit_reached => "The request reached a usage limit.",
         .overloaded => "The provider is overloaded.",
         .invalid_request => "The request is invalid.",
         .context_overflow => "The conversation does not fit the context window of the model.",
@@ -1098,6 +1145,36 @@ test "an account change names the model, the model selection, or the model fetch
     for (&cases) |*case| try expectEvent(&case.event, .information, case.text);
 }
 
+test "logout distinguishes a missing target from a revocation task that could not start" {
+    const account = accounts.testing.openai_chatgpt;
+    try expectEvent(
+        &.{ .signed_out = .{
+            .account = account,
+            .local = .released_stale,
+            .revocation = .not_targeted,
+            .next = .unchanged,
+        } },
+        .warning,
+        "This instance released only the old registration for openai-chatgpt.",
+    );
+    try expectEvent(
+        &.{ .signed_out = .{ .account = account, .revocation = .unavailable, .next = .unchanged } },
+        .warning,
+        "Drinky signed out of openai-chatgpt.\nDrinky could not start a task for revocation. " ++
+            "You can disconnect in ChatGPT Settings.",
+    );
+    try expectEvent(
+        &.{ .sign_out_failed = .{ .registration = .{
+            .account = account,
+            .cause = "BadCredentials",
+            .revocation = .not_targeted,
+        } } },
+        .failure,
+        "Drinky could not remove the local registration for openai-chatgpt " ++
+            "because of error BadCredentials.",
+    );
+}
+
 test "a server event names the server after its account" {
     const account = accounts.testing.server;
     try expectEvent(
@@ -1256,9 +1333,23 @@ test "OAuth failures ask for a retry before sign-out and storage failures explai
 
 test "a failure and an attempt keep the reason sentence and add their details" {
     try expectEvent(
+        &.{ .request_failed = .{
+            .reason = .client_configuration,
+            .details = "401 Unauthorized: User invalid.",
+        } },
+        .failure,
+        "The provider rejected the OAuth client configuration (invalid_client). " ++
+            "Details: 401 Unauthorized: User invalid.",
+    );
+    try expectEvent(
         &.{ .request_failed = .{ .reason = .unauthorized, .details = null } },
         .failure,
         "The credential is missing or invalid.",
+    );
+    try expectEvent(
+        &.{ .request_failed = .{ .reason = .usage_limit_reached, .details = "App limit." } },
+        .failure,
+        "The request reached a usage limit. Details: App limit.",
     );
     try expectEvent(
         &.{ .request_failed = .{ .reason = .network, .details = "Connection closed." } },

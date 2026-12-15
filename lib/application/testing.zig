@@ -36,6 +36,24 @@ pub const config_resume =
 pub const config_retain =
     "{\"request\":{\"delay_ms_initial\":0,\"delay_ms_max\":0},\"session\":{\"retain\":true}}";
 
+pub fn refuseCredentialRename(
+    userdata: ?*anyopaque,
+    source: std.Io.Dir,
+    old: []const u8,
+    target: std.Io.Dir,
+    new: []const u8,
+) std.Io.Dir.RenameError!void {
+    if (std.mem.endsWith(u8, new, "auth.json")) return error.AccessDenied;
+    return std.testing.io.vtable.dirRename(userdata, source, old, target, new);
+}
+
+pub fn parameter(text: []const u8, comptime name: []const u8) ![]const u8 {
+    const prefix = "&" ++ name ++ "=";
+    const start = (std.mem.find(u8, text, prefix) orelse return error.TestExpectedParameter) +
+        prefix.len;
+    return text[start .. std.mem.findScalarPos(u8, text, start, '&') orelse text.len];
+}
+
 pub fn expectContains(text: []const u8, needle: []const u8) !void {
     if (std.mem.find(u8, text, needle) != null) return;
     std.debug.print("the text holds no \"{s}\":\n{s}\n", .{ needle, text });
@@ -352,21 +370,22 @@ pub const Rig = struct {
         defer std.testing.allocator.free(ended.answer);
         try std.testing.expectEqual(outcome, std.meta.activeTag(ended.outcome));
     }
-    pub fn callbackUrl(self: *Rig) ![]u8 {
+    pub fn authorizationUrl(self: *Rig) ![]u8 {
         for (0..4096) |_| {
             const event = try self.next();
             defer event.deinit(std.testing.allocator);
             if (event != .append_record or event.append_record.content != .authorization) continue;
-            const url = event.append_record.content.authorization.url;
-            const state_start = (std.mem.find(u8, url, "&state=") orelse
-                return error.TestExpectedState) + "&state=".len;
-            const state_end = std.mem.findScalarPos(u8, url, state_start, '&') orelse url.len;
-            return std.testing.allocator.print(
-                "http://localhost:53692/callback?code=abc&state={s}",
-                .{url[state_start..state_end]},
-            );
+            return std.testing.allocator.dupe(u8, event.append_record.content.authorization.url);
         }
         return error.TestExpectedAuthorization;
+    }
+    pub fn callbackUrl(self: *Rig) ![]u8 {
+        const url = try self.authorizationUrl();
+        defer std.testing.allocator.free(url);
+        return std.testing.allocator.print(
+            "http://localhost:53692/callback?code=abc&state={s}",
+            .{try parameter(url, "state")},
+        );
     }
 
     pub fn snapshot(self: *Rig) !Snapshot {

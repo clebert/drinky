@@ -10,13 +10,23 @@ const response_page = "Drinky received the authorization. Close this tab.";
 
 pub const paste_bytes_max = request_bytes_max - request_frame_bytes;
 
+pub const Expected = struct {
+    state: []const u8,
+    registration: ?struct {
+        uri: []const u8,
+        client_id: ?[]const u8 = null,
+    } = null,
+};
+
 pub const Redirect = struct {
     code: []const u8,
     state: ?[]const u8 = null,
+    client_id: ?[]const u8 = null,
 
     pub fn deinit(self: *const Redirect, gpa: std.mem.Allocator) void {
         gpa.free(self.code);
         if (self.state) |state| gpa.free(state);
+        if (self.client_id) |id| gpa.free(id);
     }
 };
 
@@ -40,7 +50,7 @@ pub const Loopback = struct {
         receive: *const fn (
             ptr: *anyopaque,
             gpa: std.mem.Allocator,
-            expected_state: []const u8,
+            expected: *const Expected,
         ) ReceiveError!Redirect,
         close: *const fn (ptr: *anyopaque) void,
         replay: *const fn (ptr: *anyopaque, port: u16, line: []const u8) ReplayError!void,
@@ -53,9 +63,9 @@ pub const Loopback = struct {
     pub fn receive(
         self: Loopback,
         gpa: std.mem.Allocator,
-        expected_state: []const u8,
+        expected: *const Expected,
     ) ReceiveError!Redirect {
-        return self.vtable.receive(self.ptr, gpa, expected_state);
+        return self.vtable.receive(self.ptr, gpa, expected);
     }
 
     pub fn close(self: Loopback) void {
@@ -104,12 +114,12 @@ pub const Socket = struct {
     fn receiveOn(
         ptr: *anyopaque,
         gpa: std.mem.Allocator,
-        expected_state: []const u8,
+        expected: *const Expected,
     ) Loopback.ReceiveError!Redirect {
         const self = of(ptr);
         std.debug.assert(self.server != null);
         const connections: Connections = .{ .ptr = self, .vtable = &connections_vtable };
-        return awaitRedirect(gpa, self.io, connections, expected_state);
+        return awaitRedirect(gpa, self.io, connections, expected);
     }
 
     fn closeOn(ptr: *anyopaque) void {
@@ -200,6 +210,26 @@ const Query = struct {
     needle: []const u8,
 };
 
+const RegistrationRequest = struct {
+    target: []const u8,
+    uri: []const u8,
+    state: []const u8,
+};
+
+const RegistrationFields = struct {
+    code: ?[]const u8 = null,
+    client_id: ?[]const u8 = null,
+    has_outcome: bool = false,
+    invalid: bool,
+};
+
+pub fn holdsRegistrationRedirect(request: *const RegistrationRequest) bool {
+    if (!fitsRequestLine(request.target)) return false;
+    var buffer: [request_bytes_max]u8 = undefined;
+    const fields = registrationFields(&buffer, request) orelse return false;
+    return fields.has_outcome;
+}
+
 pub fn holdsStateRedirect(line: []const u8) bool {
     if (!fitsRequestLine(line)) return false;
     if (std.mem.find(u8, line, "error=") != null) return true;
@@ -217,13 +247,13 @@ fn awaitRedirect(
     gpa: std.mem.Allocator,
     io: std.Io,
     connections: Connections,
-    expected_state: []const u8,
+    expected: *const Expected,
 ) Loopback.ReceiveError!Redirect {
     return core.timeout.run(
         io,
         callback_timeout_ms,
         acceptRedirect,
-        .{ gpa, io, connections, expected_state },
+        .{ gpa, io, connections, expected },
         releaseRedirect,
     ) catch |err| switch (err) {
         error.Timeout => return error.CallbackTimeout,
@@ -237,7 +267,7 @@ fn acceptRedirect(
     gpa: std.mem.Allocator,
     io: std.Io,
     connections: Connections,
-    expected_state: []const u8,
+    expected: *const Expected,
 ) (std.Io.net.Server.AcceptError || error{
     OutOfMemory,
     AuthorizationFailed,
@@ -257,11 +287,15 @@ fn acceptRedirect(
             null,
         ) catch |err| switch (err) {
             error.EndOfStream, error.ReadFailed, error.StrayProtocol, error.Timeout => continue,
+            error.StreamTooLong => {
+                if (expected.registration != null) continue;
+                return error.StreamTooLong;
+            },
             else => |other| return other,
         };
         const redirect = try redirectOf(gpa, &.{
             .request_line = request_line,
-            .expected_state = expected_state,
+            .expected = expected,
         }) orelse continue;
         connections.respondAuthorized() catch {};
         return redirect;
@@ -277,13 +311,36 @@ fn releaseRedirect(
 
 pub fn redirectOf(
     gpa: std.mem.Allocator,
-    options: *const struct { request_line: []const u8, expected_state: []const u8 },
+    options: *const struct { request_line: []const u8, expected: *const Expected },
 ) error{ OutOfMemory, AuthorizationFailed }!?Redirect {
     const line = options.request_line;
+    if (options.expected.registration) |pending| {
+        if (!std.mem.startsWith(u8, line, "GET ")) return null;
+        const rest = line[4..];
+        var buffer: [request_bytes_max]u8 = undefined;
+        const fields = registrationFields(&buffer, &.{
+            .target = rest[0 .. std.mem.findScalar(u8, rest, ' ') orelse return null],
+            .state = options.expected.state,
+            .uri = pending.uri,
+        }) orelse return null;
+        if (fields.invalid) return error.AuthorizationFailed;
+        const grant = fields.code orelse return error.AuthorizationFailed;
+        const issued = fields.client_id orelse pending.client_id orelse
+            return error.AuthorizationFailed;
+        if (pending.client_id) |expected| {
+            if (!std.mem.eql(u8, issued, expected)) return error.AuthorizationFailed;
+        }
+        if (grant.len == 0 or issued.len == 0) return error.AuthorizationFailed;
+        const owned = try gpa.dupe(u8, grant);
+        errdefer gpa.free(owned);
+        const matched = try gpa.dupe(u8, options.expected.state);
+        errdefer gpa.free(matched);
+        return .{ .code = owned, .state = matched, .client_id = try gpa.dupe(u8, issued) };
+    }
     const state = queryValue(&.{ .request_line = line, .needle = "state=" });
     const code = queryValue(&.{ .request_line = line, .needle = "code=" }) orelse {
         if (std.mem.find(u8, line, "error=") == null) return null;
-        if (!std.mem.eql(u8, state orelse return null, options.expected_state)) return null;
+        if (!std.mem.eql(u8, state orelse return null, options.expected.state)) return null;
         return error.AuthorizationFailed;
     };
     const owned = try gpa.dupe(u8, code);
@@ -292,6 +349,64 @@ pub fn redirectOf(
         .code = owned,
         .state = if (state) |value| try gpa.dupe(u8, value) else null,
     };
+}
+
+fn registrationFields(
+    buffer: *[request_bytes_max]u8,
+    request: *const RegistrationRequest,
+) ?RegistrationFields {
+    const target = request.target;
+    const at = std.mem.findScalar(u8, target, '?') orelse return null;
+    const path = (std.Uri.parse(request.uri) catch unreachable).path.percent_encoded;
+    if (!std.mem.eql(u8, target[0..at], path) and !std.mem.eql(u8, target[0..at], request.uri))
+        return null;
+    const end_query = std.mem.findScalar(u8, target, '#') orelse target.len;
+    if (target.len > buffer.len) return null;
+    @memcpy(buffer[0..end_query], target[0..end_query]);
+    var state: ?[]const u8 = null;
+    var fields: RegistrationFields = .{ .invalid = end_query != target.len };
+    var matches = false;
+    var start = at + 1;
+    while (start < end_query) {
+        const end = std.mem.findScalarPos(u8, target[0..end_query], start, '&') orelse end_query;
+        const field = buffer[start..end];
+        start = end + 1;
+        const equals = std.mem.findScalar(u8, field, '=') orelse field.len;
+        const key = formValue(field[0..equals]) catch {
+            fields.invalid = true;
+            continue;
+        };
+        const denial = std.mem.eql(u8, key, "error");
+        const grant = std.mem.eql(u8, key, "code");
+        if ((denial or grant) and equals < field.len) fields.has_outcome = true;
+        if (denial) fields.invalid = true;
+        const value = formValue(field[@min(equals + 1, field.len)..]) catch {
+            fields.invalid = true;
+            continue;
+        };
+        const slot = if (std.mem.eql(u8, key, "state"))
+            &state
+        else if (grant)
+            &fields.code
+        else if (std.mem.eql(u8, key, "client_id"))
+            &fields.client_id
+        else
+            continue;
+        if (slot.* != null) fields.invalid = true;
+        if (slot == &state and std.mem.eql(u8, value, request.state)) matches = true;
+        slot.* = value;
+    }
+    return if (matches) fields else null;
+}
+
+fn formValue(bytes: []u8) error{AuthorizationFailed}![]const u8 {
+    for (bytes, 0..) |*byte, index| {
+        if (byte.* == '+') byte.* = ' ';
+        if (byte.* != '%') continue;
+        if (index + 2 >= bytes.len or !std.ascii.isHex(bytes[index + 1]) or
+            !std.ascii.isHex(bytes[index + 2])) return error.AuthorizationFailed;
+    }
+    return std.Uri.percentDecodeInPlace(bytes);
 }
 
 fn takeRequestLine(reader: *std.Io.Reader) Connections.ReadError![]const u8 {
@@ -426,7 +541,8 @@ fn waitForCancel(io: std.Io, canceled: *bool) error{Canceled} {
 }
 
 fn receiveFake(fake: *Fake) !Redirect {
-    return awaitRedirect(std.testing.allocator, fake.io, fake.connections(), "state");
+    const expected: Expected = .{ .state = "state" };
+    return awaitRedirect(std.testing.allocator, fake.io, fake.connections(), &expected);
 }
 
 test "callback refuses to run without deadline concurrency" {
@@ -667,7 +783,8 @@ test "a replayed paste line completes the redirect wait" {
     try loopback.listen(0);
     defer loopback.close();
     const port = socket.server.?.socket.address.getPort();
-    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, "paste-state" });
+    const expected: Expected = .{ .state = "paste-state" };
+    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
     errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
 
     try loopback.replay(
@@ -688,7 +805,8 @@ test "a replayed denial line ends the redirect wait with the listener's verdict"
     try loopback.listen(0);
     defer loopback.close();
     const port = socket.server.?.socket.address.getPort();
-    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, "paste-state" });
+    const expected: Expected = .{ .state = "paste-state" };
+    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
     errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
 
     try loopback.replay(
@@ -709,7 +827,8 @@ test "a silent connection cannot blind the listener to a replayed paste" {
     try loopback.listen(0);
     defer loopback.close();
     const port = socket.server.?.socket.address.getPort();
-    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, "paste-state" });
+    const expected: Expected = .{ .state = "paste-state" };
+    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
     errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
 
     var silent_address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
@@ -721,4 +840,85 @@ test "a silent connection cannot blind the listener to a replayed paste" {
     const redirect = try future.await(io);
     defer redirect.deinit(gpa);
     try std.testing.expectEqualStrings("paste-code", redirect.code);
+}
+
+const registration: Expected = .{
+    .state = "match",
+    .registration = .{ .uri = "http://127.0.0.1:1455/auth/callback" },
+};
+
+test "an oversized stray request does not end a registration" {
+    var fake: Fake = .{ .requests = &.{
+        "GET /auth/callback?state=other&code=" ++ core.text.repeat("x", request_bytes_max) ++
+            " HTTP/1.1\r\n",
+        "GET /auth/callback?code=real&state=match&client_id=a HTTP/1.1\r\n",
+    } };
+    const gpa = std.testing.allocator;
+    const redirect = try awaitRedirect(gpa, fake.io, fake.connections(), &registration);
+    defer redirect.deinit(gpa);
+    try std.testing.expectEqualStrings("real", redirect.code);
+    try std.testing.expectEqual(1, fake.response_count);
+}
+
+test "a registration accepts only the expected loopback path and state and unambiguous fields" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{
+        "GET /callback?code=x&state=match&client_id=a HTTP/1.1",
+        "GET http://localhost:1455/auth/callback?code=x&state=match&client_id=a HTTP/1.1",
+        "GET /auth/callback?code=x&state=other&client_id=a HTTP/1.1",
+        "GET /auth/callback?error=access_denied&state=other HTTP/1.1",
+        "GET /auth/callback?code=x&notstate=match&client_id=a HTTP/1.1",
+        "GET /auth/callback?code=x&code=y HTTP/1.1",
+        "GET /auth/callback?code=%xz&state=other HTTP/1.1",
+        "GET /auth/callback?state=%&error=access_denied HTTP/1.1",
+        "GET /auth/callback?client_id=a&client_id=b&state=other HTTP/1.1",
+        "GET /auth/callback?state=other&state=wrong HTTP/1.1",
+        "GET /auth/callback?state=other#fragment HTTP/1.1",
+    }) |line| {
+        try std.testing.expect(try redirectOf(gpa, &.{
+            .request_line = line,
+            .expected = &registration,
+        }) == null);
+        try std.testing.expect(!holdsRegistrationRedirect(&.{
+            .target = line["GET ".len .. line.len - " HTTP/1.1".len],
+            .uri = registration.registration.?.uri,
+            .state = registration.state,
+        }));
+    }
+    for ([_][]const u8{
+        "GET /auth/callback?code=x&state=match&state=other&client_id=a HTTP/1.1",
+        "GET /auth/callback?state=other&st%61te=m%61tch&code=x&client_id=a HTTP/1.1",
+        "GET /auth/callback?state=match&state=match&code=x&client_id=a HTTP/1.1",
+        "GET /auth/callback?code=x&code=y&state=match&client_id=a HTTP/1.1",
+        "GET /auth/callback?%x=x&code=x&state=match&client_id=a HTTP/1.1",
+        "GET /auth/callback?code=x&client_id=a&state=match#fragment HTTP/1.1",
+        "GET /auth/callback?code=x&state=match&client_id=a&client%5Fid=b HTTP/1.1",
+        "GET /auth/callback?code=%xz&state=match&client_id=a HTTP/1.1",
+        "GET /auth/callback?code=x&state=match&client_id=a&error=access_denied HTTP/1.1",
+    }) |line| {
+        try std.testing.expectError(error.AuthorizationFailed, redirectOf(gpa, &.{
+            .request_line = line,
+            .expected = &registration,
+        }));
+        try std.testing.expect(holdsRegistrationRedirect(&.{
+            .target = line["GET ".len .. line.len - " HTTP/1.1".len],
+            .uri = registration.registration.?.uri,
+            .state = registration.state,
+        }));
+    }
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        expectRegistration,
+        .{},
+    );
+}
+
+fn expectRegistration(gpa: std.mem.Allocator) !void {
+    const redirect = (try redirectOf(gpa, &.{
+        .request_line = "GET /auth/callback?state=match&code=a%26b+c&client_id=d%2Be HTTP/1.1",
+        .expected = &registration,
+    })).?;
+    defer redirect.deinit(gpa);
+    try std.testing.expectEqualStrings("a&b c", redirect.code);
+    try std.testing.expectEqualStrings("d+e", redirect.client_id.?);
 }

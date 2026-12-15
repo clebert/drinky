@@ -13,7 +13,7 @@ const refresh_lock_default: json_store.LockOptions = .{ .wait_ms = 5 * std.time.
 const commit_lock_wait_ms = 2 * std.time.ms_per_s;
 
 pub const SignInError = login.ReceiveError || wire.Error || json_store.SaveError ||
-    error{StateMismatch};
+    std.Io.RandomSecureError || error{ StateMismatch, InvalidSavedEntry };
 
 pub const Error = json_store.SaveError || error{ BadCredentials, NotAuthenticated };
 
@@ -27,7 +27,9 @@ pub const Commit = union(enum) {
     },
 };
 
-pub const SignIn = enum { callback, device };
+pub const Revocation = enum { not_targeted, confirmed, unconfirmed, unavailable };
+
+pub const SignIn = enum { callback, registration, device };
 
 pub const Secret = enum { access_token, api_key };
 
@@ -61,6 +63,7 @@ fn credentialError(failure: TokenError) providers.Credential.Error {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
         error.CredentialStoreFailed => error.CredentialStoreFailed,
+        error.InvalidClientConfiguration => error.InvalidClientConfiguration,
         error.NotAuthenticated => error.NotAuthenticated,
         error.BadCredentials,
         error.TokenGrantRejected,
@@ -105,7 +108,7 @@ pub fn storageError(err: Error) TokenError {
     };
 }
 
-fn borrowEntry(
+pub fn borrowEntry(
     comptime Tokens: type,
     entry: *const std.json.ObjectMap,
 ) error{BadCredentials}!Tokens {
@@ -118,6 +121,7 @@ fn borrowEntry(
         else
             providers.json.integer(value) orelse return error.BadCredentials;
     }
+    if (@hasDecl(Tokens, "valid") and !tokens.valid()) return error.BadCredentials;
     return tokens;
 }
 
@@ -143,8 +147,16 @@ pub fn lockSaved(
     } else if (@hasField(Tokens, "account_id")) {
         const account_id = used.account_id orelse return error.CredentialChanged;
         if (!std.mem.eql(u8, saved.account_id, account_id)) return error.CredentialChanged;
+    } else if (@hasField(Tokens, "client_id")) {
+        const id = used.account_id orelse return error.CredentialChanged;
+        if (!matchesModelAccount(Tokens, &saved, id)) return error.CredentialChanged;
     }
     return transaction;
+}
+
+fn matchesModelAccount(comptime Tokens: type, tokens: *const Tokens, id: []const u8) bool {
+    const client, const subject = std.mem.cutScalar(u8, id, 0) orelse return false;
+    return std.mem.eql(u8, tokens.client_id, client) and std.mem.eql(u8, tokens.subject, subject);
 }
 
 pub fn removeLocked(
@@ -191,7 +203,13 @@ pub fn Store(comptime Flow: type) type {
             .api_key => ApiKey,
         };
 
+        const registration = switch (Flow.sign_in) {
+            .registration => true,
+            .callback, .device => false,
+        };
+
         const Attempt = struct {
+            models: bool = false,
             rejected: ?*const providers.Credential.Token = null,
             failure: ?Block = null,
         };
@@ -373,7 +391,7 @@ pub fn Store(comptime Flow: type) type {
             secrets: *std.heap.ArenaAllocator,
             rejected: ?*const providers.Credential.Token,
         ) TokenError!?providers.Credential.Token {
-            var attempt: Attempt = .{ .rejected = rejected };
+            var attempt: Attempt = .{ .models = true, .rejected = rejected };
             const args = .{ self, secrets.allocator(), &attempt };
             return deadline.run(self.io, acquire, args, null) catch |err| {
                 if (err == error.Timeout) return attempt.failure orelse err;
@@ -408,6 +426,8 @@ pub fn Store(comptime Flow: type) type {
                 .value = value,
                 .account_id = if (@hasField(Tokens, "account_id"))
                     try gpa.dupe(u8, tokens.account_id)
+                else if (registration and attempt.models)
+                    try gpa.print("{s}\x00{s}", .{ tokens.client_id, tokens.subject })
                 else
                     null,
             };
@@ -450,6 +470,10 @@ pub fn Store(comptime Flow: type) type {
         pub fn signIn(self: *Self, context: *const login.Context) SignInError!Commit {
             const tokens = switch (comptime Flow.sign_in) {
                 .callback => try self.receiveTokens(context),
+                .registration => try Flow.register(self.gpa, self.io, &self.link, context, &.{
+                    .path = self.path,
+                    .account = self.account,
+                }),
                 .device => try self.pollTokens(context),
             };
             self.permit.wait(self.io) catch |err| {
@@ -462,6 +486,12 @@ pub fn Store(comptime Flow: type) type {
                     errdefer tokens.deinit(self.gpa);
                     var transaction = try self.begin(.{ .wait_ms = commit_lock_wait_ms });
                     defer transaction.deinit();
+                    if (registration) {
+                        var file = try transaction.read() orelse return error.BadCredentials;
+                        defer file.deinit();
+                        if (try file.checkedEntry(self.account) != null)
+                            return error.BadCredentials;
+                    }
                     try transaction.write(tokens, .{});
                     self.replace(tokens);
                 },
@@ -484,7 +514,84 @@ pub fn Store(comptime Flow: type) type {
             return .{ .saved = self.path };
         }
 
+        fn registrationForLogout(
+            self: *const Self,
+            file: *const json_store.File,
+            target: ?*const Tokens,
+        ) Error!?Tokens {
+            const entry = try file.checkedEntry(self.account) orelse return null;
+            const saved = try borrowEntry(Tokens, entry);
+            const held = target orelse if (self.tokens) |*tokens| tokens else return null;
+            if (!held.sameRegistration(&saved)) return null;
+            if (target != null and !std.mem.eql(u8, held.refresh, saved.refresh)) return null;
+            return saved;
+        }
+
+        fn revocationTarget(self: *Self) Error!?Tokens {
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
+            self.permit.waitUncancelable(self.io);
+            defer self.permit.post(self.io);
+            var auth = try self.begin(.{});
+            defer auth.deinit();
+            if (try auth.read()) |existing| {
+                var file = existing;
+                defer file.deinit();
+                if (try self.registrationForLogout(&file, null)) |*tokens|
+                    return try self.dupeTokens(tokens);
+            }
+            self.replace(null);
+            return null;
+        }
+
+        pub fn removeRegistrationLocked(
+            self: *Self,
+            comptime revoke: bool,
+            remote: *Revocation,
+        ) Error!?json_store.Transaction {
+            remote.* = .not_targeted;
+            const lock: ?std.Io.File = if (revoke)
+                self.refreshLock(refresh_lock_default) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                }
+            else
+                null;
+            defer if (lock) |file| file.close(self.io);
+            const selected = if (lock != null)
+                try self.revocationTarget() orelse return null
+            else
+                null;
+            const target = if (selected) |*tokens| tokens else null;
+            defer if (target) |tokens| tokens.deinit(self.gpa);
+            if (target) |tokens| {
+                const form = try Flow.revocationForm(self.gpa, tokens);
+                defer self.gpa.free(form);
+                remote.* = try Flow.revoke(self.gpa, self.io, self.link.transport, form);
+            } else remote.* = if (revoke) .unconfirmed else .unavailable;
+
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
+            self.permit.waitUncancelable(self.io);
+            defer self.permit.post(self.io);
+            var auth = try self.begin(.{});
+            errdefer auth.deinit();
+            if (try auth.read()) |existing| {
+                var file = existing;
+                defer file.deinit();
+                if (try self.registrationForLogout(&file, target) != null) {
+                    try auth.write(null, .{});
+                    self.replace(null);
+                    return auth;
+                }
+            }
+            auth.deinit();
+            self.replace(null);
+            return null;
+        }
+
         pub fn signOutLocked(self: *Self) Error!json_store.Transaction {
+            comptime std.debug.assert(!registration);
             try self.permit.wait(self.io);
             defer self.permit.post(self.io);
             const auth = try removeLocked(self.gpa, self.io, &.{
@@ -516,6 +623,10 @@ pub fn Store(comptime Flow: type) type {
         fn sameAccess(self: *const Self, candidate: *const providers.Credential.Token) bool {
             const current = if (self.tokens) |*tokens| tokens else return false;
             if (!std.mem.eql(u8, current.access, candidate.value)) return false;
+            if (registration) {
+                const id = candidate.account_id orelse return true;
+                return matchesModelAccount(Tokens, current, id);
+            }
             if (!@hasField(Tokens, "account_id")) return candidate.account_id == null;
             return std.mem.eql(u8, current.account_id, candidate.account_id orelse return false);
         }
@@ -598,7 +709,14 @@ pub fn Store(comptime Flow: type) type {
                 .api_key => .ready,
                 .access_token => try self.candidateStatus(entry) orelse return false,
             };
-            var tokens = try borrowEntry(Tokens, entry);
+            const tokens = try borrowEntry(Tokens, entry);
+            self.replace(try self.dupeTokens(&tokens));
+            self.status = status;
+            return true;
+        }
+
+        fn dupeTokens(self: *const Self, borrowed: *const Tokens) error{OutOfMemory}!Tokens {
+            var tokens = borrowed.*;
             const info = @typeInfo(Tokens).@"struct";
             var filled: usize = 0;
             errdefer {
@@ -614,9 +732,7 @@ pub fn Store(comptime Flow: type) type {
                 }
                 filled = index + 1;
             }
-            self.replace(tokens);
-            self.status = status;
-            return true;
+            return tokens;
         }
 
         fn expired(self: *const Self, expires_ms: i64) bool {
@@ -660,14 +776,17 @@ pub fn Store(comptime Flow: type) type {
             };
         }
 
-        fn rotate(self: *Self) TokenError!void {
+        fn refreshLock(self: *Self, options: json_store.LockOptions) Error!std.Io.File {
             const path = try refreshLockPath(self.gpa, &.{
                 .path = self.path,
                 .account = self.account,
             });
             defer self.gpa.free(path);
-            const options = self.refreshLockOptions();
-            var lock = json_store.lockFile(self.io, path, options) catch |err|
+            return json_store.lockFile(self.io, path, options);
+        }
+
+        fn rotate(self: *Self) TokenError!void {
+            var lock = self.refreshLock(self.refreshLockOptions()) catch |err|
                 return beforeGrantError(err);
             defer lock.close(self.io);
             _ = try self.adoptWinner(.pending);
@@ -699,7 +818,7 @@ pub fn Store(comptime Flow: type) type {
             const redirect = try login.receive(self.gpa, context, &.{
                 .url = url,
                 .port = Flow.callback_port,
-                .expected_state = &pkce.state,
+                .expected = .{ .state = &pkce.state },
             });
             defer redirect.deinit(self.gpa);
             const state = redirect.state orelse return error.StateMismatch;
@@ -770,6 +889,7 @@ var test_refresh_release: std.Io.Event = .unset;
 var test_verifier: @FieldType(wire.Pkce, "verifier") = undefined;
 
 const TestFlow = struct {
+    const sign_in: SignIn = .callback;
     const secret: Secret = .access_token;
 
     const Tokens = struct {
@@ -949,7 +1069,7 @@ const ScriptedSignIn = struct {
         };
     }
 
-    fn showAuthorization(_: *anyopaque, _: []const u8) error{OutOfMemory}!void {}
+    fn showAuthorization(_: *anyopaque, _: *const login.Wait) error{OutOfMemory}!void {}
 
     fn showDeviceCode(_: *anyopaque, _: []const u8, _: []const u8) error{OutOfMemory}!void {
         unreachable;
@@ -962,21 +1082,24 @@ const ScriptedSignIn = struct {
     fn receive(
         ptr: *anyopaque,
         gpa: std.mem.Allocator,
-        expected_state: []const u8,
+        expected: *const callback.Expected,
     ) callback.Loopback.ReceiveError!callback.Redirect {
         const self: *ScriptedSignIn = @ptrCast(@alignCast(ptr));
         const maybe_state: ?[]const u8 = switch (self.state) {
-            .matching => expected_state,
+            .matching => expected.state,
             .another => "another",
             .verifier => &test_verifier,
             .absent => null,
         };
-        const code = try gpa.dupe(u8, "code");
-        errdefer gpa.free(code);
-        return .{
-            .code = code,
-            .state = if (maybe_state) |state| try gpa.dupe(u8, state) else null,
+        const pending = if (expected.registration) |attempt| attempt.client_id else null;
+        var redirect: callback.Redirect = .{
+            .code = try gpa.dupe(u8, if (pending == null) "code" else "new-code"),
         };
+        errdefer redirect.deinit(gpa);
+        if (maybe_state) |state| redirect.state = try gpa.dupe(u8, state);
+        if (expected.registration != null)
+            redirect.client_id = try gpa.dupe(u8, pending orelse "issued");
+        return redirect;
     }
 
     fn close(_: *anyopaque) void {}
@@ -1840,6 +1963,151 @@ fn checkRefresh(gpa: std.mem.Allocator, tmp: *const std.testing.TmpDir, body: []
     defer token.deinit(gpa);
     try std.testing.expectEqualStrings("id", token.account_id.?);
     try expectStoredRefresh(io, tmp, "next");
+}
+
+test "ChatGPT stops before browser launch if the host or authorization lacks secure entropy" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [128]u8 = undefined;
+    const path = try storePath(&buffer, &tmp);
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkEntropyFailure,
+        .{path},
+    );
+    var saved = try json_store.open(std.testing.allocator, std.testing.io, path);
+    defer if (saved) |*file| file.deinit();
+    try std.testing.expect(saved == null);
+    try testing.writeStore(std.testing.io, &tmp,
+        \\{"openai_host":{"ext_agent_host_id":"urn:uuid:12345678-1234-4555-8999-123456789abc"}}
+    );
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkEntropyFailure,
+        .{path},
+    );
+}
+
+fn checkEntropyFailure(gpa: std.mem.Allocator, path: []const u8) !void {
+    const chatgpt = @import("../openai/chatgpt.zig");
+    const Fake = struct {
+        fn canceled(_: ?*anyopaque, _: []u8) std.Io.RandomSecureError!void {
+            return error.Canceled;
+        }
+    };
+    var table = std.testing.io.vtable.*;
+    table.random = std.Io.noRandom;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    var scripted: ScriptedSignIn = .{ .state = .another };
+    for ([_]std.Io.RandomSecureError{ error.EntropyUnavailable, error.Canceled }) |expected| {
+        table.randomSecure = switch (expected) {
+            error.EntropyUnavailable => std.Io.failingRandomSecure,
+            error.Canceled => Fake.canceled,
+        };
+        const result = chatgpt.register(gpa, io, &.{}, &scripted.context(), &.{
+            .path = path,
+            .account = "openai-chatgpt",
+        });
+        if (result == error.OutOfMemory) return error.OutOfMemory;
+        try std.testing.expectError(expected, result);
+        try std.testing.expectEqual(0, scripted.browser.launches);
+    }
+}
+
+test "ChatGPT registers directly or after invalid_grant and releases each partial allocation" {
+    const Entropy = struct {
+        fn fill(_: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+            @memset(bytes, 0);
+        }
+    };
+    var table = std.testing.io.vtable.*;
+    table.randomSecure = Entropy.fill;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    const gpa = std.testing.allocator;
+    _, const nonce = try wire.registrationSecrets(io);
+    const token = try testing.ChatGpt.issue(gpa, &nonce);
+    defer gpa.free(token);
+    const body = try std.json.Stringify.valueAlloc(gpa, .{
+        .access_token = "access",
+        .refresh_token = "refresh",
+        .expires_in = 3600,
+        .scope = "chatgpt.tokens.use.direct",
+        .id_token = token,
+    }, .{});
+    defer gpa.free(body);
+    const replies = [_]providers.testing.FakeTransport.Reply{
+        .{ .status = .bad_request, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .body = body },
+        .{ .body = testing.ChatGpt.keys },
+    };
+    for ([_][]const providers.testing.FakeTransport.Reply{ replies[1..], &replies }) |script| {
+        try std.testing.checkAllAllocationFailures(
+            core.testing.no_resize_allocator,
+            checkRegistration,
+            .{ io, script },
+        );
+    }
+}
+
+fn checkRegistration(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    replies: []const providers.testing.FakeTransport.Reply,
+) !void {
+    const chatgpt = @import("../openai/chatgpt.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [128]u8 = undefined;
+    var transport: providers.testing.FakeTransport = .{
+        .gpa = std.testing.allocator,
+        .replies = replies,
+    };
+    defer transport.deinit();
+    var scripted: ScriptedSignIn = .{ .browser = .{ .opens = true } };
+    const tokens = try chatgpt.register(gpa, io, &.{
+        .transport = transport.transport(),
+        .timeouts = null,
+    }, &scripted.context(), &.{
+        .path = try storePath(&buffer, &tmp),
+        .account = "openai-chatgpt",
+    });
+    defer tokens.deinit(gpa);
+    try std.testing.expect(tokens.valid());
+    try std.testing.expectEqualStrings("issued", tokens.client_id);
+    try std.testing.expectEqualStrings("subject", tokens.subject);
+    try std.testing.expectEqual(replies.len - 1, scripted.browser.reaps);
+    try std.testing.expectEqual(replies.len, transport.requests.items.len);
+    try std.testing.expectEqual(0, transport.open_count);
+}
+
+test "ChatGPT logout releases partial credentials and the form on allocation failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkRemoval,
+        .{&tmp},
+    );
+}
+
+fn checkRemoval(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
+    const io = std.testing.io;
+    try testing.writeStore(io, tmp, testing.ChatGpt.saved(.{ .generation = "a" }));
+    var home: [128]u8 = undefined;
+    var transport: providers.testing.FakeTransport = .{ .gpa = std.testing.allocator };
+    defer transport.deinit();
+    var subject = try Store(@import("../openai/root.zig").chatgpt).init(gpa, io, &.{
+        .directories = .{ .working_directory = ".", .home = try testing.tmpHome(&home, tmp) },
+        .account = "openai-chatgpt",
+        .link = .{ .transport = transport.transport() },
+    });
+    defer subject.deinit();
+    try std.testing.expect(try subject.load());
+    var remote: Revocation = undefined;
+    var auth = (try subject.removeRegistrationLocked(true, &remote)).?;
+    defer auth.deinit();
+    try std.testing.expectEqual(.confirmed, remote);
+    try std.testing.expect(!subject.signedIn());
 }
 
 test "a committed sign-out prevents a stale refresh even if the file is absent" {

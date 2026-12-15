@@ -94,7 +94,7 @@ const Offered = struct {
                 }
                 return null;
             },
-            .messages, .codex, .responses, .tinker => {
+            .messages, .chatgpt, .codex, .responses, .tinker => {
                 const listed = catalog.lists[self.index];
                 while (self.position < listed.len) {
                     const merged = catalog.merge(self.index, &listed[self.position]);
@@ -241,8 +241,13 @@ fn offered(self: *const Catalog, index: usize) Offered {
 fn merge(self: *const Catalog, index: usize, listed: *const Model) ?Model {
     const row = &Account.table[index];
     const metadata = self.metadata.getPtrConst(row.metadata_provider.?);
-    const entry = metadata.lookup(listed) orelse return if (describes(listed)) listed.* else null;
-    if (!entry.offers(protocolOf(row))) return null;
+    const direct = switch (row.model_source) {
+        .chatgpt => true,
+        .messages, .codex, .responses, .tinker, .openrouter, .server => false,
+    };
+    const entry = metadata.lookup(listed) orelse
+        return if (direct or describes(listed)) listed.* else null;
+    if (!direct and !entry.offers(protocolOf(row))) return null;
     var merged = listed.*;
     const extra = &entry.model;
     if (merged.context_window == null) merged.context_window = extra.context_window;
@@ -286,15 +291,19 @@ pub fn setAccount(
     self.lists_unsaved.unset(index);
 }
 
-pub fn dropAccount(self: *Catalog, index: usize, scope: Scope) void {
+pub fn dropAccount(
+    self: *Catalog,
+    index: usize,
+    scope: enum { local, local_and_saved, forget },
+) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     self.gpa.free(self.lists[index]);
     self.lists[index] = &.{};
-    self.lists_unsaved.set(index);
     switch (scope) {
-        .local => return,
-        .local_and_saved => {},
+        .forget => return self.lists_unsaved.unset(index),
+        .local => return self.lists_unsaved.set(index),
+        .local_and_saved => self.lists_unsaved.set(index),
     }
     json_store.remove(self.gpa, self.io, &.{
         .path = self.models_path,

@@ -51,6 +51,7 @@ pub const FakeTransport = struct {
         status: std.http.Status = .ok,
         headers: []const std.http.Header = &.{},
         body: []const u8 = "",
+        reader: ?*std.Io.Reader = null,
         fail: ?Transport.Error = null,
         hold: ?*Hold = null,
         stall: ?*Stall = null,
@@ -102,7 +103,11 @@ pub const FakeTransport = struct {
         if (reply.fail) |err| return err;
         self.open_count += 1;
         self.reader = .fixed(reply.body);
-        return .{ .status = reply.status, .headers = reply.headers, .body = &self.reader };
+        return .{
+            .status = reply.status,
+            .headers = reply.headers,
+            .body = reply.reader orelse &self.reader,
+        };
     }
 
     fn close(ptr: *anyopaque) void {

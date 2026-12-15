@@ -51,9 +51,10 @@ const intro_text = blk: {
 };
 const escape_wait_ms = 50;
 const sign_in_prefix = "Sign in: ";
+const sign_out_prefix = "Sign out: ";
 const waiting_prefix = "Waiting messages: ";
 const work_title_bytes_max = @max(
-    sign_in_prefix.len + target_bytes_max,
+    @max(sign_in_prefix.len, sign_out_prefix.len) + target_bytes_max,
     waiting_prefix.len + std.fmt.count("{d}", .{std.math.maxInt(usize)}),
 );
 const target_bytes_max = bytes: {
@@ -183,6 +184,7 @@ const Mode = union(enum) {
     picker_fetch,
     page,
     sign_in: application.State.SignIn,
+    sign_out: u64,
     key: usize,
 };
 
@@ -476,7 +478,7 @@ fn reportProgramStatus(self: *App) !void {
 
 fn programStatus(self: *const App) ProgramStatus {
     return switch (self.work) {
-        .turn, .fetch => .working,
+        .turn, .sign_out, .fetch => .working,
         .sign_in => .sign_in,
         .idle => if (self.unseen) |unseen| switch (unseen) {
             .done => .done,
@@ -718,6 +720,7 @@ fn mode(self: *const App) Mode {
         .turn => |turn| .{ .turn = turn.operation },
         .fetch => unreachable,
         .sign_in => |sign_in| .{ .sign_in = sign_in },
+        .sign_out => |sign_out| .{ .sign_out = sign_out.operation },
     };
 }
 
@@ -866,6 +869,11 @@ fn caption(self: *App, now_ms: i64) ?ui.Caption {
             .controls = if (sign_in.callback) login_callback_controls else cancel_controls,
             .rows_max = Screen.editor_caption_rows_max,
         },
+        .sign_out => .{
+            .title = self.work_title[0..self.work_title_length],
+            .controls = reference.sign_out_controls,
+            .rows_max = Screen.editor_caption_rows_max,
+        },
         .key => .{
             .title = self.work_title[0..self.work_title_length],
             .controls = key_controls,
@@ -900,7 +908,7 @@ fn turnCaption(self: *App, now_ms: i64) ?ui.Caption {
 fn shownCommandTiming(self: *const App, now_ms: i64) ?application.ToolProgress.Timing {
     switch (self.mode()) {
         .turn => {},
-        .prompt, .picker, .picker_fetch, .page, .sign_in, .key => return null,
+        .prompt, .picker, .picker_fetch, .page, .sign_in, .sign_out, .key => return null,
     }
     const running = self.screen.runningCommand() orelse return null;
     const timing = running.timing orelse return null;
@@ -929,7 +937,7 @@ fn writeCommandTitle(
 fn waitingOf(work: *const application.State.Work) usize {
     return switch (work.*) {
         .turn => |turn| turn.waiting,
-        .idle, .sign_in, .fetch => 0,
+        .idle, .sign_in, .sign_out, .fetch => 0,
     };
 }
 fn applyBatch(self: *App, events: []const UiEvent) !bool {
@@ -1085,7 +1093,12 @@ fn adopt(self: *App, value: *const application.State) void {
     self.work = value.work;
     self.offer = value.offer;
     switch (value.work) {
-        .sign_in => |*sign_in| self.setSignInTitle(sign_in.account, serverText(&sign_in.server)),
+        .sign_in => |*sign_in| self.setAccountTitle(
+            sign_in_prefix,
+            sign_in.account,
+            serverText(&sign_in.server),
+        ),
+        .sign_out => |sign_out| self.setAccountTitle(sign_out_prefix, sign_out.account, null),
         .turn => |turn| {
             const title = if (turn.waiting == 1)
                 std.fmt.bufPrint(&self.work_title, "Waiting message", .{})
@@ -1096,10 +1109,15 @@ fn adopt(self: *App, value: *const application.State) void {
         .idle, .fetch => {},
     }
 }
-fn setSignInTitle(self: *App, account: usize, server: ?[]const u8) void {
+fn setAccountTitle(
+    self: *App,
+    comptime prefix: []const u8,
+    account: usize,
+    server: ?[]const u8,
+) void {
     const title = std.fmt.bufPrint(
         &self.work_title,
-        sign_in_prefix ++ "{f}",
+        prefix ++ "{f}",
         .{format.Target{ .account = account, .server = server }},
     ) catch unreachable;
     self.work_title_length = title.len;
@@ -1115,7 +1133,7 @@ fn send(self: *App, value: *const application.Command) !application.Response {
 fn submit(self: *App) !void {
     switch (self.mode()) {
         .key => |account| return self.submitKey(account),
-        .prompt, .turn, .picker, .picker_fetch, .page, .sign_in => {},
+        .prompt, .turn, .picker, .picker_fetch, .page, .sign_in, .sign_out => {},
     }
     const confirmed = self.armed(.message);
     self.confirmation = null;
@@ -1136,7 +1154,7 @@ fn submit(self: *App) !void {
         else
             try self.submitDuringTurn(text),
         .prompt => if (confirmed) try self.sendMessage(text) else try self.submitLine(text),
-        .picker, .picker_fetch, .page, .key => unreachable,
+        .picker, .picker_fetch, .page, .sign_out, .key => unreachable,
     }
 }
 fn submitKey(self: *App, account: usize) !void {
@@ -1178,7 +1196,7 @@ fn openKeyStep(self: *App, account: usize, server: ?application.ServerName) !voi
     try editor.insert(self.controller.readKey(&target) orelse "");
     self.key_step = .{ .account = account, .server = server, .draft = self.screen.editor };
     self.screen.editor = editor;
-    self.setSignInTitle(account, serverText(&self.key_step.?.server));
+    self.setAccountTitle(sign_in_prefix, account, serverText(&self.key_step.?.server));
 }
 fn serverText(server: *const ?application.ServerName) ?[]const u8 {
     return if (server.*) |*name| name.text() else null;
@@ -1229,6 +1247,7 @@ fn sendMessage(self: *App, line: []const u8) !void {
     const value: application.Command = switch (self.mode()) {
         .turn => |operation| .{ .wait_message = .{ .operation = operation, .text = line } },
         .prompt, .picker, .picker_fetch, .page, .sign_in, .key => .{ .send_message = line },
+        .sign_out => unreachable,
     };
     const response = try self.send(&value);
     const refusal = response.refusal orelse return self.clearDraft();
@@ -1505,7 +1524,7 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
     const current = self.mode();
     if (exit == .ctrl_d and current != .prompt) self.ctrl_d_ms_last = self.nowMs();
     const editing = switch (current) {
-        .prompt, .turn, .sign_in, .key => true,
+        .prompt, .turn, .sign_in, .sign_out, .key => true,
         .picker, .picker_fetch, .page => false,
     };
     if (exit == .ctrl_c and editing and !self.draftEmpty()) {
@@ -1528,7 +1547,7 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
             }
             return self.cancelWork(operation);
         },
-        .prompt, .picker, .picker_fetch, .page, .sign_in, .key => {},
+        .prompt, .picker, .picker_fetch, .page, .sign_in, .sign_out, .key => {},
     };
     switch (current) {
         .prompt => switch (exit) {
@@ -1538,7 +1557,7 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
         },
         .picker => try self.backFlow(),
         .picker_fetch => try self.cancelFetch(),
-        .turn => |operation| try self.cancelWork(operation),
+        .turn, .sign_out => |operation| try self.cancelWork(operation),
         .sign_in => |sign_in| try self.cancelWork(sign_in.operation),
         .key => |account| try self.cancelKeyStep(account),
         .page => self.screen.closePage(),
@@ -1563,14 +1582,14 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
                         .prompt => try self.takeOffer(),
                         .turn => |operation| try self.returnMessages(operation),
                         .sign_in, .key => {},
-                        .picker, .picker_fetch, .page => unreachable,
+                        .picker, .picker_fetch, .page, .sign_out => unreachable,
                     },
                     'k' => switch (self.mode()) {
                         .turn => |operation| if (self.shownCommandTiming(self.nowMs()) != null) {
                             _ = try self.send(&.{ .stop_command = operation });
                         },
                         .prompt, .sign_in, .key => {},
-                        .picker, .picker_fetch, .page => unreachable,
+                        .picker, .picker_fetch, .page, .sign_out => unreachable,
                     },
                     else => {},
                 },
@@ -1619,6 +1638,7 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
                 => {},
             }
         },
+        .sign_out => _ = try self.editKey(event),
         .picker_fetch => {},
         .page => {
             const page = self.screen.activePage() orelse return;
@@ -3476,6 +3496,51 @@ test "a sign-in shows its URL, and a pasted callback line reaches its listener" 
     });
 }
 
+test "ChatGPT sign-in explains how to repair an invalid entry and preserves the file" {
+    const store = "{\"openai-chatgpt\":{}}";
+    var rig: Rig = undefined;
+    try rig.init(&.{ .store = store, .window = .{ .columns = 220, .rows = 40 } });
+    defer rig.deinit();
+    try rig.waitFor(&.{.{ .text = "Sign in · ↑/↓" }});
+    try rig.keys(core.text.repeat("\x1b[B", accounts.testing.openai_chatgpt) ++ "\r");
+    try rig.waitFor(&.{.{
+        .text = "The openai-chatgpt entry in ~/.drinky/auth.json is invalid. " ++
+            "Close all Drinky instances before you edit the file. Back up the file. " ++
+            "Rename only that key to an unused name. Reopen Drinky and retry /login.",
+    }});
+    var buffer: [store.len + 1]u8 = undefined;
+    const saved = try rig.tmp.dir.readFile(std.testing.io, ".drinky/auth.json", &buffer);
+    try std.testing.expectEqualStrings(store, saved);
+}
+
+test "ChatGPT keeps a stray paste in the editor and accepts a matching denial" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(&.{ .window = .{ .columns = 200, .rows = 40 } });
+    defer rig.deinit();
+    try rig.startLoginOf(accounts.testing.openai_chatgpt);
+    const url = try rig.authorizationUrl();
+    defer gpa.free(url);
+    const state = try urlParameter(url, "state");
+    const query = try gpa.print("code=a&client_id=b&state={s}", .{state});
+    defer gpa.free(query);
+    for ([_][]const u8{ query, "/auth/callback?code=a&client_id=b&state=other" }) |line| {
+        try rig.keys(line);
+        try rig.waitFor(&.{.{ .editor = line }});
+        try rig.keys("\r");
+        try rig.waitFor(&.{
+            .{ .status = "The line is not the callback URL for the sign-in to openai-chatgpt." },
+            .{ .editor = line },
+        });
+        try rig.keys("\x03");
+        try rig.waitFor(&.{.{ .editor = "" }});
+    }
+    const denial = try gpa.print("/auth/callback?error=access_denied&state={s}\r", .{state});
+    defer gpa.free(denial);
+    try rig.keys(denial);
+    try rig.waitFor(&.{ .{ .text = denied_login_event }, .{ .editor = "" } });
+}
+
 test "an unsaved OAuth login reports a failure and opens no model step" {
     const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
@@ -4352,6 +4417,116 @@ test "Esc on the models of an author returns to the author step at that author" 
         .{ .text = "Author: openrouter · " },
         .{ .text = " > openai · " },
     });
+}
+
+test "typing in the batch that ends logout keeps the ChatGPT warning even after a release" {
+    try expectLogoutBatch(.removed, .bad_request);
+    try expectLogoutBatch(.released_stale, .bad_request);
+}
+
+test "typing in the batch that ends logout keeps the local failure and the revocation result" {
+    try expectLogoutBatch(.failed, .bad_request);
+    try expectLogoutBatch(.failed, .ok);
+}
+
+fn expectLogoutBatch(
+    local: enum { removed, released_stale, failed },
+    status: std.http.Status,
+) !void {
+    const account = accounts.testing.openai_chatgpt;
+    const io = std.testing.io;
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .store = accounts.testing.ChatGpt.saved(.{ .generation = "old" }),
+        .keys = &.{.{ "openai", "fallback" }},
+        .replies = &.{.{ .status = status, .hold = &hold }},
+    });
+    defer rig.deinit();
+    defer hold.released.set(io);
+    if (local == .failed) rig.clock.vtable.dirRename = application.testing.refuseCredentialRename;
+    const response = try rig.app.send(&.{ .sign_out = .{ .account = account } });
+    try std.testing.expect(response.operation != null);
+    try hold.reached.wait(io);
+    if (local == .released_stale) {
+        const path = try std.testing.allocator.print("{s}/.drinky/auth.json", .{rig.directory});
+        defer std.testing.allocator.free(path);
+        try accounts.json_store.remove(std.testing.allocator, io, &.{
+            .path = path,
+            .key = accounts.Account.table[account].id,
+        });
+    }
+    hold.released.set(io);
+    _ = try rig.app.applyBatch(&.{
+        try rig.app.queue.getOne(rig.clock.io()),
+        .{ .keys = try std.testing.allocator.dupe(u8, "x") },
+    });
+    try std.testing.expect(rig.app.work == .idle);
+    try rig.app.refresh();
+    try rig.expectSees(&.{.{ .editor = "x" }});
+    const removed = "Drinky signed out of openai-chatgpt.";
+    switch (local) {
+        .removed => try rig.expectSees(&.{.{ .text = removed }}),
+        .released_stale => try rig.expectSees(&.{
+            .{ .text = "This instance released only the old registration for openai-chatgpt." },
+            .{ .absent = removed },
+        }),
+        .failed => try rig.expectSees(&.{
+            .{ .status = "Model: openai-chatgpt/none" },
+            .{ .text = "could not remove the local registration for openai-chatgpt" },
+            .{ .text = "because of error AccessDenied." },
+            .{ .absent = removed },
+        }),
+    }
+    const warning = "Drinky cannot confirm revocation.";
+    const disconnect = "You can disconnect in ChatGPT Settings.";
+    if (status == .ok) {
+        try rig.expectSees(&.{
+            .{ .text = "Drinky confirmed revocation." },
+            .{ .absent = warning },
+            .{ .absent = disconnect },
+        });
+    } else try rig.expectSees(&.{ .{ .text = warning }, .{ .text = disconnect } });
+}
+
+test "Ctrl+C clears the draft before it stops revocation and Esc and Ctrl+D keep the draft" {
+    const logout_caption = "Sign out: openai-chatgpt · Esc: Stop remote revocation";
+    for ([_][]const u8{ "\x1b", "\x03", "\x04" }) |exit| {
+        const clear = exit[0] == '\x03';
+        var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
+        var rig: Rig = undefined;
+        try rig.init(&.{
+            .store = accounts.testing.ChatGpt.saved(.{ .generation = "old" }),
+            .window = .{ .columns = 80, .rows = 30 },
+            .replies = &.{.{ .stall = &stall }},
+        });
+        defer rig.deinit();
+        try rig.waitFor(&.{.{ .status = "Model: openai-chatgpt/none" }});
+        try rig.keys("/logout\r");
+        try rig.waitFor(&.{.{ .text = "Sign out · ↑/↓" }});
+        try rig.keys("\r");
+        try stall.reached.wait(std.testing.io);
+        try rig.waitFor(&.{.{ .text = logout_caption }});
+        try rig.keys("Draft.");
+        try rig.waitFor(&.{.{ .editor = "Draft." }});
+        if (clear) {
+            try rig.keys(exit);
+            try rig.waitFor(&.{ .{ .editor = "" }, .{ .text = logout_caption } });
+        }
+        try rig.keys(exit);
+        try rig.waitFor(&.{
+            .{ .text = "Sign in · ↑/↓" },
+            .{ .text = "Drinky cannot confirm revocation." },
+            .{ .text = "You can disconnect in ChatGPT Settings." },
+        });
+        try std.testing.expect(stall.canceled);
+        try rig.keys("\x1b");
+        try rig.waitFor(&.{
+            .{ .absent = "Sign in · ↑/↓" },
+            .{ .editor = if (clear) "" else "Draft." },
+        });
+    }
 }
 
 test "/logout signs out of the chosen account and hands the session to the next one" {

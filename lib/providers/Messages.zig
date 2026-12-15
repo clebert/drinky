@@ -135,7 +135,7 @@ const Breakpoints = struct {
 const vtable: Dialect.VTable = .{
     .prepare = prepare,
     .failure = failure,
-    .quota = quota,
+    .readHead = readHead,
     .reset = reset,
     .decode = decode,
 };
@@ -408,13 +408,13 @@ fn failure(
     return failed.failure(arena, &parsed);
 }
 
-fn quota(
+fn readHead(
     ptr: *anyopaque,
-    headers: []const std.http.Header,
+    reply: *const Transport.Reply,
     now_seconds: i64,
-) ?core.Provider.Quota {
+) error{OutOfMemory}!?core.Provider.Quota {
     _ = ptr;
-    return parseQuota(headers, now_seconds);
+    return parseQuota(reply.headers, now_seconds);
 }
 
 fn reset(ptr: *anyopaque) void {

@@ -369,6 +369,7 @@ test "the sandbox of a worktree holds its root, its Git directory, caches, and D
         try tree.path("home/.drinky/auth.json"),
         try tree.path("home/.drinky/auth.json.lock"),
         try tree.path("home/.drinky/auth.json.anthropic-claude.lock"),
+        try tree.path("home/.drinky/auth.json.openai-chatgpt.lock"),
         try tree.path("home/.drinky/auth.json.openai-codex.lock"),
         try tree.path("home/.drinky/auth.json.xai-grok.lock"),
         try tree.path("home/.drinky/config.json"),

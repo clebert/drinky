@@ -15,6 +15,7 @@ const tmp_root = ".zig-cache/tmp/";
 pub const anthropic_claude = Account.index("anthropic-claude").?;
 pub const anthropic_console = Account.index("anthropic-console").?;
 pub const anthropic = Account.index("anthropic").?;
+pub const openai_chatgpt = Account.index("openai-chatgpt").?;
 pub const openai_codex = Account.index("openai-codex").?;
 pub const openai = Account.index("openai").?;
 pub const xai_grok = Account.index("xai-grok").?;
@@ -88,7 +89,7 @@ pub const FakeLoopback = struct {
     fn receive(
         ptr: *anyopaque,
         gpa: std.mem.Allocator,
-        expected_state: []const u8,
+        expected: *const oauth.callback.Expected,
     ) oauth.callback.Loopback.ReceiveError!oauth.callback.Redirect {
         const self: *FakeLoopback = @ptrCast(@alignCast(ptr));
         for (0..replays_max) |_| {
@@ -104,7 +105,7 @@ pub const FakeLoopback = struct {
             };
             if (try oauth.callback.redirectOf(gpa, &.{
                 .request_line = request_line,
-                .expected_state = expected_state,
+                .expected = expected,
             })) |redirect| return redirect;
         }
         return error.CallbackTimeout;
@@ -238,6 +239,14 @@ fn render(writer: *std.Io.Writer, event: *const Registry.Event) std.Io.Writer.Er
                 .memory_only => try writer.print("login_ended:{s}:memory_only", .{id}),
             } else |err| try writer.print("login_ended:{s}:failed:{t}", .{ id, err });
         },
+        .logout_ended => |ended| {
+            const id = Account.table[ended.account].id;
+            if (ended.outcome.local) |release|
+                try writer.print("logout_ended:{s}:{t}", .{ id, release })
+            else |err|
+                try writer.print("logout_ended:{s}:failed:{t}", .{ id, err });
+            try writer.print(":{t}", .{ended.outcome.remote});
+        },
         .fetch_ended => |ended| {
             try writer.writeAll("fetch_ended:");
             try writeTarget(writer, ended.account, &ended.server);
@@ -323,3 +332,62 @@ pub fn metadataDocument(comptime id: []const u8, comptime protocol: []const u8) 
         "\"capabilities\":{\"tools\":{\"supported\":true}},\"limit\":{\"context\":1}," ++
         "\"api\":{\"" ++ protocol ++ "\":{}}}}}";
 }
+
+pub const ChatGpt = struct {
+    const modulus =
+        "sQuPlqCA4B24lFlmtGce1ltAjYIIARqd_qAnOSuRB6IjPWSPKyz6MWWQqw_50TPElpcLPHFx1ozgCN90" ++
+        "SNzcEZx6ujRmIzhgQcz6lx1PVjD10eLzCnPoY_VrnlX-cKwUTjFry32ovHOwXqgzk7YMy7wylpizbGnI" ++
+        "8lNtq0UGvW1dwgwpLjxRmnBy3SIrkJoWmlSqGm-x3Y78WepJAk3CicBJbhdehwK47NV4X5wNMZRL5dRs" ++
+        "30cuFRmBEz1uUMGUR4QSWtgZrI_6sCqangeGFCzADwS9cTaSQ-eEtagDm-HyNpDjYB0dNO6vOJGbu38K" ++
+        "vUMyj-vMO1kg4E1D0bW8jw";
+    const exponent =
+        "YQn2JNhKawy_S8iIq57N3y3a_vTjkD9Xk-WSOhqv_mAXMqI4erDHXWXO2oQCKHFYcjXNuc5wV-mVLifU" ++
+        "I8-ya5C6D--CgBF5aPeB7mvpPVPOmMDs97C6EnfFCd8WfAlFg-pArCNu5gP_CpLk2jRxZQX9MF_4EBcX" ++
+        "RgMGXFaUMCShYNB8v2Sa-otS0kradfA7wvYpCcG5pqW2tOdwODhNIGk7n66NoNTKhuWkomiH8YG1AeXx" ++
+        "tMlFgxsJa6tiPq7GgOvAzDzReram8beap7WPwvAsV5HS3m6Vd02vBzWDNCU9E0vEzBSA595sjdFAj5Ry" ++
+        "YUH1lr-slPC4R2orqB3TIQ";
+    pub const keys =
+        "{\"keys\":[{\"kid\":\"test\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\"," ++
+        "\"e\":\"AQAB\",\"n\":\"" ++ modulus ++ "\"}]}";
+
+    pub fn issue(gpa: std.mem.Allocator, nonce: []const u8) ![]u8 {
+        const claims = try std.json.Stringify.valueAlloc(gpa, .{
+            .iss = "https://auth.openai.com",
+            .aud = "issued",
+            .sub = "subject",
+            .exp = 4102444800,
+            .nonce = nonce,
+        }, .{});
+        defer gpa.free(claims);
+        const encoder = std.base64.url_safe_no_pad.Encoder;
+        var payload: [512]u8 = undefined;
+        const message = try gpa.print("eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.{s}", .{
+            encoder.encode(&payload, claims),
+        });
+        defer gpa.free(message);
+        var block: [256]u8 = @splat(0xff);
+        @memcpy(block[0..2], "\x00\x01");
+        _ = try std.fmt.hexToBytes(block[204..224], "003031300d060960864801650304020105000420");
+        std.crypto.hash.sha2.Sha256.hash(message, block[224..], .{});
+        var bytes: [256]u8 = undefined;
+        try std.base64.url_safe_no_pad.Decoder.decode(&bytes, modulus);
+        const field = try std.crypto.ff.Modulus(2048).fromBytes(&bytes, .big);
+        const value = try std.crypto.ff.Modulus(2048).Fe.fromBytes(field, &block, .big);
+        try std.base64.url_safe_no_pad.Decoder.decode(&bytes, exponent);
+        const signature = try field.powWithEncodedExponent(value, &bytes, .big);
+        try signature.toBytes(&bytes, .big);
+        return gpa.print("{s}.{s}", .{ message, encoder.encode(&payload, &bytes) });
+    }
+
+    pub fn saved(comptime options: struct {
+        client: []const u8 = "issued",
+        subject: []const u8 = "subject",
+        generation: []const u8,
+    }) []const u8 {
+        return "{\"openai-chatgpt\":{\"client_id\":\"" ++ options.client ++
+            "\",\"subject\":\"" ++ options.subject ++
+            "\",\"access\":\"access-" ++ options.generation ++
+            "\",\"refresh\":\"refresh-" ++ options.generation ++
+            "\",\"scope\":\"chatgpt.tokens.use.direct\",\"expires_ms\":4102444800000}}";
+    }
+};

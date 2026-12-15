@@ -117,6 +117,7 @@ pub const Failure = struct {
         unauthorized,
         rate_limited,
         quota_exhausted,
+        usage_limit_reached,
         overloaded,
         invalid_request,
         context_overflow,
@@ -129,6 +130,7 @@ pub const Failure = struct {
         interrupted,
         sign_in_required,
         credential_storage,
+        client_configuration,
     };
 
     pub fn dupe(self: *const Failure, gpa: std.mem.Allocator) error{OutOfMemory}!Failure {

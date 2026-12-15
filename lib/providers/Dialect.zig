@@ -22,11 +22,12 @@ pub const VTable = struct {
         arena: std.mem.Allocator,
         failed: *const Failed,
     ) error{OutOfMemory}!core.Provider.Failure,
-    quota: *const fn (
+    keepDetailsOnRejection: ?*const fn (ptr: *anyopaque) bool = null,
+    readHead: *const fn (
         ptr: *anyopaque,
-        headers: []const std.http.Header,
+        reply: *const Transport.Reply,
         now_seconds: i64,
-    ) ?core.Provider.Quota,
+    ) error{OutOfMemory}!?core.Provider.Quota,
     reset: *const fn (ptr: *anyopaque) void,
     decode: *const fn (
         ptr: *anyopaque,
@@ -153,12 +154,17 @@ pub fn failure(
     return self.vtable.failure(self.ptr, arena, failed);
 }
 
-pub fn quota(
+pub fn keepDetailsOnRejection(self: Dialect) bool {
+    const keep = self.vtable.keepDetailsOnRejection orelse return false;
+    return keep(self.ptr);
+}
+
+pub fn readHead(
     self: Dialect,
-    headers: []const std.http.Header,
+    reply: *const Transport.Reply,
     now_seconds: i64,
-) ?core.Provider.Quota {
-    return self.vtable.quota(self.ptr, headers, now_seconds);
+) error{OutOfMemory}!?core.Provider.Quota {
+    return self.vtable.readHead(self.ptr, reply, now_seconds);
 }
 
 pub fn reset(self: Dialect) void {

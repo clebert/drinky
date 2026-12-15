@@ -106,9 +106,24 @@ pub fn restore(self: *Transcript, saved: *const Saved) error{OutOfMemory}!void {
 }
 
 pub fn replaceEvent(self: *Transcript, index: usize, event: *const Record.Event) !void {
-    const entry = &self.list.items[index];
-    try entry.record.replaceEvent(self.gpa, event);
-    entry.revision +%= 1;
+    try self.list.items[index].record.replaceEvent(self.gpa, event);
+    self.revise(index);
+}
+
+pub fn replaceAuthorization(
+    self: *Transcript,
+    index: usize,
+    authorization: *const Record.Authorization,
+) !void {
+    const record = &self.list.items[index].record;
+    const next = try Record.init(self.gpa, record.id, &.{ .authorization = authorization.* });
+    record.deinit(self.gpa);
+    record.* = next;
+    self.revise(index);
+}
+
+fn revise(self: *Transcript, index: usize) void {
+    self.list.items[index].revision +%= 1;
     self.dirty_from = @min(self.dirty_from, index);
 }
 

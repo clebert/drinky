@@ -63,9 +63,9 @@ pub const Credential = union(enum) {
     key,
 };
 
-pub const Login = enum { claude, console, chatgpt, grok };
+pub const Login = enum { claude, console, chatgpt, codex, grok };
 
-const ModelSource = enum { messages, codex, responses, tinker, openrouter, server };
+const ModelSource = enum { messages, chatgpt, codex, responses, tinker, openrouter, server };
 
 const Usage = union(enum) {
     none,
@@ -80,6 +80,7 @@ const openrouter_credits_url = "https://openrouter.ai/api/v1/credits";
 const deepseek_balance_url = "https://api.deepseek.com/user/balance";
 
 const anthropic_base_url = "https://api.anthropic.com/v1";
+const openai_base_url = "https://api.openai.com/v1";
 const tinker_base_url = "https://tinker.thinkingmachines.dev/services/tinker-prod/anthropic/api/v1";
 
 pub const table = [_]Account{
@@ -111,6 +112,18 @@ pub const table = [_]Account{
         .usage = .none,
     },
     .{
+        .id = "openai-chatgpt",
+        .vendor = .openai,
+        .dialect = .{ .responses = .{
+            .base_url = .{ .fixed = openai_base_url },
+            .switches = .{ .chatgpt = true },
+        } },
+        .credential = .{ .login = .chatgpt },
+        .model_source = .chatgpt,
+        .metadata_provider = .openai_chatgpt,
+        .usage = .head,
+    },
+    .{
         .id = "openai-codex",
         .vendor = .openai,
         .dialect = .{ .responses = .{
@@ -118,7 +131,7 @@ pub const table = [_]Account{
             .codex = true,
             .switches = .{ .system_message = true },
         } },
-        .credential = .{ .login = .chatgpt },
+        .credential = .{ .login = .codex },
         .model_source = .codex,
         .metadata_provider = .openai_codex,
         .usage = .head,
@@ -127,7 +140,7 @@ pub const table = [_]Account{
         .id = "openai",
         .vendor = .openai,
         .dialect = .{ .responses = .{
-            .base_url = .{ .fixed = "https://api.openai.com/v1" },
+            .base_url = .{ .fixed = openai_base_url },
             .switches = .{ .system_message = true },
         } },
         .credential = .key,
@@ -213,7 +226,8 @@ comptime {
         const fetchable = switch (row.model_source) {
             .messages => row.dialect == .messages and
                 (row.credential == .key or login == .claude or login == .console),
-            .codex => login == .chatgpt,
+            .chatgpt => login == .chatgpt,
+            .codex => login == .codex,
             .responses => row.credential == .key or login == .grok,
             .tinker => row.dialect == .messages and row.credential == .key,
             .openrouter, .server => row.credential == .key,
@@ -225,7 +239,7 @@ comptime {
             @compileError("Only an OpenRouter row can take the OpenRouter model list.");
         }
         const merged = switch (row.model_source) {
-            .messages, .codex, .responses, .tinker => true,
+            .messages, .chatgpt, .codex, .responses, .tinker => true,
             .openrouter, .server => false,
         };
         if (merged != (row.metadata_provider != null)) {
@@ -255,7 +269,7 @@ pub fn index(id: []const u8) ?usize {
 pub fn hostsServers(self: *const Account) bool {
     return switch (self.model_source) {
         .server => true,
-        .messages, .codex, .responses, .tinker, .openrouter => false,
+        .messages, .chatgpt, .codex, .responses, .tinker, .openrouter => false,
     };
 }
 
@@ -284,7 +298,8 @@ test "a key uses its models.dev provider id and a login names its route or produ
             .login => |flow| switch (flow) {
                 .claude => "anthropic-claude",
                 .console => "anthropic-console",
-                .chatgpt => "openai-codex",
+                .chatgpt => "openai-chatgpt",
+                .codex => "openai-codex",
                 .grok => "xai-grok",
             },
         };
@@ -295,7 +310,8 @@ test "a key uses its models.dev provider id and a login names its route or produ
             },
             .login => |flow| switch (flow) {
                 .claude, .console => "anthropic",
-                .chatgpt => "openai-codex",
+                .chatgpt => "openai-chatgpt",
+                .codex => "openai-codex",
                 .grok => "xai",
             },
         };
@@ -304,7 +320,7 @@ test "a key uses its models.dev provider id and a login names its route or produ
         const named: ?[]const u8 = if (account.metadata_provider) |known| known.id() else null;
         try std.testing.expectEqualDeep(provider, named);
     }
-    try std.testing.expectEqual(@as(usize, 11), table.len);
+    try std.testing.expectEqual(@as(usize, 12), table.len);
     try std.testing.expect(index("anthropic_claude") == null);
     try std.testing.expect(index("anthropic-claude/claude-fable-5-1") == null);
     try std.testing.expect(index("") == null);
@@ -325,7 +341,7 @@ test "each Responses row takes the switches of its vendor, and only openai-codex
             .anthropic, .openai, .xai, .deepseek, .thinkingmachines, .server => false,
         };
         const system_message = switch (account.vendor) {
-            .openai => true,
+            .openai => account.model_source != .chatgpt,
             .anthropic, .xai, .openrouter, .deepseek, .thinkingmachines, .server => false,
         };
         const empty_message = switch (account.vendor) {
@@ -333,6 +349,7 @@ test "each Responses row takes the switches of its vendor, and only openai-codex
             .anthropic, .openai, .xai, .openrouter, .deepseek, .thinkingmachines => false,
         };
         const switches = options.switches;
+        try std.testing.expectEqual(account.model_source == .chatgpt, switches.chatgpt);
         try std.testing.expectEqual(plain, switches.plain_reasoning);
         try std.testing.expectEqual(routed, switches.require_parameters);
         try std.testing.expectEqual(system_message, switches.system_message);
@@ -356,7 +373,7 @@ test "a usage source belongs to the plan and the pool accounts alone" {
     for (&table) |*account| {
         const expected: std.meta.Tag(Usage) = switch (account.credential) {
             .login => |flow| switch (flow) {
-                .claude, .chatgpt => .head,
+                .claude, .chatgpt, .codex => .head,
                 .console => .none,
                 .grok => .xai_billing,
             },

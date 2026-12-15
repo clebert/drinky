@@ -24,7 +24,7 @@ pub const Prompt = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        showAuthorization: *const fn (ptr: *anyopaque, url: []const u8) error{OutOfMemory}!void,
+        showAuthorization: *const fn (ptr: *anyopaque, wait: *const Wait) error{OutOfMemory}!void,
         showDeviceCode: *const fn (
             ptr: *anyopaque,
             url: []const u8,
@@ -33,8 +33,8 @@ pub const Prompt = struct {
         showBrowserLaunchFailed: *const fn (ptr: *anyopaque) void,
     };
 
-    fn showAuthorization(self: Prompt, url: []const u8) error{OutOfMemory}!void {
-        return self.vtable.showAuthorization(self.ptr, url);
+    fn showAuthorization(self: Prompt, wait: *const Wait) error{OutOfMemory}!void {
+        return self.vtable.showAuthorization(self.ptr, wait);
     }
 
     fn showDeviceCode(self: Prompt, url: []const u8, code: []const u8) error{OutOfMemory}!void {
@@ -104,10 +104,10 @@ pub const Context = struct {
     loopback: callback.Loopback,
 };
 
-const Wait = struct {
+pub const Wait = struct {
     url: []const u8,
     port: u16,
-    expected_state: []const u8,
+    expected: callback.Expected,
 };
 
 pub fn Poll(comptime Result: type) type {
@@ -153,12 +153,12 @@ pub fn receive(
     try context.loopback.listen(wait.port);
     defer context.loopback.close();
 
-    try context.prompt.showAuthorization(wait.url);
+    try context.prompt.showAuthorization(wait);
     const launched = try context.browser.launch(wait.url);
     defer if (launched) context.browser.reap();
     if (!launched) context.prompt.showBrowserLaunchFailed();
 
-    return context.loopback.receive(gpa, wait.expected_state);
+    return context.loopback.receive(gpa, &wait.expected);
 }
 
 pub fn poll(
@@ -251,9 +251,9 @@ const Fake = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn showAuthorization(ptr: *anyopaque, url: []const u8) error{OutOfMemory}!void {
+    fn showAuthorization(ptr: *anyopaque, wait: *const Wait) error{OutOfMemory}!void {
         const self = of(ptr);
-        self.url_shown = url;
+        self.url_shown = wait.url;
         self.authorization_count += 1;
         if (self.authorization_fails) return error.OutOfMemory;
     }
@@ -296,7 +296,7 @@ const Fake = struct {
     fn receiveRedirect(
         ptr: *anyopaque,
         gpa: std.mem.Allocator,
-        _: []const u8,
+        _: *const callback.Expected,
     ) callback.Loopback.ReceiveError!callback.Redirect {
         const self = of(ptr);
         self.received_while_browser_running = self.browser_running;
@@ -324,7 +324,7 @@ const Fake = struct {
 const test_wait: Wait = .{
     .url = "https://example.test/authorize",
     .port = 53692,
-    .expected_state = "state",
+    .expected = .{ .state = "state" },
 };
 
 fn expectReceived(fake: *Fake) !void {

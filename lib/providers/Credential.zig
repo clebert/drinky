@@ -28,6 +28,7 @@ pub const Error = error{
     Rejected,
     Network,
     CredentialStoreFailed,
+    InvalidClientConfiguration,
 };
 
 pub fn token(self: Credential, gpa: std.mem.Allocator) Error!?Token {

@@ -17,6 +17,7 @@ pub const Error = providers.Transport.Error || error{
     TokenServiceUnavailable,
     TokenResponseTooLarge,
     TokenGrantRejected,
+    InvalidClientConfiguration,
     TokenRequestFailed,
     AuthorizationPending,
     SlowDown,
@@ -72,25 +73,31 @@ const BearerOptions = struct {
 
 const Field = struct {
     name: []const u8,
-    value: []const u8,
+    value: ?[]const u8,
 };
 
-const FetchError = Error || std.Io.Reader.ShortError;
+pub const RegistrationError = Error || error{InvalidGrant};
+
+const FetchError = RegistrationError || std.Io.Reader.ShortError;
 
 const TimedError = FetchError || error{ Timeout, Canceled, ConcurrencyUnavailable };
 
 const Fetch = struct {
+    method: std.http.Method = .POST,
     url: []const u8,
     content_type: ?[]const u8 = null,
     body: []const u8 = "",
     authorization: ?[]const u8 = null,
     error_body: ErrorBody = .generic,
 
-    const ErrorBody = enum { generic, oauth, device };
+    const ErrorBody = enum { generic, oauth, registration, device };
 };
 
 const Code = enum {
     invalid_grant,
+    invalid_refresh_token,
+    token_expired,
+    invalid_client,
     refresh_token_expired,
     refresh_token_reused,
     refresh_token_invalidated,
@@ -107,25 +114,38 @@ const PostOptions = struct {
     body: []const u8,
 };
 
-const DeviceOptions = struct {
+const FormOptions = struct {
     url: []const u8,
     body: []const u8,
 };
 
 pub fn pkce(io: std.Io) Pkce {
-    var result: Pkce = undefined;
-    randomToken(io, &result.verifier);
-    randomToken(io, &result.state);
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(&result.verifier, &digest, .{});
-    _ = std.base64.url_safe_no_pad.Encoder.encode(&result.challenge, &digest);
-    return result;
+    var seeds: [2][seed_len]u8 = undefined;
+    for (&seeds) |*seed| io.random(seed);
+    return encodePkce(&seeds);
 }
 
-fn randomToken(io: std.Io, out: *[encoded_len]u8) void {
-    var seed: [seed_len]u8 = undefined;
-    io.random(&seed);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(out, &seed);
+pub fn registrationSecrets(io: std.Io) std.Io.RandomSecureError!struct { Pkce, [encoded_len]u8 } {
+    var seeds: [3][seed_len]u8 = undefined;
+    try io.randomSecure(std.mem.asBytes(&seeds));
+    return .{ encodePkce(seeds[0..2]), encodeToken(&seeds[2]) };
+}
+
+fn encodePkce(seeds: *const [2][seed_len]u8) Pkce {
+    const verifier = encodeToken(&seeds[0]);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&verifier, &digest, .{});
+    return .{
+        .verifier = verifier,
+        .challenge = encodeToken(&digest),
+        .state = encodeToken(&seeds[1]),
+    };
+}
+
+fn encodeToken(seed: *const [seed_len]u8) [encoded_len]u8 {
+    var token: [encoded_len]u8 = undefined;
+    _ = std.base64.url_safe_no_pad.Encoder.encode(&token, seed);
+    return token;
 }
 
 pub fn parseJson(
@@ -142,6 +162,17 @@ pub fn parseReply(gpa: std.mem.Allocator, options: *const ReplyOptions) Error!Re
     const parsed = try parseJson(gpa, options.body);
     defer parsed.deinit();
     const object = providers.json.object(&parsed.value) orelse return error.BadTokenResponse;
+    return readReply(gpa, object, &.{
+        .now_ms = options.now_ms,
+        .refresh_kept = options.refresh_kept,
+    });
+}
+
+pub fn readReply(
+    gpa: std.mem.Allocator,
+    object: *const std.json.ObjectMap,
+    options: *const struct { now_ms: i64, refresh_kept: []const u8 = "" },
+) Error!Reply {
     const access = providers.json.string(object.getPtr("access_token")) orelse
         return error.MissingAccessToken;
     const refresh = providers.json.string(object.getPtr("refresh_token")) orelse
@@ -173,11 +204,12 @@ pub fn expiresAt(lifetime: *const Lifetime) ?i64 {
 pub fn formBody(gpa: std.mem.Allocator, fields: []const Field) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    for (fields, 0..) |field, index| {
-        if (index != 0) out.writer.writeByte('&') catch return error.OutOfMemory;
+    for (fields) |field| {
+        const value = field.value orelse continue;
+        if (out.written().len != 0) out.writer.writeByte('&') catch return error.OutOfMemory;
         percentEncode(&out.writer, field.name) catch return error.OutOfMemory;
         out.writer.writeByte('=') catch return error.OutOfMemory;
-        percentEncode(&out.writer, field.value) catch return error.OutOfMemory;
+        percentEncode(&out.writer, value) catch return error.OutOfMemory;
     }
     return out.toOwnedSlice();
 }
@@ -188,6 +220,15 @@ fn percentEncode(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!
 
 fn isUnreserved(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or std.mem.findScalar(u8, "-._~", byte) != null;
+}
+
+pub fn get(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    link: *const Link,
+    url: []const u8,
+) Error![]u8 {
+    return send(gpa, io, link, &.{ .method = .GET, .url = url });
 }
 
 pub fn post(
@@ -205,11 +246,25 @@ pub fn post(
     return send(gpa, io, link, &fetch);
 }
 
+pub fn postRegistration(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    link: *const Link,
+    options: *const FormOptions,
+) RegistrationError![]u8 {
+    return sendWithGrant(gpa, io, link, &.{
+        .url = options.url,
+        .content_type = form_content_type,
+        .body = options.body,
+        .error_body = .registration,
+    });
+}
+
 pub fn postDevice(
     gpa: std.mem.Allocator,
     io: std.Io,
     link: *const Link,
-    options: *const DeviceOptions,
+    options: *const FormOptions,
 ) Error![]u8 {
     const fetch: Fetch = .{
         .url = options.url,
@@ -232,6 +287,18 @@ pub fn postBearer(
 }
 
 fn send(gpa: std.mem.Allocator, io: std.Io, link: *const Link, fetch: *const Fetch) Error![]u8 {
+    return sendWithGrant(gpa, io, link, fetch) catch |err| switch (err) {
+        error.InvalidGrant => error.TokenGrantRejected,
+        else => |other| other,
+    };
+}
+
+fn sendWithGrant(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    link: *const Link,
+    fetch: *const Fetch,
+) RegistrationError![]u8 {
     const timeout_ms = if (link.timeouts) |timeouts| timeouts.connect_ms else 0;
     var body: ?[]u8 = null;
     const args = .{ gpa, io, link.transport, fetch, &body };
@@ -248,7 +315,7 @@ fn send(gpa: std.mem.Allocator, io: std.Io, link: *const Link, fetch: *const Fet
     return body.?;
 }
 
-fn tokenTransportError(err: TimedError) Error {
+fn tokenTransportError(err: TimedError) RegistrationError {
     return switch (err) {
         error.Timeout,
         error.ReadFailed,
@@ -267,6 +334,7 @@ fn fetchBody(
     body: *?[]u8,
 ) FetchError!void {
     const response = providers.Http.fetch(gpa, io, transport, &.{
+        .method = fetch.method,
         .url = fetch.url,
         .content_type = fetch.content_type,
         .authorization = fetch.authorization,
@@ -285,22 +353,31 @@ fn checkResponse(
     status: std.http.Status,
     body: []const u8,
     error_body: Fetch.ErrorBody,
-) Error!void {
+) RegistrationError!void {
     if (status == .ok) return;
     const readable = switch (error_body) {
         .generic => false,
-        .oauth => status == .bad_request or status == .unauthorized or status == .forbidden,
+        .oauth, .registration => status == .bad_request or status == .unauthorized or
+            status == .forbidden,
         .device => status.class() == .client_error,
     };
     const maybe_code = if (readable) try errorCode(gpa, body) else null;
     if (maybe_code) |code| {
         const device = error_body == .device;
         switch (code) {
-            .invalid_grant,
+            .invalid_grant => return if (error_body == .registration)
+                error.InvalidGrant
+            else
+                error.TokenGrantRejected,
             .refresh_token_expired,
             .refresh_token_reused,
             .refresh_token_invalidated,
             => return error.TokenGrantRejected,
+            .invalid_refresh_token, .token_expired => {
+                if (error_body == .registration) return error.TokenGrantRejected;
+            },
+            .invalid_client => if (error_body == .registration)
+                return error.InvalidClientConfiguration,
             .authorization_pending => if (device) return error.AuthorizationPending,
             .slow_down => if (device) return error.SlowDown,
             .access_denied, .authorization_denied => if (device) return error.AuthorizationDenied,

@@ -69,6 +69,9 @@ const keys_tail =
     \\ended a step, Esc with a draft during a turn, the removal of a saved key, and the removal or
     \\rewind of a turn that ran `write`, `edit`, or `bash`.
     \\
+    \\- During a sign-out, Esc and Ctrl+D stop only the remote revocation and keep the draft.
+    \\  Ctrl+C stops the revocation when the editor is empty. Drinky still removes the local
+    \\  credentials.
     \\- A cancel while tools run keeps the tool calls of the reply in the conversation. Each call
     \\  that did not complete gets the status `canceled`. A cancel while the model streams drops
     \\  each tool call of the unfinished reply.

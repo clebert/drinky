@@ -37,6 +37,7 @@ pub const Protocol = enum { messages, responses };
 pub const Provider = enum {
     anthropic,
     openai,
+    openai_chatgpt,
     openai_codex,
     xai,
     deepseek,
@@ -46,6 +47,7 @@ pub const Provider = enum {
         return switch (self) {
             .anthropic => "anthropic",
             .openai => "openai",
+            .openai_chatgpt => "openai-chatgpt",
             .openai_codex => "openai-codex",
             .xai => "xai",
             .deepseek => "deepseek",
