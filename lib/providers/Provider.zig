@@ -566,11 +566,14 @@ test "ChatGPT keeps the original limit message and supplied HTTP and stream diag
     rig.init(std.testing.io, &.{ .replies = &.{
         .{
             .status = .too_many_requests,
-            .headers = &.{.{ .name = "X-Request-ID", .value = "http-id" }},
+            .headers = &.{.{ .name = "X-OAI-Request-ID", .value = "http-id" }},
             .body = "{\"error\":" ++ detail ++ plan ++ reset ++ "}}",
         },
         .{
-            .headers = &.{.{ .name = "x-request-id", .value = "stream-id" }},
+            .headers = &.{
+                .{ .name = "x-oai-request-id", .value = "fallback-id" },
+                .{ .name = "x-request-id", .value = "stream-id" },
+            },
             .body = "data: {\"type\":\"error\",\"error\":" ++ detail ++ plan ++ "}}\n\n",
         },
         .{ .body = "data: {\"type\":\"response.failed\",\"request_id\":\"body-id\"," ++
@@ -839,6 +842,8 @@ fn sessionOwns(reason: core.Provider.Failure.Reason) bool {
         .rate_limited,
         .quota_exhausted,
         .usage_limit_reached,
+        .account_unavailable,
+        .usage_unavailable,
         .overloaded,
         .invalid_request,
         .context_overflow,

@@ -23,8 +23,6 @@ Remove completed items.
 - Keep model lists consistent across Drinky instances. On reload, discard a local copy if another
   instance removed the saved list. If sign-out cannot remove the saved list, warn the user without
   restoring the credentials.
-- Compare the models, usage, and quota of `openai-chatgpt` and `openai-codex` in live use. Then
-  decide whether to keep both accounts.
 - Bring `openai-chatgpt` into compliance with the
   [Sign in with ChatGPT Terms](https://openai.com/policies/sign-in-with-chatgpt-terms/).
   - Section 2.1: Keep multiple registrations and reuse each client ID after sign-out. If a sign-in

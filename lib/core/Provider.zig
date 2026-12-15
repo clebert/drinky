@@ -118,6 +118,8 @@ pub const Failure = struct {
         rate_limited,
         quota_exhausted,
         usage_limit_reached,
+        account_unavailable,
+        usage_unavailable,
         overloaded,
         invalid_request,
         context_overflow,

@@ -965,6 +965,8 @@ fn failureSentence(reason: application.Failure.Reason) []const u8 {
         .rate_limited => "The provider limits the request rate.",
         .quota_exhausted => "The account has no quota left.",
         .usage_limit_reached => "The request reached a usage limit.",
+        .account_unavailable => "Account information is temporarily unavailable.",
+        .usage_unavailable => "Usage information is temporarily unavailable.",
         .overloaded => "The provider is overloaded.",
         .invalid_request => "The request is invalid.",
         .context_overflow => "The conversation does not fit the context window of the model.",
@@ -1355,6 +1357,22 @@ test "a failure and an attempt keep the reason sentence and add their details" {
         &.{ .request_failed = .{ .reason = .network, .details = "Connection closed." } },
         .failure,
         "Drinky could not reach the provider. Details: Connection closed.",
+    );
+    try expectEvent(
+        &.{ .attempt_failed = .{
+            .attempt = 1,
+            .reason = .account_unavailable,
+            .details = "503 Service Unavailable: User unavailable.",
+            .delay_ms = 500,
+        } },
+        .information,
+        "Attempt 1 failed. Account information is temporarily unavailable. " ++
+            "Drinky tries again in 500ms. Details: 503 Service Unavailable: User unavailable.",
+    );
+    try expectEvent(
+        &.{ .request_failed = .{ .reason = .usage_unavailable, .details = null } },
+        .failure,
+        "Usage information is temporarily unavailable.",
     );
     try expectEvent(
         &.{ .attempt_failed = .{

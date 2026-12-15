@@ -427,7 +427,8 @@ fn readHead(
     _ = now_seconds;
     const self: *Responses = @ptrCast(@alignCast(ptr));
     if (self.options.switches.chatgpt) {
-        const next = if (reply.header("x-request-id")) |id| try self.gpa.dupe(u8, id) else null;
+        const header = reply.header("x-request-id") orelse reply.header("x-oai-request-id");
+        const next = if (header) |id| try self.gpa.dupe(u8, id) else null;
         if (self.request_id) |id| self.gpa.free(id);
         self.request_id = next;
     }
@@ -864,8 +865,10 @@ fn errorReason(
         if (json.string(detail.getPtr("code"))) |code| {
             if (std.mem.eql(u8, code, "subscription_sharing_usage_limit_exceeded"))
                 return .usage_limit_reached;
-            if (std.mem.eql(u8, code, "subscription_sharing_usage_unavailable") or
-                std.mem.eql(u8, code, "subscription_sharing_user_unavailable")) return .overloaded;
+            if (std.mem.eql(u8, code, "subscription_sharing_user_unavailable"))
+                return .account_unavailable;
+            if (std.mem.eql(u8, code, "subscription_sharing_usage_unavailable"))
+                return .usage_unavailable;
         }
     }
     if (hasUsageLimitType(detail)) return .quota_exhausted;
@@ -2557,14 +2560,14 @@ test "ChatGPT distinguishes a usage limit from temporary failures before and dur
             .reason = "usage_limit_reached",
         },
         .{
-            .code = "subscription_sharing_usage_unavailable",
-            .status = .service_unavailable,
-            .reason = "overloaded",
-        },
-        .{
             .code = "subscription_sharing_user_unavailable",
             .status = .service_unavailable,
-            .reason = "overloaded",
+            .reason = "account_unavailable",
+        },
+        .{
+            .code = "subscription_sharing_usage_unavailable",
+            .status = .service_unavailable,
+            .reason = "usage_unavailable",
         },
     };
     inline for (cases) |case| {

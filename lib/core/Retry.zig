@@ -20,7 +20,14 @@ pub const Backoff = struct {
 pub fn delay(self: *const Retry, attempt: u32, failure: *const Provider.Failure) ?u64 {
     if (attempt >= self.attempts_max) return null;
     switch (failure.reason) {
-        .network, .overloaded, .rate_limited, .invalid_reply, .empty_reply => {},
+        .network,
+        .overloaded,
+        .account_unavailable,
+        .usage_unavailable,
+        .rate_limited,
+        .invalid_reply,
+        .empty_reply,
+        => {},
         .unauthorized,
         .sign_in_required,
         .credential_storage,
@@ -84,6 +91,8 @@ test "a reply that a repeat can fix waits, and one that it cannot stops" {
     try std.testing.expectEqual(@as(?u64, 500), delayOf(.invalid_reply, 1));
     try std.testing.expectEqual(@as(?u64, 500), delayOf(.empty_reply, 1));
     try std.testing.expectEqual(@as(?u64, 500), delayOf(.overloaded, 1));
+    try std.testing.expectEqual(@as(?u64, 500), delayOf(.account_unavailable, 1));
+    try std.testing.expectEqual(@as(?u64, 500), delayOf(.usage_unavailable, 1));
     try std.testing.expectEqual(@as(?u64, null), delayOf(.unsupported_reply, 1));
     try std.testing.expectEqual(@as(?u64, null), delayOf(.too_many_tool_calls, 1));
 }
