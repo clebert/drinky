@@ -154,6 +154,8 @@
 
       .screen {
         container-type: inline-size;
+        display: flex;
+        flex-direction: column;
         padding: 1.25em;
         color: var(--text);
         font: 0.8125em / 1.5 var(--mono);
@@ -206,7 +208,21 @@
       }
 
       .work {
-        margin-bottom: 1.5em;
+        display: contents;
+      }
+
+      .work::after {
+        content: "";
+        display: block;
+        height: 1.5em;
+      }
+
+      .work:has(.activity:empty),
+      .work > [hidden],
+      .command-controls[hidden] {
+        display: block;
+        visibility: hidden;
+        order: 1;
       }
 
       .success {
@@ -658,6 +674,12 @@ zig build -Doptimize=safe
         }
         task.hidden = !subagent;
         command.hidden = commandControls.hidden = !phase.description || phaseMs < 5000;
+        const split = columns < "Ctrl+K: Stop bash · Esc: Cancel turn".length;
+        const hint = split ? "Esc: Cancel turn" : " · Esc: Cancel turn";
+        if (cancel.textContent !== hint) {
+          cancel.textContent = hint;
+          cancel.style.display = split ? "block" : "inline";
+        }
         if (command.hidden) return;
         const age = ` · Time: ${duration(phaseMs)}`;
         const timeout = ` · Timeout: ${duration(120000 - Math.floor(phaseMs / 1000) * 1000)}`;
@@ -668,10 +690,6 @@ zig build -Doptimize=safe
         const fields = full ? age + timeout : showAge ? age : "";
         if (description.textContent !== value) description.textContent = value;
         if (timing.textContent !== fields) timing.textContent = fields;
-        const split = columns < "Ctrl+K: Stop bash · Esc: Cancel turn".length;
-        const hint = split ? "Esc: Cancel turn" : " · Esc: Cancel turn";
-        if (cancel.textContent !== hint) cancel.textContent = hint;
-        cancel.style.display = split ? "block" : "inline";
       }
 
       function drawSegment(columns, tick, quietTicks) {
