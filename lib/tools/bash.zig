@@ -97,7 +97,16 @@ const Cut = struct {
 pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
     const parsed = try parse.input(Input, context.gpa, input_json);
     defer parsed.deinit();
-    return runWithTimeout(context, parsed.value.command, timeoutMs(&.{
+    const command = parsed.value.command;
+    if (std.mem.findScalar(u8, command, 0) != null) {
+        return output.failure(
+            context.gpa,
+            .invalid_arguments,
+            "The command must not contain a zero byte.",
+            .{},
+        );
+    }
+    return runWithTimeout(context, command, timeoutMs(&.{
         .timeout_seconds = parsed.value.timeout_seconds,
         .timeout_ms_configured = context.host.bash.timeout_ms,
     }));
@@ -897,6 +906,25 @@ test "bash rejects invalid input" {
         .host = .{ .io = std.testing.io },
     };
     try std.testing.expectError(error.InvalidArguments, run(&context, "{}"));
+}
+
+test "bash rejects a decoded zero byte before it runs the command or reports progress" {
+    const gpa = std.testing.allocator;
+    var events: testing.Events = .{};
+    defer events.deinit();
+    const context: Context = .{
+        .gpa = gpa,
+        .host = .{ .io = std.testing.io },
+        .sink = events.sink(),
+    };
+    const result = try run(&context,
+        \\{"description":"Run the test command","command":"printf first\u0000; printf second"}
+    );
+    defer result.deinit(gpa);
+    try std.testing.expectEqualStrings("The command must not contain a zero byte.", result.content);
+    try testing.expectConditions(&result, &.{.invalid_arguments});
+    try std.testing.expectEqual(0, result.measures.count());
+    try std.testing.expectEqual(0, events.recorded().len);
 }
 
 test "the timeout of a call comes from either source and takes the clamp" {

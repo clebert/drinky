@@ -169,6 +169,14 @@ fn start(
             "Name a model for the subagent, because the session has no model.",
             .{},
         );
+    if (std.mem.findScalar(u8, model, 0) != null) {
+        return output.failure(
+            gpa,
+            .invalid_arguments,
+            "The account/model value must not contain a zero byte.",
+            .{},
+        );
+    }
     const effort_name = input.effort orelse context.variable(Context.effort_variable) orelse
         return output.failure(
             gpa,
@@ -630,11 +638,52 @@ test "the subagent refuses an unknown effort level and a session without a model
     try testing.expectConditions(&missing, &.{.invalid_arguments});
 }
 
-test "the subagent starts the run with the session values and reports its phases" {
+test "the subagent tools reject a zero byte in the model before progress or a child run" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try testing.writeReadings(&tmp, &.{});
+    const executable = try writeFakeRun(&tmp);
+    defer gpa.free(executable);
+    var events: testing.Events = .{};
+    defer events.deinit();
+    const cases = [_]struct { session: []const u8, input: []const u8 }{
+        .{
+            .session = "openai/main",
+            .input =
+            \\{"description":"Review","prompt":"Review.","model":"openai/other\u0000bad"}
+            ,
+        },
+        .{
+            .session = "openai\x00bad/other",
+            .input = "{\"description\":\"Review\",\"prompt\":\"Review.\"}",
+        },
+    };
+    for (cases) |case| {
+        const variables = Context.sessionVariables(case.session, .high);
+        const context: Context = .{
+            .gpa = gpa,
+            .host = .{ .io = io, .executable = executable },
+            .sink = events.sink(),
+            .variables = &variables,
+        };
+        inline for (.{ run, runReadOnly, runIsolated }) |tool| {
+            const result = try tool(&context, case.input);
+            defer result.deinit(gpa);
+            try testing.expectConditions(&result, &.{.invalid_arguments});
+            try std.testing.expectEqualStrings(
+                "The account/model value must not contain a zero byte.",
+                result.content,
+            );
+        }
+    }
+    try std.testing.expectEqual(0, events.recorded().len);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "arguments", .{}));
+}
+
+fn writeFakeRun(tmp: *std.testing.TmpDir) ![:0]u8 {
+    const io = std.testing.io;
     const script =
         \\#!/bin/sh
         \\cd "$(dirname "$0")"
@@ -645,15 +694,21 @@ test "the subagent starts the run with the session values and reports its phases
         \\printf 'All good.\n'
         \\
     ;
-    try testing.writeReadings(&tmp, &.{ .{ .phase = .writing }, .{ .phase = .thinking } });
     try tmp.dir.writeFile(io, .{
         .sub_path = "drinky",
         .data = script,
         .flags = .{ .permissions = .executable_file },
     });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
+    return tmp.dir.realPathFileAlloc(io, "drinky", std.testing.allocator);
+}
+
+test "the subagent starts the run with the session values and reports its phases" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.writeReadings(&tmp, &.{ .{ .phase = .writing }, .{ .phase = .thinking } });
+    const executable = try writeFakeRun(&tmp);
     defer gpa.free(executable);
     const inherited = [_:null]?[*:0]const u8{ "PATH=/bin:/usr/bin", "DRINKY_BASH=1" };
     var events: testing.Events = .{};
@@ -858,21 +913,25 @@ test "a cancel stops the subagent process and keeps its credit reading" {
         &context,
         "{\"description\":\"Review\",\"prompt\":\"Wait.\"}",
     });
-    var joined = false;
-    defer if (!joined) {
-        const result = future.cancel(io) catch null;
-        if (result) |output_value| output_value.deinit(gpa);
-    };
-    try events.waitFor(3);
-    const result = future.cancel(io);
-    joined = true;
-    try std.testing.expectError(error.Canceled, result);
+    const ready = events.waitFor(3);
+    const canceled = try cancelRun(&future);
+    try ready;
+    try std.testing.expect(canceled);
     try std.testing.expectEqual(credits, events.recorded()[1].credits);
     const text = try tmp.dir.readFileAlloc(io, "pid", gpa, .limited(64));
     defer gpa.free(text);
     const process_id = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
     const probe = std.posix.kill(process_id, @fromBackingInt(0));
     try std.testing.expectError(error.ProcessNotFound, probe);
+}
+
+fn cancelRun(future: *std.Io.Future(Context.Error!core.Tool.Output)) !bool {
+    const result = future.cancel(std.testing.io) catch |err| switch (err) {
+        error.Canceled => return true,
+        else => return err,
+    };
+    result.deinit(std.testing.allocator);
+    return false;
 }
 
 test "a stop for the user reaches the subagent run as its signal, and the run continues" {
@@ -883,9 +942,12 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
     const script =
         \\#!/bin/sh
         \\cat > /dev/null
+        \\mkfifo "${0%/*}/gate" || exit 1
+        \\exec 0<>"${0%/*}/gate"
         \\trap 'printf "Stopped.\n"; exit 0' USR1
         \\cat "${0%/*}/readings" >"/dev/fd/$DRINKY_REPORT_FD"
-        \\while :; do sleep 0.05; done
+        \\read -r release
+        \\exit 1
         \\
     ;
     try testing.writeReadings(&tmp, &.{.{ .phase = .thinking }});
@@ -913,16 +975,21 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
         &context,
         "{\"description\":\"Review\",\"prompt\":\"Wait.\"}",
     });
-    var joined = false;
-    defer if (!joined) {
-        const result = future.cancel(io) catch null;
-        if (result) |output_value| output_value.deinit(gpa);
+    stopWhenReady(&events, tmp.dir) catch |err| {
+        _ = try cancelRun(&future);
+        return err;
     };
-    try events.waitFor(2);
-    process.stopForUser();
     const result = try future.await(io);
-    joined = true;
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("Stopped.", result.content);
+}
+
+fn stopWhenReady(events: *testing.Events, dir: std.Io.Dir) !void {
+    const io = std.testing.io;
+    try events.waitFor(2);
+    const gate = try dir.openFile(io, "gate", .{ .mode = .read_write });
+    defer gate.close(io);
+    process.stopForUser();
+    try gate.writeStreamingAll(io, "\n");
 }

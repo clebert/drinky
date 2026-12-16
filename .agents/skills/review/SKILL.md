@@ -111,5 +111,5 @@ Report each failed call.
 - If the strategy assessment fails, continue with the review findings. Do not mark the review as
   incomplete for that reason. Do not retry the assessment automatically.
 
-When the user cancels the turn, report the last phase of the active agent. Wait for the decision of
-the user.
+When the user next continues a canceled review, report the last known phase of the active agent if
+available. Do not retry automatically. Wait for the decision of the user.
