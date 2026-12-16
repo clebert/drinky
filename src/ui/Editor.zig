@@ -86,6 +86,7 @@ const Splice = struct {
     new_atoms: []const Draft.Atom = &.{},
 };
 
+const line_breaks: terminal.width.Wrapper.LineBreaks = .unicode;
 const line_count_max = 10;
 const byte_count_max = 1000;
 const marker_role: role.Name = .accent;
@@ -145,7 +146,7 @@ pub fn paste(self: *Editor, bytes: []const u8, final: bool) !void {
 fn finalizePaste(self: *Editor) !void {
     const bytes = self.capture.items;
     if (bytes.len == 0) return;
-    const line_count = 1 + std.mem.count(u8, bytes, "\n");
+    const line_count = 1 + line_breaks.count(bytes);
     if (line_count <= line_count_max and bytes.len <= byte_count_max) {
         try self.splice(&.{ .from = self.caret, .to = self.caret, .bytes = bytes });
         return;
@@ -310,12 +311,12 @@ pub fn moveEnd(self: *Editor) void {
     self.caret = self.draft.visible.items.len;
 }
 
+fn layout(self: *const Editor, columns: usize) terminal.width.Wrapper {
+    return .{ .text = self.visible(), .columns_max = columns, .breaks = line_breaks };
+}
+
 pub fn moveUp(self: *Editor, columns: usize) void {
-    const text = self.draft.visible.items;
-    const row = terminal.width.caret(text, .{
-        .offset = self.caret,
-        .columns_max = columns,
-    }).row;
+    const row = self.layout(columns).position(self.caret).row;
     if (row == 0) {
         self.moveHome();
         return;
@@ -331,12 +332,9 @@ pub fn moveUp(self: *Editor, columns: usize) void {
 }
 
 pub fn moveDown(self: *Editor, columns: usize) void {
-    const text = self.draft.visible.items;
-    const row = terminal.width.caret(text, .{
-        .offset = self.caret,
-        .columns_max = columns,
-    }).row;
-    if (row + 1 >= terminal.width.rows(text, columns)) {
+    const lines = self.layout(columns);
+    const row = lines.position(self.caret).row;
+    if (row + 1 >= lines.countRows()) {
         self.moveEnd();
         return;
     }
@@ -347,7 +345,7 @@ pub fn moveDown(self: *Editor, columns: usize) void {
 }
 
 fn wrappedSpan(self: *const Editor, wrapped: WrappedRow) ?terminal.width.Wrapper.Span {
-    var iterator = terminal.width.wrapper(self.draft.visible.items, wrapped.columns);
+    var iterator = self.layout(wrapped.columns);
     var current: usize = 0;
     while (iterator.nextSpan()) |span| : (current += 1) {
         if (current == wrapped.row) return span;
@@ -379,7 +377,7 @@ fn logicalOffset(self: *const Editor, columns: usize, target: LogicalCaret) usiz
         .columns = columns,
         .row = target.row,
     }) orelse return text.len;
-    const end = terminal.width.caretEnd(text, span, columns);
+    const end = self.layout(columns).caretEnd(span);
     var index = self.legalAtOrAfter(span.start);
     var logical: usize = 0;
     while (index < end and logical < target.column) {
@@ -414,10 +412,7 @@ fn legalCaret(self: *const Editor, offset: usize) bool {
 }
 
 pub fn reflow(self: *Editor, size: terminal.View.Size, rows_max: usize) void {
-    const caret_row = terminal.width.caret(self.draft.visible.items, .{
-        .offset = self.caret,
-        .columns_max = size.columns,
-    }).row;
+    const caret_row = self.layout(size.columns).position(self.caret).row;
     self.window.follow(self.extent(size, rows_max), caret_row);
 }
 
@@ -426,12 +421,9 @@ pub fn rows(self: *const Editor, size: terminal.View.Size, rows_max: usize) usiz
 }
 
 fn extent(self: *const Editor, size: terminal.View.Size, rows_max: usize) paint.Window.Extent {
-    const text = self.draft.visible.items;
-    const wrapped = terminal.width.rows(text, size.columns);
-    const caret_row = terminal.width.caret(text, .{
-        .offset = self.caret,
-        .columns_max = size.columns,
-    }).row;
+    const lines = self.layout(size.columns);
+    const wrapped = lines.countRows();
+    const caret_row = lines.position(self.caret).row;
     return .{
         .body_rows = wrapped + @intFromBool(caret_row == wrapped),
         .viewport_rows = size.rows,
@@ -445,7 +437,8 @@ pub fn render(
     options: *const paint.RenderOptions,
     rows_max: usize,
 ) !void {
-    const text = self.draft.visible.items;
+    const lines = self.layout(placement.columns);
+    const position = lines.position(self.caret);
     const body = self.extent(
         .{ .columns = placement.columns, .rows = options.viewport_rows },
         rows_max,
@@ -457,26 +450,19 @@ pub fn render(
     for (marks, atoms) |*mark, atom|
         mark.* = .{ .start = atom.start, .end = atom.end, .role = marker_role };
     try paint.framed(placement, &.{
-        .body = text,
+        .body = lines.text,
         .body_rows = shown.body_rows,
-        .caret = self.caretPosition(placement.columns),
+        .breaks = lines.breaks,
+        .caret = .{
+            .row = 1 + (position.row - self.window.scroll),
+            .column = position.column,
+        },
         .hidden_above = shown.hidden_above,
         .hidden_below = shown.hidden_below,
-        .trailing_row = body.body_rows > terminal.width.rows(text, placement.columns),
+        .trailing_row = body.body_rows > lines.countRows(),
         .marks = marks,
         .activity = options.activity,
     });
-}
-
-fn caretPosition(self: *const Editor, columns: usize) terminal.View.Caret {
-    const position = terminal.width.caret(self.draft.visible.items, .{
-        .offset = self.caret,
-        .columns_max = columns,
-    });
-    return .{
-        .row = 1 + (position.row - self.window.scroll),
-        .column = position.column,
-    };
 }
 
 test "caret movement and backspace" {
@@ -628,6 +614,12 @@ test "the line threshold collapses more than ten logical lines" {
     try pasteWhole(&editor, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
     try std.testing.expectEqual(@as(usize, 1), editor.draft.atoms.items.len);
     try std.testing.expectEqualStrings("\u{200B}[Paste #2: 11 lines]\u{200B}", editor.visible());
+
+    editor.clear();
+    const separated = ten_lines ++ "\u{2028}\u{2029}k";
+    try pasteWhole(&editor, separated);
+    try std.testing.expectEqualStrings("\u{200B}[Paste #3: 12 lines]\u{200B}", editor.visible());
+    try expectExpanded(&editor, separated);
 }
 
 test "the byte threshold collapses more than a thousand bytes" {
@@ -1254,6 +1246,30 @@ test "consecutive newlines each add an occupiable row" {
     defer editor.deinit();
     try editor.insert("\n\n");
     try expectCaretAt(&editor, .{ .columns = 80, .rows = 24 }, .{ .row = 3, .column = 0 });
+}
+
+test "pasted Unicode separators keep the caret and Backspace on the displayed lines" {
+    var editor = Editor.init(std.testing.allocator);
+    defer editor.deinit();
+    const size: terminal.View.Size = .{ .columns = 20, .rows = 24 };
+    const prefix = "a\u{2028}\u{2029}";
+    try pasteWhole(&editor, prefix ++ "muted");
+    const painted = try rendered(std.testing.allocator, &editor, size);
+    defer std.testing.allocator.free(painted);
+    try testing.expectShows(painted, &.{"\r\na\r\n\r\nmuted\r\n"});
+    try expectCaretAt(&editor, size, .{ .row = 3, .column = 5 });
+    editor.backspace();
+    try expectExpanded(&editor, prefix ++ "mute");
+    try expectCaretAt(&editor, size, .{ .row = 3, .column = 4 });
+
+    editor.moveUp(size.columns);
+    editor.moveUp(size.columns);
+    try expectCaretAt(&editor, size, .{ .row = 1, .column = 1 });
+    editor.moveDown(size.columns);
+    try expectCaretAt(&editor, size, .{ .row = 2, .column = 0 });
+    editor.backspace();
+    try expectExpanded(&editor, "a\u{2029}mute");
+    try expectCaretAt(&editor, size, .{ .row = 1, .column = 1 });
 }
 
 test "moveUp and moveDown across newline lines" {

@@ -5,10 +5,38 @@ const grapheme = @import("grapheme.zig");
 pub const Wrapper = struct {
     text: []const u8,
     columns_max: usize,
-    line_start: usize,
-    done: bool,
+    line_start: usize = 0,
+    done: bool = false,
+    breaks: LineBreaks = .lf,
 
     pub const Span = struct { start: usize, end: usize };
+
+    pub const LineBreaks = enum {
+        lf,
+        unicode,
+
+        fn separators(self: LineBreaks) []const []const u8 {
+            return switch (self) {
+                .lf => &.{},
+                .unicode => &.{ "\u{2028}", "\u{2029}" },
+            };
+        }
+
+        pub fn count(self: LineBreaks, text: []const u8) usize {
+            var total = std.mem.count(u8, text, "\n");
+            for (self.separators()) |separator| total += std.mem.count(u8, text, separator);
+            return total;
+        }
+
+        fn length(self: LineBreaks, text: []const u8) ?usize {
+            if (text[0] == '\n') return 1;
+            if (text[0] < 0x80) return null;
+            for (self.separators()) |separator| {
+                if (std.mem.startsWith(u8, text, separator)) return separator.len;
+            }
+            return null;
+        }
+    };
 
     pub fn next(self: *Wrapper) ?[]const u8 {
         const span = self.nextSpan() orelse return null;
@@ -22,18 +50,18 @@ pub const Wrapper = struct {
         var columns: usize = 0;
         var index = start;
         while (index < text.len) {
-            if (displayUnit(text[index..]).kind == .line_break) {
-                self.line_start = index + 1;
+            if (self.breaks.length(text[index..])) |length| {
+                self.line_start = index + length;
                 return .{ .start = start, .end = index };
             }
-            const word = nextWord(text[index..], self.columns_max);
+            const word = measureWord(text[index..], self.columns_max, self.breaks);
             std.debug.assert(word.bytes > 0);
             if (columns + word.columns > self.columns_max) {
                 if (index > start) {
                     self.line_start = index;
                     return .{ .start = start, .end = index };
                 }
-                const cut = truncate(text[index..], self.columns_max);
+                const cut = truncate(text[index..][0..word.bytes], self.columns_max);
                 std.debug.assert(cut.len > 0);
                 self.line_start = index + cut.len;
                 return .{ .start = start, .end = self.line_start };
@@ -43,6 +71,54 @@ pub const Wrapper = struct {
         }
         self.done = true;
         return .{ .start = start, .end = text.len };
+    }
+
+    fn fromStart(self: *const Wrapper) Wrapper {
+        return .{ .text = self.text, .columns_max = self.columns_max, .breaks = self.breaks };
+    }
+
+    pub fn countRows(self: *const Wrapper) usize {
+        var iterator = self.fromStart();
+        var count: usize = 0;
+        while (iterator.nextSpan()) |_| count += 1;
+        return count;
+    }
+
+    pub fn position(self: *const Wrapper, offset: usize) Caret {
+        const target = @min(offset, self.text.len);
+        var iterator = self.fromStart();
+        var result: Caret = .{ .row = 0, .column = 0 };
+        var row: usize = 0;
+        while (iterator.nextSpan()) |span| : (row += 1) {
+            if (span.start > target) break;
+            const line = self.text[span.start..@min(span.end, target)];
+            result = .{
+                .row = row,
+                .column = @min(fittedWidth(line, self.columns_max), self.columns_max),
+            };
+        }
+        if (self.columns_max != 0 and result.column == self.columns_max) {
+            result.row += 1;
+            result.column = 0;
+        }
+        return result;
+    }
+
+    pub fn caretEnd(self: *const Wrapper, span: Span) usize {
+        if (self.columns_max == 0) return span.end;
+        const wrapped = span.end < self.text.len and
+            self.breaks.length(self.text[span.end..]) == null;
+        var result = span.start;
+        var index = span.start;
+        var columns: usize = 0;
+        while (index < span.end) {
+            const boundary = boundaryAfter(self.text, index);
+            columns += ofText(self.text[index..boundary]);
+            if (columns >= self.columns_max) break;
+            index = boundary;
+            if (index < span.end or !wrapped) result = index;
+        }
+        return result;
     }
 };
 
@@ -187,7 +263,7 @@ pub fn writeFitted(writer: *std.Io.Writer, text: []const u8, options: Fitting) !
 }
 
 pub fn wrapper(text: []const u8, columns_max: usize) Wrapper {
-    return .{ .text = text, .columns_max = columns_max, .line_start = 0, .done = false };
+    return .{ .text = text, .columns_max = columns_max };
 }
 
 pub fn rowText(text: []const u8) []const u8 {
@@ -195,54 +271,24 @@ pub fn rowText(text: []const u8) []const u8 {
 }
 
 pub fn rows(text: []const u8, columns_max: usize) usize {
-    var iterator = wrapper(text, columns_max);
-    var count: usize = 0;
-    while (iterator.next()) |_| count += 1;
-    return count;
+    return wrapper(text, columns_max).countRows();
 }
 
 pub fn caret(text: []const u8, options: Caret.Options) Caret {
-    const columns_max = options.columns_max;
-    const target = @min(options.offset, text.len);
-    var iterator = wrapper(text, columns_max);
-    var result: Caret = .{ .row = 0, .column = 0 };
-    var row: usize = 0;
-    while (iterator.nextSpan()) |span| : (row += 1) {
-        if (span.start > target) break;
-        const line = text[span.start..@min(span.end, target)];
-        result = .{
-            .row = row,
-            .column = @min(fittedWidth(line, columns_max), columns_max),
-        };
-    }
-    if (columns_max != 0 and result.column == columns_max) {
-        result.row += 1;
-        result.column = 0;
-    }
-    return result;
-}
-
-pub fn caretEnd(text: []const u8, span: Wrapper.Span, columns_max: usize) usize {
-    if (columns_max == 0) return span.end;
-    const wrapped = span.end < text.len and text[span.end] != '\n';
-    var result = span.start;
-    var index = span.start;
-    var columns: usize = 0;
-    while (index < span.end) {
-        const next = boundaryAfter(text, index);
-        columns += ofText(text[index..next]);
-        if (columns >= columns_max) break;
-        index = next;
-        if (index < span.end or !wrapped) result = index;
-    }
-    return result;
+    return wrapper(text, options.columns_max).position(options.offset);
 }
 
 pub fn nextWord(text: []const u8, columns_max: usize) Word {
+    return measureWord(text, columns_max, .lf);
+}
+
+fn measureWord(text: []const u8, columns_max: usize, breaks: Wrapper.LineBreaks) Word {
     var result: Word = .{ .bytes = 0, .columns = 0, .blank_columns = 0 };
     while (result.bytes < text.len) {
-        const unit = displayUnit(text[result.bytes..]);
-        if (unit.kind == .line_break or blankUnit(text[result.bytes..], &unit)) break;
+        const rest = text[result.bytes..];
+        if (breaks.length(rest) != null) break;
+        const unit = displayUnit(rest);
+        if (blankUnit(rest, &unit)) break;
         result.columns += fittedColumns(&unit, columns_max);
         result.bytes += unit.bytes;
         if (result.columns > columns_max) {
@@ -252,7 +298,7 @@ pub fn nextWord(text: []const u8, columns_max: usize) Word {
     }
     while (result.bytes < text.len) {
         const unit = displayUnit(text[result.bytes..]);
-        if (unit.kind == .line_break or !blankUnit(text[result.bytes..], &unit)) break;
+        if (!blankUnit(text[result.bytes..], &unit)) break;
         result.blank_columns += fittedColumns(&unit, columns_max);
         result.bytes += unit.bytes;
     }
@@ -553,6 +599,25 @@ test rows {
     try std.testing.expectEqual(@as(usize, 2), rows("one two three", 7));
 }
 
+test "only the Unicode policy starts new rows at line and paragraph separators" {
+    var lines = wrapper("a\u{2028}b\u{2029}c", 10);
+    try std.testing.expectEqual(@as(usize, 1), lines.countRows());
+    lines.breaks = .unicode;
+    try std.testing.expectEqual(@as(usize, 3), lines.countRows());
+}
+
+test "layout queries cover the whole text and preserve the iterator position" {
+    var lines = wrapper("ab\u{2028}cd", 10);
+    lines.breaks = .unicode;
+    try std.testing.expectEqualStrings("ab", lines.next().?);
+    try std.testing.expectEqual(@as(usize, 2), lines.countRows());
+    try std.testing.expectEqual(Caret{ .row = 0, .column = 2 }, lines.position(2));
+    try std.testing.expectEqualStrings("cd", lines.next().?);
+    try std.testing.expectEqual(@as(usize, 2), lines.countRows());
+    try std.testing.expectEqual(Caret{ .row = 1, .column = 2 }, lines.position(lines.text.len));
+    try std.testing.expect(lines.next() == null);
+}
+
 test "canonical display boundaries follow rendered replacement units" {
     try std.testing.expectEqual(@as(usize, 1), boundaryAfter("\xf0\x9f", 0));
     try std.testing.expectEqual(@as(usize, 1), boundaryBefore("\xf0\x9f", 2));
@@ -606,13 +671,11 @@ test "a caret reads the row the word wrap gives it" {
     }) |case| try expectCaret(&case);
 }
 
-test caretEnd {
-    const columns_max = 5;
-    const prose = "aaa bbbb";
-    var iterator = wrapper(prose, columns_max);
-    const first = caretEnd(prose, iterator.nextSpan().?, columns_max);
+test "the last caret on a row stops before a soft wrap" {
+    var iterator = wrapper("aaa bbbb", 5);
+    const first = iterator.caretEnd(iterator.nextSpan().?);
     try std.testing.expectEqual(@as(usize, 3), first);
-    const second = caretEnd(prose, iterator.nextSpan().?, columns_max);
+    const second = iterator.caretEnd(iterator.nextSpan().?);
     try std.testing.expectEqual(@as(usize, 8), second);
 
     for ([_]usize{ 5, 1, 0 }) |columns| {
@@ -620,7 +683,7 @@ test caretEnd {
             var rows_iterator = wrapper(text, columns);
             var row: usize = 0;
             while (rows_iterator.nextSpan()) |span| : (row += 1) {
-                const end = caretEnd(text, span, columns);
+                const end = rows_iterator.caretEnd(span);
                 try std.testing.expect(span.start <= end and end <= span.end);
                 var offset = span.start;
                 while (offset <= end) {

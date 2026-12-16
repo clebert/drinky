@@ -321,6 +321,7 @@ pub const Window = struct {
 const Framing = struct {
     body: []const u8,
     body_rows: usize,
+    breaks: terminal.width.Wrapper.LineBreaks = .lf,
     edges: bool = true,
     caret: ?terminal.View.Caret = null,
     hidden_above: usize = 0,
@@ -772,15 +773,19 @@ pub fn framed(placement: *const Placement, framing: *const Framing) !void {
     };
     var line = placement.base;
     if (framing.edges) try frameEdgeRow(placement, &frame, &line, .top, framing.hidden_above);
-    var iterator = terminal.width.wrapper(framing.body, placement.columns);
+    var iterator: terminal.width.Wrapper = .{
+        .text = framing.body,
+        .columns_max = placement.columns,
+        .breaks = framing.breaks,
+    };
     const window_end = framing.hidden_above +| framing.body_rows;
-    var source_offset: usize = 0;
+    var previous_end: usize = 0;
     var source_line: usize = 0;
     var body_count: usize = 0;
     var index: usize = 0;
     while (iterator.nextSpan()) |span| : (index += 1) {
-        source_line += std.mem.count(u8, framing.body[source_offset..span.start], "\n");
-        source_offset = span.start;
+        if (span.start > previous_end) source_line += 1;
+        previous_end = span.end;
         if (index < framing.hidden_above) continue;
         if (index >= window_end) break;
         const roles = framing.line_roles;
