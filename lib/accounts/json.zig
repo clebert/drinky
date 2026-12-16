@@ -48,10 +48,24 @@ pub fn models(
     entries: []const std.json.Value,
     comptime decode: fn (*const std.json.Value) ?Model,
 ) error{OutOfMemory}![]Model {
+    return modelsWithContext(gpa, entries, void, {}, struct {
+        fn adapt(value: *const std.json.Value, _: void) ?Model {
+            return decode(value);
+        }
+    }.adapt);
+}
+
+pub fn modelsWithContext(
+    gpa: std.mem.Allocator,
+    entries: []const std.json.Value,
+    comptime Context: type,
+    context: Context,
+    comptime decode: fn (*const std.json.Value, Context) ?Model,
+) error{OutOfMemory}![]Model {
     var decoded: std.ArrayList(Model) = .empty;
     errdefer decoded.deinit(gpa);
     for (entries) |*value| {
-        const model = decode(value) orelse continue;
+        const model = decode(value, context) orelse continue;
         try decoded.append(gpa, model);
     }
     return decoded.toOwnedSlice(gpa);

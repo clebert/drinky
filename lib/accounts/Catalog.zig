@@ -42,6 +42,11 @@ const ServerList = struct {
         gpa.free(self.base_url);
         gpa.free(self.models);
     }
+
+    fn owns(self: *const ServerList, name: []const u8) bool {
+        const server = Servers.serverOf(name) orelse return false;
+        return std.mem.eql(u8, server, self.name) and name.len > server.len + 1;
+    }
 };
 
 const Encoded = struct {
@@ -395,7 +400,7 @@ fn loadLists(self: *Catalog, scope: enum { all, servers }) error{OutOfMemory}!vo
         var id_buffer: [Servers.id_bytes_max]u8 = undefined;
         try self.loadList(file, &hosted.models, &.{
             .id = Servers.entryId(&id_buffer, hosted.name),
-            .base_url = hosted.base_url,
+            .server = hosted,
         });
     }
 }
@@ -404,18 +409,24 @@ fn loadList(
     self: *Catalog,
     maybe_file: ?*const json_store.File,
     held: *[]Model,
-    source: *const struct { id: []const u8, base_url: ?[]const u8 = null },
+    source: *const struct { id: []const u8, server: ?*const ServerList = null },
 ) error{OutOfMemory}!void {
     const models: []Model = saved: {
         const file = maybe_file orelse break :saved &.{};
         const entry = (file.checkedEntry(source.id) catch return) orelse break :saved &.{};
         const listed = providers.json.array(entry.getPtr(models_key)) orelse return;
-        if (source.base_url) |base_url| {
+        if (source.server) |server| {
             const url = providers.json.string(entry.getPtr(base_url_key)) orelse return;
             if (std.mem.trimEnd(u8, url, "/").len == 0) return;
-            if (!std.mem.eql(u8, base_url, url)) break :saved &.{};
+            if (!std.mem.eql(u8, server.base_url, url)) break :saved &.{};
         }
-        break :saved try json.models(self.gpa, listed.items, decodeModel);
+        break :saved try json.modelsWithContext(
+            self.gpa,
+            listed.items,
+            ?*const ServerList,
+            source.server,
+            decodeModel,
+        );
     };
     self.gpa.free(held.*);
     held.* = models;
@@ -541,11 +552,17 @@ fn splitTags(comptime Tag: type, value: ?*const std.json.Value) std.EnumSet(Tag)
     return set;
 }
 
-fn decodeModel(value: *const std.json.Value) ?Model {
+fn decodeModel(value: *const std.json.Value, maybe_server: ?*const ServerList) ?Model {
     const object = providers.json.object(value) orelse return null;
     var model = decodeFacts(object) orelse return null;
     if (providers.json.string(object.getPtr("served_as"))) |served_as|
         model.serveAs(served_as) catch return null;
+    if (maybe_server) |server| {
+        if (!server.owns(model.name())) return null;
+        if (model.servedName()) |alias| {
+            if (!server.owns(alias)) return null;
+        }
+    }
     model.efforts_denied = providers.json.boolean(object.getPtr("efforts_denied")) orelse false;
     return model;
 }
@@ -937,6 +954,48 @@ test "a drop of an absent list leaves the file intact and allows a replacement o
     try other.setAccount(testing.anthropic, &.{vendorModel("new", 10, null)}, .local_and_saved);
     try rig.catalog.reload();
     try std.testing.expect(rig.catalog.find(testing.anthropic, "new") != null);
+}
+
+test "a saved server list keeps only models whose names and aliases belong to that server" {
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkSavedServerList,
+        .{},
+    );
+}
+
+fn checkSavedServerList(gpa: std.mem.Allocator) !void {
+    var rig: TestCatalog = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const catalog = &rig.catalog;
+    try rig.write("models.json",
+        \\{ "server/b": { "base_url": "http://b/v1", "models": [
+        \\  { "name": "b/kept" },
+        \\  { "name": "a/foreign" },
+        \\  { "name": "B/wrong-case" },
+        \\  { "name": "bb/other" },
+        \\  { "name": "b" },
+        \\  { "name": "b/" },
+        \\  { "name": "b/foreign-alias", "served_as": "a/alias" },
+        \\  { "name": "b/empty-alias", "served_as": "b/" },
+        \\  { "name": "b//nested/model", "served_as": "b/author/model" } ] } }
+    );
+    try catalog.configure(&.{
+        .{ .name = "a", .base_url = "http://a/v1" },
+        .{ .name = "b", .base_url = "http://b/v1" },
+    });
+    try std.testing.expect(catalog.find(testing.server, "b/kept") != null);
+    try std.testing.expect(catalog.find(testing.server, "a/foreign") == null);
+
+    try catalog.reload();
+    var listed: std.ArrayList(Model) = .empty;
+    defer listed.deinit(gpa);
+    try catalog.list(testing.server, &listed, gpa);
+    try std.testing.expectEqual(@as(usize, 2), listed.items.len);
+    try std.testing.expectEqualStrings("b/kept", listed.items[0].name());
+    try std.testing.expectEqualStrings("b//nested/model", listed.items[1].name());
+    try std.testing.expectEqualStrings("b/author/model", listed.items[1].servedName().?);
 }
 
 test "a reload drops only the server lists that another catalog removed or moved" {
