@@ -597,7 +597,13 @@ fn checkEscapeStop(stop: EscapeStop) !void {
     }, .{});
     defer gpa.free(input);
     var future = try io.concurrent(testing.Events.runTool, .{ &events, run, &context, input });
-    const fifo = openEscapeFifo(&events, tmp.dir) catch |err| {
+    const fifo = core.timeout.run(
+        io,
+        escape_wait_ms,
+        openEscapeFifo,
+        .{ &events, tmp.dir },
+        closeEscapeFifo,
+    ) catch |err| {
         _ = try testing.cancelRun(&future);
         return err;
     };
@@ -614,9 +620,19 @@ fn checkEscapeStop(stop: EscapeStop) !void {
     try core.timeout.run(io, escape_wait_ms, readToEnd, .{ io, fifo }, null);
 }
 
-fn openEscapeFifo(events: *testing.Events, dir: std.Io.Dir) !std.Io.File {
+fn openEscapeFifo(
+    events: *testing.Events,
+    dir: std.Io.Dir,
+) (std.Io.File.OpenError || error{TestExpectedEvents})!std.Io.File {
     try events.waitFor(2);
     return dir.openFile(std.testing.io, "fifo", .{});
+}
+
+fn closeEscapeFifo(
+    fifo: *const std.Io.File,
+    _: *const std.meta.ArgsTuple(@TypeOf(openEscapeFifo)),
+) void {
+    fifo.close(std.testing.io);
 }
 
 fn readToEnd(io: std.Io, file: std.Io.File) std.Io.Reader.StreamRemainingError!void {
