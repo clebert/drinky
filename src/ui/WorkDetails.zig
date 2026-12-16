@@ -6,6 +6,7 @@ const reference = @import("../reference.zig");
 const attribute = @import("attribute.zig");
 const paint = @import("paint.zig");
 const role = @import("role.zig");
+const testing = @import("testing.zig");
 
 const WorkDetails = @This();
 
@@ -179,7 +180,10 @@ fn renderTask(
         try value.writeEllipsis(sink);
     }
     try attribute.apply(sink, .reset);
-    try role.apply(sink, line.result orelse .muted);
+    if (line.result) |result| {
+        try role.apply(sink, result);
+        try attribute.apply(sink, .dim);
+    } else try role.apply(sink, .muted);
     if (room >= sink.columns_written) try sink.text(required);
     if (columns > narrow_columns_max and line.end > line.required_end and
         terminal.width.ofText(text[line.start..line.end]) <= columns)
@@ -277,4 +281,63 @@ test "extra live tasks cannot overrun the detail rows" {
     });
     try std.testing.expectEqual(application.Live.subagents_max, details.count);
     try std.testing.expectEqual(details.count, std.mem.count(u8, writer.buffered(), "Task "));
+}
+
+test "a finished task row mutes its state suffix with the state color" {
+    const cases = [_]struct {
+        finished: application.Live.Call.Finished,
+        suffix: []const u8,
+        color: []const u8,
+    }{
+        .{
+            .finished = .{ .started_ms = 0, .status = .complete },
+            .suffix = " (complete)",
+            .color = role.sequence(.success),
+        },
+        .{
+            .finished = .{ .started_ms = 0, .status = .partial },
+            .suffix = " (partial)",
+            .color = role.sequence(.warning),
+        },
+        .{
+            .finished = .{ .started_ms = 0, .status = .canceled },
+            .suffix = " (canceled)",
+            .color = role.sequence(.warning),
+        },
+        .{
+            .finished = .{ .started_ms = 0, .status = .failed },
+            .suffix = " (failed)",
+            .color = role.sequence(.@"error"),
+        },
+    };
+    for (cases) |case| {
+        const call: application.Live.Call = .{
+            .name = "readonly_subagent",
+            .argument_bytes = 0,
+            .opened_ms = 0,
+            .phase = .{ .finished = case.finished },
+            .purpose = .{ .task = "Review the tests" },
+        };
+        var buffer: [256]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        var details: WorkDetails = .{};
+        try details.write(&writer, &.{ .calls = &.{call} }, .{
+            .parallel = true,
+            .verbose = false,
+            .now_ms = 1,
+        });
+        details.text = writer.buffered();
+        var rig: testing.Rig = undefined;
+        rig.init(std.testing.allocator);
+        defer rig.deinit();
+        const placement = try rig.begin(&.{ .columns = 80, .rows = 4 });
+        try details.render(&placement);
+        const painted = try rig.painted();
+        const expected = try std.testing.allocator.print("{s}\x1b[2m{s}", .{
+            case.color,
+            case.suffix,
+        });
+        defer std.testing.allocator.free(expected);
+        try testing.expectShows(painted, &.{expected});
+    }
 }
