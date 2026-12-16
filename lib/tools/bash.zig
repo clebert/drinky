@@ -582,7 +582,7 @@ fn checkEscapeStop(stop: EscapeStop) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "script.sh", .data = escape_script });
-    defer killEscapedGroup(gpa, io, &tmp);
+    defer killEscapedGroup(io, &tmp);
     var events: testing.Events = .{};
     defer events.deinit();
     const context: Context = .{ .gpa = gpa, .host = .{ .io = io }, .sink = events.sink() };
@@ -641,9 +641,10 @@ fn readToEnd(io: std.Io, file: std.Io.File) std.Io.Reader.StreamRemainingError!v
     _ = try reader.interface.discardRemaining();
 }
 
-fn killEscapedGroup(gpa: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) void {
-    const text = tmp.dir.readFileAlloc(io, "group", gpa, .limited(64)) catch return;
-    defer gpa.free(text);
+fn killEscapedGroup(io: std.Io, tmp: *std.testing.TmpDir) void {
+    var buffer: [64]u8 = undefined;
+    const text = tmp.dir.readFile(io, "group", &buffer) catch return;
+    if (text.len == buffer.len) return;
     const group = std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10) catch
         return;
     std.posix.kill(-group, .KILL) catch {};
