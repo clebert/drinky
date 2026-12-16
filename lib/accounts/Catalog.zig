@@ -131,7 +131,7 @@ pub fn init(
     };
     errdefer catalog.freeLists();
     errdefer catalog.freeMetadata();
-    try catalog.loadAccounts();
+    try catalog.loadLists(.all);
     try catalog.loadMetadata();
     return catalog;
 }
@@ -148,8 +148,7 @@ pub fn deinit(self: *Catalog) void {
 pub fn reload(self: *Catalog) error{OutOfMemory}!void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    try self.loadAccounts();
-    try self.loadServers();
+    try self.loadLists(.all);
     try self.loadMetadata();
 }
 
@@ -183,7 +182,7 @@ pub fn configure(self: *Catalog, servers: []const Servers.Server) error{OutOfMem
     self.servers.clearRetainingCapacity();
     self.servers.appendSliceAssumeCapacity(next.items);
     next.clearRetainingCapacity();
-    try self.loadServers();
+    try self.loadLists(.servers);
 }
 
 pub fn listsServer(self: *Catalog, name: []const u8) bool {
@@ -198,11 +197,6 @@ fn findServer(self: *const Catalog, name: []const u8) ?*ServerList {
         if (std.mem.eql(u8, hosted.name, name)) return hosted;
     }
     return null;
-}
-
-fn sameUrl(held: []const u8, maybe_url: ?[]const u8) bool {
-    const url = maybe_url orelse return false;
-    return std.mem.eql(u8, held, url);
 }
 
 pub fn isEmpty(self: *Catalog, index: usize) bool {
@@ -294,8 +288,8 @@ pub fn setAccount(
 pub fn dropAccount(
     self: *Catalog,
     index: usize,
-    scope: enum { local, local_and_saved, forget },
-) void {
+    comptime scope: enum { local, local_and_saved, forget },
+) if (scope == .local_and_saved) json_store.SaveError!void else void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     self.gpa.free(self.lists[index]);
@@ -305,13 +299,10 @@ pub fn dropAccount(
         .local => return self.lists_unsaved.set(index),
         .local_and_saved => self.lists_unsaved.set(index),
     }
-    json_store.remove(self.gpa, self.io, &.{
+    try json_store.remove(self.gpa, self.io, &.{
         .path = self.models_path,
         .key = Account.table[index].id,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => core.fatal.outOfMemory(),
-        else => return,
-    };
+    });
     self.lists_unsaved.unset(index);
 }
 
@@ -340,7 +331,11 @@ pub fn setServer(
     hosted.unsaved = false;
 }
 
-pub fn dropServer(self: *Catalog, name: []const u8, scope: Scope) void {
+pub fn dropServer(
+    self: *Catalog,
+    name: []const u8,
+    comptime scope: Scope,
+) if (scope == .local_and_saved) json_store.SaveError!void else void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     const hosted = self.findServer(name).?;
@@ -352,13 +347,10 @@ pub fn dropServer(self: *Catalog, name: []const u8, scope: Scope) void {
         .local_and_saved => {},
     }
     var id_buffer: [Servers.id_bytes_max]u8 = undefined;
-    json_store.remove(self.gpa, self.io, &.{
+    try json_store.remove(self.gpa, self.io, &.{
         .path = self.models_path,
         .key = Servers.entryId(&id_buffer, hosted.name),
-    }) catch |err| switch (err) {
-        error.OutOfMemory => core.fatal.outOfMemory(),
-        else => return,
-    };
+    });
     hosted.unsaved = false;
 }
 
@@ -384,33 +376,49 @@ fn freeMetadata(self: *Catalog) void {
     for (&self.metadata.values) |*metadata| metadata.deinit();
 }
 
-fn loadAccounts(self: *Catalog) error{OutOfMemory}!void {
-    var file = try json_store.openReadable(self.gpa, self.io, self.models_path) orelse return;
-    defer file.deinit();
-    for (&Account.table, 0..) |*row, index| {
-        if (self.lists_unsaved.isSet(index) or row.hostsServers()) continue;
-        const entry = file.entry(row.id) orelse continue;
-        const listed = providers.json.array(entry.getPtr(models_key)) orelse continue;
-        const models = try json.models(self.gpa, listed.items, decodeModel);
-        self.gpa.free(self.lists[index]);
-        self.lists[index] = models;
+fn loadLists(self: *Catalog, scope: enum { all, servers }) error{OutOfMemory}!void {
+    var opened = json_store.open(self.gpa, self.io, self.models_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    const file = if (opened) |*store| store else null;
+    defer if (file) |store| store.deinit();
+    switch (scope) {
+        .all => for (&Account.table, 0..) |*row, index| {
+            if (self.lists_unsaved.isSet(index) or row.hostsServers()) continue;
+            try self.loadList(file, &self.lists[index], &.{ .id = row.id });
+        },
+        .servers => {},
     }
-}
-
-fn loadServers(self: *Catalog) error{OutOfMemory}!void {
-    var file = try json_store.openReadable(self.gpa, self.io, self.models_path) orelse return;
-    defer file.deinit();
     for (self.servers.items) |*hosted| {
         if (hosted.unsaved) continue;
         var id_buffer: [Servers.id_bytes_max]u8 = undefined;
-        const id = Servers.entryId(&id_buffer, hosted.name);
-        const entry = file.entry(id) orelse continue;
-        if (!sameUrl(hosted.base_url, providers.json.string(entry.getPtr(base_url_key)))) continue;
-        const listed = providers.json.array(entry.getPtr(models_key)) orelse continue;
-        const models = try json.models(self.gpa, listed.items, decodeModel);
-        self.gpa.free(hosted.models);
-        hosted.models = models;
+        try self.loadList(file, &hosted.models, &.{
+            .id = Servers.entryId(&id_buffer, hosted.name),
+            .base_url = hosted.base_url,
+        });
     }
+}
+
+fn loadList(
+    self: *Catalog,
+    maybe_file: ?*const json_store.File,
+    held: *[]Model,
+    source: *const struct { id: []const u8, base_url: ?[]const u8 = null },
+) error{OutOfMemory}!void {
+    const models: []Model = saved: {
+        const file = maybe_file orelse break :saved &.{};
+        const entry = (file.checkedEntry(source.id) catch return) orelse break :saved &.{};
+        const listed = providers.json.array(entry.getPtr(models_key)) orelse return;
+        if (source.base_url) |base_url| {
+            const url = providers.json.string(entry.getPtr(base_url_key)) orelse return;
+            if (std.mem.trimEnd(u8, url, "/").len == 0) return;
+            if (!std.mem.eql(u8, base_url, url)) break :saved &.{};
+        }
+        break :saved try json.models(self.gpa, listed.items, decodeModel);
+    };
+    self.gpa.free(held.*);
+    held.* = models;
 }
 
 fn loadMetadata(self: *Catalog) error{OutOfMemory}!void {
@@ -573,7 +581,7 @@ test "a list makes an account nonempty, and a drop empties it" {
     const kept = [_]Model{vendorModel("kept", 10, .high)};
     try catalog.setAccount(testing.anthropic, &kept, .local_and_saved);
     try std.testing.expect(!catalog.isEmpty(testing.anthropic));
-    catalog.dropAccount(testing.anthropic, .local_and_saved);
+    try catalog.dropAccount(testing.anthropic, .local_and_saved);
     try std.testing.expect(catalog.isEmpty(testing.anthropic));
 }
 
@@ -902,10 +910,105 @@ test "a stored model and a stored entry survive a round trip through both files"
     try std.testing.expect(stored.tools);
     try std.testing.expect(stored.protocols.eql(.initOne(.messages)));
 
-    read.dropAccount(testing.anthropic_claude, .local_and_saved);
-    var reopened = try rig.open(gpa, std.testing.io);
-    defer reopened.deinit();
-    try std.testing.expect(reopened.isEmpty(testing.anthropic_claude));
+    try read.dropAccount(testing.anthropic_claude, .local_and_saved);
+    try written.reload();
+    try std.testing.expect(written.isEmpty(testing.anthropic_claude));
+}
+
+test "a drop of an absent list leaves the file intact and allows a replacement on reload" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var rig: TestCatalog = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const stored =
+        \\{ "openai": { "models": [ { "name": "other", "context_window": 10 } ] } }
+    ;
+    try rig.write("models.json", stored);
+    try rig.catalog.setAccount(testing.anthropic, &.{vendorModel("old", 10, null)}, .local);
+    try rig.catalog.dropAccount(testing.anthropic, .local_and_saved);
+    try std.testing.expect(rig.catalog.isEmpty(testing.anthropic));
+    const data = try rig.tmp.dir.readFileAlloc(io, ".drinky/models.json", gpa, .unlimited);
+    defer gpa.free(data);
+    try std.testing.expectEqualStrings(stored, data);
+
+    var other = try rig.open(gpa, io);
+    defer other.deinit();
+    try other.setAccount(testing.anthropic, &.{vendorModel("new", 10, null)}, .local_and_saved);
+    try rig.catalog.reload();
+    try std.testing.expect(rig.catalog.find(testing.anthropic, "new") != null);
+}
+
+test "a reload drops only the server lists that another catalog removed or moved" {
+    var rig: TestCatalog = undefined;
+    try rig.init(std.testing.allocator);
+    defer rig.deinit();
+    const catalog = &rig.catalog;
+    const servers = [_]Servers.Server{
+        .{ .name = "a", .base_url = "http://a/v1" },
+        .{ .name = "b", .base_url = "http://b/v1" },
+        .{ .name = "c", .base_url = "http://c/v1" },
+    };
+    try catalog.configure(&servers);
+    for (servers) |server| {
+        try catalog.setServer(server.name, &.{try Model.init("old")}, .local_and_saved);
+    }
+    var other = try rig.open(std.testing.allocator, std.testing.io);
+    defer other.deinit();
+    try other.configure(&.{ servers[0], .{ .name = "b", .base_url = "http://new/v1" } });
+    try other.dropServer("a", .local_and_saved);
+    try other.setServer("b", &.{try Model.init("new")}, .local_and_saved);
+    try catalog.reload();
+    try std.testing.expect(!catalog.listsServer("a"));
+    try std.testing.expect(!catalog.listsServer("b"));
+    try std.testing.expect(catalog.find(testing.server, "c/old") != null);
+
+    try other.setServer("a", &.{try Model.init("new")}, .local_and_saved);
+    try catalog.setServer("b", &.{try Model.init("local")}, .local);
+    catalog.dropServer("c", .local);
+    try catalog.reload();
+    try std.testing.expect(catalog.find(testing.server, "a/new") != null);
+    try std.testing.expect(catalog.find(testing.server, "b/local") != null);
+    try std.testing.expect(!catalog.listsServer("c"));
+}
+
+test "a reload distinguishes a missing file from unreadable lists and keeps local fetches" {
+    var rig: TestCatalog = undefined;
+    try rig.init(std.testing.allocator);
+    defer rig.deinit();
+    const catalog = &rig.catalog;
+    try catalog.configure(&.{.{ .name = "a", .base_url = "http://a/v1" }});
+    const models = [_]Model{vendorModel("saved", 10, null)};
+    try catalog.setAccount(testing.openai, &models, .local_and_saved);
+    try catalog.setServer("a", &models, .local_and_saved);
+    try catalog.setAccount(testing.anthropic, &models, .local);
+    for ([_][]const u8{
+        "not json",
+        "[]",
+        \\{"openai":null,"server/a":{"models":[]}}
+        ,
+        \\{"openai":{},"server/a":{"base_url":"","models":[]}}
+        ,
+        \\{"openai":{"models":false},"server/a":{"base_url":"http://a/v1"}}
+        ,
+    }) |data| {
+        try rig.write("models.json", data);
+        try catalog.reload();
+        try std.testing.expect(catalog.find(testing.openai, "saved") != null);
+        try std.testing.expect(catalog.find(testing.server, "a/saved") != null);
+    }
+    const path = ".drinky/models.json";
+    try rig.tmp.dir.deleteFile(std.testing.io, path);
+    try rig.tmp.dir.createDirPath(std.testing.io, path);
+    try catalog.reload();
+    try std.testing.expect(catalog.find(testing.openai, "saved") != null);
+    try std.testing.expect(catalog.find(testing.server, "a/saved") != null);
+
+    try rig.tmp.dir.deleteTree(std.testing.io, path);
+    try catalog.reload();
+    try std.testing.expect(catalog.isEmpty(testing.openai));
+    try std.testing.expect(catalog.isEmpty(testing.server));
+    try std.testing.expect(catalog.find(testing.anthropic, "saved") != null);
 }
 
 test "a metadata save keeps the entries that another catalog saved for another provider" {
@@ -1081,6 +1184,8 @@ test "a reload keeps a list or a drop that a locked cache refused until a write 
         ,
     });
 
+    try catalog.configure(&.{.{ .name = "a", .base_url = "http://a/v1" }});
+    try catalog.setServer("a", &.{try Model.init("old")}, .local_and_saved);
     var held_models = try tmp.dir.createFile(io, ".drinky/models.json.lock", .{
         .lock = .exclusive,
     });
@@ -1094,12 +1199,18 @@ test "a reload keeps a list or a drop that a locked cache refused until a write 
     try std.testing.expect(catalog.find(testing.anthropic, "claude-opus-4-8") != null);
     try std.testing.expect(catalog.find(testing.anthropic, "claude-older") == null);
 
-    catalog.dropAccount(testing.anthropic, .local_and_saved);
+    try std.testing.expectError(
+        error.StoreBusy,
+        catalog.dropAccount(testing.anthropic, .local_and_saved),
+    );
+    try std.testing.expect(catalog.listsServer("a"));
+    try std.testing.expectError(error.StoreBusy, catalog.dropServer("a", .local_and_saved));
     try catalog.reload();
     try std.testing.expect(catalog.isEmpty(testing.anthropic));
+    try std.testing.expect(!catalog.listsServer("a"));
 
     held_models.close(io);
-    catalog.dropAccount(testing.anthropic, .local_and_saved);
+    try catalog.dropAccount(testing.anthropic, .local_and_saved);
     try tmp.dir.writeFile(io, .{
         .sub_path = ".drinky/models.json",
         .data =
@@ -1196,7 +1307,7 @@ test "a server list carries its server name, holds with its base URL, and takes 
     try std.testing.expect(catalog.find(account, "llama/qwen4") != null);
     try std.testing.expect(catalog.find(account, "mlx/mlx-community/gemma") == null);
 
-    catalog.dropServer("llama", .local_and_saved);
+    try catalog.dropServer("llama", .local_and_saved);
     try catalog.reload();
     try std.testing.expect(catalog.isEmpty(account));
 }

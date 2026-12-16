@@ -120,7 +120,14 @@ pub fn save(
 }
 
 pub fn remove(gpa: std.mem.Allocator, io: std.Io, location: *const Location) SaveError!void {
-    try save(gpa, io, location, null, .{});
+    var transaction = try Transaction.begin(gpa, io, location, .{});
+    defer transaction.deinit();
+    var file = try transaction.read() orelse return;
+    defer file.deinit();
+    if (!file.parsed.value.object.orderedRemove(location.key)) return;
+    const body = try std.json.Stringify.valueAlloc(gpa, file.parsed.value, .{});
+    defer gpa.free(body);
+    try replaceFile(io, location.path, body);
 }
 
 pub const Transaction = struct {
@@ -520,6 +527,41 @@ test "remove drops only its key on disk, and a missing file opens as null" {
         "at",
         file.entry("anthropic-claude").?.get("access").?.string,
     );
+}
+
+test "remove preserves the file and releases the lock on allocation failure" {
+    try std.testing.checkAllAllocationFailures(core.testing.no_resize_allocator, struct {
+        fn run(failing: std.mem.Allocator) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var path_buffer: [128]u8 = undefined;
+            const path = try testing.tmpPath(&path_buffer, &tmp, "models.json");
+            const location: Location = .{ .path = path, .key = "drop" };
+            const original =
+                \\{ "drop": {}, "keep": { "name": "saved" } }
+            ;
+            try tmp.dir.writeFile(io, .{ .sub_path = "models.json", .data = original });
+
+            const result = remove(failing, io, &location);
+            result catch |err| {
+                if (err != error.OutOfMemory) return err;
+                {
+                    var check = try Transaction.begin(gpa, io, &location, .{ .wait_ms = 0 });
+                    defer check.deinit();
+                    try std.testing.expectEqualStrings(original, check.existing.?);
+                }
+                try remove(gpa, io, &location);
+            };
+
+            var file = (try open(gpa, io, path)).?;
+            defer file.deinit();
+            try std.testing.expect(try file.checkedEntry(location.key) == null);
+            try std.testing.expectEqualStrings("saved", file.entry("keep").?.get("name").?.string);
+            return result;
+        }
+    }.run, .{});
 }
 
 test "open, save, and remove refuse a corrupt file, leaving it intact on disk" {

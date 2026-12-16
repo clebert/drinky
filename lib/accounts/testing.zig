@@ -241,11 +241,16 @@ fn render(writer: *std.Io.Writer, event: *const Registry.Event) std.Io.Writer.Er
         },
         .logout_ended => |ended| {
             const id = Account.table[ended.account].id;
-            if (ended.outcome.local) |release|
-                try writer.print("logout_ended:{s}:{t}", .{ id, release })
-            else |err|
-                try writer.print("logout_ended:{s}:failed:{t}", .{ id, err });
-            try writer.print(":{t}", .{ended.outcome.remote});
+            const release = ended.outcome.local catch |err| return writer.print(
+                "logout_ended:{s}:failed:{t}:{t}",
+                .{ id, err, ended.outcome.remote },
+            );
+            try writer.print("logout_ended:{s}:{t}:{t}", .{ id, release, ended.outcome.remote });
+            switch (release) {
+                .removed => |removed| if (removed.models_remove_error) |err|
+                    try writer.print(":{t}", .{err}),
+                .released_stale => {},
+            }
         },
         .fetch_ended => |ended| {
             try writer.writeAll("fetch_ended:");

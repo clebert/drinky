@@ -247,7 +247,9 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         => .failure,
         .signed_out => |*signed_out| switch (signed_out.local) {
             .released_stale => .warning,
-            .removed => switch (signed_out.revocation orelse return .information) {
+            .removed => |removed| if (removed.models_remove_error != null)
+                .warning
+            else switch (signed_out.revocation orelse return .information) {
                 .not_targeted, .confirmed => .information,
                 .unconfirmed, .unavailable => .warning,
             },
@@ -624,8 +626,12 @@ fn writeSignedOut(
     signed_out: *const application.Record.Event.SignedOut,
 ) std.Io.Writer.Error!void {
     const target: format.Target = .{ .account = signed_out.account, .server = signed_out.server };
+    var models_remove_error: ?[]const u8 = null;
     switch (signed_out.local) {
-        .removed => try writer.print("Drinky signed out of {f}.", .{target}),
+        .removed => |removed| {
+            try writer.print("Drinky signed out of {f}.", .{target});
+            models_remove_error = removed.models_remove_error;
+        },
         .released_stale => try writer.print(
             "This instance released only the old registration for {f}.",
             .{target},
@@ -639,6 +645,10 @@ fn writeSignedOut(
             try writeUse(writer, use);
         },
     }
+    if (models_remove_error) |cause| try writer.print(
+        "\nDrinky could not remove the saved model list of {f} because of error {s}.",
+        .{ target, cause },
+    );
     try writeRevocationWarning(writer, signed_out.revocation);
 }
 
@@ -1224,6 +1234,18 @@ test "a server event names the server after its account" {
         } },
         .information,
         "Drinky signed out of server/mlx.",
+    );
+    try expectEvent(
+        &.{ .signed_out = .{
+            .account = account,
+            .server = "mlx",
+            .local = .{ .removed = .{ .models_remove_error = "StoreBusy" } },
+            .next = .unchanged,
+        } },
+        .warning,
+        "Drinky signed out of server/mlx.\n" ++
+            "Drinky could not remove the saved model list of server/mlx " ++
+            "because of error StoreBusy.",
     );
     try expectEvent(
         &.{ .key_unchecked = .{ .account = account, .server = "llama", .cause = "Timeout" } },

@@ -288,7 +288,17 @@ pub const LogoutResult = struct {
     local: oauth.store.Error!Release,
     remote: oauth.store.Revocation,
 
-    pub const Release = enum { removed, released_stale };
+    pub const Release = union(enum) { removed: Removal, released_stale };
+
+    pub const Removal = struct {
+        models_remove_error: ?json_store.SaveError = null,
+
+        fn from(outcome: json_store.SaveError!void) Removal {
+            var removal: Removal = .{};
+            recordSave(&removal.models_remove_error, outcome);
+            return removal;
+        }
+    };
 };
 
 pub const Refresh = struct {
@@ -694,16 +704,11 @@ fn registration(self: *Registry, index: usize) ?*oauth.Store(openai.chatgpt) {
     };
 }
 
-pub fn startLogout(self: *Registry, target: *const Target) oauth.store.Error!bool {
+pub fn startLogout(self: *Registry, target: *const Target) oauth.store.Error!?LogoutResult.Removal {
     if (self.registration(target.account) != null) {
         try self.send(&.{ .logout = target.account });
-        return true;
+        return null;
     }
-    try self.logout(target);
-    return false;
-}
-
-fn logout(self: *Registry, target: *const Target) oauth.store.Error!void {
     const index = target.account;
     var auth = switch (self.slots[index]) {
         .servers => {
@@ -711,7 +716,7 @@ fn logout(self: *Registry, target: *const Target) oauth.store.Error!void {
             var server_auth = try entry.key().removeLocked();
             defer server_auth.deinit();
             entry.load_error = null;
-            return self.catalog.dropServer(entry.server.name, .local_and_saved);
+            return .from(self.catalog.dropServer(entry.server.name, .local_and_saved));
         },
         .login => |*login| switch (login.*) {
             .chatgpt => unreachable,
@@ -721,7 +726,7 @@ fn logout(self: *Registry, target: *const Target) oauth.store.Error!void {
     };
     defer auth.deinit();
     self.load_errors[index] = null;
-    self.catalog.dropAccount(index, .local_and_saved);
+    return .from(self.catalog.dropAccount(index, .local_and_saved));
 }
 
 pub fn holdsKey(self: *Registry, target: *const Target, value: []const u8) bool {
@@ -995,8 +1000,8 @@ fn releaseRegistration(
     const protection = self.io.swapCancelProtection(.blocked);
     defer _ = self.io.swapCancelProtection(protection);
     defer auth.deinit();
-    self.catalog.dropAccount(index, .local_and_saved);
-    return .{ .local = .removed, .remote = remote };
+    const models = self.catalog.dropAccount(index, .local_and_saved);
+    return .{ .local = .{ .removed = .from(models) }, .remote = remote };
 }
 
 fn runFetch(self: *Registry, target: Target) Mail {
@@ -1448,6 +1453,11 @@ test "the saved keys authenticate their accounts, and a login account comes firs
     try expectToken("a", signed_in.registry.credential(&.{ .account = testing.openai_codex }).?);
 }
 
+fn expectLogout(registry: *Registry, target: *const Target) !void {
+    const removal = (try registry.startLogout(target)).?;
+    try std.testing.expect(removal.models_remove_error == null);
+}
+
 test "a malformed store leaves its accounts signed out, and the other accounts start" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1478,7 +1488,7 @@ test "a malformed store leaves its accounts signed out, and the other accounts s
         @as(?oauth.store.Error, error.BadCredentials),
         entry.registry.loadError(testing.xai),
     );
-    try entry.registry.logout(&.{ .account = testing.openai_codex });
+    try expectLogout(&entry.registry, &.{ .account = testing.openai_codex });
     try std.testing.expect(entry.registry.loadError(testing.openai_codex) == null);
 
     try testing.writeStore(io, &tmp, "not json");
@@ -1712,8 +1722,8 @@ test "a logout removes the store entry and the model list" {
     try expectToken("sk-ant-api03-x", rig.registry.credential(&console).?);
     try rig.seed(testing.deepseek, &.{"deepseek-v4-pro"});
 
-    try rig.registry.logout(&console);
-    try rig.registry.logout(&.{ .account = testing.deepseek });
+    try expectLogout(&rig.registry, &console);
+    try expectLogout(&rig.registry, &.{ .account = testing.deepseek });
     try std.testing.expect(!rig.registry.isAuthenticated(testing.anthropic_console));
     try std.testing.expect(rig.registry.credential(&console) == null);
     try std.testing.expect(!rig.registry.isAuthenticated(testing.deepseek));
@@ -1777,7 +1787,7 @@ test "a successful model fetch cannot restore a list after another instance sign
         try std.testing.expect(other.registry.offersModel(account));
         try rig.registry.send(&.{ .fetch = target });
         try hold.reached.wait(io);
-        try other.registry.logout(&target);
+        try expectLogout(&other.registry, &target);
         hold.released.set(io);
 
         const ended = try rig.recorder.next();
@@ -2002,7 +2012,7 @@ fn publishReplacement(
     defer other.deinit();
     try other.registry.start();
     switch (previous) {
-        .logout_first => try other.registry.logout(&target),
+        .logout_first => try expectLogout(&other.registry, &target),
         .checked => try std.testing.expect(other.registry.holdsKey(&target, "old-key")),
         .no_key => try std.testing.expect(!other.registry.signedIn(&target)),
     }
@@ -2109,8 +2119,10 @@ fn expectReplacementAfterCommit(
         PauseAfterAuth.released.reset();
         vtable.dirCreateFile = PauseAfterAuth.create;
         vtable.fileClose = PauseAfterAuth.close;
-        var logout_task: ?std.Io.Future(oauth.store.Error!void) = null;
-        defer if (logout_task) |*task| task.cancel(io) catch {};
+        var logout_task: ?std.Io.Future(oauth.store.Error!?LogoutResult.Removal) = null;
+        defer if (logout_task) |*task| {
+            _ = task.cancel(io) catch null;
+        };
         defer PauseAfterAuth.released.set(io);
         switch (operation) {
             .check => try rig.registry.send(&.{ .check_key = .{
@@ -2118,13 +2130,13 @@ fn expectReplacementAfterCommit(
                 .server = target.server,
                 .key = "old-key",
             } }),
-            .logout => logout_task = try io.concurrent(logout, .{ &rig.registry, &target }),
+            .logout => logout_task = try io.concurrent(startLogout, .{ &rig.registry, &target }),
         }
         try PauseAfterAuth.reached.wait(io);
         try publishReplacement(account, home, if (operation == .check) .checked else .no_key);
         PauseAfterAuth.released.set(io);
         if (logout_task) |*task| {
-            try task.await(io);
+            try std.testing.expect((try task.await(io)).?.models_remove_error == null);
             try std.testing.expect(!rig.registry.signedIn(&target));
         } else try rig.recorder.expect("key_checked:" ++ id ++ ":saved:0:CredentialChanged");
         try std.testing.expect(!rig.registry.offersModel(account));
@@ -2243,7 +2255,7 @@ test "a server key check lists one server and preserves old credentials through 
     const saved = file.entry("server/llama").?;
     try std.testing.expectEqualStrings("none", saved.get("api_key").?.string);
 
-    try rig.registry.logout(&llama);
+    try expectLogout(&rig.registry, &llama);
     try std.testing.expect(!rig.registry.isAuthenticated(account));
     try std.testing.expect(rig.registry.findModel(account, "llama/qwen4") == null);
     var after = (try json_store.open(gpa, io, store_path)).?;
@@ -2706,8 +2718,8 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
             try rig.registry.send(&.{ .fetch = target });
             try rig.recorder.expect("fetch_ended:" ++ id ++ ":1");
             try std.testing.expect(rig.registry.findModel(account, prefix ++ "new-only") != null);
-            try rig.registry.logout(&target);
-        } else try reopened.registry.logout(&target);
+            try expectLogout(&rig.registry, &target);
+        } else try expectLogout(&reopened.registry, &target);
         try rig.registry.reloadModels();
         try std.testing.expect(!rig.registry.offersModel(account));
         var file = (try json_store.open(gpa, io, rig.registry.catalog.models_path)).?;
@@ -2767,7 +2779,7 @@ test "a reload takes new sign-ins and model lists, keeps a held key, and resets 
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
-test "a failed cache write reports a failed save, not a failed fetch" {
+test "a locked model list blocks the save and removal but not the fetch or logout" {
     const gpa = std.testing.allocator;
     var clock: core.testing.ClockIo = undefined;
     clock.init(gpa);
@@ -2783,15 +2795,24 @@ test "a failed cache write reports a failed save, not a failed fetch" {
         .timeouts = .initFill(.{ .connect_ms = 0, .idle_ms = 0 }),
     });
     defer rig.deinit();
-    try rig.tmp.?.dir.createDirPath(io, ".drinky");
+    const target: Target = .{ .account = testing.openai };
+    try rig.seed(target.account, &.{"old"});
     const lock_path = ".drinky/models.json.lock";
-    var held = try rig.tmp.?.dir.createFile(io, lock_path, .{ .lock = .exclusive });
+    const held = try rig.tmp.?.dir.createFile(io, lock_path, .{ .lock = .exclusive });
     defer held.close(io);
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.openai } });
+    try rig.registry.send(&.{ .fetch = target });
     try rig.recorder.expect("fetch_ended:openai:1:save:StoreBusy");
-    try std.testing.expect(rig.registry.offersModel(testing.openai));
+    try rig.registry.reloadModels();
+    try std.testing.expect(rig.registry.findModel(target.account, "gpt-5.6-sol") != null);
+
+    const removal = (try rig.registry.startLogout(&target)).?;
+    try std.testing.expectEqual(error.StoreBusy, removal.models_remove_error.?);
+    try rig.registry.reloadCredentials();
+    try rig.registry.reloadModels();
+    try std.testing.expect(!rig.registry.signedIn(&target));
+    try std.testing.expect(!rig.registry.offersModel(target.account));
 }
 
 test "an expired window ends both parts of a fetch without a request" {
@@ -3156,9 +3177,16 @@ test "a failure to start the logout worker, timer or request leaves revocation u
             .store = testing.ChatGpt.saved(.{ .generation = "old" }),
         });
         defer rig.deinit();
+        if (limit == 1) try rig.tmp.?.dir.writeFile(threaded.io(), .{
+            .sub_path = ".drinky/models.json",
+            .data = "not json",
+        });
         try rig.registry.start();
         try rig.registry.send(&.{ .logout = testing.openai_chatgpt });
-        try rig.recorder.expect("logout_ended:openai-chatgpt:removed:unavailable");
+        try rig.recorder.expect(if (limit == 1)
+            "logout_ended:openai-chatgpt:removed:unavailable:CorruptStore"
+        else
+            "logout_ended:openai-chatgpt:removed:unavailable");
         try rig.registry.reloadCredentials();
         try std.testing.expect(!rig.registry.isAuthenticated(testing.openai_chatgpt));
         try std.testing.expectEqual(0, rig.transport.requests.items.len);
@@ -3580,7 +3608,7 @@ test "ChatGPT logout targets the latest token but preserves a new grant during r
     try expectConcurrentLogout(.sign_in);
 }
 
-fn expectConcurrentLogout(action: enum { revoke, cancel, sign_in }) !void {
+fn expectConcurrentLogout(comptime action: enum { revoke, cancel, sign_in }) !void {
     const Clock = struct {
         var wait: providers.testing.FakeTransport.Hold = undefined;
 
@@ -3589,6 +3617,7 @@ fn expectConcurrentLogout(action: enum { revoke, cancel, sign_in }) !void {
                 wait.reached.set(wait.io);
                 return wait.released.wait(wait.io);
             }
+            if (action == .cancel) return wait.io.checkCancel();
             var never: std.Io.Event = .unset;
             return never.wait(wait.io);
         }
@@ -3657,11 +3686,18 @@ fn expectConcurrentLogout(action: enum { revoke, cancel, sign_in }) !void {
     defer _ = renewal.cancel(io) catch {};
     defer hold.released.set(io);
     try hold.reached.wait(io);
-    try std.testing.expect(try rig.registry.startLogout(&target));
+    if (action == .cancel) try rig.seed(target.account, &.{"old"});
+    try std.testing.expect(try rig.registry.startLogout(&target) == null);
     try Clock.wait.reached.wait(io);
     if (action == .cancel) {
+        const lock = try rig.tmp.?.dir.createFile(io, ".drinky/models.json.lock", .{
+            .lock = .exclusive,
+        });
+        defer lock.close(io);
         try rig.registry.send(&.cancel);
-        try rig.recorder.expect("logout_ended:openai-chatgpt:removed:unconfirmed");
+        try rig.recorder.expect("logout_ended:openai-chatgpt:removed:unconfirmed:StoreBusy");
+        try rig.registry.reloadModels();
+        try std.testing.expect(!rig.registry.offersModel(target.account));
         try std.testing.expectEqual(0, rig.transport.requests.items.len);
         hold.released.set(io);
         try std.testing.expectError(error.NotAuthenticated, renewal.await(io));
@@ -3772,7 +3808,7 @@ test "ChatGPT logout requires an empty 200 and retries only a network or server 
         defer rig.deinit();
         try rig.seed(account, &.{"old"});
         try rig.registry.start();
-        try std.testing.expect(try rig.registry.startLogout(&.{ .account = account }));
+        try std.testing.expect(try rig.registry.startLogout(&.{ .account = account }) == null);
         try rig.recorder.expect(if (case.confirmed)
             "logout_ended:openai-chatgpt:removed:confirmed"
         else

@@ -145,7 +145,9 @@ const accounts_tail =
     \\
     \\Drinky saves the tokens of each login and each key in `~/.drinky/auth.json`. No account reads
     \\a credential from the environment. Drinky ignores an entry under an unknown account identifier
-    \\and keeps it. A sign-out removes the credentials and the saved model list of the account.
+    \\and keeps it. A sign-out removes the credentials of the account or server. Drinky then tries
+    \\to remove its saved model list from `models.json`. If that fails, Drinky does not restore
+    \\the credentials.
     \\
     \\The `openai-chatgpt` account uses the ChatGPT plan through the OpenAI API. A replacement
     \\login in `auth.json` can belong to a different user or workspace. An ordinary request

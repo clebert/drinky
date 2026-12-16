@@ -209,7 +209,10 @@ pub const Event = union(enum) {
     pub const SignedOut = struct {
         account: usize,
         server: ?[]const u8 = null,
-        local: accounts.Registry.LogoutResult.Release = .removed,
+        local: union(enum) {
+            removed: struct { models_remove_error: ?[]const u8 = null },
+            released_stale,
+        } = .{ .removed = .{} },
         revocation: ?accounts.oauth.store.Revocation = null,
         next: Next,
 
@@ -612,6 +615,7 @@ fn checkEventCopy(gpa: std.mem.Allocator) !void {
         } } },
         .{ .signed_out = .{
             .account = 2,
+            .local = .{ .removed = .{ .models_remove_error = "StoreBusy" } },
             .next = .{ .use = .{ .model = .{ .account = 1, .model = "gpt-next" } } },
         } },
         .{ .instruction_report = .{

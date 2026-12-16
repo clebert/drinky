@@ -1259,12 +1259,12 @@ fn signOut(self: *Controller, target: *const Command.Target) !void {
         return self.refuse(.unknown_target);
     if (self.choice.isActive(account) and sameServer(&resolved.server, &self.choice.server))
         self.clients.close();
-    const pending = self.account_registry.startLogout(&resolved) catch |err| {
+    const maybe_removal = self.account_registry.startLogout(&resolved) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         try self.setNotice(&.{ .sign_out_failed = .{ .local = @errorName(err) } });
         return self.sync();
     };
-    if (!pending) return self.signedOut(&resolved, .removed, null);
+    if (maybe_removal) |removal| return self.signedOut(&resolved, .{ .removed = removal }, null);
     const id = self.nextOperation();
     self.work = .{ .sign_out = .{ .id = id, .account = account } };
     self.response.operation = id;
@@ -1866,7 +1866,15 @@ fn signedOut(
     try self.recordEvent(&.{ .signed_out = .{
         .account = account,
         .server = nameText(&target.server),
-        .local = local,
+        .local = switch (local) {
+            .removed => |removed| .{ .removed = .{
+                .models_remove_error = if (removed.models_remove_error) |err|
+                    @errorName(err)
+                else
+                    null,
+            } },
+            .released_stale => .released_stale,
+        },
         .revocation = revocation,
         .next = next,
     } });
@@ -3253,10 +3261,15 @@ test "a clear looks up the active server model again and drops one that the new 
     try std.testing.expect(rig.controller.effort().folds == null);
 }
 
-test "a sign-out of the selected server immediately restores the remembered sibling model" {
+test "a server sign-out reports a locked list and restores the remembered sibling model" {
     const account = accounts.testing.server;
+    var clock: core.testing.ClockIo = undefined;
+    clock.init(std.testing.allocator);
+    defer clock.deinit();
+    var options = server_options;
+    options.io = clock.io();
     var rig: testing.Rig = undefined;
-    try rig.init(&server_options);
+    try rig.init(&options);
     defer rig.deinit();
     try std.testing.expect(rig.send(&.{ .submit_key = .{
         .account = account,
@@ -3264,10 +3277,15 @@ test "a sign-out of the selected server immediately restores the remembered sibl
         .value = "old",
     } }).accepted());
     try expectRefusal(rig.send(&.{ .send_message = "Private." }), .no_model);
+    const lock = try rig.tree.tmp.dir.createFile(std.testing.io, ".drinky/models.json.lock", .{
+        .lock = .exclusive,
+    });
+    defer lock.close(std.testing.io);
     try std.testing.expect(rig.send(&.{ .sign_out = .{
         .account = account,
         .server = "a",
     } }).accepted());
+    try std.testing.expect(!rig.controller.listServers()[0].authenticated);
     const after = try rig.snapshot();
     defer after.deinit(std.testing.allocator);
     try std.testing.expect(after.state.choice.usesModel(account, "b/m"));
@@ -3275,6 +3293,7 @@ test "a sign-out of the selected server immediately restores the remembered sibl
     try std.testing.expectEqualDeep(Record.Event.SignedOut{
         .account = account,
         .server = "a",
+        .local = .{ .removed = .{ .models_remove_error = "StoreBusy" } },
         .next = .{ .use = .{ .model = .{ .account = account, .model = "b/m" } } },
     }, testing.eventOf(after.records, .signed_out).?);
 }
@@ -6534,7 +6553,7 @@ test "ChatGPT signs in, lists public models, completes a tool turn and revokes t
     const after = try rig.snapshot();
     defer after.deinit(gpa);
     const record = testing.eventOf(after.records, .signed_out).?;
-    try std.testing.expectEqual(.removed, record.local);
+    try std.testing.expect(record.local.removed.models_remove_error == null);
     try std.testing.expectEqual(.confirmed, record.revocation.?);
     try std.testing.expectEqual(0, rig.controller.listModels(account).len);
     var removed = (try accounts.json_store.open(gpa, std.testing.io, path)).?;

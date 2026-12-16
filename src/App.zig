@@ -4425,7 +4425,7 @@ test "Esc on the models of an author returns to the author step at that author" 
     });
 }
 
-test "typing in the batch that ends logout keeps the ChatGPT warning even after a release" {
+test "typing as logout ends keeps the revocation warning and any list removal warning" {
     try expectLogoutBatch(.removed, .bad_request);
     try expectLogoutBatch(.released_stale, .bad_request);
 }
@@ -4447,6 +4447,7 @@ fn expectLogoutBatch(
         .start = false,
         .store = accounts.testing.ChatGpt.saved(.{ .generation = "old" }),
         .keys = &.{.{ "openai", "fallback" }},
+        .files = &.{.{ ".drinky/models.json", "not json" }},
         .replies = &.{.{ .status = status, .hold = &hold }},
     });
     defer rig.deinit();
@@ -4455,9 +4456,9 @@ fn expectLogoutBatch(
     const response = try rig.app.send(&.{ .sign_out = .{ .account = account } });
     try std.testing.expect(response.operation != null);
     try hold.reached.wait(io);
+    const path = try std.testing.allocator.print("{s}/.drinky/auth.json", .{rig.directory});
+    defer std.testing.allocator.free(path);
     if (local == .released_stale) {
-        const path = try std.testing.allocator.print("{s}/.drinky/auth.json", .{rig.directory});
-        defer std.testing.allocator.free(path);
         try accounts.json_store.remove(std.testing.allocator, io, &.{
             .path = path,
             .key = accounts.Account.table[account].id,
@@ -4472,8 +4473,19 @@ fn expectLogoutBatch(
     try rig.app.refresh();
     try rig.expectSees(&.{.{ .editor = "x" }});
     const removed = "Drinky signed out of openai-chatgpt.";
+    const cleanup = "Drinky could not remove the saved model list of openai-chatgpt " ++
+        "because of error CorruptStore.";
+    if (local != .removed) try rig.expectSees(&.{.{ .absent = cleanup }});
     switch (local) {
-        .removed => try rig.expectSees(&.{.{ .text = removed }}),
+        .removed => {
+            var auth = (try accounts.json_store.open(std.testing.allocator, io, path)).?;
+            defer auth.deinit();
+            try std.testing.expect(try auth.checkedEntry("openai-chatgpt") == null);
+            try rig.expectSees(&.{
+                .{ .text = removed ++ " Drinky now uses openai." },
+                .{ .text = cleanup },
+            });
+        },
         .released_stale => try rig.expectSees(&.{
             .{ .text = "This instance released only the old registration for openai-chatgpt." },
             .{ .absent = removed },

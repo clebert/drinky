@@ -20,9 +20,6 @@ Remove completed items.
 - Analyze retained sessions for delays, failures, and repeated work by model. Rank recurring
   problems and link to example turns. See
   [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/).
-- Keep model lists consistent across Drinky instances. On reload, discard a local copy if another
-  instance removed the saved list. If sign-out cannot remove the saved list, warn the user without
-  restoring the credentials.
 - Bring `openai-chatgpt` into compliance with the
   [Sign in with ChatGPT Terms](https://openai.com/policies/sign-in-with-chatgpt-terms/).
   - Section 2.1: Keep multiple registrations and reuse each client ID after sign-out. If a sign-in
