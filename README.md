@@ -10,8 +10,8 @@ that you can read, build from source, and change.
 
 - **No dependencies.** `build.zig.zon` names no package. The build downloads no third-party code and
   makes one binary.
-- **A visible prompt.** The [fixed core](lib/application/system_prompt.zig) of the system prompt has
-  seven lines. `/system` shows the system prompt with your instructions.
+- **A visible prompt.** The [fixed core](lib/application/system_prompt.zig) of the system prompt is
+  short. `/system` shows the system prompt with your instructions.
 - **Ten tools.** The model gets `read`, `write`, `edit`, `find`, `grep`, `bash`, `describe_drinky`,
   `subagent`, `readonly_subagent`, and `isolated_subagent`. Drinky has no plugin system and calls no
   MCP server.
