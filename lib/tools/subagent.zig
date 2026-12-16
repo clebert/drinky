@@ -883,7 +883,7 @@ test "a cancel stops the subagent process and keeps its credit reading" {
         \\cd "$(dirname "$0")"
         \\cat > /dev/null
         \\echo $$ > pid
-        \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
+        \\cat readings >"/dev/fd/$DRINKY_REPORT_FD" || exit 1
         \\kill -STOP $$
         \\
     ;
@@ -914,7 +914,7 @@ test "a cancel stops the subagent process and keeps its credit reading" {
         "{\"description\":\"Review\",\"prompt\":\"Wait.\"}",
     });
     const ready = events.waitFor(3);
-    const canceled = try cancelRun(&future);
+    const canceled = try testing.cancelRun(&future);
     try ready;
     try std.testing.expect(canceled);
     try std.testing.expectEqual(credits, events.recorded()[1].credits);
@@ -923,15 +923,6 @@ test "a cancel stops the subagent process and keeps its credit reading" {
     const process_id = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
     const probe = std.posix.kill(process_id, @fromBackingInt(0));
     try std.testing.expectError(error.ProcessNotFound, probe);
-}
-
-fn cancelRun(future: *std.Io.Future(Context.Error!core.Tool.Output)) !bool {
-    const result = future.cancel(std.testing.io) catch |err| switch (err) {
-        error.Canceled => return true,
-        else => return err,
-    };
-    result.deinit(std.testing.allocator);
-    return false;
 }
 
 test "a stop for the user reaches the subagent run as its signal, and the run continues" {
@@ -945,7 +936,7 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
         \\mkfifo "${0%/*}/gate" || exit 1
         \\exec 0<>"${0%/*}/gate"
         \\trap 'printf "Stopped.\n"; exit 0' USR1
-        \\cat "${0%/*}/readings" >"/dev/fd/$DRINKY_REPORT_FD"
+        \\cat "${0%/*}/readings" >"/dev/fd/$DRINKY_REPORT_FD" || exit 1
         \\read -r release
         \\exit 1
         \\
@@ -976,7 +967,7 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
         "{\"description\":\"Review\",\"prompt\":\"Wait.\"}",
     });
     stopWhenReady(&events, tmp.dir) catch |err| {
-        _ = try cancelRun(&future);
+        _ = try testing.cancelRun(&future);
         return err;
     };
     const result = try future.await(io);

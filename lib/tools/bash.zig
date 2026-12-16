@@ -547,15 +547,12 @@ test "a stop for the user ends the command and names the stop after the output" 
         &context,
         "{\"description\":\"Run the test command\",\"command\":\"echo armed; exec sleep 600\"}",
     });
-    var joined = false;
-    defer if (!joined) {
-        const result = future.cancel(io) catch null;
-        if (result) |output_value| output_value.deinit(gpa);
+    events.waitFor(2) catch |err| {
+        _ = try testing.cancelRun(&future);
+        return err;
     };
-    try events.waitFor(2);
     process.stopForUser();
     const result = try future.await(io);
-    joined = true;
     defer result.deinit(gpa);
     try testing.expectConditions(&result, &.{.stopped});
     const head = "armed\n\n\n[The user stopped the command after ";
@@ -600,29 +597,26 @@ fn checkEscapeStop(stop: EscapeStop) !void {
     }, .{});
     defer gpa.free(input);
     var future = try io.concurrent(testing.Events.runTool, .{ &events, run, &context, input });
-    var joined = false;
-    defer if (!joined) {
-        const result = future.cancel(io) catch null;
-        if (result) |output_value| output_value.deinit(gpa);
+    const fifo = openEscapeFifo(&events, tmp.dir) catch |err| {
+        _ = try testing.cancelRun(&future);
+        return err;
     };
-    try events.waitFor(2);
-    var fifo = try tmp.dir.openFile(io, "fifo", .{});
     defer fifo.close(io);
     switch (stop) {
-        .cancel => {
-            const result = future.cancel(io);
-            joined = true;
-            try std.testing.expectError(error.Canceled, result);
-        },
+        .cancel => try std.testing.expect(try testing.cancelRun(&future)),
         .stop_commands => {
             process.stopCommands();
             const result = try future.await(io);
-            joined = true;
             defer result.deinit(gpa);
             try testing.expectConditions(&result, &.{.terminated});
         },
     }
     try core.timeout.run(io, escape_wait_ms, readToEnd, .{ io, fifo }, null);
+}
+
+fn openEscapeFifo(events: *testing.Events, dir: std.Io.Dir) !std.Io.File {
+    try events.waitFor(2);
+    return dir.openFile(std.testing.io, "fifo", .{});
 }
 
 fn readToEnd(io: std.Io, file: std.Io.File) std.Io.Reader.StreamRemainingError!void {
@@ -1173,24 +1167,7 @@ test "a stop for the user stays the stop when the time limit ends the wait for t
 }
 
 test "bash timeout is absolute while output arrives" {
-    const gpa = std.testing.allocator;
-    var clock: OutputClock = undefined;
-    clock.init(gpa, &.{ .marker = "tick\n" });
-    defer clock.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = clock.io() },
-    };
-    const result = try runWithTimeout(
-        &context,
-        "while true; do echo tick; sleep 0.01; done",
-        test_timeout_ms,
-    );
-    defer result.deinit(gpa);
-    try std.testing.expect(result.hasFailure());
-    try std.testing.expect(std.mem.find(u8, result.content, "timed out after 200ms") != null);
-    try std.testing.expectEqualSlices(u64, &.{test_timeout_ms}, clock.slept());
+    try core.timeout.run(std.testing.io, escape_wait_ms, checkOutputTimeout, .{.shell}, null);
 }
 
 test "bash timeout reaps a command after output closes" {
@@ -1222,40 +1199,71 @@ test "bash timeout reaps a command after output closes" {
 }
 
 test "bash timeout kills descendant processes" {
+    try core.timeout.run(std.testing.io, escape_wait_ms, checkOutputTimeout, .{.descendant}, null);
+}
+
+const TimeoutTestError = Context.Error || std.Io.ConcurrentError || std.Io.File.OpenError ||
+    std.Io.Reader.ShortError || error{
+    TestExpectedEvents,
+    TestExpectedEqual,
+    TestUnexpectedResult,
+};
+
+fn checkOutputTimeout(writer: enum { shell, descendant }) TimeoutTestError!void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const command = try gpa.print(
-        "sleep 5 & echo $! > .zig-cache/tmp/{s}/pid; echo started; wait",
-        .{tmp.sub_path},
-    );
+    const ticks = "echo tick; exec 3>fifo <gate || exit 1; printf x >&3 || exit 1; " ++
+        "echo tick; read -r release";
+    const command = try gpa.print("cd .zig-cache/tmp/{s} && mkfifo fifo gate || exit 1; {s}", .{
+        tmp.sub_path,
+        switch (writer) {
+            .shell => ticks,
+            .descendant => "(trap '' HUP; " ++ ticks ++ ") & wait",
+        },
+    });
     defer gpa.free(command);
     var clock: OutputClock = undefined;
-    clock.init(gpa, &.{ .marker = "started\n" });
+    clock.init(gpa, &.{ .marker = "tick\ntick\n" });
     defer clock.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = clock.io() },
+    var events: testing.Events = .{};
+    defer events.deinit();
+    const context: Context = .{ .gpa = gpa, .host = .{ .io = clock.io() }, .sink = events.sink() };
+    var future = try io.concurrent(testing.Events.runTool, .{
+        &events, runTimedCommand, &context, command,
+    });
+    const fifo, const gate = openTimeoutPipes(&events, tmp.dir) catch |err| {
+        _ = try testing.cancelRun(&future);
+        return err;
     };
-    const result = try runWithTimeout(&context, command, test_timeout_ms);
+    defer fifo.close(io);
+    defer gate.close(io);
+    const result = try future.await(io);
     defer result.deinit(gpa);
     try std.testing.expect(result.hasFailure());
+    try testing.expectConditions(&result, &.{.timed_out});
+    try std.testing.expectEqualStrings(
+        "tick\ntick\n\n\n[The command timed out after 200ms. " ++ processes_stopped ++ "]",
+        result.content,
+    );
+    try std.testing.expectEqualSlices(u64, &.{test_timeout_ms}, clock.slept());
+    var reader = fifo.readerStreaming(io, &.{});
+    try std.testing.expectEqual(1, try reader.interface.discardRemaining());
+}
 
-    const process_id = try readProcessId(gpa, io, &tmp);
-    var gone = false;
-    for (0..200) |_| {
-        std.posix.kill(process_id, @fromBackingInt(0)) catch |err| switch (err) {
-            error.ProcessNotFound => {
-                gone = true;
-                break;
-            },
-            else => return err,
-        };
-        try io.sleep(.fromMilliseconds(5), .awake);
-    }
-    try std.testing.expect(gone);
+fn runTimedCommand(context: *const Context, command: []const u8) Context.Error!core.Tool.Output {
+    return runWithTimeout(context, command, test_timeout_ms);
+}
+
+fn openTimeoutPipes(events: *testing.Events, dir: std.Io.Dir) ![2]std.Io.File {
+    const io = std.testing.io;
+    try events.waitFor(2);
+    const anchor = try dir.openFile(io, "fifo", .{ .mode = .read_write });
+    defer anchor.close(io);
+    const fifo = try dir.openFile(io, "fifo", .{});
+    errdefer fifo.close(io);
+    return .{ fifo, try dir.openFile(io, "gate", .{ .mode = .read_write }) };
 }
 
 fn readProcessId(gpa: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) !std.posix.pid_t {

@@ -105,6 +105,15 @@ pub const Events = struct {
     }
 };
 
+pub fn cancelRun(future: *std.Io.Future(Context.Error!core.Tool.Output)) !bool {
+    const result = future.cancel(std.testing.io) catch |err| switch (err) {
+        error.Canceled => return true,
+        else => return err,
+    };
+    result.deinit(std.testing.allocator);
+    return false;
+}
+
 pub fn reportWriter(pipe: *const ReportPipe) !ReportPipe.Writer {
     var handle_buffer: [32]u8 = undefined;
     const value = try std.mem.print(&handle_buffer, "{d}", .{pipe.writer.?.handle});
