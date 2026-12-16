@@ -51,7 +51,7 @@ grapheme cluster processing gives the best experience.
 | xAI               | Grok    | API key          |
 | OpenRouter        |         | API key          |
 | DeepSeek          |         | API key          |
-| Thinking Machines |         | Tinker API key   |
+| Thinking Machines |         | API key          |
 
 `/model` fetches the model list from the provider, so a new model needs no Drinky update.
 
