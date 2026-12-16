@@ -2906,14 +2906,15 @@ test "Bash gets a dedicated line at the stop threshold and drops the timeout fir
         .timing = .{ .started_ms = 16_000, .deadline_ms = 136_000 },
         .output_bytes = 0,
     } } } });
-    rig.time.awake_ms = 20_999;
+    rig.time.awake_ms = 16_499;
     const early = try rig.paintPlain(120);
     defer gpa.free(early);
-    try expectSummary(early, "Work: agent runs bash · Time: 4s");
+    try expectSummary(early, "Work: agent runs bash · Time: 0s");
     try std.testing.expect(std.mem.find(u8, early, "Find slow tests") == null);
     try std.testing.expect(!rig.screen.showsCommand(rig.time.awake_ms));
-    rig.time.awake_ms = 21_000;
+    rig.time.awake_ms = 16_500;
     try std.testing.expect(rig.screen.showsCommand(rig.time.awake_ms));
+    rig.time.awake_ms = 21_000;
     const hint = ui.paint.separator ++ reference.stop_command_hint;
     for ([_]bool{ true, false }) |verbose| {
         rig.screen.setVerbose(verbose);
@@ -3187,11 +3188,13 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
         .reports = 2,
         .context = .{ .tokens = 58_000, .window = 128_000 },
     } } } });
-    rig.time.awake_ms = 69_999;
+    rig.time.awake_ms = 65_499;
     const early = try rig.paintPlain(120);
     defer gpa.free(early);
     try expectSummary(early, "Task: Fix the retry delay");
     try std.testing.expect(std.mem.find(u8, early, "Run retry tests") == null);
+    rig.time.awake_ms = 65_500;
+    try std.testing.expect(rig.screen.showsCommand(rig.time.awake_ms));
     rig.time.awake_ms = 70_000;
     const hint = ui.paint.separator ++ reference.stop_command_hint;
     for ([_]bool{ true, false }) |verbose| {

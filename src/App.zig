@@ -2867,7 +2867,7 @@ fn expectMutedPaint(rig: *Rig, offset: *usize, expected: []const []const u8) !vo
     offset.* = output.len;
 }
 
-test "the Bash row offers a stop of a long command, and Ctrl+K stops only the command" {
+test "the Bash row offers a stop after a short delay, and Ctrl+K stops only the command" {
     var rig: Rig = undefined;
     try rig.init(&.{
         .keys = &.{.{ "openai", "sk-openai" }},

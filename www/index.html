@@ -454,7 +454,7 @@ zig build -Doptimize=safe
           ms: 500,
           readings: [{ subagentTokens: 10000 }],
         },
-        { text: "Work: subagent runs bash", description: "Show the changes", ms: 600, quiet: true },
+        { text: "Work: subagent runs bash", description: "Show the changes", ms: 400, quiet: true },
         { text: "Work: subagent waits for the model", ms: 1200, quiet: true },
         { text: "Work: subagent thinks", ms: 4000 },
         {
@@ -670,7 +670,7 @@ zig build -Doptimize=safe
           if (available) room -= length;
         }
         task.hidden = !subagent;
-        command.hidden = !phase.description || phaseMs < 5000;
+        command.hidden = !phase.description || phaseMs < 500;
         if (command.hidden) return;
         const age = ` · Time: ${duration(phaseMs)}`;
         const timeout = ` · Timeout: ${duration(120000 - Math.floor(phaseMs / 1000) * 1000)}`;
