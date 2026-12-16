@@ -7,11 +7,12 @@ const reference = @import("reference.zig");
 
 pub const terminal_instructions =
     "Drinky renders your answer as Markdown in a terminal, so keep it short.";
-pub const run_instructions =
+pub const isolated_instructions =
     "Drinky writes your final answer to stdout without a terminal. " ++
     "Write your answer as Markdown, and keep it short. " ++
-    "No user can answer during the run. " ++
-    "State each assumption, each open decision, and each command that needs more access " ++
+    "No user can answer during the run.";
+pub const run_instructions = isolated_instructions ++
+    " State each assumption, each open decision, and each command that needs more access " ++
     "in the answer. State each problem with the task or the environment too. Examples are " ++
     "a missing file, a credential that fails, and a tool that fails without an error.";
 
@@ -115,19 +116,30 @@ const sign_in = std.fmt.comptimePrint(
     .servers = application.support.config.keyPath("servers"),
 });
 
-const subagents =
+const subagents = blk: {
+    var rows: []const u8 = "";
+    for (std.enums.values(application.RunMode)) |mode| {
+        rows = rows ++ "- `" ++ mode.toolName() ++ "` ";
+        rows = rows ++ if (mode.flag()) |flag|
+            "adds `" ++ flag ++ "` to the run.\n"
+        else
+            "starts the run without a mode flag.\n";
+    }
+    break :blk
     \\
     \\## Subagents
     \\
-    \\The `subagent` and `readonly_subagent` tools start `drinky run` with the executable of this
-    \\Drinky, not with a `drinky` from `PATH`. Drinky offers neither tool without that path.
+    \\Each subagent tool starts `drinky run` with the executable of this Drinky, not with a
+    \\`drinky` from `PATH`. Drinky offers no subagent tool without that path.
     \\
-    \\- `readonly_subagent` adds `--readonly` to the run.
-    \\- A subagent saves no choice and signs in to no account.
-    \\- Esc cancels the turn and all its subagents. Ctrl+K stops only a running `bash` command.
-    \\  The subagent continues.
     \\
-;
+    ++ rows ++
+        \\- A subagent saves no choice and signs in to no account.
+        \\- Esc cancels the turn and all its subagents. Ctrl+K stops only a running `bash` command.
+        \\  The subagent continues.
+        \\
+    ;
+};
 
 const read_only_tools = blk: {
     var list: []const u8 = "";
@@ -147,9 +159,10 @@ const command_line_section = std.fmt.comptimePrint(
     \\  or the terminal sets no `{[token]s}`.
     \\- `drinky models` lists the `account/model` values of each signed-in account with a saved
     \\  model list. The user fetches a list with `{[model_command]s}`.
-    \\- `drinky run --model <account/model> --effort <level> [--readonly]` answers one prompt
+    \\- `drinky run --model <account/model> --effort <level> {[mode_flags]s}` answers one prompt
     \\  without a terminal. The `--model` and `--effort` flags are required.
     \\  With `--readonly`, the model can use only these tools: {[read_only_tools]s}.
+    \\  With `--isolated`, the model has no tools.
     \\  A run can save a refreshed sign-in.
     \\  If the provider rejects a credential, the run keeps the saved model list.
     \\
@@ -181,6 +194,7 @@ const command_line_section = std.fmt.comptimePrint(
     .model_command = reference.line(.model),
     .effort_command = reference.line(.effort),
     .levels = application.support.effort_levels,
+    .mode_flags = command_line.mode_flags,
     .read_only_tools = read_only_tools,
     .stop_signal = "SIG" ++ @tagName(application.support.stop_signal),
     .model = application.support.environment.model,

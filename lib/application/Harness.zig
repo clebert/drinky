@@ -30,7 +30,7 @@ pub const Options = struct {
     surface: discovery.skills.Skill.Surface,
     frontend: Frontend,
     executable: ?[]const u8 = null,
-    read_only: bool = false,
+    mode: tools.RunMode,
 };
 
 pub const Frontend = struct {
@@ -48,10 +48,10 @@ pub const Loaded = struct {
     sandbox_policy: ?tools.Sandbox,
     sandbox_reports: Reports,
     system: []const u8,
-    document: []const u8,
+    document: ?[]const u8,
 
     pub fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
-        gpa.free(self.document);
+        if (self.document) |document| gpa.free(document);
         gpa.free(self.system);
         self.sandbox_arena.deinit();
         self.required_missing.deinit(gpa);
@@ -75,7 +75,7 @@ pub fn init(self: *Harness, gpa: std.mem.Allocator, io: std.Io, options: *const 
     self.executable = executable;
     self.skill_guard = .{ .working_directory = options.directories.working_directory };
     self.tool_registry = .{
-        .read_only = options.read_only,
+        .mode = options.mode,
         .host = .{ .io = io, .environ = options.environ, .executable = executable },
         .skill_guard = &self.skill_guard,
     };
@@ -133,6 +133,22 @@ pub fn load(
     const cwd = directories.working_directory;
     var config = try Config.load(gpa, io, directories);
     errdefer config.deinit(gpa);
+    if (self.tool_registry.mode == .isolated) return .{
+        .config = config,
+        .project_instructions = .init(gpa, .project),
+        .skill_registry = .init(gpa),
+        .required_missing = .empty,
+        .required_capped = false,
+        .sandbox_arena = .init(gpa),
+        .sandbox_policy = null,
+        .sandbox_reports = .{ .subject = .sandbox },
+        .system = try system_prompt.isolated(gpa, &.{
+            .current_time = std.Io.Clock.real.now(io),
+            .frontend_instructions = self.frontend.instructions,
+            .user_instructions = config.user_instructions.files(),
+        }),
+        .document = null,
+    };
     var project_instructions = try discovery.instructions.discover(gpa, io, cwd);
     errdefer project_instructions.deinit();
 
@@ -166,7 +182,7 @@ pub fn load(
         .current_time = std.Io.Clock.real.now(io),
         .frontend_instructions = self.frontend.instructions,
         .working_directory = cwd,
-        .commands = if (self.tool_registry.read_only) null else .{
+        .commands = if (self.tool_registry.mode == .read_only) null else .{
             .bash_timeout_ms = config.bash.timeout_ms,
             .sandbox = if (setup.sandbox) |*policy| policy else null,
         },

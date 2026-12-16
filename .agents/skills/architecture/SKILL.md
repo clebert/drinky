@@ -67,11 +67,11 @@ paints Markdown through one shared layout walk. `Herdr.Endpoint` stays terminal 
 A turn reports the final available usage of each model attempt to the controller. The runner reports
 quota and credit readings and tool progress through its own sink.
 
-Each call to `subagent` or `readonly_subagent` reads reports from its `drinky run` through a private
-pipe. The reports carry phases, context readings, and quota and credit readings. Each tool forwards
-a quota or credit reading only when the run uses the account of the session. The pipe ends with the
-call. The pipe carries reports to the parent only. To stop a `bash` command, the parent sends
-`support.stop_signal` to the run of the `subagent` tool.
+Each call to `subagent`, `readonly_subagent`, or `isolated_subagent` reads reports from its
+`drinky run` through a private pipe. The reports carry phases, context readings, and quota and
+credit readings. Each tool forwards a quota or credit reading only when the run uses the account of
+the session. The pipe ends with the call. The pipe carries reports to the parent only. To stop a
+`bash` command, the parent sends `support.stop_signal` to the run of the `subagent` tool.
 
 ## Design
 

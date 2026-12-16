@@ -16,31 +16,67 @@ const capture_bytes_max = 8 << 20;
 
 const read_buffer_bytes = 4096;
 
-pub const read_only_calls_max = 4;
+pub const restricted_calls_max = 4;
+
+pub const Mode = enum {
+    normal,
+    read_only,
+    isolated,
+
+    pub fn flag(self: Mode) ?[:0]const u8 {
+        return switch (self) {
+            .normal => null,
+            .read_only => "--readonly",
+            .isolated => "--isolated",
+        };
+    }
+
+    pub fn toolName(self: Mode) []const u8 {
+        return switch (self) {
+            .normal => "subagent",
+            .read_only => "readonly_subagent",
+            .isolated => "isolated_subagent",
+        };
+    }
+};
 
 const common_description = "The subagent answers one prompt in its own conversation. " ++
-    "It sees no part of this conversation, so the prompt must hold the whole task. " ++
-    "It loads the user and project instructions. It cannot start another subagent. " ++
+    "Drinky does not forward this conversation, so the prompt must hold the whole task. " ++
+    "It cannot start another subagent. " ++
     "The result holds its final reply. " ++
     "The call has no time limit. For a small lookup, use the tools directly.";
 
+const project_description = "It loads the user and project instructions. " ++ common_description;
+
+const parallel_description = std.fmt.comptimePrint(
+    "The {s} and {s} tools share a limit of {d} parallel calls. ",
+    .{ Mode.read_only.toolName(), Mode.isolated.toolName(), restricted_calls_max },
+);
+
 pub const read_only_spec: core.Tool = .{
-    .name = "readonly_subagent",
-    .description = std.fmt.comptimePrint(
-        "Start a read-only subagent for independent analysis of local files. " ++
-            "It cannot change files, run commands, or access the web. " ++
-            "Drinky runs up to {d} of these calls in parallel. " ++ common_description,
-        .{read_only_calls_max},
-    ),
+    .name = Mode.read_only.toolName(),
+    .description = "Start a read-only subagent for independent analysis of local files. " ++
+        "It cannot change files, run commands, or access the web. " ++
+        parallel_description ++ project_description,
     .parameters = spec.parameters,
-    .execution = .{ .limited_read_only = read_only_calls_max },
+    .execution = .{ .limited_read_only = restricted_calls_max },
+};
+
+pub const isolated_spec: core.Tool = .{
+    .name = Mode.isolated.toolName(),
+    .description = "Start an isolated subagent for independent design or analysis. " ++
+        "It has no tools, project instructions, or skills. " ++
+        "Drinky supplies the date and the configured user instructions. It adds no paths. " ++
+        parallel_description ++ common_description,
+    .parameters = spec.parameters,
+    .execution = .{ .limited_read_only = restricted_calls_max },
 };
 
 pub const spec: core.Tool = .{
-    .name = "subagent",
+    .name = Mode.normal.toolName(),
     .description = "Start a subagent that can change files and run commands. " ++
         "It can use Git, run tests, and access the web. " ++
-        "Drinky runs this call alone. " ++ common_description,
+        "Drinky runs this call alone. " ++ project_description,
     .parameters = &.{
         .{
             .name = "prompt",
@@ -84,7 +120,7 @@ comptime {
 const Request = struct {
     prompt: []const u8,
     agent: core.Tool.Agent,
-    read_only: bool,
+    mode: Mode,
 };
 
 const Captured = struct {
@@ -106,17 +142,21 @@ const CollectError = process.SpawnError || std.process.Child.WaitError ||
     ReportPipe.Error || error{ReadFailed};
 
 pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
-    return start(context, input_json, false);
+    return start(context, input_json, .normal);
 }
 
 pub fn runReadOnly(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
-    return start(context, input_json, true);
+    return start(context, input_json, .read_only);
+}
+
+pub fn runIsolated(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
+    return start(context, input_json, .isolated);
 }
 
 fn start(
     context: *const Context,
     input_json: []const u8,
-    read_only: bool,
+    mode: Mode,
 ) Context.Error!core.Tool.Output {
     const gpa = context.gpa;
     const parsed = try parse.input(Input, gpa, input_json);
@@ -146,7 +186,7 @@ fn start(
         );
     const request: Request = .{
         .prompt = input.prompt,
-        .read_only = read_only,
+        .mode = mode,
         .agent = .{ .model = model, .effort = effort },
     };
     const io = context.host.io;
@@ -271,10 +311,10 @@ fn spawnRun(
         model.ptr,
         "--effort",
         @tagName(request.agent.effort),
-        "--readonly",
+        if (request.mode.flag()) |flag| flag.ptr else null,
     };
     return process.spawn(context, &.{
-        .program = if (request.read_only) &program else program[0 .. program.len - 1],
+        .program = std.mem.sliceTo(&program, null),
         .environ = environ.ptr,
         .files = files.*,
         .user_stop = .relay,

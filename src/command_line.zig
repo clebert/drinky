@@ -2,8 +2,17 @@ const std = @import("std");
 const application = @import("application");
 
 const usage = "Use drinky, drinky --resume path, drinky models, or drinky run " ++
-    "--model account/model --effort level [--readonly].";
+    "--model account/model --effort level " ++ mode_flags ++ ".";
 pub const resume_flag = "--resume";
+pub const mode_flags = blk: {
+    var flags: []const u8 = "";
+    for (std.enums.values(application.RunMode)) |mode| {
+        const flag = mode.flag() orelse continue;
+        if (flags.len > 0) flags = flags ++ "|";
+        flags = flags ++ flag;
+    }
+    break :blk "[" ++ flags ++ "]";
+};
 
 pub const Parsed = union(enum) {
     terminal: Terminal,
@@ -19,12 +28,13 @@ pub const Terminal = struct {
 pub const Run = struct {
     model: []const u8,
     effort: application.Effort,
-    read_only: bool = false,
+    mode: application.RunMode = .normal,
 };
 
 pub const Refusal = union(enum) {
     unknown_argument: []const u8,
     value_missing: []const u8,
+    conflicting_modes,
     model_missing,
     effort_missing,
     effort_unknown: []const u8,
@@ -44,6 +54,9 @@ pub const Refusal = union(enum) {
                 });
             },
             .value_missing => |flag| try writer.print("Add a value after the flag {s}.\n", .{flag}),
+            .conflicting_modes => try writer.writeAll(
+                "Use --readonly or --isolated, not both.\n",
+            ),
             .model_missing => try writer.writeAll(
                 "Add the flag --model with an account/model value. Run drinky models for the " ++
                     "valid values.\n",
@@ -85,12 +98,17 @@ pub fn parse(arguments: []const [:0]const u8) Parsed {
 fn parseRun(arguments: []const [:0]const u8) Parsed {
     var maybe_model: ?[]const u8 = null;
     var maybe_level: ?[]const u8 = null;
-    var read_only = false;
+    var mode: application.RunMode = .normal;
     var index: usize = 0;
     while (index < arguments.len) : (index += 1) {
         const flag = arguments[index];
-        if (std.mem.eql(u8, flag, "--readonly")) {
-            read_only = true;
+        const selected = for (std.enums.values(application.RunMode)) |candidate| {
+            const value = candidate.flag() orelse continue;
+            if (std.mem.eql(u8, flag, value)) break candidate;
+        } else null;
+        if (selected) |candidate| {
+            if (mode != .normal and mode != candidate) return .{ .refused = .conflicting_modes };
+            mode = candidate;
             continue;
         }
         const slot = if (std.mem.eql(u8, flag, "--model"))
@@ -108,7 +126,7 @@ fn parseRun(arguments: []const [:0]const u8) Parsed {
     const level = maybe_level orelse return .{ .refused = .effort_missing };
     const effort = std.meta.stringToEnum(application.Effort, level) orelse
         return .{ .refused = .{ .effort_unknown = level } };
-    return .{ .run = .{ .model = model, .effort = effort, .read_only = read_only } };
+    return .{ .run = .{ .model = model, .effort = effort, .mode = mode } };
 }
 
 test "the arguments select the terminal, a resume, the models, or a run" {
@@ -142,11 +160,31 @@ test "the arguments select the terminal, a resume, the models, or a run" {
         },
         .{
             .arguments = &.{ "run", "--readonly", "--model", "a/b", "--effort", "high" },
-            .expected = .{ .run = .{ .model = "a/b", .effort = .high, .read_only = true } },
+            .expected = .{ .run = .{ .model = "a/b", .effort = .high, .mode = .read_only } },
         },
         .{
-            .arguments = &.{ "run", "--model", "a/b", "--effort", "high", "--readonly" },
-            .expected = .{ .run = .{ .model = "a/b", .effort = .high, .read_only = true } },
+            .arguments = &.{ "run", "--model", "a/b", "--effort", "high", "--isolated" },
+            .expected = .{ .run = .{ .model = "a/b", .effort = .high, .mode = .isolated } },
+        },
+        .{
+            .arguments = &.{
+                "run", "--readonly", "--model", "a/b", "--effort", "high", "--readonly",
+            },
+            .expected = .{ .run = .{ .model = "a/b", .effort = .high, .mode = .read_only } },
+        },
+        .{
+            .arguments = &.{
+                "run", "--isolated", "--model", "a/b", "--effort", "high", "--isolated",
+            },
+            .expected = .{ .run = .{ .model = "a/b", .effort = .high, .mode = .isolated } },
+        },
+        .{
+            .arguments = &.{ "run", "--readonly", "--isolated" },
+            .expected = .{ .refused = .conflicting_modes },
+        },
+        .{
+            .arguments = &.{ "run", "--isolated", "--readonly" },
+            .expected = .{ .refused = .conflicting_modes },
         },
         .{
             .arguments = &.{ "run", "--model", "--readonly", "--effort", "high" },

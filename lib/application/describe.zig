@@ -19,8 +19,9 @@ const discovery =
     \\
     \\## Discovery
     \\
-    \\Drinky discovers the files below at startup and at each clear of the conversation. It
-    \\watches no directory. A new file, a changed skill name, and a changed skill description
+    \\Drinky discovers project instructions and skills at startup and at each clear of the
+    \\conversation. An isolated run skips this discovery. Drinky watches no directory.
+    \\A new file, a changed skill name, and a changed skill description
     \\all wait for the next clear or start. An instruction file goes into the system prompt
     \\then, so an edit to one waits too. Drinky loads the body of a skill on demand, so an edit
     \\inside a `SKILL.md` body reaches the conversation that runs now.
@@ -120,7 +121,7 @@ const sandbox_rules = std.fmt.comptimePrint(
     \\- Drinky skips an invalid entry and reports each problem of the file. An unreadable file
     \\  adds no directory.
     \\- Drinky reads the file at startup and at each clear of the conversation, so a change takes
-    \\  effect at the next clear or start.
+    \\  effect at the next clear or start. An isolated run does not read the file.
     \\- Only the user can change the sandbox file. The tools cannot write it, also inside a
     \\  writable directory.
     \\- `config.json` holds no writable directories.

@@ -221,7 +221,7 @@ pub const Startup = union(enum) {
         model: []const u8,
         effort: core.Provider.Effort,
         prompt: []const u8,
-        read_only: bool = false,
+        mode: tools.RunMode = .normal,
     },
 };
 pub const Options = struct {
@@ -632,7 +632,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
             .directories = directories.*,
             .environ = environ,
             .surface = if (options.startup == .run) .run else .session,
-            .read_only = options.startup == .run and options.startup.run.read_only,
+            .mode = if (options.startup == .run) options.startup.run.mode else .normal,
             .frontend = options.frontend,
             .executable = if (options.startup == .run) null else options.executable,
         },
@@ -3937,6 +3937,58 @@ test "a run refuses an empty prompt at its start, then refuses a snapshot, and s
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
+test "only an isolated run skips discovery and omits paths but keeps the date and user text" {
+    for (std.enums.values(tools.RunMode)) |mode| {
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{
+            .startup = .{ .run = .{
+                .model = "openai/gpt-5.6-sol",
+                .effort = .high,
+                .prompt = "Compare /brief/path.",
+                .mode = mode,
+            } },
+            .working_directory = "project-marker",
+            .config =
+            \\{"user_instructions":[{"path":"private-marker.md"}],
+            \\ "required_skills":[{"glob":"**/*.marker","skill":"local"}]}
+            ,
+            .files = &.{
+                .{ ".drinky/private-marker.md", "Keep /explicit/path and <tags>." },
+                .{ "project-marker/AGENTS.md", "Project rule." },
+                .{
+                    ".agents/skills/global/SKILL.md",
+                    "---\nname: global\ndescription: User skill.\n---\nBody.",
+                },
+                .{
+                    "project-marker/.agents/skills/local/SKILL.md",
+                    "---\nname: local\ndescription: Project skill.\n---\nBody.",
+                },
+            },
+            .replies = &.{.{ .body = providers.testing.reply_stream }},
+        });
+        defer rig.deinit();
+        try rig.expectTurn(.stopped);
+        const documents = rig.controller.documents();
+        const isolated = mode == .isolated;
+        try std.testing.expectEqual(isolated, documents.project_instructions.len == 0);
+        try std.testing.expectEqual(isolated, documents.skills.len == 0);
+        try std.testing.expectEqual(isolated, documents.required_skills.len == 0);
+        try std.testing.expectEqual(0, documents.required_missing.len);
+        const request = rig.transport.requests.items[0];
+        try testing.expectContains(request, "Compare /brief/path.");
+        try testing.expectContains(request, "Keep /explicit/path and <tags>.");
+        try testing.expectContains(request, "<current_date>");
+        for ([_][]const u8{
+            rig.tree.root,         "project-marker",    "private-marker.md",
+            "<working_directory>", "<repository_root>", "<instruction_file path=",
+            "Project rule.",       "User skill.",       "Project skill.",
+            "**/*.marker",         "<required_skills>",
+        }) |marker| {
+            try std.testing.expectEqual(!isolated, std.mem.find(u8, request, marker) != null);
+        }
+    }
+}
+
 test "a run accepts only a cancel and a snapshot" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
@@ -5183,15 +5235,20 @@ test "requests and tools use the selected model and effort across turns" {
     try expectRequest(&rig, 3, "\"text\":\"again\"");
 }
 
-test "parallel read-only subagents keep a finished reply on cancel" {
+test "mixed restricted subagents share four slots and keep complete and partial replies on cancel" {
     const stream = comptime stream: {
         var text: []const u8 = "";
-        for ([_][]const u8{ "wait", "finish", "hold" }) |name| {
+        for (.{ "wait", "finish", "hold", "partial", "queued" }, 0..) |name, index| {
+            const tool = if (index == 0 or index == 1) "readonly_subagent" else "isolated_subagent";
+            const overrides = if (index == 3)
+                "\\\"model\\\":\\\"openai/other\\\",\\\"effort\\\":\\\"low\\\","
+            else
+                "";
             text = text ++ "data: {\"type\":\"response.output_item.done\",\"item\":{" ++
                 "\"id\":\"fc_" ++ name ++ "\",\"type\":\"function_call\"," ++
                 "\"status\":\"completed\"," ++
-                "\"call_id\":\"" ++ name ++ "\",\"name\":\"readonly_subagent\"," ++
-                "\"arguments\":\"{\\\"description\\\":\\\"Review\\\"," ++
+                "\"call_id\":\"" ++ name ++ "\",\"name\":\"" ++ tool ++ "\"," ++
+                "\"arguments\":\"{\\\"description\\\":\\\"Review\\\"," ++ overrides ++
                 "\\\"prompt\\\":\\\"" ++ name ++ "\\\"}\"}}\n\n";
         }
         break :stream text ++
@@ -5203,9 +5260,16 @@ test "parallel read-only subagents keep a finished reply on cancel" {
     try tools.testing.writeReadings(&rig.tree.tmp, &.{.{ .phase = .thinking }});
     const script =
         \\#!/bin/sh
-        \\[ "$*" = "run --model openai/gpt-5.6-sol --effort high --readonly" ] || exit 1
-        \\cat "${0%/*}/readings" >"/dev/fd/$DRINKY_REPORT_FD"
-        \\if [ "$(cat)" = finish ]; then echo Done; else kill -STOP $$; fi
+        \\case "$(cat):$*" in
+        \\  'wait:run --model openai/gpt-5.6-sol --effort high --readonly'|\
+        \\  'hold:run --model openai/gpt-5.6-sol --effort high --isolated')
+        \\    cat "${0%/*}/readings" >"/dev/fd/$DRINKY_REPORT_FD"
+        \\    kill -STOP $$ ;;
+        \\  'finish:run --model openai/gpt-5.6-sol --effort high --readonly') echo Done ;;
+        \\  'partial:run --model openai/other --effort low --isolated')
+        \\    echo Draft; echo Limit >&2; exit 1 ;;
+        \\  *) exit 1 ;;
+        \\esac
         \\
     ;
     try rig.tree.tmp.dir.writeFile(std.testing.io, .{
@@ -5219,19 +5283,24 @@ test "parallel read-only subagents keep a finished reply on cancel" {
     for (0..256) |_| {
         const event = try rig.eventOf(.live);
         defer event.deinit(std.testing.allocator);
-        if (event.live.calls.len != 3 or event.live.calls[1].phase != .finished) continue;
-        for (event.live.calls, 0..) |call, index| {
-            if (index == 1) continue;
-            if (call.phase != .running) break;
-            const progress = call.phase.running.progress orelse break;
+        const calls = event.live.calls;
+        if (calls.len != 5) continue;
+        try std.testing.expect(calls[4].phase == .pending);
+        if (calls[1].phase != .finished or calls[3].phase != .finished) continue;
+        for ([_]usize{ 0, 2 }) |index| {
+            if (calls[index].phase != .running) break;
+            const progress = calls[index].phase.running.progress orelse break;
             if (progress.subagent.phase != .thinking) break;
         } else break;
     } else return error.TestExpectedSubagents;
     const active = try rig.snapshot();
     defer active.deinit(std.testing.allocator);
-    try std.testing.expectEqual(3, active.live.calls.len);
-    try std.testing.expectEqualStrings("Review", active.live.calls[1].purpose.?.task);
-    try std.testing.expectEqual(.complete, active.live.calls[1].phase.finished.status);
+    const calls = active.live.calls;
+    try std.testing.expectEqual(5, calls.len);
+    try std.testing.expectEqualStrings("Review", calls[3].purpose.?.task);
+    try std.testing.expectEqual(.complete, calls[1].phase.finished.status);
+    try std.testing.expectEqual(.partial, calls[3].phase.finished.status);
+    try std.testing.expect(calls[4].phase == .pending);
     try expectRefusal(rig.send(&.{ .stop_command = operation }), .stale);
     try std.testing.expect(rig.send(&.{ .cancel = operation }).accepted());
     try rig.expectTurn(.canceled);
@@ -5240,20 +5309,34 @@ test "parallel read-only subagents keep a finished reply on cancel" {
     try std.testing.expect(!rig.controller.listTurns()[0].drops_mutating_turn);
     var canceled: usize = 0;
     var completed: usize = 0;
+    var partial: usize = 0;
     for (snapshot.records) |*record| {
         if (record.content != .tool_result) continue;
         const result = &record.content.tool_result;
+        const prompt = result.description.subject.?.text;
         if (result.output.conditions.contains(.canceled)) {
-            try testing.expectContains(result.output.content, "The subagent thought for");
+            const note = if (std.mem.eql(u8, prompt, "queued"))
+                "Drinky did not run the call"
+            else
+                "The subagent thought for";
+            try testing.expectContains(result.output.content, note);
             canceled += 1;
+        } else if (result.output.conditions.contains(.incomplete)) {
+            try std.testing.expectEqualStrings("partial", prompt);
+            try std.testing.expectEqualStrings(
+                "Draft\n\nLimit\n[The subagent failed.]",
+                result.output.content,
+            );
+            partial += 1;
         } else {
-            try std.testing.expectEqualStrings("finish", result.description.subject.?.text);
+            try std.testing.expectEqualStrings("finish", prompt);
             try std.testing.expectEqualStrings("Done", result.output.content);
             completed += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 2), canceled);
-    try std.testing.expectEqual(@as(usize, 1), completed);
+    try std.testing.expectEqual(3, canceled);
+    try std.testing.expectEqual(1, completed);
+    try std.testing.expectEqual(1, partial);
 }
 
 const sleep_call_stream =

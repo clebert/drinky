@@ -1669,7 +1669,7 @@ test "read-only calls of one reply run at once, and a mutating call is a barrier
     );
 }
 
-test "a tool limit counts only calls of that tool and keeps the model results in order" {
+test "limited calls share the lowest bound without counting ordinary reads or reordering results" {
     var harness: testing.Harness = undefined;
     try harness.init(std.testing.allocator, std.testing.io, &.{ .offered = &.{
         .{
@@ -1677,6 +1677,12 @@ test "a tool limit counts only calls of that tool and keeps the model results in
             .description = "Inspect the files.",
             .parameters = &.{},
             .execution = .{ .limited_read_only = 2 },
+        },
+        .{
+            .name = "compare",
+            .description = "Compare the files.",
+            .parameters = &.{},
+            .execution = .{ .limited_read_only = 3 },
         },
         .{ .name = "read", .description = "Read a file.", .parameters = &.{} },
     } });
@@ -1686,8 +1692,8 @@ test "a tool limit counts only calls of that tool and keeps the model results in
         .{ .done = &.{
             fixture.toolCall(.{ .id = "a", .name = "inspect", .arguments = "{}" }),
             fixture.toolCall(.{ .id = "b", .name = "read", .arguments = "{}" }),
-            fixture.toolCall(.{ .id = "c", .name = "inspect", .arguments = "{}" }),
-            fixture.toolCall(.{ .id = "d", .name = "inspect", .arguments = "{}" }),
+            fixture.toolCall(.{ .id = "c", .name = "compare", .arguments = "{}" }),
+            fixture.toolCall(.{ .id = "d", .name = "compare", .arguments = "{}" }),
             fixture.stop_complete,
         } },
         .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },

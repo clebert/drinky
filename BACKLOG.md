@@ -32,9 +32,6 @@ Remove completed items.
 
 - Offer to restore the Git work tree on rewind or removal of a canceled turn. Preserve the index and
   list the affected files before confirmation.
-- Add a skill that asks read-only subagents to propose independent designs in parallel from
-  different perspectives. Compare their designs with the original proposal. See
-  [arXiv 2609.00683](https://arxiv.org/abs/2609.00683).
 
 ## Waiting
 

@@ -7,10 +7,12 @@ const discovery = @import("discovery/root.zig");
 const escape = @import("escape.zig");
 const testing = @import("testing.zig");
 
-const core_start =
+const introduction =
     "# System prompt\n\n" ++
     "You are a coding assistant. You run inside Drinky.\n\n" ++
-    "Complete the user's request.\n" ++
+    "Complete the user's request.\n";
+
+const core_start = introduction ++
     "Use the available tools according to their schemas.\n" ++
     "Drinky runs adjacent read-only tool calls in parallel.\n";
 
@@ -47,7 +49,32 @@ const InstructionsOptions = struct {
     title: []const u8,
     tag: []const u8,
     files: []const discovery.instructions.File,
+    include_paths: bool = true,
 };
+
+pub fn isolated(gpa: std.mem.Allocator, options: *const struct {
+    current_time: std.Io.Timestamp,
+    frontend_instructions: []const u8,
+    user_instructions: []const discovery.instructions.File,
+}) error{OutOfMemory}![]u8 {
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    errdefer output.deinit();
+    const writer = &output.writer;
+    writer.print(introduction ++ "This run has no tools.\n\n## Frontend\n\n{s}\n\n", .{
+        options.frontend_instructions,
+    }) catch return error.OutOfMemory;
+    writeDate(writer, options.current_time) catch return error.OutOfMemory;
+    const has_user_instructions = options.user_instructions.len > 0;
+    writePrecedence(writer, &.{ .has_user_instructions = has_user_instructions }) catch
+        return error.OutOfMemory;
+    if (has_user_instructions) writeInstructions(gpa, writer, &.{
+        .title = "User instructions",
+        .tag = "user_instructions",
+        .files = options.user_instructions,
+        .include_paths = false,
+    }) catch return error.OutOfMemory;
+    return output.toOwnedSlice();
+}
 
 pub fn compose(gpa: std.mem.Allocator, options: *const Options) error{OutOfMemory}![]u8 {
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -66,9 +93,15 @@ fn write(
     try writer.writeAll(options.frontend_instructions);
     try writeEnvironment(gpa, writer, options);
     if (options.commands) |commands| try writeSandbox(gpa, writer, commands.sandbox);
+    const has_user_instructions = options.user_instructions.len > 0;
     const project_files = options.project_instructions.files();
-    try writePrecedence(writer, options);
-    if (options.user_instructions.len > 0) try writeInstructions(gpa, writer, &.{
+    const has_skills = anyAdvertised(options);
+    try writePrecedence(writer, &.{
+        .has_user_instructions = has_user_instructions,
+        .project_file_count = project_files.len,
+        .has_skills = has_skills,
+    });
+    if (has_user_instructions) try writeInstructions(gpa, writer, &.{
         .title = "User instructions",
         .tag = "user_instructions",
         .files = options.user_instructions,
@@ -78,36 +111,39 @@ fn write(
         .tag = "project_instructions",
         .files = project_files,
     });
-    if (anyAdvertised(options)) try writeSkills(gpa, writer, options);
+    if (has_skills) try writeSkills(gpa, writer, options);
     if (options.required_skills.len > 0)
         try writeRequiredSkills(gpa, writer, options);
 }
 
-fn writePrecedence(writer: *std.Io.Writer, options: *const Options) !void {
-    const project_files = options.project_instructions.files();
-    const has_skills = anyAdvertised(options);
-    if (options.user_instructions.len == 0 and project_files.len == 0 and !has_skills) return;
+fn writePrecedence(writer: *std.Io.Writer, sources: *const struct {
+    has_user_instructions: bool,
+    project_file_count: usize = 0,
+    has_skills: bool = false,
+}) !void {
+    if (!sources.has_user_instructions and sources.project_file_count == 0 and !sources.has_skills)
+        return;
     try writer.writeAll("\n\n## Instruction precedence\n\n" ++
         "Drinky gives you instructions from the sources below. Where two conflict, obey this " ++
         "order:\n\n" ++
         "1. The system prompt core.\n");
     var rank: usize = 1;
-    if (options.user_instructions.len > 0) {
+    if (sources.has_user_instructions) {
         rank += 1;
         try writer.print("{d}. The user instructions.\n", .{rank});
     }
-    if (project_files.len > 0) {
+    if (sources.project_file_count > 0) {
         rank += 1;
         try writer.print("{d}. The project instructions.\n", .{rank});
     }
-    if (has_skills) {
+    if (sources.has_skills) {
         rank += 1;
         try writer.print("{d}. The skills.\n", .{rank});
     }
     try writer.writeAll(
         "\nA request in the conversation wins over a conflicting instruction from these sources.",
     );
-    if (project_files.len > 1) try writer.writeAll(
+    if (sources.project_file_count > 1) try writer.writeAll(
         "\nA more specific project instruction file wins in its own directory tree.",
     );
 }
@@ -119,9 +155,13 @@ fn writeInstructions(
 ) !void {
     try writer.print("\n\n## {s}\n\n<{s}>\n", .{ options.title, options.tag });
     for (options.files) |file| {
-        try writer.writeAll("  <instruction_file path=\"");
-        try writePath(gpa, writer, file.path);
-        try writer.writeAll("\">\n");
+        try writer.writeAll("  <instruction_file");
+        if (options.include_paths) {
+            try writer.writeAll(" path=\"");
+            try writePath(gpa, writer, file.path);
+            try writer.writeByte('"');
+        }
+        try writer.writeAll(">\n");
         try writer.writeAll(file.content);
         if (!std.mem.endsWith(u8, file.content, "\n")) try writer.writeByte('\n');
         try writer.writeAll("  </instruction_file>\n");
@@ -151,20 +191,20 @@ fn dateUtc(timestamp: std.Io.Timestamp) ?[10]u8 {
     return date;
 }
 
+fn writeDate(writer: *std.Io.Writer, current_time: std.Io.Timestamp) !void {
+    if (dateUtc(current_time)) |date| {
+        try writer.print("<current_date>{s}</current_date>", .{date});
+    } else try writer.writeAll("<current_date />");
+}
+
 fn writeEnvironment(
     gpa: std.mem.Allocator,
     writer: *std.Io.Writer,
     options: *const Options,
 ) !void {
-    try writer.writeAll("\n\n## Environment\n\n<environment>\n");
-    if (dateUtc(options.current_time)) |current_date| {
-        try writer.writeAll("  <current_date>");
-        try writer.writeAll(&current_date);
-        try writer.writeAll("</current_date>\n");
-    } else {
-        try writer.writeAll("  <current_date />\n");
-    }
-    try writer.writeAll("  <working_directory>");
+    try writer.writeAll("\n\n## Environment\n\n<environment>\n  ");
+    try writeDate(writer, options.current_time);
+    try writer.writeAll("\n  <working_directory>");
     try writePath(gpa, writer, options.working_directory);
     try writer.writeAll("</working_directory>\n");
     if (options.project_instructions.projectRoot()) |project_root| {
@@ -478,7 +518,7 @@ test "composition orders sections and preserves instruction Markdown" {
     try std.testing.expect(broad_index < specific_index);
 }
 
-test "configured user instructions have their own section" {
+test "configured user instructions keep their order and omit paths only in an isolated run" {
     const gpa = std.testing.allocator;
     const user_instructions = [_]discovery.instructions.File{
         .{
@@ -523,6 +563,57 @@ test "configured user instructions have their own section" {
             "</user_instructions>",
         prompt,
     );
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkIsolatedInstructions,
+        .{&user_instructions},
+    );
+}
+
+fn checkIsolatedInstructions(
+    gpa: std.mem.Allocator,
+    files: []const discovery.instructions.File,
+) !void {
+    const prompt = try isolated(gpa, &.{
+        .current_time = .zero,
+        .frontend_instructions = testing.frontend_default.instructions,
+        .user_instructions = files,
+    });
+    defer gpa.free(prompt);
+    try std.testing.expect(std.mem.find(u8, prompt, "/home/") == null);
+    const section = std.mem.find(u8, prompt, "<user_instructions>").?;
+    var rest = prompt[section..];
+    for (files) |file| {
+        const start = std.mem.find(u8, rest, file.content) orelse return error.TestExpectedContent;
+        rest = rest[start + file.content.len ..];
+    }
+}
+
+test "an isolated prompt states precedence only for configured user instructions" {
+    const gpa = std.testing.allocator;
+    const prompt = try isolated(gpa, &.{
+        .current_time = .zero,
+        .frontend_instructions = testing.frontend_default.instructions,
+        .user_instructions = &.{.{
+            .path = "/home/rules.md",
+            .identity = "/home/rules.md",
+            .content = "Reply in German.",
+        }},
+    });
+    defer gpa.free(prompt);
+    try testing.expectContains(prompt, "Reply in German.");
+    try testing.expectContains(prompt, "1. The system prompt core.\n" ++
+        "2. The user instructions.\n\n" ++
+        "A request in the conversation wins over a conflicting instruction from these " ++
+        "sources.\n\n## User instructions");
+
+    const empty = try isolated(gpa, &.{
+        .current_time = .zero,
+        .frontend_instructions = testing.frontend_default.instructions,
+        .user_instructions = &.{},
+    });
+    defer gpa.free(empty);
+    try std.testing.expect(std.mem.find(u8, empty, "## Instruction precedence") == null);
 }
 
 test "the required skills section names every rule and stays out without one" {

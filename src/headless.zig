@@ -11,7 +11,7 @@ const testing = @import("testing.zig");
 const wording = @import("wording.zig");
 const nested_refusal = "Drinky cannot start drinky run inside another drinky run process.";
 const bash_refusal = "Drinky cannot start drinky run from the bash tool. " ++
-    "Use the subagent or readonly_subagent tool.";
+    "Use one of the subagent tools.";
 const prompt_missing = "Drinky received no prompt on stdin.";
 const prompt_not_utf8 = "Drinky cannot use the prompt because it is not valid UTF-8.";
 const models_missing = "No signed-in account has a saved model list. Sign in and fetch a " ++
@@ -285,7 +285,10 @@ pub fn run(
     const document = try describe.compose(gpa);
     defer gpa.free(document);
     const frontend: application.Frontend = .{
-        .instructions = describe.run_instructions,
+        .instructions = switch (request.run.mode) {
+            .normal, .read_only => describe.run_instructions,
+            .isolated => describe.isolated_instructions,
+        },
         .reference = document,
     };
     const controller = try application.Controller.create(gpa, io, &.{
@@ -296,7 +299,7 @@ pub fn run(
         .startup = .{ .run = .{
             .model = request.run.model,
             .effort = request.run.effort,
-            .read_only = request.run.read_only,
+            .mode = request.run.mode,
             .prompt = request.prompt,
         } },
         .sink = .{ .ptr = &listener, .vtable = &Listener.sink_vtable },
@@ -411,7 +414,7 @@ test "a read-only run offers only inspection tools and refuses a bash call" {
     } });
     defer rig.deinit();
     try std.testing.expect(try run(std.testing.allocator, std.testing.io, &rig.setup(), &.{
-        .run = .{ .model = "openai/gpt-5.6-sol", .effort = .high, .read_only = true },
+        .run = .{ .model = "openai/gpt-5.6-sol", .effort = .high, .mode = .read_only },
         .prompt = "Inspect the project.",
     }));
     const requests = rig.transport.requests.items;
@@ -430,11 +433,41 @@ test "a read-only run offers only inspection tools and refuses a bash call" {
         "\"name\":\"edit\"",
         "\"name\":\"subagent\"",
         "\"name\":\"readonly_subagent\"",
+        "\"name\":\"isolated_subagent\"",
     }) |text| try std.testing.expect(std.mem.find(u8, requests[0], text) == null);
     try testing.expectContains(requests[1], "Drinky does not recognize the tool bash.");
 }
 
-test "the reference says that a run keeps the saved model list after a credential rejection" {
+test "an isolated run offers no tools, rejects a stray call and reports a partial reply" {
+    var rig: Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = application.testing.describe_call_stream },
+        .{ .body = truncated_stream },
+    } });
+    defer rig.deinit();
+    try std.testing.expect(!try run(std.testing.allocator, std.testing.io, &rig.setup(), &.{
+        .run = .{ .model = "openai/gpt-5.6-sol", .effort = .max, .mode = .isolated },
+        .prompt = "Propose a design.",
+    }));
+    const requests = rig.transport.requests.items;
+    try std.testing.expectEqual(2, requests.len);
+    for (requests) |request| {
+        try testing.expectContains(request, "Propose a design.");
+        try testing.expectContains(request, "This run has no tools.");
+        try testing.expectContains(request, "stdout without a terminal");
+        try testing.expectContains(request, "\"effort\":\"high\"");
+        for ([_][]const u8{
+            "\"tools\":", "\"tool_choice\":",     "Use the available tools", "## Environment",
+            "## Sandbox", "default_bash_timeout", "writable_directories",    rig.directory,
+        }) |marker| try std.testing.expect(std.mem.find(u8, request, marker) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, requests[0], "describe_drinky") == null);
+    try testing.expectContains(requests[1], "Drinky does not recognize the tool describe_drinky.");
+    try std.testing.expectEqualStrings("partial\n", rig.stdout.written());
+    try std.testing.expectEqualStrings(testing.truncated_text ++ "\n", rig.stderr.written());
+}
+
+test "the reference describes run modes and the effect of a credential rejection" {
     var rig: Rig = undefined;
     try rig.init(&.{ .replies = &.{
         .{ .body = application.testing.describe_call_stream },
@@ -448,6 +481,11 @@ test "the reference says that a run keeps the saved model list after a credentia
         document,
         "the models of a rejected account",
     ));
+    try testing.expectContains(document, "`readonly_subagent` adds `--readonly` to the run.");
+    try testing.expectContains(document, "`isolated_subagent` adds `--isolated` to the run.");
+    try testing.expectContains(document, "[--readonly|--isolated]");
+    try testing.expectContains(document, "With `--isolated`, the model has no tools.");
+    try testing.expectContains(document, "An isolated run skips this discovery.");
     try testing.expectContains(document, "A run can save a refreshed sign-in.");
     try testing.expectContains(document, "If the provider rejects a credential, the run keeps " ++
         "the saved model list.");

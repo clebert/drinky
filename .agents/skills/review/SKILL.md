@@ -82,13 +82,13 @@ Start a review only at the request of the user. Do not start one automatically a
 
 ## Strategy assessment
 
-Call `readonly_subagent` once per approved outcome. Use the model and effort of the reviewer. Give
+Call `isolated_subagent` once per approved outcome. Use the model and effort of the reviewer. Give
 the agent only the original goal, explicit requirements, relevant constraints and observed failures
 from the reviews. Separate observations from requirements. State any assumptions as open questions.
 Omit the implementation history and proposed fixes. Add these instructions to the brief:
 
 ```text
-Use only this brief. Do not use tools.
+Use only this brief.
 What is the simplest way to meet the approved outcome now?
 Identify any decision the user needs to make before further edits.
 ```

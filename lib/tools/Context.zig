@@ -22,7 +22,7 @@ pub const Host = struct {
     environ: std.process.Environ = .empty,
     bash: Bash = .{},
     search: Search = .{},
-    document: []const u8 = "",
+    document: ?[]const u8 = null,
     sandbox: ?*const Sandbox = null,
     executable: ?[]const u8 = null,
 };

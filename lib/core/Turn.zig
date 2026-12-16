@@ -638,6 +638,8 @@ fn answerBatch(self: *Turn, staging: *Staging, calls: []const usize) AnswerError
     var positions: [read_only_calls_max]usize = undefined;
     var batch: Batch = .{};
     var spawned: usize = 0;
+    var limited: usize = 0;
+    var limited_max = read_only_calls_max;
     for (calls[0..@min(calls.len, read_only_calls_max)]) |index| {
         const pending = staging.pendingAt(index);
         const call = &pending.call;
@@ -646,11 +648,9 @@ fn answerBatch(self: *Turn, staging: *Staging, calls: []const usize) AnswerError
             .read_only => {},
             .limited_read_only => |limit| {
                 std.debug.assert(limit > 0);
-                var count: usize = 0;
-                for (sinks[0..spawned]) |*sink| {
-                    if (std.mem.eql(u8, sink.pending.call.name, call.name)) count += 1;
-                }
-                if (count == limit) break;
+                limited_max = @min(limited_max, limit);
+                if (limited >= limited_max) break;
+                limited += 1;
                 if (batch.finished == null) batch.finished = .init(&positions);
             },
         }

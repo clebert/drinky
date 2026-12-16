@@ -18,8 +18,7 @@ pub const spec: core.Tool = .{
 
 pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
     _ = input_json;
-    const document = context.host.document;
-    if (document.len == 0) return output.failure(
+    const document = context.host.document orelse return output.failure(
         context.gpa,
         .failed,
         "This harness exposes no document of itself.",

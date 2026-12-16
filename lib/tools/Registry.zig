@@ -19,10 +19,10 @@ const write = @import("write.zig");
 
 const Registry = @This();
 
-pub const subagents_max = subagent.read_only_calls_max;
+pub const subagents_max = subagent.restricted_calls_max;
 
 host: Context.Host,
-read_only: bool = false,
+mode: subagent.Mode = .normal,
 skill_guard: ?*SkillGuard = null,
 
 const Entry = struct {
@@ -122,6 +122,11 @@ const entries = run_entries ++ [_]Entry{
         .run = subagent.runReadOnly,
         .subject = .{ .argument = "prompt", .kind = .prompt },
     },
+    .{
+        .tool = subagent.isolated_spec,
+        .run = subagent.runIsolated,
+        .subject = .{ .argument = "prompt", .kind = .prompt },
+    },
 };
 
 pub const read_only_names = blk: {
@@ -147,8 +152,11 @@ pub fn offered(self: *const Registry) []const core.Tool {
 }
 
 fn offeredCount(self: *const Registry) usize {
-    if (self.read_only) return read_only_entries.len;
-    return if (self.host.executable == null) run_entries.len else entries.len;
+    return switch (self.mode) {
+        .normal => if (self.host.executable == null) run_entries.len else entries.len,
+        .read_only => read_only_entries.len,
+        .isolated => 0,
+    };
 }
 
 fn offeredEntry(self: *const Registry, name: []const u8) ?*const Entry {
@@ -316,7 +324,7 @@ fn stringArgument(arguments: *const std.json.ObjectMap, name: []const u8) ?[]con
     };
 }
 
-test "the registry limits read-only subagents to four and keeps mutating tools exclusive" {
+test "the registry limits restricted subagents to four and keeps mutating tools exclusive" {
     const expected = [_]struct { name: []const u8, execution: core.Tool.Execution }{
         .{ .name = "read", .execution = .read_only },
         .{ .name = "find", .execution = .read_only },
@@ -327,6 +335,7 @@ test "the registry limits read-only subagents to four and keeps mutating tools e
         .{ .name = "bash", .execution = .mutating },
         .{ .name = "subagent", .execution = .mutating },
         .{ .name = "readonly_subagent", .execution = .{ .limited_read_only = 4 } },
+        .{ .name = "isolated_subagent", .execution = .{ .limited_read_only = 4 } },
     };
     const registry: Registry = .{ .host = .{ .io = std.testing.io, .executable = "/drinky" } };
     try std.testing.expectEqual(expected.len, registry.offered().len);
@@ -339,15 +348,24 @@ test "the registry limits read-only subagents to four and keeps mutating tools e
 test "the registry refuses unoffered tools and gives them no live purpose" {
     const gpa = std.testing.allocator;
     const names = [_][]const u8{ "read", "find", "grep", "describe_drinky" };
-    for ([_]bool{ false, true }) |read_only| {
+    const cases = [_]struct { mode: subagent.Mode, count: usize }{
+        .{ .mode = .normal, .count = 7 },
+        .{ .mode = .read_only, .count = names.len },
+        .{ .mode = .isolated, .count = 0 },
+    };
+    for (cases) |case| {
         var registry: Registry = .{
-            .host = .{ .io = std.testing.io, .executable = if (read_only) "/drinky" else null },
-            .read_only = read_only,
+            .host = .{
+                .io = std.testing.io,
+                .executable = if (case.mode == .normal) null else "/drinky",
+            },
+            .mode = case.mode,
         };
         const available = registry.offered();
-        try std.testing.expectEqual(if (read_only) names.len else 7, available.len);
-        for (names, available[0..names.len]) |name, spec|
-            try std.testing.expectEqualStrings(name, spec.name);
+        try std.testing.expectEqual(case.count, available.len);
+        if (case.mode == .read_only) {
+            for (names, available) |name, spec| try std.testing.expectEqualStrings(name, spec.name);
+        }
         for (specs[available.len..]) |spec| {
             const call: core.Tool.Call = .{
                 .id = "1",
@@ -370,10 +388,10 @@ test "the registry refuses unoffered tools and gives them no live purpose" {
     }
 }
 
-test "Bash and both subagent tools reject a byte array as a description" {
+test "Bash and the subagent tools reject a byte array as a description" {
     const gpa = std.testing.allocator;
     var registry: Registry = .{ .host = .{ .io = std.testing.io, .executable = "/drinky" } };
-    inline for (.{ "subagent", "readonly_subagent", "bash" }) |name| {
+    inline for (.{ "subagent", "readonly_subagent", "isolated_subagent", "bash" }) |name| {
         const call: core.Tool.Call = .{
             .id = "1",
             .name = name,
