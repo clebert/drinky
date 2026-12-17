@@ -259,7 +259,7 @@ fn removeStale(
         else => return,
     };
     defer lock.close(io);
-    if (try isFresh(io, dir, name, retention_ms)) return;
+    if (!try canRemove(io, dir, name, retention_ms)) return;
     const temporary_name = try std.mem.concat(gpa, u8, &.{ name, temporary_suffix });
     defer gpa.free(temporary_name);
     for ([_][]const u8{ name, temporary_name, lock_name }) |stale| {
@@ -270,13 +270,19 @@ fn removeStale(
     }
 }
 
-fn isFresh(io: std.Io, dir: std.Io.Dir, name: []const u8, retention_ms: i64) error{Canceled}!bool {
+fn canRemove(
+    io: std.Io,
+    dir: std.Io.Dir,
+    name: []const u8,
+    retention_ms: i64,
+) error{Canceled}!bool {
     const stat = dir.statFile(io, name, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
+        error.FileNotFound => return true,
         else => return false,
     };
     const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
-    return now_ms - stat.mtime.toMilliseconds() <= retention_ms;
+    return now_ms - stat.mtime.toMilliseconds() > retention_ms;
 }
 
 fn sessionName(name: []const u8) ?[]const u8 {
@@ -452,4 +458,40 @@ test "a sweep deletes the unlocked session files older than the retention" {
     }
     try std.Io.Dir.cwd().access(io, held.path, .{});
     try tree.tmp.dir.access(io, ".drinky/sessions/notes.txt", .{});
+}
+
+test "a sweep keeps a session on a metadata error but removes an orphaned temporary file" {
+    var tree: testing.Tree = try .init();
+    defer tree.deinit();
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const path = ".drinky/sessions/0123456789abcdef.json";
+    const temporary = path ++ temporary_suffix;
+    try tree.write(path, "{}");
+    try tree.write(temporary, "{");
+    {
+        const file = try tree.tmp.dir.openFile(io, temporary, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(0) } });
+    }
+    const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    var vtable = io.vtable.*;
+    vtable.dirStatFile = denySessionStat;
+    try sweep(gpa, .{ .userdata = io.userdata, .vtable = &vtable }, tree.root, 7, now_ms);
+    try tree.tmp.dir.access(io, path, .{});
+    try tree.tmp.dir.access(io, temporary, .{});
+
+    try tree.tmp.dir.deleteFile(io, path);
+    try sweep(gpa, io, tree.root, 7, now_ms);
+    try std.testing.expectError(error.FileNotFound, tree.tmp.dir.access(io, temporary, .{}));
+}
+
+fn denySessionStat(
+    userdata: ?*anyopaque,
+    dir: std.Io.Dir,
+    path: []const u8,
+    options: std.Io.Dir.StatFileOptions,
+) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    if (std.mem.endsWith(u8, path, name_suffix)) return error.AccessDenied;
+    return std.testing.io.vtable.dirStatFile(userdata, dir, path, options);
 }
