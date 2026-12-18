@@ -3,6 +3,7 @@ const application = @import("application");
 const terminal = @import("terminal");
 const format = @import("../format.zig");
 const reference = @import("../reference.zig");
+const agent = @import("agent.zig");
 const attribute = @import("attribute.zig");
 const paint = @import("paint.zig");
 const role = @import("role.zig");
@@ -25,7 +26,7 @@ const Line = union(enum) {
         label_end: usize,
         value_end: usize,
         required_end: usize,
-        end: usize,
+        fields: paint.Metadata.Fields = .{},
         result: ?role.Name = null,
     };
 
@@ -81,19 +82,20 @@ pub fn write(
             .label_end = label_end,
             .value_end = value_end,
             .required_end = value_end,
-            .end = value_end,
         };
         switch (call.phase) {
             .pending => unreachable,
             .running => |*running| if (options.parallel) {
-                const phase = if (running.progress) |*progress| switch (progress.*) {
-                    .subagent => |*subagent| @tagName(subagent.phase),
+                const report = if (running.progress) |*progress| switch (progress.*) {
+                    .subagent => |*subagent| subagent,
                     .bash => unreachable,
-                } else "starting";
+                } else null;
+                const phase = if (report) |shown| @tagName(shown.phase) else "starting";
                 try writer.print(paint.separator ++ "Phase: {s}", .{phase});
-                line.end = writer.buffered().len;
+                line.fields.append(.{ .end = writer.buffered().len });
+                if (report) |shown| try agent.write(writer, &line.fields, &shown.agent);
             },
-            .finished => |finished| {
+            .finished => |*finished| {
                 try writer.print(" ({t})", .{finished.status});
                 line.result = switch (finished.status) {
                     .complete => .success,
@@ -101,7 +103,7 @@ pub fn write(
                     .failed => .@"error",
                 };
                 line.required_end = writer.buffered().len;
-                line.end = line.required_end;
+                if (finished.agent) |*shown| try agent.write(writer, &line.fields, shown);
             },
         }
         self.buffer[self.count] = .{ .task = line };
@@ -183,13 +185,16 @@ fn renderTask(
     if (line.result) |result| {
         try role.apply(sink, result);
         try attribute.apply(sink, .dim);
-    } else try role.apply(sink, .muted);
-    if (room >= sink.columns_written) try sink.text(required);
-    if (columns > narrow_columns_max and line.end > line.required_end and
-        terminal.width.ofText(text[line.start..line.end]) <= columns)
-    {
-        try sink.text(text[line.required_end..line.end]);
+        if (room >= sink.columns_written) try sink.text(required);
+        try attribute.apply(sink, .reset);
     }
+    if (line.fields.count == 0) return;
+    try role.apply(sink, .muted);
+    try paint.metadataFields(sink, line.fields.items(), &.{
+        .text = text,
+        .start = line.required_end,
+        .room = columns -| sink.columns_written,
+    });
     try attribute.apply(sink, .reset);
 }
 
@@ -283,7 +288,7 @@ test "extra live tasks cannot overrun the detail rows" {
     try std.testing.expectEqual(details.count, std.mem.count(u8, writer.buffered(), "Task "));
 }
 
-test "a finished task row mutes its state suffix with the state color" {
+test "a narrow task row keeps its state color and the context that fits" {
     const cases = [_]struct {
         finished: application.Live.Call.Finished,
         suffix: []const u8,
@@ -311,12 +316,18 @@ test "a finished task row mutes its state suffix with the state color" {
         },
     };
     for (cases) |case| {
+        var finished = case.finished;
+        finished.agent = .{
+            .model = "a/reviewer",
+            .effort = .high,
+            .context = .{ .tokens = 90, .window = 100 },
+        };
         const call: application.Live.Call = .{
             .name = "readonly_subagent",
             .argument_bytes = 0,
             .opened_ms = 0,
-            .phase = .{ .finished = case.finished },
-            .purpose = .{ .task = "Review the tests" },
+            .phase = .{ .finished = finished },
+            .purpose = .{ .task = "Check" },
         };
         var buffer: [256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
@@ -330,7 +341,7 @@ test "a finished task row mutes its state suffix with the state color" {
         var rig: testing.Rig = undefined;
         rig.init(std.testing.allocator);
         defer rig.deinit();
-        const placement = try rig.begin(&.{ .columns = 80, .rows = 4 });
+        const placement = try rig.begin(&.{ .columns = 40, .rows = 4 });
         try details.render(&placement);
         const painted = try rig.painted();
         const expected = try std.testing.allocator.print("{s}\x1b[2m{s}", .{
@@ -339,5 +350,8 @@ test "a finished task row mutes its state suffix with the state color" {
         });
         defer std.testing.allocator.free(expected);
         try testing.expectShows(painted, &.{expected});
+        const plain = try rig.plain();
+        try testing.expectShows(plain, &.{" · Context: 90%"});
+        try testing.expectHides(plain, &.{"Model:"});
     }
 }

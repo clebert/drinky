@@ -314,7 +314,7 @@ fn blockFrom(self: *Screen, record: *const application.Record) !ui.Block {
         .user => |text| try .init(self.gpa, &.{ .user = text.items }),
         .user_note => |*note| switch (note.*) {
             .skill => |*skill| try self.skillBlock(skill),
-            .retry => try .init(self.gpa, &.{ .user_note = .{ .text = retry_note } }),
+            .retry => try .init(self.gpa, &.{ .user_note = retry_note }),
         },
         .model => |text| try .init(self.gpa, &.{ .model = text.items }),
         .thinking => |text| try .init(self.gpa, &.{ .thinking = text.items }),
@@ -375,21 +375,11 @@ fn writeAuthorization(
 fn skillBlock(self: *Screen, skill: *const application.SkillLoaded) !ui.Block {
     const path = try format.path(self.gpa, skill.source, &self.display_roots);
     defer self.gpa.free(path);
-    const name = try self.gpa.dupe(u8, skill.name);
-    defer self.gpa.free(name);
-    const shown_name = format.singleLine(name);
-    const text = try self.gpa.print("Skill: {s} · File: {s}", .{
-        shown_name,
-        format.singleLine(path),
-    });
+    const text = try self.gpa.print("Skill: {s} · File: {s}", .{ skill.name, path });
     defer self.gpa.free(text);
-    return .init(self.gpa, &.{ .user_note = .{
-        .text = text,
-        .metadata = .{
-            .identity = .{ .end = "Skill: ".len + shown_name.len },
-            .fields = &.{.{ .end = text.len }},
-        },
-    } });
+    const shown = try application.support.display(self.gpa, text);
+    defer self.gpa.free(shown);
+    return .init(self.gpa, &.{ .user_note = shown });
 }
 
 fn toolBlock(self: *Screen, result: *const application.Record.Result) !ui.Block {
@@ -956,7 +946,7 @@ const Rig = struct {
     }
 
     fn eventText(self: *const Rig, index: usize) []const u8 {
-        return self.blocks()[index].content.event.text.items;
+        return self.blocks()[index].content.event.text;
     }
 
     fn paintInto(self: *Rig, emulator: *terminal.testing.Emulator, size: terminal.View.Size) !void {
@@ -1469,6 +1459,41 @@ test "a tool call taller than the window keeps the scrollback while it runs and 
             std.mem.startsWith(u8, text, "  echo "));
     }
     try std.testing.expectEqual(@as(usize, 40), command_rows);
+}
+
+test "draft edits and mode changes keep soft wraps separate from the frame" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const size: terminal.View.Size = .{ .columns = 12, .rows = 20 };
+    var emulator = try terminal.testing.Emulator.init(gpa, size.columns);
+    defer emulator.deinit();
+    emulator.resize(size.rows);
+    const editor = &rig.screen.editor;
+    try editor.insert("a few words  fit");
+    try rig.paintInto(&emulator, size);
+    editor.moveLeft();
+    try editor.insert("s");
+    try rig.paintInto(&emulator, size);
+    for ([_]bool{ false, true }) |raw| {
+        if (raw) {
+            rig.screen.toggleRaw();
+            try rig.paintInto(&emulator, size);
+        }
+        const row = emulator.cursor_row;
+        try std.testing.expect(emulator.continued.items[row]);
+        try std.testing.expect(!emulator.continued.items[row - 1]);
+        try std.testing.expect(!emulator.continued.items[row + 1]);
+        try std.testing.expectEqualStrings("a few words ", emulator.document.items[row - 1].items);
+        try std.testing.expectEqualStrings(" fist", emulator.document.items[row].items);
+        try std.testing.expectEqual(4, emulator.cursor_column);
+    }
+    emulator.columns = 14;
+    try rig.paintInto(&emulator, .{ .columns = emulator.columns, .rows = size.rows });
+    try std.testing.expect(emulator.continued.items[emulator.cursor_row]);
+    try std.testing.expectEqualStrings("ist", emulator.document.items[emulator.cursor_row].items);
+    try std.testing.expectEqual(2, emulator.cursor_column);
 }
 
 test "the smallest window keeps one draft row inside the animated editor frame" {
@@ -2566,7 +2591,7 @@ test "a cancel preserves thinking from its discarded tail and the committed bloc
     try rig.apply(&.committed);
     try rig.end(&.canceled);
     try rig.expectKinds(&.{ .user, .model, .tool_result, .thinking, .event });
-    try std.testing.expectEqualStrings("You canceled the turn.", rig.eventText(4));
+    try std.testing.expectEqualStrings("ℹ You canceled the turn.", rig.eventText(4));
     try std.testing.expectEqualStrings("I read ", rig.blocks()[1].content.model.items);
     const canceled = try rig.paintPlain(80);
     defer gpa.free(canceled);
@@ -2588,7 +2613,7 @@ test "a rejected attempt drops its tail, records the retry, and the retry surviv
     } });
     try rig.expectKinds(&.{ .user, .event });
     try std.testing.expectEqualStrings(
-        "Attempt 1 failed. The provider is overloaded. Drinky tries again in 1.5s. " ++
+        "ℹ Attempt 1 failed. The provider is overloaded. Drinky tries again in 1.5s. " ++
             "Details: 529 Overloaded: busy",
         rig.eventText(1),
     );
@@ -2603,7 +2628,7 @@ test "a rejected attempt drops its tail, records the retry, and the retry surviv
     } });
     try rig.expectKinds(&.{ .user, .event, .event });
     try std.testing.expectEqualStrings(
-        "Attempt 2 failed. Drinky could not reach the provider. Drinky tries again in 1.0s.",
+        "ℹ Attempt 2 failed. Drinky could not reach the provider. Drinky tries again in 1.0s.",
         rig.eventText(2),
     );
 
@@ -2621,26 +2646,26 @@ test "every outcome states its end, and a failure names its details" {
 
     try rig.start("a");
     try rig.end(&.{ .stopped = .truncated });
-    try std.testing.expectEqualStrings(testing.truncated_text, rig.eventText(1));
-    try std.testing.expectEqual(.failure, rig.blocks()[1].content.event.severity);
+    try std.testing.expectEqualStrings("⚠ " ++ testing.truncated_text, rig.eventText(1));
+    try std.testing.expectEqual(.@"error", rig.blocks()[1].content.event.role);
 
     try rig.start("b");
     try rig.end(&.exhausted);
     try std.testing.expectEqualStrings(
-        "The turn reached the limit for tool rounds.",
+        "⚠ The turn reached the limit for tool rounds.",
         rig.eventText(3),
     );
 
     try rig.start("c");
     try rig.end(&.{ .failed = .{ .reason = .unauthorized, .message = "401 Unauthorized" } });
     try std.testing.expectEqualStrings(
-        "The credential is missing or invalid. Details: 401 Unauthorized",
+        "⚠ The credential is missing or invalid. Details: 401 Unauthorized",
         rig.eventText(5),
     );
 
     try rig.start("d");
     try rig.end(&.{ .failed = .{ .reason = .empty_reply } });
-    try std.testing.expectEqualStrings("The model returned an empty reply.", rig.eventText(7));
+    try std.testing.expectEqualStrings("⚠ The model returned an empty reply.", rig.eventText(7));
     try std.testing.expect(rig.screen.notice == null);
 }
 
@@ -2654,19 +2679,21 @@ test "a served model records one warning per turn, and a skill a note" {
     try rig.apply(&.{ .model_served = .{ .requested = "a", .served = "b" } });
     try rig.apply(&.{ .skill_loaded = .{
         .name = "zig-style",
-        .source = "/work/skills/SKILL.md",
+        .source = "/work/my  project/skills/SKILL.md",
     } });
     try rig.expectKinds(&.{ .user, .event, .user_note });
     try std.testing.expectEqualStrings(
-        "The provider answered with the model \"b\" instead of the requested model \"a\".",
+        "⚠ The provider answered with the model \"b\" instead of the requested model \"a\".",
         rig.eventText(1),
     );
-    try std.testing.expectEqual(.warning, rig.blocks()[1].content.event.severity);
-    try std.testing.expectEqualStrings(
-        "Skill: zig-style · File: skills/SKILL.md",
-        rig.blocks()[2].content.user_note.text.items,
-    );
+    try std.testing.expectEqual(.warning, rig.blocks()[1].content.event.role);
     try rig.end(&.{ .stopped = .complete });
+    for ([_]bool{ true, false }) |raw| {
+        if (raw != rig.screen.raw) rig.screen.toggleRaw();
+        const plain = try rig.paintPlain(20);
+        defer std.testing.allocator.free(plain);
+        try testing.expectContains(plain, "→ Skill: zig-style · File: my  project/skills/SKILL.md");
+    }
 }
 
 test "a reply under the served name of the chosen model records no warning" {
@@ -2781,17 +2808,43 @@ test "an account switch keeps every block and the scrollback" {
     try testing.expectContains(wider, "answer");
 }
 
+test "a copy of a session file event keeps every space in both scrollback modes" {
+    const gpa = std.testing.allocator;
+    const paths = [_][]const u8{
+        "/tmp/review my-session.json",
+        "/tmp/review  my-session.json",
+        "/tmp/a · b.json",
+    };
+    for (paths) |path| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        try rig.screen.applyChange(&.{ .append_record = &.{
+            .id = 7,
+            .content = .{ .event = .{ .session_file = path } },
+        } });
+        const expected = try gpa.print("ℹ Session file: {s}", .{path});
+        defer gpa.free(expected);
+        for ([_]bool{ false, true }) |raw| {
+            if (raw != rig.screen.raw) rig.screen.toggleRaw();
+            const plain = try rig.paintPlain(20);
+            defer gpa.free(plain);
+            try testing.expectContains(plain, expected);
+        }
+    }
+}
+
 test "the authorization record renders its URL with a device code or a callback hint" {
     const cases = [_]struct { code: ?[]const u8, text: []const u8 }{
         .{
             .code = "ABCD-1234",
-            .text = "Open this URL to authorize the sign-in to openai-codex:\n\n" ++
+            .text = "ℹ Open this URL to authorize the sign-in to openai-codex:\n\n" ++
                 "https://auth.example/device\n\nEnter this code if the page asks for one: " ++
                 "ABCD-1234",
         },
         .{
             .code = null,
-            .text = "Open this URL to authorize the sign-in to openai-codex:\n\n" ++
+            .text = "ℹ Open this URL to authorize the sign-in to openai-codex:\n\n" ++
                 "https://auth.example/device\n\nIf the browser shows an error, paste the " ++
                 "callback URL from its address bar and press Enter.",
         },
@@ -2810,8 +2863,8 @@ test "the authorization record renders its URL with a device code or a callback 
         } });
         const block = rig.blocks()[0];
         try std.testing.expectEqual(@as(?u64, 7), block.record_id);
-        try std.testing.expectEqual(.information, block.content.event.severity);
-        try std.testing.expectEqualStrings(case.text, block.content.event.text.items);
+        try std.testing.expectEqual(.accent, block.content.event.role);
+        try std.testing.expectEqualStrings(case.text, block.content.event.text);
     }
 }
 
@@ -2830,11 +2883,14 @@ test "the authorization URL links its complete address on each wrapped row" {
             .code = null,
         } },
     } });
-    const plain = try rig.paintPlain(40);
-    defer gpa.free(plain);
-    try testing.expectContains(plain, url[0..40] ++ "\r\n" ++ url[40..80] ++ "\r\n" ++ url[80..]);
     const link = terminal.escape.link_set ++ url ++ terminal.escape.string_end;
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, rig.out.written(), link));
+    for ([_]bool{ false, true }) |raw| {
+        if (raw != rig.screen.raw) rig.screen.toggleRaw();
+        const plain = try rig.paintPlain(40);
+        defer gpa.free(plain);
+        try testing.expectContains(plain, "\r\n\r\n" ++ url ++ "\r\n\r\n");
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, rig.out.written(), link));
+    }
 }
 
 test "a notice replaces its predecessor, and a turn end drops it" {
@@ -3084,7 +3140,11 @@ test "parallel tasks keep their slots and one clock until the final result" {
     }
     for (calls, 0..) |call, index| {
         try rig.apply(&.{ .tool_progress = .{ .call_id = call.id, .progress = .{ .subagent = .{
-            .agent = .{ .model = "a/reviewer", .effort = .high },
+            .agent = .{
+                .model = if (index == 1) "b/analyst" else "a/reviewer",
+                .effort = if (index == 1) .low else .high,
+                .context = .{ .tokens = 45 + index * 15, .window = 100 },
+            },
             .phase = if (index == 2) .waiting else .thinking,
             .phase_started_ms = rig.time.awake_ms,
             .reports = 1,
@@ -3098,6 +3158,8 @@ test "parallel tasks keep their slots and one clock until the final result" {
     try expectSummary(initial, "Task 4: Check for races");
     try rig.apply(&.{ .tool_result = .{ .call = calls[1], .output = .{ .content = "Done." } } });
     rig.time.awake_ms = 113_000;
+    const reviewer = " · Model: a/reviewer · Effort: high";
+    const analyst = " · Model: b/analyst · Effort: low";
     for ([_]bool{ false, true }) |verbose| {
         rig.screen.setVerbose(verbose);
         const verbose_head = "Work: 4 subagents · Time: 22s";
@@ -3105,18 +3167,28 @@ test "parallel tasks keep their slots and one clock until the final result" {
         const desktop = try rig.paintPlain(120);
         defer gpa.free(desktop);
         try expectSummary(desktop, head);
-        try expectSummary(desktop, "Task 1: Check the retry delay · Phase: thinking");
-        try expectSummary(desktop, "Task 2: Review the tests (complete)");
-        try expectSummary(desktop, "Task 3: Inspect errors · Phase: waiting");
-        try expectSummary(desktop, "Task 4: Check for races · Phase: thinking");
+        try expectSummary(desktop, "Task 1: Check the retry delay · Phase: thinking · " ++
+            "Context: 45%" ++ reviewer);
+        try expectSummary(desktop, "Task 2: Review the tests (complete) · " ++
+            "Context: 60%" ++ analyst);
+        try expectSummary(desktop, "Task 3: Inspect errors · Phase: waiting · " ++
+            "Context: 75%" ++ reviewer);
+        try expectSummary(desktop, "Task 4: Check for races · Phase: thinking · " ++
+            "Context: 90%" ++ reviewer);
+        try testing.expectContains(rig.out.written(), "Context: \x1b[33m\x1b[2m75%");
+        try testing.expectContains(rig.out.written(), "Context: \x1b[31m\x1b[2m90%");
+        const medium = try rig.paintPlain(74);
+        defer gpa.free(medium);
+        try expectSummary(medium, "Task 1: Check the retry delay · Phase: thinking · Context: 45%");
+        try expectSummary(medium, "Task 2: Review the tests (complete) · Context: 60% · " ++
+            "Model: b/analyst");
         const phone = try rig.paintPlain(40);
         defer gpa.free(phone);
         try expectSummary(phone, head);
         try expectSummary(phone, "Task 1: Check the retry delay");
         try expectSummary(phone, "Task 2: Review the tests (complete)");
-        try expectSummary(phone, "Task 3: Inspect errors");
+        try expectSummary(phone, "Task 3: Inspect errors · Phase: waiting");
         try expectSummary(phone, "Task 4: Check for races");
-        try std.testing.expect(std.mem.find(u8, phone, "Phase:") == null);
         const narrow = try rig.paintPlain(32);
         defer gpa.free(narrow);
         try expectSummary(narrow, "Task 2: Review the t… (complete)");
@@ -3132,17 +3204,24 @@ test "parallel tasks keep their slots and one clock until the final result" {
     const one = try rig.paintPlain(120);
     defer gpa.free(one);
     try expectSummary(one, "Work: 4 subagents · Time: 25s");
-    try expectSummary(one, "Task 1: Check the retry delay (failed)");
-    try expectSummary(one, "Task 3: Inspect errors (partial)");
-    try testing.expectContains(one, "Tool: readonly_subagent (partial)");
-    try expectSummary(one, "Task 4: Check for races · Phase: thinking");
-    try testing.expectContains(one, "Tool: readonly_subagent (complete)");
+    try expectSummary(one, "Task 1: Check the retry delay (failed) · Context: 45%" ++ reviewer);
+    try expectSummary(one, "Task 3: Inspect errors (partial) · Context: 75%" ++ reviewer);
+    try expectSummary(one, "Task 4: Check for races · Phase: thinking · Context: 90%" ++ reviewer);
+    try expectSummary(one, "Tool: readonly_subagent (complete) · Context: 60%" ++ analyst);
+    try expectSummary(one, "Tool: readonly_subagent (failed) · Context: 45%" ++ reviewer);
+    try expectSummary(one, "Tool: readonly_subagent (partial) · Context: 75%" ++ reviewer);
     try testing.expectContains(one, "Full prompt.");
-    try rig.apply(&.{ .tool_result = .{ .call = calls[3], .output = .{} } });
+    try rig.apply(&.{ .tool_result = .{
+        .call = calls[3],
+        .output = .{ .conditions = .initOne(.canceled) },
+    } });
     const done = try rig.paintPlain(120);
     defer gpa.free(done);
     try std.testing.expect(std.mem.find(u8, done, "Task 1:") == null);
     try std.testing.expect(std.mem.find(u8, done, "Work: ") == null);
+    try expectSummary(done, "Tool: readonly_subagent (canceled) · Time: 16.0s · " ++
+        "Context: 90%" ++ reviewer);
+    try testing.expectContains(rig.out.written(), "Context: \x1b[31m\x1b[2m90%");
 }
 
 fn reviewCall(id: []const u8, comptime task: []const u8) core.Tool.Call {
@@ -3173,7 +3252,11 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
     defer gpa.free(start);
     try expectSummary(start, "Work: subagent starts · Time: 0s");
     try expectSummary(start, "Task: Fix the retry delay");
-    const agent: core.Tool.Agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high };
+    const agent: core.Tool.Agent = .{
+        .model = "openai/gpt-5.6-sol",
+        .effort = .high,
+        .context = .{ .tokens = 58_000, .window = 128_000 },
+    };
     rig.time.awake_ms = 65_000;
     try rig.apply(&.{ .tool_progress = .{ .call_id = call.id, .progress = .{ .subagent = .{
         .agent = agent,
@@ -3186,7 +3269,6 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
         } },
         .phase_started_ms = 65_000,
         .reports = 2,
-        .context = .{ .tokens = 58_000, .window = 128_000 },
     } } } });
     rig.time.awake_ms = 65_499;
     const early = try rig.paintPlain(120);
@@ -3246,11 +3328,14 @@ test "the context gauge of a subagent work row takes the words and roles of the 
         try rig.apply(&.{ .tool_call_started = call.name });
         try rig.apply(&.{ .tool_started = call });
         try rig.apply(&.{ .tool_progress = .{ .call_id = "s1", .progress = .{ .subagent = .{
-            .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
+            .agent = .{
+                .model = "openai/gpt-5.6-sol",
+                .effort = .high,
+                .context = .{ .tokens = case.tokens, .window = testModel().context_window },
+            },
             .phase = .thinking,
             .phase_started_ms = 0,
             .reports = 1,
-            .context = .{ .tokens = case.tokens, .window = testModel().context_window },
         } } } });
         const plain = try rig.paintPlain(120);
         defer gpa.free(plain);

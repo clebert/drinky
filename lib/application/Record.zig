@@ -102,6 +102,7 @@ pub const Event = union(enum) {
     skill_report: SkillReport,
     sandbox_report: SandboxReport,
     reports_omitted: Subject,
+    session_file: ?[]const u8,
     session_resumed,
     session_unread: PathCause,
     session_foreign: []const u8,

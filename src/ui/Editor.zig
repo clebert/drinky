@@ -86,7 +86,7 @@ const Splice = struct {
     new_atoms: []const Draft.Atom = &.{},
 };
 
-const line_breaks: terminal.width.Wrapper.LineBreaks = .unicode;
+const line_breaks: terminal.width.NativeRows.LineBreaks = .unicode;
 const line_count_max = 10;
 const byte_count_max = 1000;
 const marker_role: role.Name = .accent;
@@ -94,9 +94,7 @@ const digits_max = std.math.log10_int(@as(u64, std.math.maxInt(u64))) + 1;
 const label_len_max = 2 * terminal.width.grapheme_boundary.len + "[Paste #".len + digits_max +
     ": ".len + digits_max + " lines]".len;
 
-const LogicalCaret = struct { row: usize, column: usize };
-
-const WrappedRow = struct { columns: usize, row: usize };
+const Target = struct { row: usize, goal: union(enum) { caret, column: usize } };
 
 pub fn init(gpa: std.mem.Allocator) Editor {
     return .{
@@ -311,95 +309,82 @@ pub fn moveEnd(self: *Editor) void {
     self.caret = self.draft.visible.items.len;
 }
 
-fn layout(self: *const Editor, columns: usize) terminal.width.Wrapper {
-    return .{ .text = self.visible(), .columns_max = columns, .breaks = line_breaks };
+fn layout(self: *const Editor, columns: usize) terminal.width.NativeRows {
+    var lines = terminal.width.NativeRows.init(self.visible(), columns);
+    lines.breaks = line_breaks;
+    return lines;
 }
 
 pub fn moveUp(self: *Editor, columns: usize) void {
-    const row = self.layout(columns).position(self.caret).row;
+    const row = self.layout(columns).measure(self.caret).caret.row;
     if (row == 0) {
         self.moveHome();
         return;
     }
-    const goal = self.goal_column orelse self.logicalColumn(.{ .columns = columns, .row = row });
+    const goal = self.goal_column orelse
+        self.logical(columns, &.{ .row = row, .goal = .caret }).column;
     self.goal_column = goal;
-    var result = self.logicalOffset(columns, .{ .row = row - 1, .column = goal });
-    if (result >= self.caret) {
-        if (self.atomEndingAt(self.caret)) |atom| result = atom.start;
-    }
-    self.caret = result;
+    self.caret = self.logical(columns, &.{ .row = row - 1, .goal = .{ .column = goal } }).offset;
     std.debug.assert(self.legalCaret(self.caret));
 }
 
 pub fn moveDown(self: *Editor, columns: usize) void {
-    const lines = self.layout(columns);
-    const row = lines.position(self.caret).row;
-    if (row + 1 >= lines.countRows()) {
+    const measured = self.layout(columns).measure(self.caret);
+    const row = measured.caret.row;
+    if (row + 1 >= measured.rows) {
         self.moveEnd();
         return;
     }
-    const goal = self.goal_column orelse self.logicalColumn(.{ .columns = columns, .row = row });
+    const goal = self.goal_column orelse
+        self.logical(columns, &.{ .row = row, .goal = .caret }).column;
     self.goal_column = goal;
-    self.caret = self.logicalOffset(columns, .{ .row = row + 1, .column = goal });
+    self.caret = self.logical(columns, &.{ .row = row + 1, .goal = .{ .column = goal } }).offset;
     std.debug.assert(self.legalCaret(self.caret));
 }
 
-fn wrappedSpan(self: *const Editor, wrapped: WrappedRow) ?terminal.width.Wrapper.Span {
-    var iterator = self.layout(wrapped.columns);
+fn logical(
+    self: *const Editor,
+    columns: usize,
+    target: *const Target,
+) terminal.width.NativeRows.Position {
+    var lines = self.layout(columns);
     var current: usize = 0;
-    while (iterator.nextSpan()) |span| : (current += 1) {
-        if (current == wrapped.row) return span;
-    }
-    return null;
-}
-
-fn logicalColumn(self: *const Editor, wrapped: WrappedRow) usize {
-    const text = self.draft.visible.items;
-    const span = self.wrappedSpan(wrapped) orelse return 0;
+    const row = while (lines.next()) |row| : (current += 1) {
+        if (current == target.row) break row;
+    } else return .{ .offset = lines.text.len, .column = 0 };
+    var physical: terminal.width.NativeRows.Position = .{ .offset = row.start, .column = 0 };
+    var offset = self.rowStart(&row);
     var column: usize = 0;
-    var index = self.legalAtOrAfter(span.start);
-    while (index < self.caret) {
-        if (self.atomStartingAt(index)) |atom| {
+    while (offset < row.caret_end) {
+        switch (target.goal) {
+            .caret => if (offset >= self.caret) break,
+            .column => |goal| if (column >= goal) break,
+        }
+        if (self.atomStartingAt(offset)) |atom| {
+            if (atom.end > row.caret_end) break;
             column += 1;
-            index = atom.end;
-        } else {
-            const next = terminal.width.boundaryAfter(text, index);
-            column += terminal.width.ofText(text[index..next]);
-            index = next;
+            offset = atom.end;
+            continue;
         }
+        while (physical.offset < offset) physical = lines.advance(physical);
+        const after = lines.advance(physical);
+        const width = after.column - physical.column;
+        if (target.goal == .column and column + width > target.goal.column) break;
+        physical = after;
+        column += width;
+        offset = after.offset;
     }
-    return column;
+    return .{ .offset = offset, .column = column };
 }
 
-fn logicalOffset(self: *const Editor, columns: usize, target: LogicalCaret) usize {
-    const text = self.draft.visible.items;
-    const span = self.wrappedSpan(.{
-        .columns = columns,
-        .row = target.row,
-    }) orelse return text.len;
-    const end = self.layout(columns).caretEnd(span);
-    var index = self.legalAtOrAfter(span.start);
-    var logical: usize = 0;
-    while (index < end and logical < target.column) {
-        if (self.atomStartingAt(index)) |atom| {
-            logical += 1;
-            index = atom.end;
-        } else {
-            const next = terminal.width.boundaryAfter(text, index);
-            const unit = terminal.width.ofText(text[index..next]);
-            if (logical + unit > target.column) break;
-            logical += unit;
-            index = next;
-        }
-    }
-    return index;
-}
-
-fn legalAtOrAfter(self: *const Editor, offset: usize) usize {
+fn rowStart(self: *const Editor, row: *const terminal.width.NativeRows.Row) usize {
     for (self.draft.atoms.items) |atom| {
-        if (atom.start < offset and offset < atom.end) return atom.end;
+        if (row.start <= atom.start or row.start >= atom.end) continue;
+        if (row.start == atom.start + terminal.width.grapheme_boundary.len) return atom.start;
+        if (atom.end > row.caret_end and self.caret >= atom.end) return atom.start;
+        return atom.end;
     }
-    return offset;
+    return row.start;
 }
 
 fn legalCaret(self: *const Editor, offset: usize) bool {
@@ -412,20 +397,22 @@ fn legalCaret(self: *const Editor, offset: usize) bool {
 }
 
 pub fn reflow(self: *Editor, size: terminal.View.Size, rows_max: usize) void {
-    const caret_row = self.layout(size.columns).position(self.caret).row;
-    self.window.follow(self.extent(size, rows_max), caret_row);
+    const measured = self.layout(size.columns).measure(self.caret);
+    self.window.follow(extent(&measured, size, rows_max), measured.caret.row);
 }
 
 pub fn rows(self: *const Editor, size: terminal.View.Size, rows_max: usize) usize {
-    return self.extent(size, rows_max).rows();
+    const measured = self.layout(size.columns).measure(self.caret);
+    return extent(&measured, size, rows_max).rows();
 }
 
-fn extent(self: *const Editor, size: terminal.View.Size, rows_max: usize) paint.Window.Extent {
-    const lines = self.layout(size.columns);
-    const wrapped = lines.countRows();
-    const caret_row = lines.position(self.caret).row;
+fn extent(
+    measured: *const terminal.width.NativeRows.Measurement,
+    size: terminal.View.Size,
+    rows_max: usize,
+) paint.Window.Extent {
     return .{
-        .body_rows = wrapped + @intFromBool(caret_row == wrapped),
+        .body_rows = @max(measured.rows, measured.caret.row + 1),
         .viewport_rows = size.rows,
         .body_rows_max = @max(rows_max -| paint.frame_edge_rows, 1),
     };
@@ -438,11 +425,11 @@ pub fn render(
     rows_max: usize,
 ) !void {
     const lines = self.layout(placement.columns);
-    const position = lines.position(self.caret);
-    const body = self.extent(
-        .{ .columns = placement.columns, .rows = options.viewport_rows },
-        rows_max,
-    );
+    const measured = lines.measure(self.caret);
+    const body = extent(&measured, .{
+        .columns = placement.columns,
+        .rows = options.viewport_rows,
+    }, rows_max);
     const shown = self.window.shown(body);
     const atoms = self.draft.atoms.items;
     const marks = try self.gpa.alloc(paint.Mark, atoms.len);
@@ -452,14 +439,12 @@ pub fn render(
     try paint.framed(placement, &.{
         .body = lines.text,
         .body_rows = shown.body_rows,
-        .breaks = lines.breaks,
-        .caret = .{
-            .row = 1 + (position.row - self.window.scroll),
-            .column = position.column,
-        },
+        .layout = .{ .draft = .{
+            .breaks = lines.breaks,
+            .measured = measured,
+        } },
         .hidden_above = shown.hidden_above,
         .hidden_below = shown.hidden_below,
-        .trailing_row = body.body_rows > lines.countRows(),
         .marks = marks,
         .activity = options.activity,
     });
@@ -500,11 +485,6 @@ test "malformed bytes and controls move by displayed units" {
     try std.testing.expectEqualStrings("\xf0", editor.visible());
 
     editor.clear();
-    try editor.insert("\r\n");
-    editor.moveLeft();
-    try std.testing.expectEqual(@as(usize, 1), editor.caret);
-
-    editor.clear();
     try editor.insert("e\r\u{0301}");
     editor.moveLeft();
     editor.backspace();
@@ -517,6 +497,21 @@ test "malformed bytes and controls move by displayed units" {
     editor.backspace();
     try std.testing.expectEqualStrings("é", editor.visible());
     try std.testing.expectEqual(editor.visible().len, editor.caret);
+}
+
+test "a pasted CRLF is one editing unit and keeps both bytes until deletion" {
+    var editor = Editor.init(std.testing.allocator);
+    defer editor.deinit();
+    try pasteWhole(&editor, "a\r\nb");
+    editor.moveLeft();
+    editor.backspace();
+    try expectExpanded(&editor, "ab");
+    try editor.insert("\r\n");
+    editor.moveLeft();
+    try std.testing.expectEqual(1, editor.caret);
+    editor.moveRight();
+    try std.testing.expectEqual(3, editor.caret);
+    try expectExpanded(&editor, "a\r\nb");
 }
 
 test "backspace deletes a whole grapheme cluster" {
@@ -926,6 +921,43 @@ test "vertical movement treats a mid-line marker as one column" {
     try std.testing.expectEqual(atom.end + 1, editor.caret);
 }
 
+test "moving down to column zero reaches a marker at the native wrap boundary" {
+    var editor = Editor.init(std.testing.allocator);
+    defer editor.deinit();
+    const prefix = "one two";
+    try editor.insert(prefix);
+    try pasteWhole(&editor, eleven_lines);
+    editor.moveHome();
+    editor.moveDown(prefix.len);
+    try std.testing.expectEqual(prefix.len, editor.caret);
+    editor.moveRight();
+    try std.testing.expectEqual(editor.visible().len, editor.caret);
+}
+
+test "Up stops before a marker that extends past the target row" {
+    var editor = Editor.init(std.testing.allocator);
+    defer editor.deinit();
+    try pasteWhole(&editor, "\t");
+    try pasteWhole(&editor, eleven_lines);
+    try editor.insert(" abcdefgh");
+    editor.moveUp(24);
+    try std.testing.expectEqual(1, editor.caret);
+    editor.backspace();
+    try expectExpanded(&editor, eleven_lines ++ " abcdefgh");
+}
+
+test "vertical movement skips a row entirely inside a paste marker in either direction" {
+    var editor = Editor.init(std.testing.allocator);
+    defer editor.deinit();
+    try pasteWhole(&editor, eleven_lines);
+    const end = editor.caret;
+    try editor.insert("abc");
+    editor.moveUp(8);
+    try std.testing.expectEqual(0, editor.caret);
+    editor.moveDown(8);
+    try std.testing.expectEqual(end, editor.caret);
+}
+
 test "repeated vertical steps cross a marker wider than the terminal" {
     var editor = Editor.init(std.testing.allocator);
     defer editor.deinit();
@@ -977,10 +1009,19 @@ test "a marker wider than the terminal wraps but stays one atom" {
     defer editor.deinit();
     try pasteWhole(&editor, eleven_lines);
     const atom = editor.draft.atoms.items[0];
-    try std.testing.expect(terminal.width.rows(editor.visible(), 5) > 1);
+    const size: terminal.View.Size = .{ .columns = 12, .rows = 24 };
+    editor.reflow(size, size.rows);
+    const painted = try rendered(gpa, &editor, size);
+    defer gpa.free(painted);
+    const plain = try terminal.testing.plainText(gpa, painted);
+    defer gpa.free(plain);
+    try testing.expectShows(plain, &.{"\r\n[Paste #1: 11 lines]\r\n"});
+    try std.testing.expectEqual(2, std.mem.count(u8, painted, role.sequence(.accent)));
+    try expectCaretAt(&editor, size, .{ .row = 2, .column = 8 });
     editor.moveHome();
     editor.moveRight();
     try std.testing.expectEqual(atom.end, editor.caret);
+    try expectExpanded(&editor, eleven_lines);
 }
 
 test "the caret between two markers shows on its row" {
@@ -1105,6 +1146,37 @@ test "a marker paints in the accent role between plain text" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, painted, role.sequence(.accent)));
 }
 
+test "the caret before a newline at the right margin underlines the last cell" {
+    const gpa = std.testing.allocator;
+    const size: terminal.View.Size = .{ .columns = 8, .rows = 24 };
+    const cases = [_]struct { text: []const u8, last: []const u8, shown: []const u8 }{
+        .{ .text = "a\t\nb", .last = " ", .shown = "a       \r\nb" },
+        .{ .text = "12345678\nb", .last = "8", .shown = "12345678\r\nb" },
+        .{ .text = "123456你\r\nb", .last = "你", .shown = "123456你\r\nb" },
+    };
+    for (cases) |case| {
+        var editor = Editor.init(gpa);
+        defer editor.deinit();
+        try pasteWhole(&editor, case.text);
+        editor.moveLeft();
+        try expectCaretAt(&editor, size, .{ .row = 2, .column = 0 });
+        editor.moveLeft();
+        try expectCaretAt(&editor, size, .{ .row = 1, .column = 7 });
+        const painted = try rendered(gpa, &editor, size);
+        defer gpa.free(painted);
+        const cue = try gpa.print("\x1b[4m{s}\x1b[0m", .{case.last});
+        defer gpa.free(cue);
+        try testing.expectShows(painted, &.{cue});
+        const plain = try terminal.testing.plainText(gpa, painted);
+        defer gpa.free(plain);
+        try testing.expectShows(plain, &.{case.shown});
+        editor.moveLeft();
+        const before = try rendered(gpa, &editor, size);
+        defer gpa.free(before);
+        try testing.expectHides(before, &.{"\x1b[4m"});
+    }
+}
+
 test "a full-width line reserves an empty trailing row for the wrapped caret" {
     const gpa = std.testing.allocator;
     var editor = Editor.init(gpa);
@@ -1140,17 +1212,44 @@ test "an open input preserves a wide grapheme without side glyphs" {
         try testing.expectHides(painted, &.{glyph});
 }
 
-test "a wrapped input row paints no trailing blank" {
+test "a copy of the draft keeps spaces and explicit breaks across native wraps and resizes" {
     const gpa = std.testing.allocator;
     var editor = Editor.init(gpa);
     defer editor.deinit();
-    try editor.insert("aaa bbbb");
+    try editor.insert("aaa  bbbb\nend ");
+    for ([_]usize{ 5, 8, 24 }) |columns| {
+        const size: terminal.View.Size = .{ .columns = columns, .rows = 24 };
+        editor.reflow(size, size.rows);
+        const painted = try rendered(gpa, &editor, size);
+        defer gpa.free(painted);
+        const plain = try terminal.testing.plainText(gpa, painted);
+        defer gpa.free(plain);
+        try testing.expectShows(plain, &.{"\r\naaa  bbbb\r\nend \r\n"});
+        try expectCaretAt(&editor, size, .{ .row = if (columns < 9) 3 else 2, .column = 4 });
+    }
+}
 
-    const size: terminal.View.Size = .{ .columns = 5, .rows = 24 };
+test "a pasted tab uses terminal stops for display and vertical movement" {
+    const gpa = std.testing.allocator;
+    var editor = Editor.init(gpa);
+    defer editor.deinit();
+    const size: terminal.View.Size = .{ .columns = 10, .rows = 24 };
+    const text = "a\tbcd\n123456789";
+    try pasteWhole(&editor, text);
     editor.reflow(size, size.rows);
     const painted = try rendered(gpa, &editor, size);
     defer gpa.free(painted);
-    try testing.expectShows(painted, &.{"\r\naaa\r\nbbbb\r\n"});
+    try testing.expectShows(painted, &.{"\r\na       bcd\r\n123456789\r\n"});
+    try moveCaretTo(&editor, 2);
+    try expectCaretAt(&editor, size, .{ .row = 1, .column = 8 });
+    editor.moveDown(size.columns);
+    try expectCaretAt(&editor, size, .{ .row = 2, .column = 1 });
+    editor.moveDown(size.columns);
+    try expectCaretAt(&editor, size, .{ .row = 3, .column = 8 });
+    editor.moveUp(size.columns);
+    editor.moveUp(size.columns);
+    try std.testing.expectEqual(2, editor.caret);
+    try expectExpanded(&editor, text);
 }
 
 test "activity crosses the frame edges without changing the editor height" {
@@ -1294,7 +1393,7 @@ test "moveUp and moveDown across wrapped continuation rows" {
     try std.testing.expectEqual(@as(usize, 1), editor.caret);
 }
 
-test "the caret follows a word the wrap moves to the next row" {
+test "the caret follows a word across a native wrap" {
     var editor = Editor.init(std.testing.allocator);
     defer editor.deinit();
     try editor.insert("aaa bbbb");
@@ -1303,26 +1402,26 @@ test "the caret follows a word the wrap moves to the next row" {
     try std.testing.expectEqual(@as(usize, 4), editor.rows(size, size.rows));
 
     try moveCaretTo(&editor, 6);
-    try expectCaretAt(&editor, size, .{ .row = 2, .column = 2 });
+    try expectCaretAt(&editor, size, .{ .row = 2, .column = 1 });
     editor.moveUp(columns);
-    try std.testing.expectEqual(@as(usize, 2), editor.caret);
+    try std.testing.expectEqual(@as(usize, 1), editor.caret);
     editor.moveDown(columns);
     try std.testing.expectEqual(@as(usize, 6), editor.caret);
 }
 
-test "a step up onto a short wrapped row lands on that row" {
+test "a step up stops before a wide grapheme that wrapped early" {
     var editor = Editor.init(std.testing.allocator);
     defer editor.deinit();
-    try editor.insert("aaa bbbb");
+    const text = "abcd你ab";
+    try editor.insert(text);
     const columns = 5;
-    try moveCaretTo(&editor, 8);
-    try std.testing.expectEqual(@as(usize, 2), terminal.width.rows(editor.visible(), columns));
-
+    const size: terminal.View.Size = .{ .columns = columns, .rows = 24 };
+    try expectCaretAt(&editor, size, .{ .row = 2, .column = 4 });
     editor.moveUp(columns);
     try std.testing.expectEqual(@as(usize, 3), editor.caret);
-    try expectCaretAt(&editor, .{ .columns = columns, .rows = 24 }, .{ .row = 1, .column = 3 });
+    try expectCaretAt(&editor, size, .{ .row = 1, .column = 3 });
     editor.moveDown(columns);
-    try std.testing.expectEqual(@as(usize, 8), editor.caret);
+    try std.testing.expectEqual(text.len, editor.caret);
     editor.moveUp(columns);
     editor.moveUp(columns);
     try std.testing.expectEqual(@as(usize, 0), editor.caret);
@@ -1432,6 +1531,25 @@ test "a tall body caps its rows and scrolls the window to keep the caret in view
     try testing.expectHides(top, &.{comptime role.sequence(.muted) ++ " ↑"});
     try testing.expectShows(top, &.{"↓4"});
     try expectCaretAt(&editor, size, .{ .row = 1, .column = 2 });
+}
+
+test "a scrolled draft starts a separate line below the frame and keeps soft wraps" {
+    const gpa = std.testing.allocator;
+    var editor = Editor.init(gpa);
+    defer editor.deinit();
+    const size: terminal.View.Size = .{ .columns = 4, .rows = 5 };
+    try editor.insert("0123456789abcdefgh");
+    editor.reflow(size, size.rows);
+    const painted = try rendered(gpa, &editor, size);
+    defer gpa.free(painted);
+    try testing.expectShows(painted, &.{"\r\n89abcdefgh\r\n"});
+    try expectCaretAt(&editor, size, .{ .row = 3, .column = 2 });
+    editor.moveHome();
+    editor.reflow(size, size.rows);
+    const top = try rendered(gpa, &editor, size);
+    defer gpa.free(top);
+    try testing.expectShows(top, &.{"\r\n0123456789ab\r\n"});
+    try expectCaretAt(&editor, size, .{ .row = 1, .column = 0 });
 }
 
 test "the frame edges report the rows scrolled out of view" {

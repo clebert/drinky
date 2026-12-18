@@ -45,6 +45,7 @@ pub const Content = struct {
     pub const Offer = union(enum) { retry: []const u8, removal };
 };
 
+const format_without_agent_context: u64 = 4291891260485325583;
 const format: u64 = fingerprint: {
     @setEvalBranchQuota(200_000);
     var text: []const u8 = shape(Header) ++ shape(Content) ++ shape(core.Tool.Condition) ++
@@ -185,7 +186,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Load
         else => |cause| return .{ .unreadable = @errorName(cause) },
     };
     defer header.deinit();
-    if (header.value.format != format) return .foreign;
+    if (header.value.format != format and header.value.format != format_without_agent_context)
+        return .foreign;
     const body = bytes[@min(header_end + 1, bytes.len)..];
     if (header.value.checksum != checksumOf(body))
         return .{ .unreadable = @errorName(error.ChecksumMismatch) };
@@ -346,7 +348,12 @@ test "a session file keeps its content through a write and a load" {
     var loaded = try file.load(gpa, io);
     try std.testing.expect(loaded == .missing);
 
-    const arguments = "{\"path\":\"test.zig\"}";
+    const arguments = "{\"prompt\":\"Review.\"}";
+    const agent: core.Tool.Agent = .{
+        .model = "a/reviewer",
+        .effort = .high,
+        .context = .{ .tokens = 45_000, .window = 128_000 },
+    };
     const records = [_]Transcript.Saved{
         .{
             .id = 3,
@@ -359,7 +366,8 @@ test "a session file keeps its content through a write and a load" {
             .survives_discard = false,
             .work = null,
             .source = .{ .tool_result = .{
-                .name = "read",
+                .name = "subagent",
+                .agent = agent,
                 .description = .{ .subject = null },
                 .arguments = arguments,
                 .output = .{},
@@ -395,13 +403,39 @@ test "a session file keeps its content through a write and a load" {
     defer loaded.content.deinit();
     const value = &loaded.content.value;
     try std.testing.expectEqualStrings("Fix the test.", value.records[0].source.user);
-    try std.testing.expectEqualStrings(arguments, value.records[1].source.tool_result.arguments);
+    const result = &value.records[1].source.tool_result;
+    try std.testing.expectEqualStrings(arguments, result.arguments);
+    try std.testing.expectEqualDeep(agent, result.agent.?);
     try std.testing.expectEqualStrings("Also.", value.waiting[0]);
     try std.testing.expect(value.offer.? == .removal);
 
     const stat = try std.Io.Dir.cwd().statFile(io, file.path, .{});
     const mode = stat.permissions.toMode() & 0o777;
     try std.testing.expectEqual(@as(std.posix.mode_t, file_mode), mode);
+}
+
+test "a session file without subagent context keeps its model and effort" {
+    const gpa = std.testing.allocator;
+    const body =
+        \\{"awake_ms":0,"durable":{"items":[],"cache_key":"key","prompts":[],
+        \\"turn_count":0,"measured":null},"records":[{"id":1,"survives_discard":false,
+        \\"work":null,"source":{"tool_result":{"name":"subagent","description":{"subject":null},
+        \\"output":{"content":"Done.","conditions":[],"measures":{}},"started_ms":0,
+        \\"arguments":"{}","agent":{"model":"a/m","effort":"low"}}}}],
+        \\"turns":[],"account":null,"model":null,"effort":"high","context_tokens":null,
+        \\"offer":null,"waiting":[],"draft":"","verbose":true,"raw":false}
+    ;
+    const bytes = try gpa.print("{{\"format\":4291891260485325583,\"checksum\":{d}}}\n{s}", .{
+        checksumOf(body), body,
+    });
+    defer gpa.free(bytes);
+    const loaded = try decode(gpa, bytes);
+    try std.testing.expect(loaded == .content);
+    defer loaded.content.deinit();
+    const agent = loaded.content.value.records[0].source.tool_result.agent.?;
+    try std.testing.expectEqualStrings("a/m", agent.model);
+    try std.testing.expectEqual(.low, agent.effort);
+    try std.testing.expect(agent.context == null);
 }
 
 test "a second claim of a session file finds the lock of the first" {

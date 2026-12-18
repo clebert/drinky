@@ -127,6 +127,7 @@ pub const Handle = opaque {
             .remove_canceled_turn,
             .cancel,
             .dismiss_offer,
+            .report_session_file,
             => self.persist_pending = true,
         }
         self.persist() catch core.fatal.outOfMemory();
@@ -183,8 +184,7 @@ pub const Handle = opaque {
         return self.keyText(target) catch core.fatal.outOfMemory();
     }
     pub fn sessionFile(handle: *Handle) ?[]const u8 {
-        const file = if (controllerOf(handle).session_file) |*file| file else return null;
-        return file.path;
+        return controllerOf(handle).sessionPath();
     }
     pub fn resumeFile(handle: *Handle) ?[]const u8 {
         if (!controllerOf(handle).resume_file) return null;
@@ -259,6 +259,7 @@ pub const Command = union(enum) {
     dismiss_offer,
     dismiss_notice: u64,
     refresh_project,
+    report_session_file,
     snapshot,
     keep_interface: Interface,
     end_session,
@@ -1983,6 +1984,7 @@ fn execute(self: *Controller, value: *const Command) !void {
             .dismiss_offer,
             .dismiss_notice,
             .refresh_project,
+            .report_session_file,
             .keep_interface,
             .end_session,
             => self.refuse(.unavailable),
@@ -2013,6 +2015,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .cancel,
         .stop_command,
         .dismiss_offer,
+        .report_session_file,
         => {},
     }
     if (self.notice != null) self.clearNotice();
@@ -2037,7 +2040,16 @@ fn execute(self: *Controller, value: *const Command) !void {
         .rewind => |id| try self.rewindTo(id),
         .cancel => |id| try self.cancelWork(id),
         .stop_command => |id| self.stopCommand(id),
+        .report_session_file => {
+            if (self.refuseBusy()) return;
+            try self.recordEvent(&.{ .session_file = self.sessionPath() });
+        },
     }
+}
+
+fn sessionPath(self: *const Controller) ?[]const u8 {
+    const file = if (self.session_file) |*file| file else return null;
+    return file.path;
 }
 
 fn sendSnapshot(self: *Controller) !void {
@@ -2683,7 +2695,7 @@ test "a linked worktree starts with the saved effort of its main checkout" {
     try std.testing.expectEqual(core.Provider.Effort.high, initial.state.choice.effort);
 }
 
-test "ordered snapshots include the streamed text of a running turn" {
+test "a running turn refuses a session file report and keeps its streamed text in snapshots" {
     const prefix = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\"" ++
         ",\"delta\":\"partial\"}\n\n";
     var transport: testing.StreamTransport = .{
@@ -2708,6 +2720,7 @@ test "ordered snapshots include the streamed text of a running turn" {
     try std.testing.expectEqual(.turn, std.meta.activeTag(streamed.state.work));
     try testing.expectUsers(streamed.records, &.{"Task."});
     try std.testing.expectEqualStrings("partial", streamed.records[1].content.model.items);
+    try expectRefusal(rig.send(&.report_session_file), .busy);
     transport.released.set(std.testing.io);
     try rig.expectTurn(.stopped);
     const ended = try rig.snapshot();
@@ -5517,6 +5530,7 @@ test "a resume restores the conversation, the transcript, the choice, and the in
     } });
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
+    try std.testing.expect(rig.send(&.report_session_file).accepted());
     const state_path = try rig.tree.path(".drinky/state.json");
     const state_before = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
@@ -5533,6 +5547,8 @@ test "a resume restores the conversation, the transcript, the choice, and the in
     try std.testing.expect(resumed.resumed);
     try testing.expectUsers(resumed.records, &.{"Fix the test."});
     try std.testing.expect(testing.eventOf(resumed.records, .session_resumed) != null);
+    const report = testing.eventOf(resumed.records, .session_file).?;
+    try std.testing.expectEqualStrings(path, report.?);
     try std.testing.expectEqualStrings("Next step.", resumed.draft);
     try std.testing.expect(resumed.settings.verbose);
     try std.testing.expect(resumed.settings.raw);
@@ -5543,6 +5559,7 @@ test "a resume restores the conversation, the transcript, the choice, and the in
     try rig.expectTurn(.stopped);
     try testing.expectContains(rig.transport.requests.items[1], "Fix the test.");
     try testing.expectContains(rig.transport.requests.items[1], "Fixed.");
+    try std.testing.expect(std.mem.find(u8, rig.transport.requests.items[1], path) == null);
     const state_after = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
         state_path,
@@ -5905,6 +5922,8 @@ test "a new conversation deletes the session file, a draft keeps it, and an end 
     defer rig.deinit();
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    try std.testing.expect(rig.send(&.report_session_file).accepted());
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
     _ = rig.send(&.{ .send_message = "Fix the test." });
     try rig.expectTurn(.stopped);

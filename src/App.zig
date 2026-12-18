@@ -1238,6 +1238,11 @@ fn runCommand(self: *App, value: reference.Command, origin: Origin) !void {
             );
             if (origin == .line) self.clearDraft();
         },
+        .session => {
+            self.closeFlow();
+            const accepted = (try self.send(&.report_session_file)).accepted();
+            if (accepted and origin == .line) self.clearDraft();
+        },
         .sources => {
             self.closeFlow();
             const page = try sources.compose(self.gpa, &.{
@@ -1671,14 +1676,14 @@ fn checkStartupFailures(resume_lost: bool) !void {
         .executable_error = .{ .cause = "FileNotFound", .resume_lost = resume_lost },
     });
     defer app.deinit();
-    const executable = "Drinky could not find the path of its executable because of error " ++
+    const executable = "⚠ Drinky could not find the path of its executable because of error " ++
         "FileNotFound. The model cannot start a subagent.";
     const failures = [_][]const u8{
         if (resume_lost)
             executable ++ " A restart of the terminal cannot resume this session."
         else
             executable,
-        "Drinky could not start the state reports to Herdr because of error " ++
+        "⚠ Drinky could not start the state reports to Herdr because of error " ++
             "ConcurrencyUnavailable.",
     };
     for (0..2) |_| {
@@ -1686,8 +1691,8 @@ fn checkStartupFailures(resume_lost: bool) !void {
         try std.testing.expect(blocks.len > failures.len);
         for (failures, blocks[1..][0..failures.len]) |text, *block| {
             const event = &block.content.event;
-            try std.testing.expectEqual(.failure, event.severity);
-            try std.testing.expectEqualStrings(text, event.text.items);
+            try std.testing.expectEqual(.@"error", event.role);
+            try std.testing.expectEqualStrings(text, event.text);
         }
         try std.testing.expectEqualStrings(
             "Select an account to sign in.",
@@ -3285,7 +3290,7 @@ test "verbose uses the startup config and toggles during a turn without sending 
     );
 }
 
-test "command lines during a turn get a notice, and a second Enter sends a refused line" {
+test "local commands run during a turn, and a second Enter sends an unknown command" {
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
@@ -3303,10 +3308,11 @@ test "command lines during a turn get a notice, and a second Enter sends a refus
         .{ .editor = "/verbose extra" },
         .{ .activity = true },
     });
-    try rig.keys("\x03/model\r");
+    try rig.keys("\x03/session\r");
     try rig.waitFor(&.{
-        .{ .status = "The command /model cannot run while a turn runs." },
-        .{ .editor = "/model" },
+        .{ .status = "The command /session cannot run while a turn runs." },
+        .{ .editor = "/session" },
+        .{ .absent = "ℹ This session has no file." },
         .{ .activity = true },
     });
     try rig.keys("\x03/\r");
@@ -4186,10 +4192,9 @@ test "the start escapes a control character in an unknown config key" {
 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const snapshot = try rig.device.snapshot(arena.allocator());
-        const text = try std.mem.join(arena.allocator(), " ", snapshot.rows);
-        try testing.expectContains(text, "Drinky ignored the unknown config key \"\\x1b[2J\" in ");
         const output = try rig.device.outputBytes(arena.allocator());
+        const text = try terminal.testing.plainText(arena.allocator(), output);
+        try testing.expectContains(text, "Drinky ignored the unknown config key \"\\x1b[2J\" in ");
         try std.testing.expect(std.mem.find(u8, output, "\x1b[2J") == null);
     }
 }
@@ -4839,6 +4844,39 @@ fn reportedArgument(gpa: std.mem.Allocator, report: []const u8, index: usize) ![
 fn releaseReports(gpa: std.mem.Allocator, reports: *std.ArrayList([]u8)) void {
     for (reports.items) |report| gpa.free(report);
     reports.deinit(gpa);
+}
+
+test "/session reports the complete path or the absence of a file in the transcript" {
+    for ([_]bool{ false, true }) |retain| {
+        var rig: Rig = undefined;
+        try rig.init(&.{
+            .keys = &.{.{ "openai", "sk-openai" }},
+            .model = "gpt-5.6-sol",
+            .config = if (retain) application.testing.config_retain else null,
+            .window = .{ .columns = 72, .rows = 30 },
+        });
+        defer rig.deinit();
+        const status = "Model: openai/gpt-5.6-sol";
+        try rig.waitFor(&.{.{ .status = status }});
+        const label = if (retain) "ℹ Session file:" else "ℹ This session has no file.";
+        try rig.keys("/session\r");
+        try rig.waitFor(&.{ .{ .text = label }, .{ .status = status }, .{ .editor = "" } });
+        try rig.keys("/raw\r");
+        try rig.waitFor(&.{ .{ .text = label }, .{ .status = "Raw scrollback is on." } });
+        rig.device.close();
+        try rig.finish();
+        if (!retain) continue;
+        const gpa = std.testing.allocator;
+        const path = rig.app.controller.sessionFile().?;
+        const expected = try gpa.print("{s} {s}\r\n", .{ label, path });
+        defer gpa.free(expected);
+        const bytes = try rig.device.outputBytes(gpa);
+        defer gpa.free(bytes);
+        const raw = bytes[std.mem.findLast(u8, bytes, terminal.escape.screen_reset).?..];
+        const plain = try terminal.testing.plainText(gpa, raw);
+        defer gpa.free(plain);
+        try testing.expectContains(plain, expected);
+    }
 }
 
 test "a resume token reports the resume command, and an explicit quit clears it and the file" {

@@ -6,7 +6,6 @@ const core = @import("core");
 const terminal = @import("terminal");
 const agent = @import("agent.zig");
 const Caption = @import("Caption.zig");
-const gauge = @import("gauge.zig");
 const markdown = @import("markdown.zig");
 const Message = @import("Message.zig");
 const paint = @import("paint.zig");
@@ -54,12 +53,7 @@ pub const Work = struct {
 
             pub const Actor = union(enum) {
                 agent,
-                subagent: ?Subagent,
-            };
-
-            pub const Subagent = struct {
-                agent: application.ToolAgent,
-                context: ?application.ToolProgress.Context,
+                subagent: ?application.ToolAgent,
             };
         };
 
@@ -82,10 +76,7 @@ pub const Work = struct {
                 if (call.purpose == null) count += 1;
                 const subagent = &progress.subagent;
                 single = .{
-                    .actor = .{ .subagent = .{
-                        .agent = subagent.agent,
-                        .context = subagent.context,
-                    } },
+                    .actor = .{ .subagent = subagent.agent },
                     .phase = subagent.phase,
                 };
             }
@@ -118,21 +109,12 @@ pub const Work = struct {
             }
             layout.* = .{ .identity_end = writer.buffered().len };
             try writer.print("{s}{s}: {s}", .{ paint.separator, label, time });
-            layout.appendField(.{ .end = writer.buffered().len });
+            layout.fields.append(.{ .end = writer.buffered().len });
             switch (self.state) {
                 .open => |*open| switch (open.actor) {
                     .agent => {},
                     .subagent => |*maybe_subagent| if (maybe_subagent.*) |*subagent| {
-                        if (subagent.context) |context| {
-                            try writer.writeAll(paint.separator);
-                            const accent = try gauge.writeContext(writer, &.{
-                                .context = context,
-                                .form = .short,
-                            });
-                            layout.appendField(.{ .end = writer.buffered().len, .accent = accent });
-                        }
-                        const fields = try agent.write(writer, &subagent.agent);
-                        for (fields) |field| layout.appendField(field);
+                        try agent.write(writer, &layout.fields, subagent);
                     },
                 },
                 .parallel => {},
@@ -141,7 +123,7 @@ pub const Work = struct {
                         "{s}Tool calls: {d}",
                         .{ paint.separator, closed.tool_call_count },
                     );
-                    layout.appendField(.{ .end = writer.buffered().len });
+                    layout.fields.append(.{ .end = writer.buffered().len });
                 },
             }
         }
@@ -194,17 +176,7 @@ pub const Work = struct {
 
     pub const Layout = struct {
         identity_end: usize = 0,
-        field_buffer: [4]paint.Metadata.Field = @splat(.{ .end = 0 }),
-        field_count: usize = 0,
-
-        fn appendField(self: *Layout, field: paint.Metadata.Field) void {
-            self.field_buffer[self.field_count] = field;
-            self.field_count += 1;
-        }
-
-        fn fields(self: *const Layout) []const paint.Metadata.Field {
-            return self.field_buffer[0..self.field_count];
-        }
+        fields: paint.Metadata.Fields = .{},
     };
 
     pub const Row = struct {
@@ -239,7 +211,7 @@ pub const Work = struct {
                         .failed => .@"error",
                     } else .activity,
                 },
-                .fields = layout.fields(),
+                .fields = layout.fields.items(),
             },
         };
     }
@@ -248,11 +220,11 @@ pub const Work = struct {
 const Content = union(enum) {
     intro: std.ArrayList(u8),
     user: std.ArrayList(u8),
-    user_note: UserNote,
+    user_note: paint.Raw,
     thinking: std.ArrayList(u8),
     model: std.ArrayList(u8),
     tool_result: ToolResult,
-    event: Event,
+    event: paint.Raw,
 };
 
 pub const Kind = std.meta.Tag(Content);
@@ -260,28 +232,24 @@ pub const Kind = std.meta.Tag(Content);
 pub const Source = union(Kind) {
     intro: []const u8,
     user: []const u8,
-    user_note: Note,
+    user_note: []const u8,
     thinking: []const u8,
     model: []const u8,
     tool_result: ToolResult.Payload,
-    event: Event.Payload,
-};
-
-pub const Note = struct {
-    text: []const u8,
-    metadata: ?paint.Metadata = null,
-};
-
-const UserNote = struct {
-    text: std.ArrayList(u8),
-    metadata: ?paint.Metadata,
+    event: struct {
+        text: []const u8,
+        severity: Message.Severity = .information,
+        link: ?paint.Box.Range = null,
+    },
 };
 
 const ToolResult = struct {
     text: std.ArrayList(u8),
-    raw: paint.Raw,
+    raw: Raw,
     metadata: paint.Metadata,
     input: ?paint.Box.Input,
+
+    const Raw = struct { text: []const u8, marks: []const paint.Mark };
 
     const Payload = struct {
         text: []const u8,
@@ -293,7 +261,7 @@ const ToolResult = struct {
         const Call = struct { name: []const u8, arguments: []const u8 };
     };
 
-    fn composeRaw(gpa: std.mem.Allocator, payload: *const Payload) !paint.Raw {
+    fn composeRaw(gpa: std.mem.Allocator, payload: *const Payload) !Raw {
         const text = payload.text;
         const head_end = std.mem.findScalar(u8, text, '\n') orelse text.len;
         const input_lines: paint.Box.Range = if (payload.input) |input| .{
@@ -320,7 +288,7 @@ const ToolResult = struct {
             .end = call_start + call.name.len + " ".len + call.arguments.len,
             .role = .accent,
         });
-        return .{ .text = raw_text, .role = .muted, .marks = try marks.toOwnedSlice(gpa) };
+        return .{ .text = raw_text, .marks = try marks.toOwnedSlice(gpa) };
     }
 
     fn eql(self: *const ToolResult, other: *const ToolResult) bool {
@@ -329,30 +297,9 @@ const ToolResult = struct {
     }
 };
 
-pub const Event = struct {
-    text: std.ArrayList(u8),
-    severity: Message.Severity,
-    link: ?paint.Box.Range,
-
-    pub const Payload = struct {
-        text: []const u8,
-        severity: Message.Severity = .information,
-        link: ?paint.Box.Range = null,
-    };
-
-    fn init(gpa: std.mem.Allocator, payload: *const Payload) !Event {
-        return .{
-            .text = try copy(gpa, payload.text),
-            .severity = payload.severity,
-            .link = payload.link,
-        };
-    }
-};
-
 const Look = union(enum) {
     caption: Caption,
     box: struct { role: role.Name, body: paint.Box },
-    notice: struct { style: paint.NoticeStyle, text: []const u8 },
     markdown: struct { role: ?role.Name, text: []const u8 },
     raw: paint.Raw,
 };
@@ -416,18 +363,15 @@ pub fn init(gpa: std.mem.Allocator, source: *const Source) !Block {
                     .input = result.input,
                 } };
             },
-            .user_note => |*note| user_note: {
-                const maybe_metadata = if (note.metadata) |*metadata|
-                    try copyMetadata(gpa, metadata)
-                else
-                    null;
-                errdefer if (maybe_metadata) |metadata| gpa.free(metadata.fields);
-                break :user_note .{ .user_note = .{
-                    .text = try copy(gpa, note.text),
-                    .metadata = maybe_metadata,
-                } };
+            .user_note => |text| .{
+                .user_note = try paint.NoticeStyle.note.transcript(gpa, &.{ .text = text }),
             },
-            .event => |*event| .{ .event = try Event.init(gpa, event) },
+            .event => |*event| .{
+                .event = try paint.NoticeStyle.of(event.severity).transcript(gpa, &.{
+                    .text = event.text,
+                    .link = event.link,
+                }),
+            },
             inline else => |text, tag| @unionInit(Content, @tagName(tag), try copy(gpa, text)),
         },
     };
@@ -449,17 +393,13 @@ fn copyMetadata(gpa: std.mem.Allocator, metadata: *const paint.Metadata) !paint.
 pub fn deinit(self: *Block, gpa: std.mem.Allocator) void {
     switch (self.content) {
         .intro, .user, .thinking, .model => |*text| text.deinit(gpa),
-        .user_note => |*note| {
-            note.text.deinit(gpa);
-            if (note.metadata) |metadata| gpa.free(metadata.fields);
-        },
+        .user_note, .event => |*notice| gpa.free(notice.text),
         .tool_result => |*result| {
             result.text.deinit(gpa);
             gpa.free(result.raw.text);
             gpa.free(result.raw.marks);
             gpa.free(result.metadata.fields);
         },
-        .event => |*event| event.text.deinit(gpa),
     }
     self.cache.deinit(gpa);
 }
@@ -476,14 +416,12 @@ pub fn sameContent(self: *const Block, other: *const Block) bool {
     if (std.meta.activeTag(self.content) != std.meta.activeTag(other.content)) return false;
     return switch (self.content) {
         .tool_result => |*result| result.eql(&other.content.tool_result),
-        .user_note => |*note| std.mem.eql(
-            u8,
-            note.text.items,
-            other.content.user_note.text.items,
-        ),
-        .event => |*event| event.severity == other.content.event.severity and
-            std.meta.eql(event.link, other.content.event.link) and
-            std.mem.eql(u8, event.text.items, other.content.event.text.items),
+        inline .user_note, .event => |*notice, tag| same: {
+            const other_notice = &@field(other.content, @tagName(tag));
+            break :same notice.role == other_notice.role and
+                std.meta.eql(notice.style, other_notice.style) and
+                std.mem.eql(u8, notice.text, other_notice.text);
+        },
         inline else => |list, tag| std.mem.eql(
             u8,
             list.items,
@@ -541,9 +479,13 @@ fn look(self: *const Block) Look {
         .thinking => |list| return .{ .raw = .{
             .text = trimBlank(list.items),
             .role = .muted,
-            .italic = true,
+            .style = .italic,
         } },
-        .tool_result => |*result| return .{ .raw = result.raw },
+        .tool_result => |*result| return .{ .raw = .{
+            .text = result.raw.text,
+            .role = .muted,
+            .style = .{ .marks = result.raw.marks },
+        } },
         .intro, .user_note, .event => {},
     };
     return switch (self.content) {
@@ -556,14 +498,7 @@ fn look(self: *const Block) Look {
             .role = .user,
             .body = .{ .text = list.items, .padded = true },
         } },
-        .user_note => |*note| .{ .notice = .{
-            .style = .{
-                .role = paint.NoticeStyle.note.role,
-                .prefix = paint.NoticeStyle.note.prefix,
-                .fit = .{ .head = note.metadata },
-            },
-            .text = note.text.items,
-        } },
+        .user_note, .event => |notice| .{ .raw = notice },
         .thinking => |list| .{ .markdown = .{ .role = .muted, .text = trimBlank(list.items) } },
         .model => |list| .{ .markdown = .{ .role = null, .text = trimBlank(list.items) } },
         .tool_result => |*result| .{ .box = .{
@@ -574,11 +509,6 @@ fn look(self: *const Block) Look {
                 .input = result.input,
             },
         } },
-        .event => |*event| event: {
-            var style: paint.NoticeStyle = .of(event.severity);
-            style.fit = .{ .wrap = .{ .link = event.link } };
-            break :event .{ .notice = .{ .style = style, .text = event.text.items } };
-        },
     };
 }
 
@@ -593,7 +523,6 @@ pub fn rows(self: *const Block, columns: usize) usize {
     return switch (self.look()) {
         .caption => |caption| caption.rows(columns),
         .box => |*shown| paint.boxRows(&shown.body, columns),
-        .notice => |*shown| paint.noticeRows(&shown.style, shown.text, columns),
         .markdown => |shown| markdown.rows(shown.text, columns),
         .raw => |*shown| shown.rows(columns),
     };
@@ -613,7 +542,6 @@ pub fn render(
     switch (self.look()) {
         .caption => |caption| _ = try caption.render(placement),
         .box => |*shown| try paint.box(placement, shown.role, &shown.body),
-        .notice => |*shown| try paint.notice(placement, &shown.style, shown.text),
         .markdown => |shown| try markdown.render(placement, shown.role, shown.text),
         .raw => |*shown| try shown.render(placement),
     }
@@ -655,9 +583,7 @@ test "each block variant renders exactly the rows it counts" {
         .{ .event = .{ .text = "boom", .severity = .failure } },
         .{ .user = "a user message long enough to wrap across the narrow test width more " ++
             "than once" },
-        .{ .user_note = .{
-            .text = "Skill: zig-style · File: .agents/skills/zig-style/SKILL.md",
-        } },
+        .{ .user_note = "Skill: zig-style · File: .agents/skills/zig-style/SKILL.md" },
         .{ .model = "model reply\nwith a blank\n\nthen a long paragraph that must wrap " ++
             "several rows" },
         .{ .thinking = "reasoning that runs on\n\nlong enough to wrap across the narrow " ++
@@ -694,7 +620,7 @@ test "each block variant renders exactly the rows it counts" {
         defer block.deinit(gpa);
         for (widths) |columns| {
             const counted = block.rows(columns);
-            try std.testing.expectEqual(counted, try renderedRows(gpa, &block, columns, 0));
+            try std.testing.expectEqual(counted, try composedRows(gpa, &block, columns));
         }
     }
 }
@@ -703,6 +629,8 @@ test "a raw block renders the rows it counts" {
     const gpa = std.testing.allocator;
     const cases = [_]Block.Source{
         .{ .user = "a\tprompt long enough to wrap\n\n你好世界" },
+        .{ .user_note = "Skill: 試験 · File: a  path/SKILL.md" },
+        .{ .event = .{ .text = "a  path\n\n第二行", .severity = .warning } },
         .{ .model = "**reply** long enough to wrap\n- item" },
         .{ .thinking = "e\u{0301}\u{FE0F}x\u{200B}y" },
         failed_command.source,
@@ -1171,7 +1099,7 @@ test "each block kind paints in the role of its kind" {
     const gpa = std.testing.allocator;
     const pinned = [_]Pinned{
         .{ .source = .{ .intro = "one line" }, .role = .accent },
-        .{ .source = .{ .user_note = .{ .text = "one line" } }, .role = .user_note },
+        .{ .source = .{ .user_note = "one line" }, .role = .user_note },
         .{ .source = .{ .event = .{ .text = "one line" } }, .role = .accent },
         .{
             .source = .{ .event = .{ .text = "one line", .severity = .warning } },
@@ -1246,7 +1174,7 @@ test "each notice paints the symbol of its kind in its role" {
     defer warning.deinit(gpa);
     var information = try Block.init(gpa, &.{ .event = .{ .text = "all good" } });
     defer information.deinit(gpa);
-    var note = try Block.init(gpa, &.{ .user_note = .{ .text = "Skill: zig-style" } });
+    var note = try Block.init(gpa, &.{ .user_note = "Skill: zig-style" });
     defer note.deinit(gpa);
 
     var placement = try rig.begin(&.{ .columns = 40, .rows = 100, .pages = 8 });
@@ -1305,6 +1233,14 @@ test "an event link paints like a Markdown link on each of its rows" {
         const shown = comptime role.sequence(case.role);
         try testing.expectShows(painted, &.{shown ++ case.prefix ++ "Open "});
         try testing.expectShows(painted, &.{link_close ++ shown ++ " now."});
+        event.present(.{ .verbose = false, .raw = true });
+        try expectLinkedRows(gpa, &event, url);
+        const raw = try rendered(gpa, &event, 10, 0);
+        defer gpa.free(raw);
+        try testing.expectShows(raw, &.{shown ++ case.prefix ++ "Open "});
+        const plain = try terminal.testing.plainText(gpa, raw);
+        defer gpa.free(plain);
+        try std.testing.expectEqualStrings(case.prefix ++ text, plain);
     }
 }
 
@@ -1413,10 +1349,7 @@ test "the header names the phase and leaves the command description to its own l
     };
     for (cases) |case| {
         const summary: Work.Summary = .{ .elapsed_ms = 0, .state = .{ .open = .{
-            .actor = .{ .subagent = .{
-                .agent = .{ .model = "a/m", .effort = .low },
-                .context = null,
-            } },
+            .actor = .{ .subagent = .{ .model = "a/m", .effort = .low } },
             .phase = case.phase,
         } } };
         const row = summary.row();
@@ -1424,42 +1357,29 @@ test "the header names the phase and leaves the command description to its own l
     }
 }
 
-test "user notes keep one row while session events can use multiple rows" {
+test "user notes and events keep their spaces and line breaks in both scrollback modes" {
     const gpa = std.testing.allocator;
-    const identity = "Skill: zig-style";
-    const text = identity ++ " · File: a long path · with a separator/SKILL.md";
-    var note = try Block.init(gpa, &.{ .user_note = .{
-        .text = text,
-        .metadata = .{ .identity = .{ .end = identity.len }, .fields = &.{.{ .end = text.len }} },
-    } });
-    defer note.deinit(gpa);
-    var sentence = try Block.init(gpa, &.{ .user_note = .{
-        .text = "Drinky asked the model to continue from the committed work.",
-    } });
-    defer sentence.deinit(gpa);
-    var event = try Block.init(gpa, &.{ .event = .{
-        .text = "Drinky could not complete the request. Details: a complete final-word.",
-        .severity = .failure,
-    } });
-    defer event.deinit(gpa);
-    for ([_]bool{ true, false }) |verbose| {
-        note.present(.{ .verbose = verbose });
-        sentence.present(.{ .verbose = verbose });
-        event.present(.{ .verbose = verbose });
-        const painted = try rendered(gpa, &note, 40, 0);
-        defer gpa.free(painted);
-        const plain = try terminal.testing.plainText(gpa, painted);
-        defer gpa.free(plain);
-        try std.testing.expectEqualStrings("→ Skill: zig-style", plain);
-        try std.testing.expectEqual(@as(usize, 1), note.rows(40));
-        const sentence_paint = try rendered(gpa, &sentence, 30, 0);
-        defer gpa.free(sentence_paint);
-        try testing.expectShows(sentence_paint, &.{"…"});
-        try std.testing.expectEqual(@as(usize, 1), sentence.rows(30));
-        const event_paint = try rendered(gpa, &event, 30, 0);
-        defer gpa.free(event_paint);
-        try testing.expectShows(event_paint, &.{"final-word."});
-        try std.testing.expect(event.rows(30) > 1);
+    const text = "A  long path · with spaces\n\nNext line.";
+    const cases = [_]struct { source: Source, prefix: []const u8 }{
+        .{ .source = .{ .user_note = text }, .prefix = "→ " },
+        .{ .source = .{ .event = .{ .text = text } }, .prefix = "ℹ " },
+        .{ .source = .{ .event = .{ .text = text, .severity = .failure } }, .prefix = "⚠ " },
+    };
+    for (&cases) |*case| {
+        var block = try Block.init(gpa, &case.source);
+        defer block.deinit(gpa);
+        const expected = try gpa.print("{s}A  long path · with spaces\r\n\r\nNext line.", .{
+            case.prefix,
+        });
+        defer gpa.free(expected);
+        for ([_]bool{ false, true }) |raw| {
+            block.present(.{ .verbose = false, .raw = raw });
+            const painted = try rendered(gpa, &block, 12, 0);
+            defer gpa.free(painted);
+            const plain = try terminal.testing.plainText(gpa, painted);
+            defer gpa.free(plain);
+            try std.testing.expectEqualStrings(expected, plain);
+        }
     }
 }
 

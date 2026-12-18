@@ -133,6 +133,7 @@ fn prerequisite(
         .dismiss_offer,
         .dismiss_notice,
         .refresh_project,
+        .report_session_file,
         .snapshot,
         .keep_interface,
         .end_session,
@@ -155,6 +156,7 @@ fn fileReport(value: *const application.Record.Event) bool {
         .skill_report,
         .sandbox_report,
         .reports_omitted,
+        .session_file,
         .session_unread,
         .session_foreign,
         .session_locked,
@@ -212,6 +214,7 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .conversation_resent,
         .attempt_failed,
         .turn_canceled,
+        .session_file,
         .session_resumed,
         => .information,
         .browser_unopened,
@@ -487,6 +490,10 @@ fn writeEvent(
             "The turn reached the limit for tool rounds.",
         ),
         .request_failed => |*failure| try writeFailure(writer, failure),
+        .session_file => |maybe_path| if (maybe_path) |path|
+            try writer.print("Session file: {s}", .{path})
+        else
+            try writer.writeAll("This session has no file."),
         .session_resumed => try writer.writeAll("Drinky resumed the session."),
         .session_unread => |unread| try writer.print(
             "Drinky could not resume the session from {s} because of error {s}.",

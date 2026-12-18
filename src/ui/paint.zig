@@ -19,17 +19,8 @@ const segment_growth_interval_ticks: u64 = 6;
 pub const NoticeStyle = struct {
     role: role.Name,
     prefix: []const u8 = "",
-    fit: Fit = .{ .wrap = .{} },
 
-    const Fit = union(enum) { wrap: Wrapped, head: ?Metadata };
-
-    const Wrapped = struct { link: ?Box.Range = null };
-
-    pub const note: NoticeStyle = .{
-        .role = .user_note,
-        .prefix = "→ ",
-        .fit = .{ .head = null },
-    };
+    pub const note: NoticeStyle = .{ .role = .user_note, .prefix = "→ " };
 
     pub fn of(severity: Message.Severity) NoticeStyle {
         return switch (severity) {
@@ -38,50 +29,30 @@ pub const NoticeStyle = struct {
             .failure => .{ .role = .@"error", .prefix = "⚠ " },
         };
     }
+
+    pub fn transcript(
+        self: *const NoticeStyle,
+        gpa: std.mem.Allocator,
+        options: *const struct { text: []const u8, link: ?Box.Range = null },
+    ) error{OutOfMemory}!Raw {
+        return .{
+            .text = try std.mem.concat(gpa, u8, &.{ self.prefix, options.text }),
+            .role = self.role,
+            .style = if (options.link) |link| .{ .link = .{
+                .start = self.prefix.len + link.start,
+                .end = self.prefix.len + link.end,
+            } } else .plain,
+        };
+    }
 };
 
 pub const separator = " \u{00B7} ";
 
 pub const continuation_marker = "↪ ";
 
-const Row = struct { end: usize, next: usize, shortened: bool = false };
+const Row = struct { end: usize, next: usize };
 
-const Overwide = enum { keep, drop, cut, wrap };
-
-const Wrap = struct {
-    rest: []const u8,
-    columns: usize,
-    lead: usize,
-    legend: bool = false,
-    fresh: bool = true,
-    done: bool = false,
-
-    fn next(self: *Wrap) ?Cut {
-        if (self.done) return null;
-        const lead = self.lead;
-        self.lead = 0;
-        if (lead > 0 and lead >= self.columns and self.rest.len > 0) {
-            const break_at = std.mem.findScalar(u8, self.rest, '\n') orelse self.rest.len;
-            if (break_at < self.rest.len and lineText(self.rest[0..break_at]).len == 0)
-                self.rest = self.rest[break_at + 1 ..];
-            return .{ .kept = "", .shortened = false };
-        }
-        const room = @max(self.columns -| lead, 1);
-        const line_end = std.mem.findScalar(u8, self.rest, '\n') orelse self.rest.len;
-        const line = lineText(self.rest[0..line_end]);
-        if (self.fresh) self.legend = std.mem.find(u8, line, separator) != null;
-        const row = packRow(line, room, if (self.legend) .cut else .wrap);
-        self.fresh = row.next >= line.len;
-        if (!self.fresh) {
-            self.rest = self.rest[row.next..];
-        } else if (line_end < self.rest.len) {
-            self.rest = self.rest[line_end + 1 ..];
-        } else {
-            self.done = true;
-        }
-        return .{ .kept = terminal.width.rowText(line[0..row.end]), .shortened = row.shortened };
-    }
-};
+const Overwide = enum { keep, drop };
 
 const BoxRow = struct {
     content: []const u8,
@@ -161,9 +132,19 @@ pub const Metadata = struct {
         pub const Accent = struct { start: usize, role: role.Name };
     };
 
-    fn fieldStart(self: *const Metadata, index: usize) usize {
-        return if (index == 0) self.identity.end else self.fields[index - 1].end;
-    }
+    pub const Fields = struct {
+        buffer: [4]Field = undefined,
+        count: usize = 0,
+
+        pub fn append(self: *Fields, field: Field) void {
+            self.buffer[self.count] = field;
+            self.count += 1;
+        }
+
+        pub fn items(self: *const Fields) []const Field {
+            return self.buffer[0..self.count];
+        }
+    };
 };
 
 const BoxLines = struct {
@@ -321,13 +302,16 @@ pub const Window = struct {
 const Framing = struct {
     body: []const u8,
     body_rows: usize,
-    breaks: terminal.width.Wrapper.LineBreaks = .lf,
+    layout: union(enum) {
+        words: []const role.Name,
+        draft: struct {
+            breaks: terminal.width.NativeRows.LineBreaks,
+            measured: terminal.width.NativeRows.Measurement,
+        },
+    } = .{ .words = &.{} },
     edges: bool = true,
-    caret: ?terminal.View.Caret = null,
     hidden_above: usize = 0,
     hidden_below: usize = 0,
-    trailing_row: bool = false,
-    line_roles: []const role.Name = &.{},
     marks: []const Mark = &.{},
     activity: ?Activity = null,
 };
@@ -353,13 +337,6 @@ const FrameRange = struct { edge: FrameEdge, start: usize, end: usize };
 
 const LabelOptions = struct { edge: FrameEdge, more: usize, columns: usize };
 
-const FramedRow = struct {
-    content: []const u8,
-    offset: usize = 0,
-    role: ?role.Name = null,
-    marks: []const Mark = &.{},
-};
-
 pub fn isBlank(text: []const u8) bool {
     return std.mem.findNone(u8, text, application.reference.blank_bytes) == null;
 }
@@ -381,42 +358,15 @@ pub fn packRow(line: []const u8, room: usize, overwide: Overwide) Row {
             continue;
         }
         if (index > 0) return .{ .end = end, .next = index };
-        const behind = @min(piece_end + separator.len, line.len);
-        switch (overwide) {
-            .keep => return .{ .end = piece_end, .next = behind },
-            .drop => return .{ .end = 0, .next = behind },
-            .cut => {
-                const shown = cut(piece, room);
-                return .{ .end = shown.kept.len, .next = behind, .shortened = shown.shortened };
+        return .{
+            .end = switch (overwide) {
+                .keep => piece_end,
+                .drop => 0,
             },
-            .wrap => {
-                var iterator = terminal.width.wrapper(piece, room);
-                const span = iterator.nextSpan().?;
-                if (span.end == piece.len) return .{ .end = piece_end, .next = behind };
-                return .{ .end = span.end, .next = span.end };
-            },
-        }
+            .next = @min(piece_end + separator.len, line.len),
+        };
     }
     return .{ .end = end, .next = line.len };
-}
-
-pub fn noticeRows(style: *const NoticeStyle, text: []const u8, columns: usize) usize {
-    switch (style.fit) {
-        .wrap => {},
-        .head => return 1,
-    }
-    var wrap = noticeWrap(style, text, columns);
-    var count: usize = 0;
-    while (wrap.next()) |_| count += 1;
-    return count;
-}
-
-fn noticeWrap(style: *const NoticeStyle, text: []const u8, columns: usize) Wrap {
-    return .{
-        .rest = text,
-        .columns = columns,
-        .lead = terminal.width.ofText(terminal.width.truncate(style.prefix, columns)),
-    };
 }
 
 pub fn boxRows(body: *const Box, columns: usize) usize {
@@ -431,19 +381,6 @@ pub fn boxRows(body: *const Box, columns: usize) usize {
         while (wrap.next()) |_| count += 1;
     }
     return count;
-}
-
-fn keptFields(text: []const u8, metadata: *const Metadata, columns: usize) ?usize {
-    const identity_columns = terminal.width.ofText(text[0..metadata.identity.end]);
-    if (identity_columns > columns) return null;
-    var room = columns - identity_columns;
-    for (metadata.fields, 0..) |field, index| {
-        const field_text = text[metadata.fieldStart(index)..field.end];
-        const field_columns = terminal.width.ofText(field_text);
-        if (field_columns > room) return index;
-        room -= field_columns;
-    }
-    return metadata.fields.len;
 }
 
 fn identityCut(text: []const u8, identity: *const Metadata.Identity, columns: usize) Cut {
@@ -464,22 +401,19 @@ fn identityCut(text: []const u8, identity: *const Metadata.Identity, columns: us
     return cut(first, columns);
 }
 
-fn metadataCells(sink: *terminal.View.Sink, metadata: *const Metadata, options: *const struct {
-    text: []const u8,
-    columns: usize,
-    role: role.Name,
-}) !void {
+pub fn metadataFields(
+    sink: *terminal.View.Sink,
+    fields: []const Metadata.Field,
+    options: *const struct { text: []const u8, start: usize, room: usize },
+) !void {
     const text = options.text;
-    const kept = keptFields(text, metadata, options.columns);
-    const identity = &metadata.identity;
-    const shown: Cut = if (kept == null) identityCut(text, identity, options.columns) else .{
-        .kept = text[0..identity.end],
-        .shortened = false,
-    };
-    try dimCut(sink, &shown, &.{ .role = identity.role, .base = options.role });
-    const count = kept orelse return;
-    for (metadata.fields[0..count], 0..) |field, index| {
-        const start = metadata.fieldStart(index);
+    var room = options.room;
+    var start = options.start;
+    for (fields) |field| {
+        const width = terminal.width.ofText(text[start..field.end]);
+        if (width > room) return;
+        room -= width;
+        defer start = field.end;
         const accent = field.accent orelse {
             try sink.text(text[start..field.end]);
             continue;
@@ -487,23 +421,20 @@ fn metadataCells(sink: *terminal.View.Sink, metadata: *const Metadata, options: 
         std.debug.assert(start <= accent.start and accent.start <= field.end);
         try sink.text(text[start..accent.start]);
         const accented: Cut = .{ .kept = text[accent.start..field.end], .shortened = false };
-        try dimCut(sink, &accented, &.{ .role = accent.role, .base = options.role });
+        try dimCut(sink, &accented, accent.role);
     }
 }
 
-fn dimCut(sink: *terminal.View.Sink, shown: *const Cut, options: *const struct {
-    role: ?role.Name,
-    base: role.Name,
-}) !void {
-    if (options.role) |name| {
+fn dimCut(sink: *terminal.View.Sink, shown: *const Cut, maybe_name: ?role.Name) !void {
+    if (maybe_name) |name| {
         try role.apply(sink, name);
         try attribute.apply(sink, .dim);
     }
     try sink.text(shown.kept);
     try shown.writeEllipsis(sink);
-    if (options.role == null) return;
+    if (maybe_name == null) return;
     try attribute.apply(sink, .reset);
-    try role.apply(sink, options.base);
+    try role.apply(sink, .muted);
 }
 
 pub const ellipsis = "…";
@@ -522,52 +453,14 @@ fn lineText(line: []const u8) []const u8 {
     return std.mem.trimEnd(u8, line, "\r");
 }
 
-pub fn notice(placement: *const Placement, style: *const NoticeStyle, text: []const u8) !void {
-    const wrapped = switch (style.fit) {
-        .wrap => |wrapped| wrapped,
-        .head => |*maybe_metadata| return noticeHead(placement, style, &.{
-            .text = text,
-            .metadata = maybe_metadata,
-        }),
-    };
-    const shown_prefix = terminal.width.truncate(style.prefix, placement.columns);
-    var wrap = noticeWrap(style, text, placement.columns);
-    var index: usize = 0;
-    var start: usize = 0;
-    while (wrap.next()) |row| : ({
-        index += 1;
-        start = text.len - wrap.rest.len;
-    }) {
-        const line = placement.base + index;
-        if (line >= placement.skip +| placement.rows_max) break;
-        if (!placement.begin(line)) continue;
-        if (index == 0) try noticePrefix(placement.sink, style, shown_prefix);
-        if (index > 0 or shown_prefix.len == 0) try role.apply(placement.sink, style.role);
-        try noticeBody(placement.sink, style, &.{
-            .text = text,
-            .row = .{ .start = start, .end = start + row.kept.len },
-            .link = wrapped.link,
-        });
-        try row.writeEllipsis(placement.sink);
-        try attribute.apply(placement.sink, .reset);
-        placement.end(line);
-    }
-}
-
-fn noticePrefix(sink: *terminal.View.Sink, style: *const NoticeStyle, prefix: []const u8) !void {
-    if (prefix.len == 0) return;
-    try role.apply(sink, style.role);
-    try sink.text(prefix);
-}
-
-fn noticeBody(sink: *terminal.View.Sink, style: *const NoticeStyle, body: *const struct {
+fn linkedText(sink: *terminal.View.Sink, base: role.Name, body: *const struct {
     text: []const u8,
     row: Box.Range,
-    link: ?Box.Range,
+    link: Box.Range,
 }) !void {
     const text = body.text;
     const row = body.row;
-    const link = body.link orelse return sink.text(text[row.start..row.end]);
+    const link = body.link;
     const link_start = std.math.clamp(link.start, row.start, row.end);
     const link_end = std.math.clamp(link.end, link_start, row.end);
     try sink.text(text[row.start..link_start]);
@@ -575,7 +468,7 @@ fn noticeBody(sink: *terminal.View.Sink, style: *const NoticeStyle, body: *const
         var look = link_look;
         look.url = text[link.start..link.end];
         try styled(sink, &look, text[link_start..link_end]);
-        try role.apply(sink, style.role);
+        try role.apply(sink, base);
     }
     try sink.text(text[link_end..row.end]);
 }
@@ -583,8 +476,7 @@ fn noticeBody(sink: *terminal.View.Sink, style: *const NoticeStyle, body: *const
 pub const Raw = struct {
     text: []const u8,
     role: role.Name = .text,
-    italic: bool = false,
-    marks: []const Mark = &.{},
+    style: union(enum) { plain, italic, marks: []const Mark, link: Box.Range } = .plain,
 
     pub fn rows(self: *const Raw, columns: usize) usize {
         var iterator = terminal.width.NativeRows.init(self.text, columns);
@@ -602,14 +494,25 @@ pub const Raw = struct {
             sink.nativeRow(row.continued);
             if (row.text.len > 0) {
                 try role.apply(sink, self.role);
-                if (self.italic) try attribute.apply(sink, .italic);
-                try markedText(sink, row.text, &.{
-                    .offset = row.start,
-                    .role = self.role,
-                    .italic = self.italic,
-                    .marks = self.marks,
-                });
-                if (role.paints(self.role) or self.italic) try attribute.apply(sink, .reset);
+                switch (self.style) {
+                    .plain => try sink.text(row.text),
+                    .italic => {
+                        try attribute.apply(sink, .italic);
+                        try sink.text(row.text);
+                    },
+                    .marks => |marks| try markedText(sink, row.text, &.{
+                        .offset = row.start,
+                        .role = self.role,
+                        .marks = marks,
+                    }),
+                    .link => |link| try linkedText(sink, self.role, &.{
+                        .text = self.text,
+                        .row = .{ .start = row.start, .end = row.start + row.text.len },
+                        .link = link,
+                    }),
+                }
+                if (role.paints(self.role) or self.style == .italic)
+                    try attribute.apply(sink, .reset);
             }
             placement.end(line);
         }
@@ -661,33 +564,18 @@ pub fn headCut(text: []const u8, columns_max: usize) Cut {
     return .{ .kept = terminal.width.truncate(line, columns_max -| 1), .shortened = true };
 }
 
-fn noticeHead(placement: *const Placement, style: *const NoticeStyle, options: *const struct {
-    text: []const u8,
-    metadata: *const ?Metadata,
-}) !void {
+pub fn notice(placement: *const Placement, style: *const NoticeStyle, text: []const u8) !void {
     if (!placement.begin(placement.base)) return;
     const sink = placement.sink;
     const columns = placement.columns;
-    const text = options.text;
     const label = terminal.width.truncate(style.prefix, columns);
     const room = columns -| terminal.width.ofText(label);
-    const overflows = if (options.metadata.*) |*metadata|
-        keptFields(text, metadata, 0) == null
-    else
-        headCut(text, 0).shortened;
-    const filled = room == 0 and overflows;
-    const shown_label = if (filled) terminal.width.truncate(label, columns -| 1) else label;
-    try noticePrefix(sink, style, shown_label);
-    if (shown_label.len == 0) try role.apply(sink, style.role);
-    if (filled) {
-        try sink.text(ellipsis);
-    } else if (options.metadata.*) |*metadata| {
-        try metadataCells(sink, metadata, &.{ .text = text, .columns = room, .role = style.role });
-    } else {
-        const shown = headCut(text, room);
-        try sink.text(shown.kept);
-        try shown.writeEllipsis(sink);
-    }
+    const shown = headCut(text, room);
+    const filled = room == 0 and shown.shortened;
+    try role.apply(sink, style.role);
+    try sink.text(if (filled) terminal.width.truncate(label, columns -| 1) else label);
+    try sink.text(shown.kept);
+    try shown.writeEllipsis(sink);
     try attribute.apply(sink, .reset);
     placement.end(placement.base);
 }
@@ -749,10 +637,17 @@ fn metadataRow(
     if (!placement.begin(line.*)) return;
     const sink = placement.sink;
     try role.apply(sink, .muted);
-    try metadataCells(sink, metadata, &.{
+    const identity = &metadata.identity;
+    const width = terminal.width.ofText(text[0..identity.end]);
+    const shown: Cut = if (width > placement.columns)
+        identityCut(text, identity, placement.columns)
+    else
+        .{ .kept = text[0..identity.end], .shortened = false };
+    try dimCut(sink, &shown, identity.role);
+    if (width <= placement.columns) try metadataFields(sink, metadata.fields, &.{
         .text = text,
-        .columns = placement.columns,
-        .role = .muted,
+        .start = identity.end,
+        .room = placement.columns - width,
     });
     try sink.spaces(placement.columns -| sink.columns_written);
     try attribute.apply(sink, .reset);
@@ -773,64 +668,72 @@ pub fn framed(placement: *const Placement, framing: *const Framing) !void {
     };
     var line = placement.base;
     if (framing.edges) try frameEdgeRow(placement, &frame, &line, .top, framing.hidden_above);
-    var iterator: terminal.width.Wrapper = .{
-        .text = framing.body,
-        .columns_max = placement.columns,
-        .breaks = framing.breaks,
-    };
-    const window_end = framing.hidden_above +| framing.body_rows;
-    var previous_end: usize = 0;
-    var source_line: usize = 0;
-    var body_count: usize = 0;
-    var index: usize = 0;
-    while (iterator.nextSpan()) |span| : (index += 1) {
-        if (span.start > previous_end) source_line += 1;
-        previous_end = span.end;
-        if (index < framing.hidden_above) continue;
-        if (index >= window_end) break;
-        const roles = framing.line_roles;
-        const maybe_role = if (source_line < roles.len) roles[source_line] else null;
-        const content = terminal.width.rowText(framing.body[span.start..span.end]);
-        try framedRow(placement, &framing.caret, &line, &.{
-            .content = content,
-            .offset = span.start,
-            .role = maybe_role,
-            .marks = framing.marks,
-        });
-        body_count += 1;
+    const sink = placement.sink;
+    switch (framing.layout) {
+        .draft => |*draft| {
+            var iterator = terminal.width.NativeRows.init(framing.body, placement.columns);
+            iterator.breaks = draft.breaks;
+            for (0..framing.hidden_above) |_| _ = iterator.next() orelse unreachable;
+            for (0..framing.body_rows) |index| {
+                defer line += 1;
+                const next = iterator.next();
+                if (!placement.begin(line)) continue;
+                const source = framing.hidden_above + index;
+                const active = source == draft.measured.caret.row;
+                if (next) |*row| {
+                    sink.nativeRow(index > 0 and row.continued);
+                    const margin = if (active) draft.measured.margin_start else null;
+                    try draftText(sink, row, framing.marks, margin);
+                } else std.debug.assert(active and source == draft.measured.rows);
+                if (active) sink.setCaret(draft.measured.caret.column);
+                placement.end(line);
+            }
+        },
+        .words => |roles| {
+            var iterator = terminal.width.wrapper(framing.body, placement.columns);
+            var previous_end: usize = 0;
+            var source_line: usize = 0;
+            for (0..framing.hidden_above + framing.body_rows) |index| {
+                const span = iterator.nextSpan() orelse unreachable;
+                if (span.start > previous_end) source_line += 1;
+                previous_end = span.end;
+                if (index < framing.hidden_above) continue;
+                defer line += 1;
+                if (!placement.begin(line)) continue;
+                const name = if (source_line < roles.len) roles[source_line] else null;
+                if (name) |value| try role.apply(sink, value);
+                const content = terminal.width.rowText(framing.body[span.start..span.end]);
+                try markedText(sink, content, &.{
+                    .offset = span.start,
+                    .role = name,
+                    .marks = framing.marks,
+                });
+                if (name != null) try attribute.apply(sink, .reset);
+                placement.end(line);
+            }
+        },
     }
-    if (framing.trailing_row and index >= framing.hidden_above and index < window_end) {
-        try framedRow(placement, &framing.caret, &line, &.{ .content = "" });
-        body_count += 1;
-    }
-    std.debug.assert(body_count == framing.body_rows);
     if (framing.edges) try frameEdgeRow(placement, &frame, &line, .bottom, framing.hidden_below);
 }
 
-fn framedRow(
-    placement: *const Placement,
-    maybe_caret: *const ?terminal.View.Caret,
-    line: *usize,
-    row: *const FramedRow,
+fn draftText(
+    sink: *terminal.View.Sink,
+    row: *const terminal.width.NativeRows.Row,
+    marks: []const Mark,
+    margin_start: ?usize,
 ) !void {
-    defer line.* += 1;
-    if (!placement.begin(line.*)) return;
-    if (row.role) |name| try role.apply(placement.sink, name);
-    try markedText(placement.sink, row.content, &.{
-        .offset = row.offset,
-        .role = row.role,
-        .marks = row.marks,
-    });
-    if (row.role != null) try attribute.apply(placement.sink, .reset);
-    if (maybe_caret.*) |caret|
-        if (placement.base + caret.row == line.*) placement.sink.setCaret(caret.column);
-    placement.end(line.*);
+    const end = if (margin_start) |start| start - row.start else row.text.len;
+    try markedText(sink, row.text[0..end], &.{ .offset = row.start, .marks = marks });
+    const start = margin_start orelse return;
+    if (row.text[end] == '\t') try sink.spaces(sink.columns - 1 - sink.columns_written);
+    try attribute.apply(sink, .underline);
+    try markedText(sink, row.text[end..], &.{ .offset = start, .marks = marks });
+    try attribute.apply(sink, .reset);
 }
 
 fn markedText(sink: *terminal.View.Sink, text: []const u8, options: *const struct {
     offset: usize = 0,
     role: ?role.Name = null,
-    italic: bool = false,
     marks: []const Mark,
 }) !void {
     var position: usize = 0;
@@ -844,7 +747,6 @@ fn markedText(sink: *terminal.View.Sink, text: []const u8, options: *const struc
         try sink.text(text[start..end]);
         try attribute.apply(sink, .reset);
         if (options.role) |name| try role.apply(sink, name);
-        if (options.italic) try attribute.apply(sink, .italic);
         position = end;
     }
     try sink.text(text[position..]);
@@ -1297,6 +1199,10 @@ test "a framed row paints a mark in its role and keeps the rest plain" {
     const painted = try paintedFramed(gpa, 40, &.{
         .body = body,
         .body_rows = 1,
+        .layout = .{ .draft = .{
+            .breaks = .unicode,
+            .measured = .{ .rows = 1, .caret = .{ .row = 0, .column = 0 } },
+        } },
         .marks = &.{.{ .start = 2, .end = 2 + marker.len, .role = .accent }},
     });
     defer gpa.free(painted);
@@ -1304,19 +1210,19 @@ test "a framed row paints a mark in its role and keeps the rest plain" {
     try testing.expectShows(painted, &.{row});
 }
 
-test "a mark that wraps keeps its role on every row it crosses" {
+test "a picker mark keeps its role across word-wrapped rows" {
     const gpa = std.testing.allocator;
-    const marker = "\u{200B}[Paste #1: 11 lines]\u{200B}";
+    const text = "Select a model";
     const painted = try paintedFramed(gpa, 12, &.{
-        .body = marker,
+        .body = text,
         .body_rows = 2,
-        .marks = &.{.{ .start = 0, .end = marker.len, .role = .accent }},
+        .marks = &.{.{ .start = 0, .end = text.len, .role = .muted }},
     });
     defer gpa.free(painted);
-    const opened = comptime "\r\n" ++ role.sequence(.accent) ++ "[Paste #1:\x1b[0m\r\n";
-    const carried = comptime "\r\n" ++ role.sequence(.accent) ++ "11 lines]\u{200B}\x1b[0m\r\n";
-    try testing.expectShows(painted, &.{opened});
-    try testing.expectShows(painted, &.{carried});
+    const muted = comptime role.sequence(.muted);
+    try testing.expectShows(painted, &.{
+        "\r\n" ++ muted ++ "Select a\x1b[0m\r\n" ++ muted ++ "model\x1b[0m\r\n",
+    });
 }
 
 test "a mark can underline without a link" {
@@ -1337,7 +1243,7 @@ test "a line role resumes behind a mark" {
     const painted = try paintedFramed(gpa, 40, &.{
         .body = "ab[x]cd",
         .body_rows = 1,
-        .line_roles = &roles,
+        .layout = .{ .words = &roles },
         .marks = &.{.{ .start = 2, .end = 5, .role = .accent }},
     });
     defer gpa.free(painted);
@@ -1365,15 +1271,6 @@ test "an overflow label shows the arrow and the count, and disappears when it do
         else
             try testing.expectHides(painted, &.{"↑"});
     }
-}
-
-test "a notice keeps its text where the prefix fills the row" {
-    const gpa = std.testing.allocator;
-    const style: NoticeStyle = .{ .role = .@"error", .prefix = "Error: " };
-    const plain = try paintedNotice(gpa, &style, "boom", 7);
-    defer gpa.free(plain);
-    try std.testing.expectEqualStrings("Error: \r\nboom", plain);
-    try std.testing.expectEqual(@as(usize, 2), noticeRows(&style, "boom", 7));
 }
 
 fn expectCut(shown: *const Cut, kept: []const u8, shortened: bool) !void {
@@ -1410,93 +1307,10 @@ fn paintedNotice(
     return terminal.testing.plainText(gpa, try rig.painted());
 }
 
-test "a notice breaks its rows at a separator" {
-    const gpa = std.testing.allocator;
-    const parts = [_][]const u8{
-        "Enter: Send",
-        "Shift+Enter: New line",
-        "Esc: Cancel",
-        "/help: Commands",
-    };
-    const text = parts[0] ++ separator ++ parts[1] ++ separator ++ parts[2] ++
-        separator ++ parts[3];
-    const style: NoticeStyle = .{ .role = .muted };
-    for ([_]usize{ 98, 60, 40, 22, 12 }) |columns| {
-        const plain = try paintedNotice(gpa, &style, text, columns);
-        defer gpa.free(plain);
-        var rows = std.mem.splitSequence(u8, plain, "\r\n");
-        var count: usize = 0;
-        while (rows.next()) |row| : (count += 1) {
-            try std.testing.expect(terminal.width.ofText(row) <= columns);
-            try std.testing.expect(!std.mem.startsWith(u8, row, "\u{00B7}"));
-            try std.testing.expect(!std.mem.endsWith(u8, row, "\u{00B7}"));
-        }
-        try std.testing.expectEqual(noticeRows(&style, text, columns), count);
-        if (columns < 21) continue;
-        for (parts) |part| try testing.expectShows(plain, &.{part});
-    }
-    const plain = try paintedNotice(gpa, &style, text, 40);
-    defer gpa.free(plain);
-    try std.testing.expect(std.mem.find(
-        u8,
-        plain,
-        "Enter: Send \u{00B7} Shift+Enter: New line\r\n",
-    ) != null);
-
-    const narrow = try paintedNotice(gpa, &style, text, 12);
-    defer gpa.free(narrow);
-    var narrow_rows = std.mem.splitSequence(u8, narrow, "\r\n");
-    try std.testing.expectEqualStrings("Enter: Send", narrow_rows.next().?);
-    try std.testing.expectEqualStrings("Shift+Enter" ++ ellipsis, narrow_rows.next().?);
-    try std.testing.expectEqualStrings("Esc: Cancel", narrow_rows.next().?);
-    try std.testing.expectEqualStrings("/help: Comm" ++ ellipsis, narrow_rows.next().?);
-    try std.testing.expect(narrow_rows.next() == null);
-}
-
-test "a notice sentence breaks between its words and keeps its tail" {
+test "a status notice keeps one row and marks its cut" {
     const gpa = std.testing.allocator;
     const style: NoticeStyle = .{ .role = .muted };
-    const text = "Drinky could not open the file because of error AccessDenied.";
-    const plain = try paintedNotice(gpa, &style, text, 20);
-    defer gpa.free(plain);
-
-    var rows = std.mem.splitSequence(u8, plain, "\r\n");
-    while (rows.next()) |row| {
-        try std.testing.expect(terminal.width.ofText(row) <= 20);
-        try std.testing.expect(!std.mem.endsWith(u8, row, " "));
-    }
-    try testing.expectShows(plain, &.{"Drinky could not"});
-    try testing.expectShows(plain, &.{"AccessDenied."});
-    try testing.expectHides(plain, &.{ellipsis});
-    const word = try paintedNotice(gpa, &style, "AccessDeniedError", 8);
-    defer gpa.free(word);
-    try std.testing.expectEqualStrings("AccessDe\r\nniedErro\r\nr", word);
-}
-
-test "a notice prefix opens its first row alone" {
-    const gpa = std.testing.allocator;
-    const style: NoticeStyle = .{ .role = .@"error", .prefix = "Error: " };
-    const text = "Drinky could not read the file.\nTry again.";
-    const plain = try paintedNotice(gpa, &style, text, 24);
-    defer gpa.free(plain);
-
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, plain, "Error: "));
-    try std.testing.expect(std.mem.startsWith(u8, plain, "Error: Drinky could"));
-    var rows = std.mem.splitSequence(u8, plain, "\r\n");
-    var count: usize = 0;
-    while (rows.next()) |row| : (count += 1) {
-        try std.testing.expect(terminal.width.ofText(row) <= 24);
-        if (count > 0) try std.testing.expect(!std.mem.startsWith(u8, row, " "));
-    }
-    try std.testing.expectEqual(noticeRows(&style, text, 24), count);
-    try testing.expectShows(plain, &.{"Try again."});
-}
-
-test "a head notice keeps one row and marks its cut" {
-    const gpa = std.testing.allocator;
-    const style: NoticeStyle = .{ .role = .muted, .fit = .{ .head = null } };
     const text = "Drinky sends no message until the canceled turn ends.\nnot another row";
-    try std.testing.expectEqual(@as(usize, 1), noticeRows(&style, text, 16));
 
     const plain = try paintedNotice(gpa, &style, text, 16);
     defer gpa.free(plain);
@@ -1514,47 +1328,13 @@ test "a head notice keeps one row and marks its cut" {
     defer gpa.free(wide);
     try std.testing.expectEqualStrings(ellipsis, wide);
 
-    const tagged: NoticeStyle = .{
-        .role = .@"error",
-        .prefix = "Error: ",
-        .fit = .{ .head = null },
-    };
+    const tagged: NoticeStyle = .{ .role = .@"error", .prefix = "Error: " };
     const filled = try paintedNotice(gpa, &tagged, "boom", 7);
     defer gpa.free(filled);
     try std.testing.expectEqualStrings("Error:" ++ ellipsis, filled);
     const fits = try paintedNotice(gpa, &tagged, "boom", 11);
     defer gpa.free(fits);
     try std.testing.expectEqualStrings("Error: boom", fits);
-}
-
-test "a notice prefix row stands for an empty first line" {
-    const gpa = std.testing.allocator;
-    const style: NoticeStyle = .{ .role = .@"error", .prefix = "Error: " };
-    const plain = try paintedNotice(gpa, &style, "\nTry again.", 7);
-    defer gpa.free(plain);
-    try std.testing.expectEqualStrings("Error: \r\nTry\r\nagain.", plain);
-    try std.testing.expectEqual(@as(usize, 3), noticeRows(&style, "\nTry again.", 7));
-}
-
-test "a wide notice prefix fits in a one-column row" {
-    const gpa = std.testing.allocator;
-    var rig: testing.Rig = undefined;
-    rig.init(gpa);
-    defer rig.deinit();
-
-    const style: NoticeStyle = .{ .role = .muted, .prefix = "你" };
-    try std.testing.expectEqual(@as(usize, 3), noticeRows(&style, "hi", 1));
-    try std.testing.expectEqual(@as(usize, 1), noticeRows(&style, "", 1));
-
-    const placement = try rig.begin(&.{ .columns = 1, .rows = 8 });
-    try notice(&placement, &style, "hi");
-
-    const plain = try rig.plain();
-    var rows = std.mem.splitSequence(u8, plain, "\r\n");
-    try std.testing.expectEqualStrings("\u{FFFD}", rows.next().?);
-    try std.testing.expectEqualStrings("h", rows.next().?);
-    try std.testing.expectEqualStrings("i", rows.next().?);
-    try std.testing.expect(rows.next() == null);
 }
 
 test "the body limit is a quarter of the viewport plus one, clamped to five and fifteen" {

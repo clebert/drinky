@@ -42,8 +42,12 @@ const commands_tail = std.fmt.comptimePrint(
     \\joined a turn goes with that turn. The line of the chosen turn returns to the editor. Tool
     \\changes stay.
     \\
+    \\`{[session]s}` records the path of the session file in the transcript, not in the model
+    \\conversation. Drinky can reserve the path before it saves the file.
+    \\
 , .{
     .turn = reference.turnCommands("`"),
+    .session = reference.line(.session),
     .raw = reference.line(.raw),
     .verbose = reference.line(.verbose),
     .help = reference.line(.help),

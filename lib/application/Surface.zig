@@ -185,10 +185,10 @@ pub const Call = struct {
         return purpose == .task;
     }
 
-    fn agent(self: *const Call) ?core.Tool.Agent {
-        const progress = self.progress orelse return null;
-        return switch (progress) {
-            .subagent => |subagent| subagent.agent,
+    pub fn agent(self: *const Call) ?core.Tool.Agent {
+        const progress = if (self.progress) |*progress| progress else return null;
+        return switch (progress.*) {
+            .subagent => |*subagent| subagent.agent,
             .bash => null,
         };
     }
@@ -284,7 +284,10 @@ fn hashLive(state: *const Live) u64 {
         }
         switch (call.phase) {
             .pending => {},
-            .finished => |finished| std.hash.autoHash(&hasher, finished),
+            .finished => |*finished| {
+                std.hash.autoHash(&hasher, .{ finished.started_ms, finished.status });
+                if (finished.agent) |*agent| hashAgent(&hasher, agent);
+            },
             .running => |running| {
                 std.hash.autoHash(&hasher, running.started_ms);
                 if (running.progress) |*progress| hashProgress(&hasher, progress);
@@ -298,15 +301,17 @@ fn hashProgress(hasher: *std.hash.Wyhash, progress: *const core.Tool.Progress) v
     switch (progress.*) {
         .bash => |bash| std.hash.autoHash(hasher, bash),
         .subagent => |*subagent| {
-            std.hash.autoHash(hasher, .{
-                subagent.agent.effort,
-                subagent.phase_started_ms,
-                subagent.reports,
-                subagent.context,
-            });
-            hasher.update(subagent.agent.model);
+            std.hash.autoHash(hasher, .{ subagent.phase_started_ms, subagent.reports });
+            hashAgent(hasher, &subagent.agent);
             subagent.phase.hash(hasher);
         },
+    }
+}
+fn hashAgent(hasher: *std.hash.Wyhash, agent: *const core.Tool.Agent) void {
+    std.hash.autoHash(hasher, .{ agent.model.len, agent.effort, agent.context != null });
+    hasher.update(agent.model);
+    if (agent.context) |context| {
+        std.hash.autoHash(hasher, .{ context.tokens != null, context.window != null, context });
     }
 }
 pub fn beginTurn(self: *Surface) void {

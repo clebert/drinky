@@ -117,8 +117,9 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
     }
     if (output.measures.get(.exit_code)) |code| try parts.print("Exit code: {d}", .{code});
     if (options.agent) |*agent| {
-        const fields = try ui.agent.write(parts.writer, agent);
-        try parts.fields.appendSlice(parts.gpa, &fields);
+        var fields: ui.paint.Metadata.Fields = .{};
+        try ui.agent.write(parts.writer, &fields, agent);
+        try parts.fields.appendSlice(parts.gpa, fields.items());
     }
     const input_kind: ?ui.paint.Box.Input.Kind = if (options.subject_kind) |kind| switch (kind) {
         .command => .command,

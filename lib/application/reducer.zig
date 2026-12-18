@@ -202,6 +202,7 @@ fn settleCall(
         if (peer.phase != .running or !peer.isTask()) continue;
         call.phase = .{ .awaiting_peers = .{
             .started_ms = previous.running.started_ms,
+            .agent = call.agent(),
             .status = if (result.output.conditions.contains(.canceled))
                 .canceled
             else if (result.output.hasFailure())
@@ -363,6 +364,37 @@ test "a progress report reaches the live call, and its agent reaches the result 
     const result = entries[entries.len - 1].record.content.tool_result;
     try std.testing.expectEqualStrings("openai/gpt-5.6-sol", result.agent.?.model);
     try std.testing.expectEqual(core.Provider.Effort.max, result.agent.?.effort);
+}
+
+test "a live subagent distinguishes absent context, unknown context, tokens, and window" {
+    var reduction: testing.Reduction = undefined;
+    reduction.init(std.testing.allocator, .{ .effort = .high });
+    defer reduction.deinit();
+    try reduction.start("prompt");
+    const time: Surface.Time = .{ .awake_ms = 1, .boot_ms = 1 };
+    const call: core.Tool.Call = .{ .id = "s1", .name = "subagent", .arguments = "{}" };
+    _ = try reduction.apply(&.{ .tool_call_started = call.name }, time);
+    _ = try reduction.apply(&.{ .tool_started = call }, time);
+    const readings = [_]?core.Tool.Progress.Context{
+        null,
+        .{ .tokens = null, .window = null },
+        .{ .tokens = 100, .window = null },
+        .{ .tokens = null, .window = 100 },
+    };
+    for (readings) |reading| {
+        reduction.clear();
+        _ = try reduction.apply(&.{ .tool_progress = .{ .call_id = call.id, .progress = .{
+            .subagent = .{
+                .agent = .{ .model = "a/m", .effort = .high, .context = reading },
+                .phase = .thinking,
+                .phase_started_ms = 1,
+                .reports = 1,
+            },
+        } } }, time);
+        const live = lastLive(&reduction) orelse return error.TestExpectedLiveUpdate;
+        const agent = live.calls[0].phase.running.progress.?.subagent.agent;
+        try std.testing.expectEqualDeep(reading, agent.context);
+    }
 }
 
 fn lastLive(reduction: *const testing.Reduction) ?*const Live {

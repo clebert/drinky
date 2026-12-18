@@ -209,9 +209,12 @@ pub const Measure = enum {
 pub const Agent = struct {
     model: []const u8,
     effort: Provider.Effort,
+    context: ?Progress.Context = null,
 
     pub fn dupe(self: *const Agent, gpa: std.mem.Allocator) error{OutOfMemory}!Agent {
-        return .{ .model = try gpa.dupe(u8, self.model), .effort = self.effort };
+        var copy = self.*;
+        copy.model = try gpa.dupe(u8, self.model);
+        return copy;
     }
 
     pub fn deinit(self: *const Agent, gpa: std.mem.Allocator) void {
@@ -243,7 +246,6 @@ pub const Progress = union(enum) {
         phase: Phase,
         phase_started_ms: i64,
         reports: u64,
-        context: ?Context = null,
 
         pub fn writeNote(
             self: *const Subagent,
@@ -380,7 +382,6 @@ pub const Progress = union(enum) {
                     .phase = try subagent.phase.dupe(gpa),
                     .phase_started_ms = subagent.phase_started_ms,
                     .reports = subagent.reports,
-                    .context = subagent.context,
                 } };
             },
         };

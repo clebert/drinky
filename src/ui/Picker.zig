@@ -293,7 +293,7 @@ pub fn render(
         .edges = edgeRows(rows_max) > 0,
         .hidden_above = shown.hidden_above,
         .hidden_below = shown.hidden_below,
-        .line_roles = self.line_roles.items,
+        .layout = .{ .words = self.line_roles.items },
         .marks = self.marks.items,
         .activity = options.activity,
     });

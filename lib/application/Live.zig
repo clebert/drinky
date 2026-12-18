@@ -31,6 +31,7 @@ pub const Call = struct {
     pub const Finished = struct {
         started_ms: i64,
         status: enum { complete, partial, canceled, failed },
+        agent: ?core.Tool.Agent = null,
     };
 
     pub fn dupe(self: *const Call, gpa: std.mem.Allocator) error{OutOfMemory}!Call {
@@ -41,8 +42,14 @@ pub const Call = struct {
         var copy = self.*;
         copy.name = name;
         copy.purpose = purpose;
-        if (copy.phase == .running) {
-            if (copy.phase.running.progress) |*progress| progress.* = try progress.dupe(gpa);
+        switch (copy.phase) {
+            .pending => {},
+            .running => |*running| if (running.progress) |*progress| {
+                progress.* = try progress.dupe(gpa);
+            },
+            .finished => |*finished| if (finished.agent) |*agent| {
+                agent.* = try agent.dupe(gpa);
+            },
         }
         return copy;
     }
@@ -50,8 +57,10 @@ pub const Call = struct {
     pub fn deinit(self: *const Call, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         if (self.purpose) |*value| value.deinit(gpa);
-        if (self.phase == .running) {
-            if (self.phase.running.progress) |*progress| progress.deinit(gpa);
+        switch (self.phase) {
+            .pending => {},
+            .running => |*running| if (running.progress) |*progress| progress.deinit(gpa),
+            .finished => |*finished| if (finished.agent) |*agent| agent.deinit(gpa),
         }
     }
 
@@ -168,6 +177,11 @@ fn checkCopyAllocations(gpa: std.mem.Allocator) !void {
                 .reports = 1,
             } },
         } } },
+        liveCall("readonly_subagent", .{ .finished = .{
+            .started_ms = 3,
+            .status = .complete,
+            .agent = .{ .model = "a/reviewer", .effort = .high },
+        } }),
     } };
     const copy = try live.dupe(gpa);
     defer copy.deinit(gpa);

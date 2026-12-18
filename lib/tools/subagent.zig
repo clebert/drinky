@@ -404,7 +404,7 @@ const Phases = struct {
                 self.context.sink.emit(io, &.{ .credits = credits });
             },
             .context => |context| {
-                self.current.context = context;
+                self.current.agent.context = context;
                 self.publish();
             },
             .phase => |*phase| {
@@ -418,7 +418,6 @@ const Phases = struct {
                     else
                         previous.phase_started_ms,
                     .reports = previous.reports + 1,
-                    .context = previous.context,
                 } };
                 const kept = try next.dupe(self.context.gpa);
                 self.deinit();
@@ -869,7 +868,7 @@ test "the subagent progress shows the last context reading of its run across pha
     const recorded = events.recorded();
     try std.testing.expectEqual(expected.len, recorded.len);
     for (recorded, expected) |*event, value| {
-        try std.testing.expectEqual(value, event.progress.subagent.context);
+        try std.testing.expectEqual(value, event.progress.subagent.agent.context);
     }
 }
 
