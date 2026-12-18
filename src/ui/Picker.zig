@@ -251,17 +251,12 @@ pub fn reflow(self: *Picker, size: terminal.View.Size, rows_max: usize) !void {
         .offset = self.cursor_offset,
         .columns_max = size.columns,
     }).row;
-    self.window.follow(self.extent(size, rows_max), cursor_row);
+    self.window.follow(&self.extent(size, rows_max), cursor_row);
 }
 
 pub fn rows(self: *const Picker, size: terminal.View.Size, rows_max: usize) usize {
     const caption_rows = self.caption(rows_max).rows(size.columns);
-    return caption_rows + self.extent(size, rows_max).rows() - paint.frame_edge_rows +
-        edgeRows(rows_max);
-}
-
-fn edgeRows(rows_max: usize) usize {
-    return if (rows_max > paint.frame_edge_rows) paint.frame_edge_rows else 0;
+    return caption_rows + self.extent(size, rows_max).rows();
 }
 
 fn extent(self: *const Picker, size: terminal.View.Size, rows_max: usize) paint.Window.Extent {
@@ -269,7 +264,7 @@ fn extent(self: *const Picker, size: terminal.View.Size, rows_max: usize) paint.
     return .{
         .body_rows = terminal.width.rows(self.content.items, size.columns),
         .viewport_rows = size.rows,
-        .body_rows_max = @max(rows_max -| (caption_rows + edgeRows(rows_max)), 1),
+        .rows_max = rows_max -| caption_rows,
     };
 }
 
@@ -284,13 +279,13 @@ pub fn render(
         .rows = options.viewport_rows,
     };
     const caption_rows = try self.caption(rows_max).render(placement);
-    const shown = self.window.shown(self.extent(size, rows_max));
+    const shown = self.window.shown(&self.extent(size, rows_max));
     var frame_placement = placement.*;
     frame_placement.base = placement.base + caption_rows;
     try paint.framed(&frame_placement, &.{
         .body = self.content.items,
         .body_rows = shown.body_rows,
-        .edges = edgeRows(rows_max) > 0,
+        .edges = shown.edges,
         .hidden_above = shown.hidden_above,
         .hidden_below = shown.hidden_below,
         .layout = .{ .words = self.line_roles.items },

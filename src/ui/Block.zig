@@ -322,12 +322,13 @@ const Cache = struct {
     fn retain(
         self: *Cache,
         gpa: std.mem.Allocator,
-        sink: *const terminal.View.Sink,
-        options: struct { columns: usize, first_row: usize },
+        placement: *const paint.Placement,
+        first_row: usize,
     ) !void {
-        self.columns = options.columns;
-        self.lines.clearRetainingCapacity();
-        try sink.capture(gpa, options.first_row, &self.lines);
+        self.columns = placement.columns;
+        self.forget();
+        if (placement.skip == 0 and placement.rows_max == std.math.maxInt(usize))
+            try placement.sink.capture(gpa, first_row, &self.lines);
     }
 
     fn forget(self: *Cache) void {
@@ -409,7 +410,7 @@ pub fn appendText(self: *Block, gpa: std.mem.Allocator, delta: []const u8) !void
         .thinking, .model => |*list| try list.appendSlice(gpa, delta),
         .intro, .user, .user_note, .tool_result, .event => unreachable,
     }
-    self.cache.forget();
+    self.cache.invalidate();
 }
 
 pub fn sameContent(self: *const Block, other: *const Block) bool {
@@ -439,8 +440,7 @@ pub fn release(self: *Block, gpa: std.mem.Allocator) void {
     self.cache.lines.clear(gpa);
 }
 
-pub fn takeRewritten(self: *Block, epoch: u64) bool {
-    defer self.cache.rewritten = false;
+pub fn rewritten(self: *const Block, epoch: u64) bool {
     return self.cache.rewritten and self.cache.epoch == epoch;
 }
 
@@ -533,10 +533,8 @@ pub fn render(
     gpa: std.mem.Allocator,
     placement: *const paint.Placement,
 ) !void {
-    if (self.isHidden()) {
-        self.cache.rewritten = false;
-        return;
-    }
+    self.cache.rewritten = false;
+    if (self.isHidden()) return;
     if (self.cache.retained(placement.columns)) |lines| return replay(placement, lines);
     const first_row = placement.sink.composed();
     switch (self.look()) {
@@ -545,12 +543,7 @@ pub fn render(
         .markdown => |shown| try markdown.render(placement, shown.role, shown.text),
         .raw => |*shown| try shown.render(placement),
     }
-    self.cache.rewritten = false;
-    if (placement.skip > 0) return;
-    try self.cache.retain(gpa, placement.sink, .{
-        .columns = placement.columns,
-        .first_row = first_row,
-    });
+    try self.cache.retain(gpa, placement, first_row);
 }
 
 fn replay(placement: *const paint.Placement, lines: *const terminal.View.Lines) !void {

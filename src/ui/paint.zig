@@ -265,34 +265,41 @@ pub const Window = struct {
     pub const Extent = struct {
         body_rows: usize,
         viewport_rows: usize,
-        body_rows_max: usize = std.math.maxInt(usize),
+        rows_max: usize = std.math.maxInt(usize),
 
-        fn visibleRows(self: Extent) usize {
-            return @min(self.body_rows, bodyLimit(self.viewport_rows), self.body_rows_max);
+        fn edgeRows(self: *const Extent) usize {
+            return if (self.rows_max > frame_edge_rows) frame_edge_rows else 0;
         }
 
-        pub fn rows(self: Extent) usize {
-            return frame_edge_rows + self.visibleRows();
+        fn visibleRows(self: *const Extent) usize {
+            const room = @max(self.rows_max - self.edgeRows(), 1);
+            return @min(self.body_rows, bodyLimit(self.viewport_rows), room);
+        }
+
+        pub fn rows(self: *const Extent) usize {
+            return self.edgeRows() + self.visibleRows();
         }
     };
 
     pub const Shown = struct {
         body_rows: usize,
+        edges: bool,
         hidden_above: usize,
         hidden_below: usize,
     };
 
-    pub fn follow(self: *Window, extent: Extent, row: usize) void {
+    pub fn follow(self: *Window, extent: *const Extent, row: usize) void {
         const visible = extent.visibleRows();
         if (row < self.scroll) self.scroll = row;
         if (row >= self.scroll + visible) self.scroll = row - visible + 1;
         self.scroll = @min(self.scroll, extent.body_rows - visible);
     }
 
-    pub fn shown(self: Window, extent: Extent) Shown {
+    pub fn shown(self: Window, extent: *const Extent) Shown {
         const visible = extent.visibleRows();
         return .{
             .body_rows = visible,
+            .edges = extent.edgeRows() > 0,
             .hidden_above = self.scroll,
             .hidden_below = extent.body_rows - self.scroll - visible,
         };

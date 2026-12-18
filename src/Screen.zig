@@ -629,16 +629,17 @@ pub fn restore(self: *Screen, snapshot: *const application.Snapshot) !void {
     self.display_roots = roots;
 }
 
+pub fn normalizedSize(size: terminal.View.Size) terminal.View.Size {
+    return .{ .columns = @max(size.columns, 1), .rows = @max(size.rows, 1) };
+}
+
 pub fn paint(
     self: *Screen,
     window_size: terminal.View.Size,
     time: Time,
     caption: *const ?ui.Caption,
 ) !void {
-    const size: terminal.View.Size = .{
-        .columns = @max(window_size.columns, 1),
-        .rows = @max(window_size.rows, 1),
-    };
+    const size = normalizedSize(window_size);
     self.columns = size.columns;
     self.rows = size.rows;
     switch (self.widget) {
@@ -657,7 +658,7 @@ pub fn paint(
 
     const tail: layout.Tail = switch (self.widget) {
         .prompt => prompt: {
-            self.editor.reflow(size, layout.editorRows(size.rows));
+            self.editor.reflow(size, layout.editorRows(.{ .viewport_rows = size.rows }));
             break :prompt .{
                 .prompt = .{
                     .caption = caption.*,
@@ -673,7 +674,10 @@ pub fn paint(
                 .verbose = self.verbose,
             });
             const extra = layout.extraRows(work, caption.*, size.columns);
-            self.editor.reflow(size, layout.editorRows(size.rows -| extra));
+            self.editor.reflow(size, layout.editorRows(.{
+                .viewport_rows = size.rows,
+                .extra_rows = extra,
+            }));
             break :turn .{
                 .turn = .{
                     .work = work,
@@ -696,7 +700,7 @@ pub fn paint(
     const scene: layout.Scene = .{ .conversation = .{
         .window_pages = self.window_pages,
         .repaint = self.repaint_transcript,
-        .transcript = self.transcript.block_list.items,
+        .transcript = &self.transcript,
         .tail = tail,
         .status = &status,
     } };
@@ -1496,7 +1500,37 @@ test "draft edits and mode changes keep soft wraps separate from the frame" {
     try std.testing.expectEqual(2, emulator.cursor_column);
 }
 
-test "the smallest window keeps one draft row inside the animated editor frame" {
+test "a short terminal keeps the draft and caret visible in the prompt and during a turn" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |turn| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        if (turn) try rig.start("prompt");
+        rig.screen.window_pages = 1;
+        try rig.screen.setDraft("first\nlast");
+        var emulator = try terminal.testing.Emulator.init(gpa, 40);
+        defer emulator.deinit();
+        for ([_]usize{ 2, 1, 3, 4, 1 }) |rows| {
+            emulator.resize(rows);
+            try rig.paintInto(&emulator, .{ .columns = 40, .rows = rows });
+            try std.testing.expect(emulator.cursor_visible);
+            const row = emulator.document.items[emulator.cursor_row].items;
+            try std.testing.expectEqualStrings("last", row);
+            try std.testing.expectEqual(4, emulator.cursor_column);
+        }
+        rig.screen.setNotice(try ui.Message.print(gpa, .warning, "Notice.", .{}));
+        const size: terminal.View.Size = .{ .columns = 40, .rows = 1 };
+        try rig.paintInto(&emulator, size);
+        try emulator.expectScreen(&.{"⚠ Notice."});
+        rig.screen.clearNotice();
+        try rig.paintInto(&emulator, size);
+        try emulator.expectScreen(&.{"last"});
+        try std.testing.expect(emulator.cursor_visible);
+    }
+}
+
+test "a four-row terminal keeps one draft row inside the animated editor frame" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -2264,7 +2298,7 @@ test "a pending or completed call keeps the draft across verbosity toggles" {
         rig.screen.setVerbose(!rig.screen.verbose);
         rig.screen.setVerbose(!rig.screen.verbose);
         gpa.free(try rig.paintPlain(40));
-        const draft = try rig.screen.editor.expanded();
+        const draft = try rig.screen.editor.expanded(.draft);
         defer gpa.free(draft);
         try std.testing.expectEqualStrings("draft", draft);
         if (stage == 0) {
@@ -2596,6 +2630,43 @@ test "a cancel preserves thinking from its discarded tail and the committed bloc
     const canceled = try rig.paintPlain(80);
     defer gpa.free(canceled);
     try testing.expectContains(canceled, "afterthought");
+}
+
+test "a retry replaces a discarded reply above the retained window" {
+    try expectRetryReplacesReply("partial");
+    try expectRetryReplacesReply("first\npartial\nthird\nfourth");
+}
+
+fn expectRetryReplacesReply(reply: []const u8) !void {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.screen.window_pages = 1;
+    const size: terminal.View.Size = .{ .columns = 140, .rows = 8 };
+    var emulator = try terminal.testing.Emulator.init(std.testing.allocator, size.columns);
+    defer emulator.deinit();
+    emulator.resize(size.rows);
+    try rig.start("hi");
+    try rig.apply(&.text_started);
+    try rig.apply(&.{ .text = reply });
+    try rig.paintInto(&emulator, size);
+    try testing.expectContains(rig.out.written(), "partial");
+
+    try rig.apply(&.{ .tail_discarded = 1 });
+    try rig.apply(&.{ .attempt_failed = .{
+        .attempt = 1,
+        .failure = .{ .reason = .network },
+        .delay_ms = 1000,
+    } });
+    try rig.apply(&.text_started);
+    try rig.apply(&.{ .text = "one\ntwo\nthree" });
+    try rig.paintInto(&emulator, size);
+    var retry_seen = false;
+    for (emulator.document.items) |row| {
+        try ui.testing.expectHides(row.items, &.{"partial"});
+        if (std.mem.find(u8, row.items, "Attempt 1 failed.") != null) retry_seen = true;
+    }
+    try std.testing.expect(retry_seen);
 }
 
 test "a rejected attempt drops its tail, records the retry, and the retry survives the discard" {

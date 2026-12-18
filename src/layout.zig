@@ -19,7 +19,7 @@ pub const Scene = union(enum) {
     const Conversation = struct {
         window_pages: usize,
         repaint: bool = false,
-        transcript: []ui.Block,
+        transcript: *Transcript,
         tail: Tail,
         status: *const ui.status.Info,
     };
@@ -67,7 +67,10 @@ const EditorPresentation = struct {
 
     fn rows(self: *const EditorPresentation, size: terminal.View.Size) usize {
         const caption_rows = if (self.caption) |caption| caption.rows(size.columns) else 0;
-        return caption_rows + self.editor.rows(size, editorRows(size.rows -| self.extra_rows));
+        return caption_rows + self.editor.rows(size, editorRows(.{
+            .viewport_rows = size.rows,
+            .extra_rows = self.extra_rows,
+        }));
     }
 
     fn render(
@@ -84,7 +87,7 @@ const EditorPresentation = struct {
         try self.editor.render(&editor_placement, &.{
             .viewport_rows = viewport_rows,
             .activity = self.activity,
-        }, editorRows(viewport_rows -| self.extra_rows));
+        }, editorRows(.{ .viewport_rows = viewport_rows, .extra_rows = self.extra_rows }));
     }
 };
 
@@ -127,7 +130,35 @@ const Component = union(enum) {
     }
 };
 
-const Slot = struct { component: Component, id: usize, leading_blank: bool };
+const Slot = struct {
+    component: Component,
+    id: usize,
+    leading_blank: bool,
+
+    fn render(
+        self: *const Slot,
+        gpa: std.mem.Allocator,
+        sink: *terminal.View.Sink,
+        clip: *const struct {
+            viewport_rows: usize,
+            skip: usize,
+            rows_max: usize = std.math.maxInt(usize),
+        },
+    ) !void {
+        if (self.leading_blank and clip.skip == 0) {
+            sink.begin();
+            sink.end(.{ .id = self.id, .line = 0 });
+        }
+        try self.component.render(gpa, &.{
+            .sink = sink,
+            .id = self.id,
+            .columns = sink.columns,
+            .base = @intFromBool(self.leading_blank),
+            .skip = clip.skip,
+            .rows_max = clip.rows_max,
+        }, clip.viewport_rows);
+    }
+};
 
 pub fn pickerRows(viewport_rows: usize) usize {
     return @max(viewport_rows -| status_rows, 1);
@@ -138,12 +169,13 @@ pub fn extraRows(work: ?Work, caption: ?ui.Caption, columns: usize) usize {
     return details + if (caption) |value| value.rows(columns) else 0;
 }
 
-pub fn editorRows(viewport_rows: usize) usize {
+pub fn editorRows(options: struct { viewport_rows: usize, extra_rows: usize = 0 }) usize {
     const gap_rows = 1;
     const work_rows = 1;
     const transcript_rows_shown = 1;
-    return viewport_rows -|
-        (status_rows + gap_rows + work_rows + gap_rows + transcript_rows_shown);
+    const available = options.viewport_rows -| status_rows;
+    const reserved = gap_rows + work_rows + gap_rows + transcript_rows_shown + options.extra_rows;
+    return @max(@min(available, ui.paint.frame_edge_rows + 1), available -| reserved);
 }
 
 pub fn project(
@@ -180,27 +212,27 @@ fn projectConversation(
 ) !void {
     std.debug.assert(scene.window_pages >= application.Settings.window_pages_min);
     std.debug.assert(scene.window_pages <= application.Settings.window_pages_max);
-    const status_shown = scene.tail != .picking or size.rows > status_rows or
-        scene.status.notice != null;
-    const total = scene.transcript.len + tailCount(&scene.tail) + @intFromBool(status_shown);
+    const blocks = scene.transcript.block_list.items;
+    const status_shown = size.rows > status_rows or scene.status.notice != null;
+    const total = blocks.len + tailCount(&scene.tail) + @intFromBool(status_shown);
     const capacity = size.rows * scene.window_pages;
 
     var rows: usize = 0;
     var shown: usize = 0;
+    var first_gap: usize = 0;
     while (shown < total and (scene.repaint or rows < capacity)) : (shown += 1) {
         const slot = slotAt(scene, .{ .index = total - 1 - shown, .columns = size.columns });
-        rows += @intFromBool(slot.leading_blank) + slot.component.measure(size);
+        first_gap = @intFromBool(slot.leading_blank);
+        rows += first_gap + slot.component.measure(size);
     }
     var skip = if (!scene.repaint and rows > capacity) rows - capacity else 0;
     var start = total - shown;
     var repaint = scene.repaint;
-    const epoch = view.resetEpoch();
-    for (0..start) |index| if (slotRewritten(scene, index, epoch)) {
-        repaint = true;
-    };
-    if (skip > 0 and slotRewritten(scene, start, epoch)) {
-        const first = slotAt(scene, .{ .index = start, .columns = size.columns });
-        if (skip > @intFromBool(first.leading_blank)) repaint = true;
+    const hidden = start + @as(usize, @intFromBool(skip > first_gap));
+    if (blocks.len < hidden) {
+        if (workAt(&scene.tail, 0)) |work| {
+            if (work.track.changed and work.track.epoch == view.resetEpoch()) repaint = true;
+        }
     }
     var measured_all = scene.repaint;
     for (0..2) |_| {
@@ -214,27 +246,19 @@ fn projectConversation(
             skip = 0;
             measured_all = true;
         }
-        for (scene.transcript[0..@min(start, scene.transcript.len)]) |*block| block.release(gpa);
-
         const sink = if (repaint)
             try view.beginRepaint(size, .{ .pages = scene.window_pages, .rows = rows })
         else
             try view.beginFrame(size, scene.window_pages);
+        if (!repaint) try projectPrefix(gpa, view, size, scene, .{ .start = start, .skip = skip });
+        for (blocks[0..@min(start, blocks.len)]) |*block| block.release(gpa);
         var index = start;
         while (index < total) : (index += 1) {
             const slot = slotAt(scene, .{ .index = index, .columns = size.columns });
-            const placement: ui.paint.Placement = .{
-                .sink = sink,
-                .id = slot.id,
-                .columns = size.columns,
-                .base = @intFromBool(slot.leading_blank),
+            try slot.render(gpa, sink, &.{
+                .viewport_rows = size.rows,
                 .skip = if (index == start) skip else 0,
-            };
-            if (slot.leading_blank and placement.skip == 0) {
-                sink.begin();
-                sink.end(.{ .id = slot.id, .line = 0 });
-            }
-            try slot.component.render(gpa, &placement, size.rows);
+            });
         }
         if (!repaint and view.repaintRequired()) {
             repaint = true;
@@ -242,20 +266,49 @@ fn projectConversation(
         }
         try view.render();
         for (start..total) |slot_index| stampSlot(scene, slot_index, view.resetEpoch());
+        scene.transcript.markProjected();
         return;
     }
     unreachable;
 }
 
-fn slotRewritten(scene: *const Scene.Conversation, index: usize, epoch: u64) bool {
-    if (index < scene.transcript.len) return scene.transcript[index].takeRewritten(epoch);
-    const work = workAt(&scene.tail, index - scene.transcript.len) orelse return false;
-    return work.track.changed and work.track.epoch == epoch;
+fn projectPrefix(
+    gpa: std.mem.Allocator,
+    view: *terminal.View,
+    size: terminal.View.Size,
+    scene: *const Scene.Conversation,
+    clip: struct { start: usize, skip: usize },
+) !void {
+    const first = scene.transcript.firstChange(view.resetEpoch()) orelse return;
+    if (first.index > clip.start) return;
+    const count = scene.transcript.block_list.items.len;
+    const end = @min(count, clip.start + @as(usize, @intFromBool(clip.skip > 0)));
+    const omitted = try view.beginPrefix(first.index) orelse return;
+    for (first.index..end) |index| {
+        const slot = slotAt(scene, .{ .index = index, .columns = size.columns });
+        const stop = if (index == clip.start)
+            clip.skip
+        else
+            @intFromBool(slot.leading_blank) + slot.component.measure(size);
+        const skip = if (index == first.index and first.same_block) omitted else 0;
+        if (skip > stop) {
+            view.resetScreen();
+            break;
+        }
+        try slot.render(gpa, &view.sink, &.{
+            .viewport_rows = size.rows,
+            .skip = skip,
+            .rows_max = stop - skip,
+        });
+        stampSlot(scene, index, view.resetEpoch());
+    }
+    try view.endPrefix(if (clip.start >= count) .{ .tail = id_work } else .adjacent);
 }
 
 fn stampSlot(scene: *const Scene.Conversation, index: usize, epoch: u64) void {
-    if (index < scene.transcript.len) return scene.transcript[index].stampEpoch(epoch);
-    const work = workAt(&scene.tail, index - scene.transcript.len) orelse return;
+    const blocks = scene.transcript.block_list.items;
+    if (index < blocks.len) return blocks[index].stampEpoch(epoch);
+    const work = workAt(&scene.tail, index - blocks.len) orelse return;
     work.track.epoch = epoch;
 }
 
@@ -279,12 +332,13 @@ fn slotAt(
     options: struct { index: usize, columns: usize },
 ) Slot {
     const index = options.index;
-    if (index < scene.transcript.len) return .{
-        .component = .{ .block = &scene.transcript[index] },
+    const blocks = scene.transcript.block_list.items;
+    if (index < blocks.len) return .{
+        .component = .{ .block = &blocks[index] },
         .id = index,
-        .leading_blank = index > 0 and scene.transcript[index].rows(options.columns) > 0,
+        .leading_blank = index > 0 and blocks[index].rows(options.columns) > 0,
     };
-    const offset = index - scene.transcript.len;
+    const offset = index - blocks.len;
     if (offset < tailCount(&scene.tail)) return tailSlot(&scene.tail, offset, options.columns);
     return .{ .component = .{ .status = scene.status }, .id = id_status, .leading_blank = false };
 }
@@ -429,7 +483,7 @@ const Rig = struct {
     fn prompt(self: *Rig, options: *const PromptOptions) Scene {
         return .{ .conversation = .{
             .window_pages = options.window_pages,
-            .transcript = self.transcript.block_list.items,
+            .transcript = &self.transcript,
             .tail = .{ .prompt = .{ .caption = options.caption, .editor = &self.editor } },
             .status = &test_status,
         } };
@@ -438,7 +492,7 @@ const Rig = struct {
     fn turn(self: *Rig, options: *const TurnOptions) Scene {
         return .{ .conversation = .{
             .window_pages = options.window_pages,
-            .transcript = self.transcript.block_list.items,
+            .transcript = &self.transcript,
             .tail = .{ .turn = .{
                 .work = options.work,
                 .activity = .{ .tick = 0 },
@@ -645,6 +699,205 @@ test "a block outside the window releases the rows it retained" {
 
 fn resetSince(written: []const u8, painted: usize) bool {
     return std.mem.find(u8, written[painted..], terminal.escape.screen_reset) != null;
+}
+
+const StreamRig = struct {
+    rig: Rig,
+    screen: ui.testing.Rig,
+    emulator: terminal.testing.Emulator,
+    size: terminal.View.Size,
+
+    fn init(self: *StreamRig, text: []const u8, options: *const struct {
+        columns: usize = 40,
+        rows: usize = 8,
+        raw: bool = false,
+        repaint: bool = false,
+    }) !void {
+        const gpa = std.testing.allocator;
+        self.size = .{ .columns = options.columns, .rows = options.rows };
+        self.rig = .init();
+        errdefer self.rig.deinit();
+        try self.rig.add(&.{ .model = text });
+        self.rig.transcript.present(.{ .verbose = true, .raw = options.raw });
+        self.screen.init(gpa);
+        errdefer self.screen.deinit();
+        self.emulator = try .init(gpa, self.size.columns);
+        errdefer self.emulator.deinit();
+        self.emulator.resize(self.size.rows);
+        try self.paint(options.repaint);
+    }
+
+    fn deinit(self: *StreamRig) void {
+        self.emulator.deinit();
+        self.screen.deinit();
+        self.rig.deinit();
+    }
+
+    fn paint(self: *StreamRig, repaint: bool) !void {
+        var scene = self.rig.prompt(&.{ .window_pages = 1 });
+        scene.conversation.repaint = repaint;
+        self.screen.out.clearRetainingCapacity();
+        try project(std.testing.allocator, &self.screen.view, self.size, &scene);
+        try self.emulator.feed(self.screen.out.written());
+    }
+
+    fn update(self: *StreamRig, chunks: []const []const u8, expected: enum { keep, reset }) !void {
+        const block = self.rig.transcript.block_list.lastPtr().?;
+        for (chunks) |chunk| try block.appendText(std.testing.allocator, chunk);
+        try self.paint(false);
+        const bytes = self.screen.out.written();
+        const resets = std.mem.count(u8, bytes, terminal.escape.screen_reset);
+        try std.testing.expectEqual(@as(usize, @intFromBool(expected == .reset)), resets);
+        try std.testing.expectEqual(1, std.mem.count(u8, bytes, terminal.escape.sync_set));
+        try std.testing.expectEqual(1, std.mem.count(u8, bytes, terminal.escape.sync_reset));
+    }
+
+    fn expectRow(self: *const StreamRig, index: usize, text: []const u8) !void {
+        try std.testing.expect(index < self.emulator.document.items.len);
+        try std.testing.expectEqualStrings(text, self.emulator.document.items[index].items);
+    }
+};
+
+test "a streamed table keeps every row in scrollback across chunk boundaries" {
+    const header = "\n| a | b |";
+    const body = "\n| - | - |\n| c | d |";
+    for ([_][]const []const u8{ &.{header ++ body}, &.{ header, body } }) |chunks| {
+        var stream: StreamRig = undefined;
+        try stream.init("Intro", &.{});
+        defer stream.deinit();
+        for (chunks) |chunk| try stream.update(&.{chunk}, .keep);
+        const expected = [_][]const u8{
+            "Intro",
+            "┌───┬───┐",
+            "│ a │ b │",
+            "├───┼───┤",
+            "│ c │ d │",
+            "└───┴───┘",
+        };
+        for (expected, 0..) |row, index| try stream.expectRow(index, row);
+    }
+}
+
+test "a single update can stream more rows than the retained window" {
+    const gpa = std.testing.allocator;
+    var stream: StreamRig = undefined;
+    try stream.init("Intro", &.{});
+    defer stream.deinit();
+    var lines = try ui.testing.numberedLines(gpa, 30);
+    defer lines.deinit(gpa);
+    try stream.update(&.{ "\n", lines.items }, .keep);
+    try stream.expectRow(0, "Intro");
+    var expected = std.mem.splitScalar(u8, lines.items, '\n');
+    var index: usize = 1;
+    while (expected.next()) |row| : (index += 1) try stream.expectRow(index, row);
+    try std.testing.expect(stream.emulator.cursor_visible);
+}
+
+test "new blocks outside the window reach scrollback before the retained rows" {
+    var stream: StreamRig = undefined;
+    try stream.init("Intro", &.{});
+    defer stream.deinit();
+    try stream.rig.addModels(0, 12);
+    try stream.update(&.{}, .keep);
+    try stream.expectRow(0, "Intro");
+    for (0..12) |index| {
+        var buffer: [16]u8 = undefined;
+        const line = try std.mem.print(&buffer, "block{d}", .{index});
+        try stream.expectRow(2 * index + 1, "");
+        try stream.expectRow(2 * index + 2, line);
+    }
+}
+
+test "a tail-only frame sends new blocks to scrollback without replaying unseen history" {
+    var stream: StreamRig = undefined;
+    try stream.init("unseen", &.{ .rows = 4 });
+    defer stream.deinit();
+    try ui.testing.expectHides(stream.screen.out.written(), &.{"unseen"});
+    try stream.update(&.{}, .keep);
+    try ui.testing.expectHides(stream.screen.out.written(), &.{"unseen"});
+    try stream.rig.add(&.{ .model = "new reply" });
+    try stream.update(&.{}, .keep);
+    try ui.testing.expectHides(stream.screen.out.written(), &.{"unseen"});
+    try stream.expectRow(1, "new reply");
+    try stream.update(&.{}, .keep);
+    try ui.testing.expectHides(stream.screen.out.written(), &.{"new reply"});
+}
+
+test "hidden thinking keeps the work row aligned after a full repaint" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = .init();
+    defer rig.deinit();
+    try rig.add(&.{ .model = "Intro" });
+    try rig.add(&.{ .thinking = "hidden" });
+    rig.transcript.present(.{ .verbose = false });
+    var track: Track = .{};
+    var scene = rig.turn(&.{ .window_pages = 1, .work = .{ .box = work_box, .track = &track } });
+    const size: terminal.View.Size = .{ .columns = 40, .rows = 6 };
+    var screen: ui.testing.Rig = undefined;
+    screen.init(gpa);
+    defer screen.deinit();
+    scene.conversation.repaint = true;
+    try project(gpa, &screen.view, size, &scene);
+    scene.conversation.repaint = false;
+    const painted = screen.out.written().len;
+    try project(gpa, &screen.view, size, &scene);
+    try std.testing.expect(!resetSince(screen.out.written(), painted));
+    try rig.transcript.block_list.lastPtr().?.appendText(gpa, " more");
+    try project(gpa, &screen.view, size, &scene);
+    try std.testing.expect(!resetSince(screen.out.written(), painted));
+}
+
+test "a streamed raw continuation keeps its preceding row at the window boundary" {
+    var stream: StreamRig = undefined;
+    try stream.init("abcd", &.{ .columns = 4, .raw = true });
+    defer stream.deinit();
+    try stream.update(&.{"efghijklmnop"}, .keep);
+    try stream.expectRow(0, "abcd");
+    try stream.expectRow(1, "efgh");
+    try std.testing.expect(stream.emulator.continued.items[1]);
+}
+
+test "a change of inline spans with identical output preserves table scrollback" {
+    var stream: StreamRig = undefined;
+    try stream.init("| a | b |\n| - | - |\n| abcdefgh | x\\", &.{ .columns = 11, .repaint = true });
+    defer stream.deinit();
+    try stream.update(&.{"\\"}, .keep);
+    try stream.expectRow(3, "│ ab │ x\\ │");
+}
+
+test "a wider streamed table cell updates the border above the retained window" {
+    var stream: StreamRig = undefined;
+    try stream.init("Intro\n| A | B |\n| --- | --- |\n| a | b |", &.{ .rows = 11 });
+    defer stream.deinit();
+    try stream.expectRow(1, "┌───┬───┐");
+    try stream.update(&.{"\n| ab | c |"}, .keep);
+    try stream.expectRow(1, "┌────┬───┐");
+    try std.testing.expectEqual(1, stream.emulator.screen_top);
+    try stream.update(&.{ "\n| wider", " | c |" }, .keep);
+    try stream.expectRow(1, "┌───────┬───┐");
+    try std.testing.expectEqual(2, stream.emulator.screen_top);
+    try stream.update(&.{"\n| widest | d |"}, .reset);
+    try stream.expectRow(1, "┌────────┬───┐");
+    try stream.update(&.{"\n| a | b |"}, .keep);
+}
+
+test "a streamed cell updates a wrapped row above the window without a column width change" {
+    var stream: StreamRig = undefined;
+    try stream.init("| a | b |\n| - | - |\n| abcde | x", &.{ .columns = 9, .repaint = true });
+    defer stream.deinit();
+    try stream.expectRow(4, "│ b │   │");
+    try stream.update(&.{"yz"}, .reset);
+    try stream.expectRow(4, "│ b │ y │");
+    try stream.update(&.{"w |"}, .keep);
+    try stream.expectRow(6, "│ d │ w │");
+}
+
+test "a streamed table delimiter keeps scrollback when the grid does not fit" {
+    var stream: StreamRig = undefined;
+    try stream.init("| a | b |", &.{ .columns = 8 });
+    defer stream.deinit();
+    try stream.update(&.{"\n| - | - |"}, .keep);
+    try ui.testing.expectShows(stream.screen.out.written(), &.{"| - | -"});
 }
 
 test "a block rewrite above the window repaints the complete transcript" {

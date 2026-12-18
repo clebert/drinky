@@ -121,6 +121,32 @@ pub const Sink = struct {
     link_open: bool,
     native: bool,
     continued: bool,
+    stream: ?Stream = null,
+
+    const Stream = struct {
+        view: *View,
+        next: usize,
+        prefix: bool = true,
+        writing: bool = false,
+        failure: ?error{ OutOfMemory, WriteFailed } = null,
+
+        const preceding_rows = 1;
+
+        fn flush(self: *Stream) void {
+            const view = self.view;
+            const count = view.frame.rows.items.len;
+            if (self.failure != null or view.force_reset or count == 0) return view.frame.reset();
+            view.paintPrefix(self) catch |err| {
+                self.failure = err;
+                return view.frame.reset();
+            };
+            self.next += count;
+            if (!self.writing and !view.force_reset and view.sink.native) {
+                view.frame.keepPrecedingRow();
+                self.next -= 1;
+            } else view.frame.reset();
+        }
+    };
 
     pub const url_bytes_max = 2048;
 
@@ -214,6 +240,9 @@ pub const Sink = struct {
             .hash = std.hash.Wyhash.hash(0, bytes),
             .continued = self.continued,
         });
+        if (self.stream) |*stream| {
+            if (stream.prefix and self.composed() == self.rows_max) stream.flush();
+        }
     }
 
     pub fn composed(self: *const Sink) usize {
@@ -278,6 +307,15 @@ const Frame = struct {
         self.blob.clearRetainingCapacity();
         self.rows.clearRetainingCapacity();
         self.caret = null;
+    }
+
+    fn keepPrecedingRow(self: *Frame) void {
+        var row = self.rows.items[self.rows.items.len - 1];
+        std.mem.copyForwards(u8, self.blob.writer.buffer[0..row.len], self.bytes(&row));
+        self.blob.writer.end = row.len;
+        row.offset = 0;
+        self.rows.clearRetainingCapacity();
+        self.rows.appendAssumeCapacity(row);
     }
 
     fn bytes(self: *const Frame, row: *const Row) []const u8 {
@@ -369,6 +407,37 @@ pub fn beginFrame(self: *View, size: Size, pages: usize) !*Sink {
     return &self.sink;
 }
 
+pub fn beginPrefix(self: *View, first_id: usize) !?usize {
+    std.debug.assert(self.sink.composed() == 0);
+    if (self.force_reset or self.size_changed or self.printed.items.len == 0) return null;
+    self.sink.rows_max += Sink.Stream.preceding_rows;
+    try self.frame.rows.ensureTotalCapacity(self.gpa, self.sink.rows_max);
+    const printed = self.printed.items;
+    var index = printed.len;
+    while (index > 0 and printed[index - 1].anchor.id >= first_id) index -= 1;
+    self.sink.stream = .{ .view = self, .next = index };
+    if (index == printed.len or printed[index].anchor.id != first_id) return 0;
+    return printed[index].anchor.line;
+}
+
+pub fn endPrefix(self: *View, following: union(enum) { adjacent, tail: usize }) !void {
+    const stream = &self.sink.stream.?;
+    stream.flush();
+    stream.prefix = false;
+    if (stream.failure) |failure| return failure;
+    if (stream.writing or self.force_reset) return;
+    const first_tail_id = switch (following) {
+        .adjacent => return,
+        .tail => |id| id,
+    };
+    const next = stream.next + self.sink.composed();
+    const printed = self.printed.items;
+    if (next < printed.len and printed[next].anchor.id < first_tail_id) return;
+    self.frame.reset();
+    self.sink.stream = null;
+    self.sink.rows_max -= Sink.Stream.preceding_rows;
+}
+
 pub fn beginRepaint(
     self: *View,
     size: Size,
@@ -389,9 +458,13 @@ pub fn repaintRequired(self: *const View) bool {
 }
 
 pub fn render(self: *View) !void {
-    defer self.force_reset = false;
+    defer {
+        self.force_reset = false;
+        if (self.sink.stream) |*stream| stream.writing = false;
+    }
     const writer = self.writer;
-    try writer.writeAll(escape.sync_set);
+    const writing = if (self.sink.stream) |*stream| stream.writing else false;
+    if (!writing) try writer.writeAll(escape.sync_set);
     if (self.frame.rows.items.len == 0) {
         if (self.printed.items.len > 0) try self.writeReset();
     } else if (self.force_reset or self.size_changed) {
@@ -427,14 +500,22 @@ fn changes(self: *const View) Changes {
     const rows = self.frame.rows.items;
     const printed = self.printed.items;
     const start = self.frameStart();
+    if (self.sink.stream) |*stream| {
+        if (stream.writing) return .{ .start = start, .same = 0, .reset = false };
+    }
     var same: usize = 0;
     while (same < rows.len and start + same < printed.len and
         printed[start + same].matches(&rows[same])) : (same += 1)
     {}
-    const unchanged = same == rows.len and start + same == printed.len;
+    const prefix = if (self.sink.stream) |*stream| stream.prefix else false;
+    const unchanged = same == rows.len and (prefix or start + same == printed.len);
     if (unchanged) return .{ .start = start, .same = same, .reset = false };
+    const matched_predecessor = self.sink.stream != null and same > 0;
     while (needsPrecedingRow(rows, printed, .{ .start = start, .same = same })) {
-        if (same == 0) return .{ .start = start, .same = same, .reset = true };
+        if (same == 0) {
+            if (matched_predecessor) break;
+            return .{ .start = start, .same = same, .reset = true };
+        }
         same -= 1;
     }
     const changed = start + same;
@@ -459,6 +540,18 @@ fn needsPrecedingRow(
     return continued and (same == 0 or !rows[same].anchor.eql(printed[index].anchor));
 }
 
+fn paintPrefix(self: *View, stream: *Sink.Stream) !void {
+    const change = self.changes();
+    if (change.reset) return self.resetScreen();
+    if (change.same == self.frame.rows.items.len) return;
+    if (!stream.writing) {
+        try self.writer.writeAll(escape.sync_set);
+        try self.reprintDropped();
+        stream.writing = true;
+    }
+    try self.paintRows(.{ .printed_index = change.start + change.same, .row_index = change.same });
+}
+
 fn paintChanges(self: *View) !void {
     try self.reprintDropped();
     const change = self.changes();
@@ -473,6 +566,7 @@ fn paintChanges(self: *View) !void {
 }
 
 fn frameStart(self: *const View) usize {
+    if (self.sink.stream) |*stream| return stream.next;
     const rows = self.frame.rows.items;
     if (rows.len < self.sink.rows_max) return 0;
     const first = rows[0].anchor;
@@ -933,6 +1027,97 @@ test "a sliding-window append repaints incrementally and keeps the caret synced"
     try harness.emulator.expectVisible(&.{ "b", "c", "d", "e", "f", "g" });
     try harness.emulator.expectCaret(&.{ .frame_len = 6, .row = 5, .column = 1 });
     try std.testing.expect(!harness.lastResets());
+}
+
+test "a prefix detects changes to the style and link target of an offscreen row" {
+    const size: Size = .{ .columns = 20, .rows = 2 };
+    const first = "https://example.com/a";
+    const second = "https://example.com/b";
+    for ([_]struct { bold: bool, url: []const u8, repaint: bool }{
+        .{ .bold = false, .url = first, .repaint = false },
+        .{ .bold = true, .url = first, .repaint = true },
+        .{ .bold = false, .url = second, .repaint = true },
+    }) |case| {
+        const harness = try Harness.create(std.testing.allocator, size.columns);
+        defer harness.destroy();
+        const view = &harness.view;
+        const sink = try view.beginRepaint(size, .{ .pages = 1, .rows = 3 });
+        sink.begin();
+        try sink.linkSet(first);
+        try sink.text("docs");
+        try sink.linkReset();
+        sink.end(.{ .id = 0, .line = 0 });
+        for (1..3) |index| {
+            sink.begin();
+            try sink.text("tail");
+            sink.end(.{ .id = 0, .line = index });
+        }
+        try view.render();
+
+        const update = try view.beginFrame(size, 1);
+        try std.testing.expectEqual(0, try view.beginPrefix(0));
+        update.begin();
+        if (case.bold) try update.sgr("\x1b[1m");
+        try update.linkSet(case.url);
+        try update.text("do");
+        try update.text("cs");
+        try update.linkReset();
+        if (case.bold) try update.sgr("\x1b[0m");
+        update.end(.{ .id = 0, .line = 0 });
+        try view.endPrefix(.adjacent);
+        for (1..3) |index| {
+            update.begin();
+            try update.text("tail");
+            update.end(.{ .id = 0, .line = index });
+        }
+        try std.testing.expectEqual(case.repaint, view.repaintRequired());
+    }
+}
+
+test "a second render after a prefix write synchronizes without repeating rows" {
+    const size: Size = .{ .columns = 20, .rows = 2 };
+    for ([_]usize{ 1, 2 }) |pages| {
+        const harness = try Harness.create(std.testing.allocator, size.columns);
+        defer harness.destroy();
+        try harness.render(&.{line("old", 0)}, size, pages);
+        const view = &harness.view;
+        const sink = try view.beginFrame(size, pages);
+        try std.testing.expectEqual(0, try view.beginPrefix(0));
+        sink.begin();
+        try sink.text("prefix");
+        sink.end(.{ .id = 0, .line = 0 });
+        try view.endPrefix(.adjacent);
+        for (0..size.rows * pages) |index| {
+            sink.begin();
+            try sink.text("tail");
+            sink.end(.{ .id = 0, .line = index + 1 });
+        }
+        try harness.renderFrame();
+        try std.testing.expectEqualStrings("prefix", harness.emulator.document.items[0].items);
+        const painted = harness.consumed;
+        try harness.renderFrame();
+        try std.testing.expectEqualStrings(
+            escape.sync_set ++ escape.sync_reset,
+            harness.out.written()[painted..],
+        );
+    }
+}
+
+test "a prefix reports a failed write from a full batch" {
+    const size: Size = .{ .columns = 20, .rows = 2 };
+    const harness = try Harness.create(std.testing.allocator, size.columns);
+    defer harness.destroy();
+    try harness.render(&.{line("old", 0)}, size, 1);
+    var writer: std.Io.Writer = .failing;
+    harness.view.writer = &writer;
+    const sink = try harness.view.beginFrame(size, 1);
+    _ = try harness.view.beginPrefix(0);
+    for (0..6) |index| {
+        sink.begin();
+        try sink.text("new");
+        sink.end(.{ .id = 0, .line = index });
+    }
+    try std.testing.expectError(error.WriteFailed, harness.view.endPrefix(.adjacent));
 }
 
 test "a backward slide below the capacity repaints the whole content" {

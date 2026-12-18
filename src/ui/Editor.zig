@@ -18,6 +18,8 @@ goal_column: ?usize,
 paste_id_next: u64,
 capture: std.ArrayList(u8),
 
+const Expansion = enum { draft, submission };
+
 const Draft = struct {
     visible: std.ArrayList(u8),
     atoms: std.ArrayList(Atom),
@@ -28,6 +30,7 @@ const Draft = struct {
         start: usize,
         end: usize,
         payload: []u8,
+        payload_hash: u64,
     };
 
     fn deinit(self: *Draft, gpa: std.mem.Allocator) void {
@@ -42,7 +45,7 @@ const Draft = struct {
         self.visible.clearRetainingCapacity();
     }
 
-    fn expanded(self: *const Draft, gpa: std.mem.Allocator) ![]u8 {
+    fn expanded(self: *const Draft, gpa: std.mem.Allocator, purpose: Expansion) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         try out.ensureTotalCapacityPrecise(gpa, try self.expandedLen());
@@ -53,9 +56,11 @@ const Draft = struct {
             position = atom.end;
         }
         out.appendSliceAssumeCapacity(self.visible.items[position..]);
-        const trimmed = std.mem.trim(u8, out.items, application.reference.blank_bytes);
-        std.mem.copyForwards(u8, out.items, trimmed);
-        out.items.len = trimmed.len;
+        if (purpose == .submission) {
+            const trimmed = std.mem.trim(u8, out.items, application.reference.blank_bytes);
+            std.mem.copyForwards(u8, out.items, trimmed);
+            out.items.len = trimmed.len;
+        }
         return out.toOwnedSlice(gpa);
     }
 
@@ -117,8 +122,19 @@ pub fn visible(self: *const Editor) []const u8 {
     return self.draft.visible.items;
 }
 
-pub fn expanded(self: *const Editor) ![]u8 {
-    return self.draft.expanded(self.gpa);
+pub fn draftHash(self: *const Editor) u64 {
+    var hasher: std.hash.Wyhash = .init(self.draft.atoms.items.len);
+    for (self.draft.atoms.items) |atom| {
+        std.hash.autoHash(&hasher, atom.start);
+        std.hash.autoHash(&hasher, atom.end);
+        std.hash.autoHash(&hasher, atom.payload_hash);
+    }
+    hasher.update(self.visible());
+    return hasher.final();
+}
+
+pub fn expanded(self: *const Editor, purpose: Expansion) ![]u8 {
+    return self.draft.expanded(self.gpa, purpose);
 }
 
 pub fn blank(self: *const Editor) bool {
@@ -165,7 +181,12 @@ fn finalizePaste(self: *Editor) !void {
         .from = self.caret,
         .to = self.caret,
         .bytes = span,
-        .new_atoms = &.{.{ .start = 0, .end = span.len, .payload = payload }},
+        .new_atoms = &.{.{
+            .start = 0,
+            .end = span.len,
+            .payload = payload,
+            .payload_hash = std.hash.Wyhash.hash(0, payload),
+        }},
     });
     self.paste_id_next += 1;
 }
@@ -196,7 +217,7 @@ pub fn insert(self: *Editor, bytes: []const u8) !void {
 
 pub fn prependText(self: *Editor, text: []const u8) !void {
     if (text.len == 0) return;
-    if (self.blank()) {
+    if (self.capture.items.len == 0 and self.blank()) {
         self.clear();
         return self.insert(text);
     }
@@ -237,11 +258,10 @@ fn splice(self: *Editor, edit: *const Splice) !void {
     }
     var insert_index = atomIndexAfter(atoms.items, edit.from);
     for (edit.new_atoms) |atom| {
-        atoms.insertAssumeCapacity(insert_index, .{
-            .start = edit.from + atom.start,
-            .end = edit.from + atom.end,
-            .payload = atom.payload,
-        });
+        var shifted = atom;
+        shifted.start += edit.from;
+        shifted.end += edit.from;
+        atoms.insertAssumeCapacity(insert_index, shifted);
         insert_index += 1;
     }
     self.goal_column = null;
@@ -398,7 +418,7 @@ fn legalCaret(self: *const Editor, offset: usize) bool {
 
 pub fn reflow(self: *Editor, size: terminal.View.Size, rows_max: usize) void {
     const measured = self.layout(size.columns).measure(self.caret);
-    self.window.follow(extent(&measured, size, rows_max), measured.caret.row);
+    self.window.follow(&extent(&measured, size, rows_max), measured.caret.row);
 }
 
 pub fn rows(self: *const Editor, size: terminal.View.Size, rows_max: usize) usize {
@@ -414,7 +434,7 @@ fn extent(
     return .{
         .body_rows = @max(measured.rows, measured.caret.row + 1),
         .viewport_rows = size.rows,
-        .body_rows_max = @max(rows_max -| paint.frame_edge_rows, 1),
+        .rows_max = rows_max,
     };
 }
 
@@ -430,7 +450,7 @@ pub fn render(
         .columns = placement.columns,
         .rows = options.viewport_rows,
     }, rows_max);
-    const shown = self.window.shown(body);
+    const shown = self.window.shown(&body);
     const atoms = self.draft.atoms.items;
     const marks = try self.gpa.alloc(paint.Mark, atoms.len);
     defer self.gpa.free(marks);
@@ -439,6 +459,7 @@ pub fn render(
     try paint.framed(placement, &.{
         .body = lines.text,
         .body_rows = shown.body_rows,
+        .edges = shown.edges,
         .layout = .{ .draft = .{
             .breaks = lines.breaks,
             .measured = measured,
@@ -584,7 +605,7 @@ fn pasteWhole(editor: *Editor, payload: []const u8) !void {
 }
 
 fn expectExpanded(editor: *const Editor, expected: []const u8) !void {
-    const text = try editor.expanded();
+    const text = try editor.expanded(.submission);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(expected, text);
 }
@@ -689,6 +710,15 @@ test "a paste split across chunks collapses to one atom" {
     try std.testing.expectEqual(@as(usize, 1), editor.draft.atoms.items.len);
     try std.testing.expectEqualStrings("\u{200B}[Paste #1: 11 lines]\u{200B}", editor.visible());
     try expectExpanded(&editor, eleven_lines);
+}
+
+test "a waiting message that returns between paste chunks keeps the complete paste" {
+    var editor = Editor.init(std.testing.allocator);
+    defer editor.deinit();
+    try editor.paste(ten_lines, false);
+    try editor.prependText("waiting");
+    try editor.paste("\nk", true);
+    try expectExpanded(&editor, "waiting\n" ++ eleven_lines);
 }
 
 test "multiple atoms mixed with ordinary text expand in document order" {
@@ -1041,7 +1071,7 @@ test "marker guards are zero-column and absent from expanded output" {
     defer editor.deinit();
     try pasteWhole(&editor, eleven_lines);
     try std.testing.expectEqual(@as(usize, 20), terminal.width.ofText(editor.visible()));
-    const text = try editor.expanded();
+    const text = try editor.expanded(.submission);
     defer std.testing.allocator.free(text);
     try testing.expectHides(text, &.{terminal.width.grapheme_boundary});
     try std.testing.expectEqualStrings(eleven_lines, text);
@@ -1062,7 +1092,7 @@ test "a placeholder-only prompt is nonblank and sends its payload" {
     defer editor.deinit();
     try pasteWhole(&editor, eleven_lines);
     try std.testing.expect(!editor.blank());
-    const text = try editor.expanded();
+    const text = try editor.expanded(.submission);
     defer std.testing.allocator.free(text);
     try std.testing.expect(editor.blank() == (text.len == 0));
     try std.testing.expectEqualStrings(eleven_lines, text);
@@ -1078,7 +1108,7 @@ test "an expanded send copy is independent of clearing the editor" {
     try editor.insert("A");
     try pasteWhole(&editor, eleven_lines);
     try editor.insert("B");
-    const text = try editor.expanded();
+    const text = try editor.expanded(.submission);
     defer std.testing.allocator.free(text);
     editor.clear();
     try std.testing.expectEqual(@as(usize, 0), editor.draft.atoms.items.len);
@@ -1098,7 +1128,7 @@ fn checkPasteAllocations(gpa: std.mem.Allocator) !void {
     defer editor.deinit();
     try editor.insert("keep");
     try editor.paste(eleven_lines, true);
-    const text = try editor.expanded();
+    const text = try editor.expanded(.submission);
     defer gpa.free(text);
     try std.testing.expectEqualStrings("keep" ++ eleven_lines, text);
 }
@@ -1580,7 +1610,7 @@ test "prependText puts the text and a line break before a draft and fills a blan
     try std.testing.expect(std.mem.startsWith(u8, editor.visible(), "\u{200B}[Paste #1"));
 
     try editor.prependText("refused");
-    const text = try editor.expanded();
+    const text = try editor.expanded(.submission);
     defer gpa.free(text);
     try std.testing.expectEqualStrings("refused\n" ++ payload ++ "draft", text);
     try std.testing.expectEqual(editor.visible().len, editor.caret);

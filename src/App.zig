@@ -218,7 +218,7 @@ const Unseen = enum { done, failed };
 
 const KeepTiming = union(enum) { at_once, after_typing: i64 };
 
-const Kept = struct { hash: u64, edits: u64 };
+const Kept = struct { draft_hash: u64, verbose: bool, raw: bool, edits: u64 };
 
 const DraftDue = struct { edits: u64, deadline_ms: i64 };
 
@@ -431,13 +431,11 @@ fn keepInterface(self: *App, timing: KeepTiming) !void {
         return;
     }
     const editor = if (self.key_step) |*step| &step.draft else &self.screen.editor;
-    var hasher: std.hash.Wyhash = .init(0);
-    hasher.update(editor.visible());
-    std.hash.autoHash(&hasher, self.screen.verbose);
-    std.hash.autoHash(&hasher, self.screen.raw);
-    const hash = hasher.final();
+    const hash = editor.draftHash();
+    const verbose = self.screen.verbose;
+    const raw = self.screen.raw;
     const typed = if (self.kept) |kept| typed: {
-        if (kept.hash == hash) {
+        if (kept.draft_hash == hash and kept.verbose == verbose and kept.raw == raw) {
             self.draft_due = null;
             return;
         }
@@ -451,14 +449,14 @@ fn keepInterface(self: *App, timing: KeepTiming) !void {
             if (now_ms < due.deadline_ms) return;
         },
     }
-    const draft = try editor.expanded();
+    const draft = try editor.expanded(.draft);
     defer self.gpa.free(draft);
     _ = self.controller.submit(&.{ .keep_interface = .{
         .draft = draft,
-        .verbose = self.screen.verbose,
-        .raw = self.screen.raw,
+        .verbose = verbose,
+        .raw = raw,
     } });
-    self.kept = .{ .hash = hash, .edits = self.edits };
+    self.kept = .{ .draft_hash = hash, .verbose = verbose, .raw = raw, .edits = self.edits };
     self.draft_due = null;
 }
 
@@ -774,8 +772,8 @@ fn editKey(self: *App, event: *const terminal.Input.Key) !bool {
         .backspace => editor.backspace(),
         .left => editor.moveLeft(),
         .right => editor.moveRight(),
-        .up => editor.moveUp(self.screen.columns),
-        .down => editor.moveDown(self.screen.columns),
+        .up => editor.moveUp(Screen.normalizedSize(self.windowSize()).columns),
+        .down => editor.moveDown(Screen.normalizedSize(self.windowSize()).columns),
         .home => editor.moveHome(),
         .end => editor.moveEnd(),
         .shift_enter => try editor.insert("\n"),
@@ -831,9 +829,12 @@ fn quitOrWarn(self: *App) !void {
     self.confirmation = .quit;
 }
 
+fn windowSize(self: *const App) terminal.View.Size {
+    return self.device.size() orelse .{ .columns = self.screen.columns, .rows = self.screen.rows };
+}
+
 fn refresh(self: *App) !void {
-    const size: terminal.View.Size = self.device.size() orelse
-        .{ .columns = self.screen.columns, .rows = self.screen.rows };
+    const size = self.windowSize();
     try self.device.setAlternateScreen(self.mode() == .page);
     try self.device.setMouseReport(self.mode() == .picker);
     const time = self.screenTime();
@@ -1095,7 +1096,7 @@ fn submit(self: *App) !void {
     const confirmed = self.armed(.message);
     self.confirmation = null;
     if (self.screen.editor.blank()) return;
-    const text = try self.screen.editor.expanded();
+    const text = try self.screen.editor.expanded(.submission);
     defer self.gpa.free(text);
     switch (self.mode()) {
         .sign_in => |sign_in| {
@@ -1127,7 +1128,7 @@ fn submitKey(self: *App, account: usize) !void {
         if ((try self.send(&removal)).accepted()) self.closeKeyStep();
         return;
     }
-    const text = try self.screen.editor.expanded();
+    const text = try self.screen.editor.expanded(.submission);
     defer self.gpa.free(text);
     const response = try self.send(&.{ .submit_key = .{
         .account = account,
@@ -5012,6 +5013,48 @@ test "a closed input keeps the session, its draft, and raw scrollback for a resu
     try std.testing.expect(std.mem.endsWith(u8, path, sub_path));
 }
 
+test "a resumed draft keeps its leading spaces and trailing line break" {
+    var rig: Rig = undefined;
+    try rig.init(&.{ .start = false, .config = application.testing.config_retain });
+    defer rig.deinit();
+    const draft = "  hello\n";
+    try rig.app.screen.setDraft(draft);
+    try rig.app.keepInterface(.at_once);
+    try expectResumedDraft(&rig.app, draft);
+}
+
+test "a literal replacement for a paste marker resumes without the old payload" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(&.{ .start = false, .config = application.testing.config_retain });
+    defer rig.deinit();
+    const editor = &rig.app.screen.editor;
+    try editor.paste(core.text.repeat("line\n", 10) ++ "end", true);
+    try rig.app.keepInterface(.at_once);
+    const label = try gpa.dupe(u8, editor.visible());
+    defer gpa.free(label);
+    editor.backspace();
+    try editor.insert(label);
+    try rig.app.keepInterface(.at_once);
+    try expectResumedDraft(&rig.app, label);
+}
+
+fn expectResumedDraft(app: *App, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const path = app.controller.sessionFile().?;
+    const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, gpa, .unlimited);
+    defer gpa.free(saved);
+    const copy = ".drinky/sessions/0123456789abcdef.json";
+    var resumed: Rig = undefined;
+    try resumed.init(&.{
+        .start = false,
+        .files = &.{.{ copy, saved }},
+        .saving = .{ .@"resume" = copy },
+    });
+    defer resumed.deinit();
+    try std.testing.expectEqualStrings(expected, resumed.app.screen.editor.visible());
+}
+
 test "a typed draft is due one second after the last key press" {
     const first = nextDraftDue(null, 1, 100);
     try std.testing.expectEqual(@as(i64, 100 + draft_delay_ms), first.deadline_ms);
@@ -5038,6 +5081,28 @@ test "a closed input ends the run and leaves the alternate screen" {
     rig.device.close();
     try rig.finish();
     try rig.expectSees(&.{.{ .alternate_screen = false }});
+}
+
+test "vertical movement uses the resized width before the next frame" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "key" }},
+        .window = .{ .columns = 8, .rows = 24 },
+    });
+    defer rig.deinit();
+    try rig.app.handleKeys("abcdef");
+    try rig.app.refresh();
+    rig.device.window.columns = 4;
+    _ = try rig.app.applyBatch(&.{
+        .resize,
+        .{ .keys = try std.testing.allocator.dupe(u8, "\x1b[Ax") },
+    });
+    try std.testing.expectEqualStrings("abxcdef", rig.app.screen.editor.visible());
+
+    rig.device.window.columns = 0;
+    try rig.app.handleKeys("\x1b[By");
+    try std.testing.expectEqualStrings("abxcydef", rig.app.screen.editor.visible());
 }
 
 test "a resize repaints the frame at the new width" {

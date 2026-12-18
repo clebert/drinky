@@ -6,6 +6,8 @@ Remove completed items.
 
 ## Open items
 
+- Show new text in scrollback when an empty model block starts above the retained window. Do not
+  replay unseen history.
 - Prevent blocked file system calls from freezing Drinky during startup or `/new`. Check macOS
   privacy prompts in particular.
 - Make `App` tests independent of CPU load when they check time limits across background work. See

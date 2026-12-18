@@ -7,6 +7,14 @@ const Transcript = @This();
 
 gpa: std.mem.Allocator,
 block_list: std.ArrayList(ui.Block) = .empty,
+projection: ?Projection = null,
+
+const Projection = struct {
+    count: usize,
+    stable: usize,
+};
+
+const Change = struct { index: usize, same_block: bool };
 
 pub const Run = struct {
     end: usize,
@@ -60,6 +68,7 @@ pub fn remove(self: *Transcript, ids: []const u64) void {
     var kept: usize = 0;
     for (self.block_list.items) |*block| {
         if (listed(block, ids)) {
+            self.invalidateFrom(kept);
             block.deinit(self.gpa);
         } else {
             self.block_list.items[kept] = block.*;
@@ -75,8 +84,29 @@ fn listed(block: *const ui.Block, ids: []const u64) bool {
 }
 
 pub fn truncate(self: *Transcript, count: usize) void {
+    self.invalidateFrom(count);
     for (self.block_list.items[count..]) |*block| block.deinit(self.gpa);
     self.block_list.shrinkRetainingCapacity(count);
+}
+
+fn invalidateFrom(self: *Transcript, index: usize) void {
+    const projection = if (self.projection) |*value| value else return;
+    projection.stable = @min(projection.stable, index);
+}
+
+pub fn firstChange(self: *const Transcript, epoch: u64) ?Change {
+    const projection = self.projection orelse return null;
+    const blocks = self.block_list.items;
+    for (blocks[0..projection.stable], 0..) |*block, index| {
+        if (block.rewritten(epoch)) return .{ .index = index, .same_block = true };
+    }
+    if (projection.stable == projection.count and projection.stable == blocks.len) return null;
+    return .{ .index = projection.stable, .same_block = false };
+}
+
+pub fn markProjected(self: *Transcript) void {
+    const count = self.block_list.items.len;
+    self.projection = .{ .count = count, .stable = count };
 }
 
 pub fn present(self: *Transcript, mode: ui.Block.Mode) void {
