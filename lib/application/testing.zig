@@ -37,6 +37,29 @@ pub const config_resume =
 pub const config_retain =
     "{\"request\":{\"delay_ms_initial\":0,\"delay_ms_max\":0},\"session\":{\"retain\":true}}";
 
+pub fn refuseRename(
+    _: ?*anyopaque,
+    _: std.Io.Dir,
+    _: []const u8,
+    _: std.Io.Dir,
+    _: []const u8,
+) std.Io.Dir.RenameError!void {
+    return error.AccessDenied;
+}
+
+pub fn refuseOverwrite(
+    userdata: ?*anyopaque,
+    source: std.Io.Dir,
+    old: []const u8,
+    target: std.Io.Dir,
+    new: []const u8,
+) std.Io.Dir.RenameError!void {
+    if (target.access(std.testing.io, new, .{})) {
+        return error.AccessDenied;
+    } else |err| if (err != error.FileNotFound) return error.AccessDenied;
+    return std.testing.io.vtable.dirRename(userdata, source, old, target, new);
+}
+
 pub fn refuseCredentialRename(
     userdata: ?*anyopaque,
     source: std.Io.Dir,

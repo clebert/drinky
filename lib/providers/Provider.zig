@@ -175,6 +175,7 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
         },
     };
     self.transport_open = true;
+    errdefer self.closeTransport();
     if (try self.dialect.readHead(&reply, self.nowSeconds())) |quota| {
         try self.push(.{ .quota = quota });
     }
@@ -630,6 +631,46 @@ test "a cancel in the credential or in the transport ends the request as Cancele
     );
     try std.testing.expectEqual(@as(usize, 0), transport_rig.transport.open_count);
 }
+
+test "a cancel during an error body read closes the transport before open returns" {
+    const io = std.testing.io;
+    var body: BlockedBody = .{};
+    var rig: Rig = undefined;
+    rig.init(io, &.{ .replies = &.{.{ .status = .bad_request, .reader = &body.reader }} });
+    defer rig.deinit();
+    const provider_under_test = rig.provider.provider();
+    var request = try io.concurrent(drainStream, .{ std.testing.allocator, provider_under_test });
+    try body.reached.wait(io);
+    try std.testing.expectError(error.Canceled, request.cancel(io));
+    try std.testing.expect(body.canceled);
+    try std.testing.expectEqual(@as(usize, 0), rig.transport.open_count);
+}
+
+const BlockedBody = struct {
+    reader: std.Io.Reader = .{
+        .vtable = &.{ .stream = stream },
+        .buffer = &.{},
+        .seek = 0,
+        .end = 0,
+    },
+    reached: std.Io.Event = .unset,
+    canceled: bool = false,
+
+    fn stream(
+        reader: *std.Io.Reader,
+        _: *std.Io.Writer,
+        _: std.Io.Limit,
+    ) std.Io.Reader.StreamError!usize {
+        const self: *BlockedBody = @fieldParentPtr("reader", reader);
+        self.reached.set(std.testing.io);
+        var never: std.Io.Event = .unset;
+        never.wait(std.testing.io) catch {
+            self.canceled = true;
+            return error.ReadFailed;
+        };
+        unreachable;
+    }
+};
 
 test "filler that makes no progress trips the idle window as a network failure" {
     const body = core.text.repeat("data: {\"type\":\"surprise.new.event\"}\n", 8);

@@ -482,6 +482,17 @@ pub fn render(self: *View) !void {
     try writer.flush();
 }
 
+pub fn shows(self: *const View, anchor: Anchor) bool {
+    const first = self.screen_top_line -| self.origin_line;
+    const printed = self.printed.items;
+    if (first >= printed.len) return false;
+    for (printed[first..], first..) |row, index| {
+        if (!self.lineVisible(self.origin_line + index)) break;
+        if (row.anchor.eql(anchor)) return true;
+    }
+    return false;
+}
+
 pub fn parkCursor(self: *View) !void {
     const count = self.printed.items.len;
     if (count == 0) return;

@@ -79,6 +79,8 @@ pub const support = struct {
     pub const stopCommands = tools.process.stopCommands;
     pub const stopForUser = tools.process.stopForUser;
     pub const stop_signal = tools.process.stop_signal;
+    pub const stop_environment = tools.process.stop_environment;
+    pub const openStopPipe = tools.ReportPipe.openInherited;
 };
 
 pub const testing = @import("testing.zig");

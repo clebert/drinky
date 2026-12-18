@@ -215,18 +215,23 @@ const session_files = std.fmt.comptimePrint(
     \\  effort, the context tokens, and the detail and raw text preferences.
     \\- Drinky saves the file after each reply, each tool call, and each change through a command.
     \\  The file holds no reply that streams.
+    \\- With a session file, Drinky saves each pending call before it can change files. If the save
+    \\  fails, Drinky skips the call and reports the failure to the model.
     \\- The file exists only while the session holds work: a conversation, a draft, or a waiting
     \\  message. Without `{[retain]s}`, a quit deletes the file. A signal or the loss of the
     \\  terminal keeps it.
     \\- With `{[retain]s}`, Drinky omits the draft from the file of the original conversation.
     \\  A clear or a rewind starts a new file. After a rewind, the new file keeps the turns
     \\  before the chosen turn.
-    \\- If a session save fails during a clear or a rewind, Drinky refuses the command. The
-    \\  conversation and the draft stay. Retry the command after storage recovers.
+    \\- A clear, a rewind, a turn removal, or a quit can require a session file change.
+    \\  If Drinky cannot save or delete the file, it refuses the action. The conversation and
+    \\  the draft stay. Retry the action after storage recovers.
     \\- A `drinky run` saves no file.
-    \\- An instance locks its file through a lock file with the suffix `.lock`. Drinky does not
-    \\  resume a file that another instance uses, a damaged or edited file, or a file of an
-    \\  unsupported format version. It keeps such a file and starts a new session.
+    \\- An instance locks its file through a lock file with the suffix `.lock`. When it closes the
+    \\  session, it removes only its own lock file. Each save uses a temporary file with a random
+    \\  name.
+    \\- Drinky does not resume a file that another instance uses, a damaged or edited file, or a
+    \\  file of an unsupported format version. It keeps such a file and starts a new session.
     \\- A resume uses the account, the model, and the effort of the session while they are still
     \\  available. It keeps the selected server even without a model. It does not change the saved
     \\  choices.

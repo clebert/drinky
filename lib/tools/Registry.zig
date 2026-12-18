@@ -147,6 +147,11 @@ pub fn runner(self: *Registry) core.Runner {
     return .{ .ptr = self, .vtable = &vtable };
 }
 
+pub fn execution(name: []const u8) ?core.Tool.Execution {
+    const entry = entryNamed(&entries, name) orelse return null;
+    return entry.tool.execution;
+}
+
 pub fn offered(self: *const Registry) []const core.Tool {
     return specs[0..self.offeredCount()];
 }

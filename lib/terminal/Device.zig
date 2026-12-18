@@ -8,6 +8,8 @@ ptr: *anyopaque,
 vtable: *const VTable,
 
 pub const VTable = struct {
+    waitInput: *const fn (ptr: *anyopaque) std.Io.File.ReadStreamingError!void,
+    stopInput: *const fn (ptr: *anyopaque) void,
     read: *const fn (ptr: *anyopaque, buffer: []u8) std.Io.File.ReadStreamingError!usize,
     waitResize: *const fn (ptr: *anyopaque) std.Io.File.ReadStreamingError!void,
     size: *const fn (ptr: *anyopaque) ?View.Size,
@@ -15,6 +17,14 @@ pub const VTable = struct {
     setMouseReport: *const fn (ptr: *anyopaque, enabled: bool) std.Io.Writer.Error!void,
     writer: *const fn (ptr: *anyopaque) *std.Io.Writer,
 };
+
+pub fn waitInput(self: Device) std.Io.File.ReadStreamingError!void {
+    return self.vtable.waitInput(self.ptr);
+}
+
+pub fn stopInput(self: Device) void {
+    self.vtable.stopInput(self.ptr);
+}
 
 pub fn read(self: Device, buffer: []u8) std.Io.File.ReadStreamingError!usize {
     return self.vtable.read(self.ptr, buffer);

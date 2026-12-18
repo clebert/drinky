@@ -56,8 +56,6 @@ work: Work = .idle,
 operation_next: u64 = 1,
 paste_pending: bool = false,
 response: Response = .{},
-recovered: ?[]const u8 = null,
-joined: std.ArrayList([]const u8) = .empty,
 key_read: ?[]u8 = null,
 found_models: std.ArrayList(accounts.Model) = .empty,
 model_facts: std.ArrayList(query.Model) = .empty,
@@ -110,6 +108,7 @@ pub const Handle = opaque {
             .keep_interface,
             .end_session,
             .new_conversation,
+            .remove_canceled_turn,
             .rewind,
             => {},
             .send_message,
@@ -124,7 +123,6 @@ pub const Handle = opaque {
             .select_model,
             .set_effort,
             .retry,
-            .remove_canceled_turn,
             .cancel,
             .dismiss_offer,
             .report_session_file,
@@ -148,6 +146,7 @@ pub const Handle = opaque {
             error.OutOfMemory => core.fatal.outOfMemory(),
         };
         self.persist() catch core.fatal.outOfMemory();
+        if (mail == .session and mail.session == .checkpoint) self.confirmCheckpoint();
         self.publish();
     }
     pub fn listAccounts(handle: *Handle) [query.account_count]query.Account {
@@ -182,6 +181,9 @@ pub const Handle = opaque {
     pub fn readKey(handle: *Handle, target: *const Command.Target) ?[]const u8 {
         const self = controllerOf(handle);
         return self.keyText(target) catch core.fatal.outOfMemory();
+    }
+    pub fn savePending(handle: *Handle) bool {
+        return controllerOf(handle).persist_pending;
     }
     pub fn sessionFile(handle: *Handle) ?[]const u8 {
         return controllerOf(handle).sessionPath();
@@ -255,7 +257,7 @@ pub const Command = union(enum) {
     remove_canceled_turn: u64,
     rewind: u64,
     cancel: u64,
-    stop_command: u64,
+    stop_command: Stop,
     dismiss_offer,
     dismiss_notice: u64,
     refresh_project,
@@ -265,6 +267,7 @@ pub const Command = union(enum) {
     end_session,
 
     pub const Waiting = struct { operation: u64, text: []const u8 };
+    pub const Stop = struct { operation: u64, command_id: u64 };
     pub const Interface = struct { draft: []const u8, verbose: bool, raw: bool };
     pub const Skill = struct { name: []const u8, arguments: []const u8, line: []const u8 };
     pub const Callback = struct { operation: u64, line: []const u8 };
@@ -735,7 +738,6 @@ fn openRegistry(self: *Controller, options: *const Options, config: *const Confi
 }
 fn deinit(self: *Controller) void {
     if (self.startup_refusal) |*refusal| refusal.deinit(self.gpa);
-    self.releaseResponse();
     self.found_models.deinit(self.gpa);
     self.model_facts.deinit(self.gpa);
     self.server_facts.deinit(self.gpa);
@@ -1100,13 +1102,6 @@ fn nextOperation(self: *Controller) u64 {
     return self.operation_next;
 }
 
-fn releaseResponse(self: *Controller) void {
-    if (self.recovered) |text| self.gpa.free(text);
-    self.recovered = null;
-    Turns.releaseJoined(self.gpa, &self.joined);
-    self.response = .{};
-}
-
 fn refuse(self: *Controller, refusal: Refusal) void {
     self.response.refusal = refusal;
 }
@@ -1147,16 +1142,18 @@ fn waitMessage(self: *Controller, waiting: *const Command.Waiting) !void {
     turn.waiting += 1;
 }
 
-fn returnMessages(self: *Controller, id: u64) void {
+fn returnMessages(self: *Controller, id: u64) error{OutOfMemory}!void {
     const turn = self.targetTurn(id) orelse return self.refuse(.stale);
     if (turn.waiting == 0) return self.refuse(.stale);
-    self.returnWaiting(turn);
+    try self.returnWaiting(turn);
 }
 
-fn stopCommand(self: *Controller, id: u64) void {
-    if (self.targetTurn(id) == null) return self.refuse(.stale);
-    if (self.surface.live().runningCommand() == null) return self.refuse(.stale);
-    tools.process.stopForUser();
+fn stopCommand(self: *Controller, stop: Command.Stop) void {
+    if (self.targetTurn(stop.operation) == null) return self.refuse(.stale);
+    const running = self.surface.live().runningCommand() orelse return self.refuse(.stale);
+    const timing = running.timing orelse return self.refuse(.stale);
+    if (timing.command_id != stop.command_id or !tools.process.stopCommand(stop.command_id))
+        self.refuse(.stale);
 }
 
 fn targetTurn(self: *Controller, id: u64) ?*Work.Turn {
@@ -1167,11 +1164,19 @@ fn targetTurn(self: *Controller, id: u64) ?*Work.Turn {
     return if (turn.id == id) turn else null;
 }
 
-fn returnWaiting(self: *Controller, turn: *Work.Turn) void {
+fn returnWaiting(self: *Controller, turn: *Work.Turn) error{OutOfMemory}!void {
+    const texts = try self.takeWaiting();
+    turn.waiting -= texts.len;
+    if (texts.len > 0) self.emit(&.{ .messages_returned = texts });
+}
+
+fn takeWaiting(self: *Controller) error{OutOfMemory}![]const []const u8 {
     var texts = self.session.takeWaiting();
-    defer core.Session.Waiting.release(self.gpa, &texts);
-    turn.waiting -= texts.items.len;
-    if (texts.items.len > 0) self.emit(&.{ .messages_returned = texts.items });
+    errdefer core.Session.Waiting.release(self.gpa, &texts);
+    const prefix = try self.returned.addManyAt(self.gpa, 0, texts.items.len);
+    @memcpy(prefix, texts.items);
+    texts.deinit(self.gpa);
+    return prefix;
 }
 
 fn invokeSkill(self: *Controller, skill: *const Command.Skill) !void {
@@ -1368,32 +1373,39 @@ fn removeCanceledTurn(self: *Controller, id: u64) !void {
     const offer = self.offer orelse return self.refuse(.stale);
     const last = self.turns.all().len - 1;
     if (offer != .removal or self.turns.all()[last].id != id) return self.refuse(.stale);
-    self.joined = self.turns.takeJoined(last);
-    self.response.joined = self.joined.items;
-    try self.rewind(last);
+    try self.rewind(last, .removal);
 }
 
 fn rewindTo(self: *Controller, id: u64) !void {
     if (self.refuseBusy()) return;
     const index = self.turns.find(id) orelse return self.refuse(.unknown_target);
     if (self.turns.all()[index].prompt == null) return self.refuse(.unknown_target);
-    const retain = self.harness.loaded.config.session_retain;
-    const moved = try self.saveReplacement(.{ .rewind = index }, retain);
-    try self.rewind(index);
-    if (moved) self.emit(&.session_moved);
+    try self.rewind(index, .selection);
     try self.sync();
 }
 
-fn rewind(self: *Controller, turn: usize) !void {
+fn rewind(self: *Controller, turn: usize, source: enum { selection, removal }) !void {
+    const selected = &self.turns.all()[turn];
+    const joined = if (source == .removal) selected.joined.items else &.{};
+    const prefix = try self.returned.addManyAt(self.gpa, 0, 1 + joined.len);
+    errdefer self.returned.replaceRangeAssumeCapacity(0, prefix.len, &.{});
+    prefix[0] = selected.prompt.?;
+    @memcpy(prefix[1..], joined);
+    const moved = try self.saveReplacement(
+        .{ .rewind = turn },
+        source == .selection and self.harness.loaded.config.session_retain,
+    );
     try self.sendDurable(&.{ .rewind = turn });
     self.surface.rewind(self.turns.all()[turn..]);
-    const maybe_prompt = self.turns.takePrompt(turn);
+    self.response.recovered = self.turns.takePrompt(turn);
+    if (source == .removal) {
+        var taken = self.turns.takeJoined(turn);
+        taken.deinit(self.gpa);
+        self.response.joined = prefix[1..];
+    }
     self.turns.truncate(turn);
     self.dropOffer();
-    const prompt = maybe_prompt orelse return;
-    if (self.recovered) |previous| self.gpa.free(previous);
-    self.recovered = prompt;
-    self.response.recovered = prompt;
+    if (moved) self.emit(&.session_moved);
 }
 
 fn sendDurable(self: *Controller, command: *const core.Session.Command) !void {
@@ -1417,6 +1429,7 @@ fn runTurn(self: *Controller, turn: *const TurnStart) !void {
         .{ .retry = turn.text }
     else
         .{ .prompt = turn.text };
+    self.session.requireCheckpoint(self.session_file != null);
     try self.sendDurable(&command);
     self.dropOffer();
     self.surface.beginTurn();
@@ -1436,7 +1449,7 @@ fn cancelWork(self: *Controller, id: u64) !void {
             if (active.canceled) return;
             active.canceled = true;
             try self.session.send(&.cancel);
-            self.returnWaiting(turn);
+            try self.returnWaiting(turn);
         },
         inline .sign_in, .sign_out, .fetch => |*work| {
             if (work.canceled) return;
@@ -1491,9 +1504,8 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
 }
 
 fn applyTurnEnd(self: *Controller, event: *const core.Session.Event) !void {
-    var returned = self.session.takeWaiting();
-    defer core.Session.Waiting.release(self.gpa, &returned);
-    std.debug.assert(returned.items.len == self.activeTurn().waiting);
+    const returned = try self.takeWaiting();
+    std.debug.assert(returned.len == self.activeTurn().waiting);
     const unsaved = self.activeTurn().unsaved;
     self.work = .idle;
     if (self.notice != null) self.clearNotice();
@@ -1503,7 +1515,7 @@ fn applyTurnEnd(self: *Controller, event: *const core.Session.Event) !void {
     if (unsaved) |cause| if (self.session_file) |*file| try self.recordEvent(&.{
         .session_unsaved = .{ .path = file.path, .cause = cause },
     });
-    if (returned.items.len > 0) self.emit(&.{ .messages_returned = returned.items });
+    if (returned.len > 0) self.emit(&.{ .messages_returned = returned });
 }
 
 fn activeTurn(self: *Controller) *Work.Turn {
@@ -1958,7 +1970,8 @@ fn surfaceTime(self: *Controller) Surface.Time {
     };
 }
 fn execute(self: *Controller, value: *const Command) !void {
-    self.releaseResponse();
+    self.response = .{};
+    if (self.session_file == null) self.releaseReturned();
     errdefer if (self.response.refusal == null) self.refuse(.unavailable);
     if (self.startup_refusal != null) return self.refuse(.unavailable);
     if (self.startup == .run) {
@@ -2025,7 +2038,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .dismiss_notice => {},
         .send_message => |text| try self.sendMessage(text),
         .wait_message => |*waiting| try self.waitMessage(waiting),
-        .return_messages => |id| self.returnMessages(id),
+        .return_messages => |id| try self.returnMessages(id),
         .invoke_skill => |*skill| try self.invokeSkill(skill),
         .new_conversation => try self.newConversation(),
         .select_account => |account| try self.selectAccount(&.{ .account = account }),
@@ -2039,7 +2052,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .remove_canceled_turn => |id| try self.removeCanceledTurn(id),
         .rewind => |id| try self.rewindTo(id),
         .cancel => |id| try self.cancelWork(id),
-        .stop_command => |id| self.stopCommand(id),
+        .stop_command => |stop| self.stopCommand(stop),
         .report_session_file => {
             if (self.refuseBusy()) return;
             try self.recordEvent(&.{ .session_file = self.sessionPath() });
@@ -2086,22 +2099,28 @@ fn keepInterface(self: *Controller, interface: *const Command.Interface) !void {
 }
 
 fn endSession(self: *Controller) !void {
-    const retained = self.harness.loaded.config.session_retain and self.turns.all().len > 0;
-    if (retained and self.session_file == null) try self.createSessionFile();
+    if (self.refuseBusy()) return;
+    const retain = self.harness.loaded.config.session_retain and self.turns.all().len > 0;
+    const created = retain and self.session_file == null;
+    if (created) self.session_file = try self.newSessionFile();
+    errdefer if (created) self.emit(&.session_moved);
     const file = if (self.session_file) |*file| file else return;
-    defer self.session_file = null;
-    defer file.close(self.io, if (retained) .release else .delete);
-    if (!retained) return;
-    const bytes = try self.settledSession(.conversation) orelse return;
-    defer self.gpa.free(bytes);
-    file.write(self.io, bytes) catch |err| return self.reportUnsaved(file, @errorName(err));
+    const bytes = if (retain) try self.settledSession(.conversation) orelse unreachable else null;
+    defer if (bytes) |data| self.gpa.free(data);
+    try self.saveFile(file, bytes);
+    file.close(self.io, .release);
+    self.session_file = null;
 }
 
 fn saveReplacement(self: *Controller, replacement: Replacement, retain: bool) !bool {
-    if (!self.resume_file and !retain) {
+    const keep_file = switch (replacement) {
+        .clear => retain,
+        .rewind => self.harness.loaded.config.session_retain,
+    };
+    if (!self.resume_file and !keep_file) {
         if (self.session_file) |*file| {
             try self.saveFile(file, null);
-            file.close(self.io, .delete);
+            file.close(self.io, .release);
             self.session_file = null;
         }
         return false;
@@ -2355,9 +2374,12 @@ fn closeInterruptedTurn(self: *Controller, content: *const SessionFile.Content) 
     const durable = &content.durable;
     for (durable.unfinished) |id| {
         const call = callOf(durable.pending, id) orelse continue;
-        const output = outputOf(durable.pending, id) orelse continue;
-        const result: core.Session.Event.ToolResult = .{ .call = call.*, .output = output.* };
-        try self.surface.appendUnknownResult(&result, content.awake_ms);
+        const execution = tools.Registry.execution(call.name) orelse .mutating;
+        if (execution.mutates()) self.turns.markMutated();
+        try self.surface.appendUnknownResult(&.{
+            .call = call.*,
+            .output = core.Session.Durable.interrupted_output,
+        }, content.awake_ms);
     }
     const failure: core.Provider.Failure = .{ .reason = .interrupted };
     const transcript = &self.surface.transcript;
@@ -2372,14 +2394,6 @@ fn callOf(items: []const core.Conversation.Item, id: []const u8) ?*const core.To
     for (items) |*item| switch (item.*) {
         .tool_call => |*call| if (std.mem.eql(u8, call.id, id)) return call,
         .message, .reasoning, .tool_result => {},
-    };
-    return null;
-}
-
-fn outputOf(items: []const core.Conversation.Item, id: []const u8) ?*const core.Tool.Output {
-    for (items) |*item| switch (item.*) {
-        .tool_result => |*result| if (std.mem.eql(u8, result.call_id, id)) return &result.output,
-        .message, .reasoning, .tool_call => {},
     };
     return null;
 }
@@ -2407,6 +2421,12 @@ fn persist(self: *Controller) error{OutOfMemory}!void {
     const result = if (bytes) |data| file.write(self.io, data) else file.remove(self.io);
     result catch |err| return self.reportUnsaved(file, @errorName(err));
     file.failed = false;
+}
+
+fn confirmCheckpoint(self: *Controller) void {
+    const file = if (self.session_file) |*file| file else return;
+    const turn = self.surface.activeTurn() orelse return;
+    if (!turn.canceled) self.session.confirmCheckpoint(self.revision_seen, !file.failed);
 }
 
 fn settledSession(self: *Controller, scope: Scope) error{OutOfMemory}!?[]u8 {
@@ -3813,6 +3833,128 @@ test "a turn refuses send_message, and a waiting message joins after tool result
     try expectRefusal(sendWaiting(&rig, next, "Blocked."), .busy);
     try rig.expectTurn(.canceled);
     try expectRefusal(rig.send(&.{ .return_messages = next }), .stale);
+}
+
+test "a restart at the start of a mutating call recovers the pending call" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{
+            .{ .body = testing.write_call_stream },
+            .{ .body = providers.testing.reply_stream },
+        },
+    });
+    defer rig.deinit();
+    const path = try gpa.dupe(u8, rig.controller.resumeFile().?);
+    defer gpa.free(path);
+    try std.testing.expect(rig.send(&.{ .send_message = "Write it." }).accepted());
+    for (0..64) |_| {
+        try rig.pump();
+        if (rig.controller.listTurns()[0].drops_mutating_turn) break;
+    } else return error.TestExpectedCall;
+    try rig.restart(.{ .@"resume" = path });
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.state.offer == .retry);
+    try std.testing.expect(rig.controller.listTurns()[0].drops_mutating_turn);
+    for (resumed.records) |*record| {
+        if (record.content != .tool_result) continue;
+        try std.testing.expectEqualStrings("write", record.content.tool_result.name);
+        return std.testing.expect(record.content.tool_result.output.conditions.contains(.canceled));
+    }
+    return error.TestExpectedResult;
+}
+
+test "a mutating call cannot start if the session cannot save the pending call" {
+    const io = std.testing.io;
+    var vtable = io.vtable.*;
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .io = .{ .userdata = io.userdata, .vtable = &vtable },
+        .config = testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{
+            .{ .body = testing.write_call_stream, .hold = &hold },
+            .{ .body = providers.testing.reply_stream },
+        },
+    });
+    defer rig.deinit();
+    defer hold.released.set(io);
+    try std.testing.expect(rig.send(&.{ .send_message = "Write it." }).accepted());
+    try hold.reached.wait(io);
+    for (0..64) |_| {
+        if (!rig.controller.savePending()) break;
+        try rig.pump();
+    } else return error.TestExpectedCheckpoint;
+    vtable.dirRename = testing.refuseRename;
+    hold.released.set(io);
+    try rig.expectTurn(.stopped);
+    try std.testing.expect(!rig.controller.listTurns()[0].drops_mutating_turn);
+    try expectRequest(&rig, 1, "Drinky could not save the pending call");
+}
+
+test "cancel ends the wait for a pending call checkpoint without starting the tool" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{.{ .body = testing.write_call_stream }},
+    });
+    defer rig.deinit();
+    const id = rig.send(&.{ .send_message = "Write it." }).operation.?;
+    var calling = false;
+    for (0..64) |_| {
+        const mail = try rig.mail.getOne(std.testing.io);
+        if (mail == .session and mail.session == .tool_call_started) calling = true;
+        if (calling and mail == .session and mail.session == .checkpoint) {
+            defer mail.deinit(std.testing.allocator);
+            try std.testing.expect(rig.send(&.{ .cancel = id }).accepted());
+            break;
+        }
+        rig.controller.receive(mail);
+    } else return error.TestExpectedCheckpoint;
+    try rig.expectTurn(.canceled);
+    try std.testing.expect(!rig.controller.listTurns()[0].drops_mutating_turn);
+}
+
+test "a restart keeps returned messages until the client saves its draft" {
+    const gpa = std.testing.allocator;
+    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{.{ .stall = &stall }},
+    });
+    defer rig.deinit();
+    const path = try gpa.dupe(u8, rig.controller.resumeFile().?);
+    defer gpa.free(path);
+    const id = rig.send(&.{ .send_message = "Task." }).operation.?;
+    try stall.reached.wait(std.testing.io);
+    try std.testing.expect(sendWaiting(&rig, id, "First.").accepted());
+    try std.testing.expect(rig.send(&.{ .return_messages = id }).accepted());
+    try std.testing.expect(sendWaiting(&rig, id, "Second.").accepted());
+    try std.testing.expect(rig.send(&.{ .cancel = id }).accepted());
+    try rig.expectTurn(.canceled);
+    try rig.restart(.{ .@"resume" = path });
+    const canceled = try rig.snapshot();
+    defer canceled.deinit(gpa);
+    const expected = [_][]const u8{ "Task.", "Second.", "First." };
+    try std.testing.expectEqualDeep(expected[1..], canceled.returned);
+    try std.testing.expect(rig.send(&.{ .remove_canceled_turn = id }).accepted());
+    try rig.restart(.{ .@"resume" = path });
+    const recovered = try rig.snapshot();
+    defer recovered.deinit(gpa);
+    try std.testing.expectEqualDeep(&expected, recovered.returned);
+    _ = rig.send(&.{ .keep_interface = .{ .draft = "Edited.", .verbose = false, .raw = false } });
+    try rig.restart(.{ .@"resume" = path });
+    const edited = try rig.snapshot();
+    defer edited.deinit(gpa);
+    try std.testing.expectEqual(0, edited.returned.len);
+    try std.testing.expectEqualStrings("Edited.", edited.draft);
 }
 
 fn sendWaiting(rig: *testing.Rig, operation: u64, text: []const u8) Response {
@@ -5314,7 +5456,8 @@ test "mixed restricted subagents share four slots and keep complete and partial 
     try std.testing.expectEqual(.complete, calls[1].phase.finished.status);
     try std.testing.expectEqual(.partial, calls[3].phase.finished.status);
     try std.testing.expect(calls[4].phase == .pending);
-    try expectRefusal(rig.send(&.{ .stop_command = operation }), .stale);
+    const stop: Command.Stop = .{ .operation = operation, .command_id = 1 };
+    try expectRefusal(rig.send(&.{ .stop_command = stop }), .stale);
     try std.testing.expect(rig.send(&.{ .cancel = operation }).accepted());
     try rig.expectTurn(.canceled);
     const snapshot = try rig.snapshot();
@@ -5360,6 +5503,30 @@ const sleep_call_stream =
     "\\\"description\\\":\\\"Wait for a stop\\\"}\"}}\n\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
 
+test "a stop for a completed command cannot reach the next command before its mail arrives" {
+    const gpa = std.testing.allocator;
+    const first = try std.mem.replaceOwned(u8, gpa, sleep_call_stream, "; exec sleep 600", "");
+    defer gpa.free(first);
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .replies = &.{ .{ .body = first }, .{ .body = sleep_call_stream } } });
+    defer rig.deinit();
+    const operation = rig.send(&.{ .send_message = "check" }).operation.?;
+    const stop: Command.Stop = .{
+        .operation = operation,
+        .command_id = try waitCommandOutput(&rig),
+    };
+    for (0..64) |_| {
+        const mail = try rig.mail.getOne(std.testing.io);
+        defer mail.deinit(std.testing.allocator);
+        if (mail != .session) continue;
+        if (mail.session == .turn_ended) return error.TestExpectedCommandOutput;
+        if (mail.session != .tool_progress) continue;
+        const progress = mail.session.tool_progress.progress;
+        if (progress == .bash and progress.bash.timing.command_id != stop.command_id) break;
+    } else return error.TestExpectedCommandOutput;
+    try expectRefusal(rig.send(&.{ .stop_command = stop }), .stale);
+}
+
 test "a stop ends the running command alone, and the turn continues with its result" {
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
@@ -5371,16 +5538,19 @@ test "a stop ends the running command alone, and the turn continues with its res
     defer hold.released.set(std.testing.io);
     const operation = rig.send(&.{ .send_message = "check" }).operation.?;
     try hold.reached.wait(std.testing.io);
-    try expectRefusal(rig.send(&.{ .stop_command = operation }), .stale);
+    var stop: Command.Stop = .{ .operation = operation, .command_id = 1 };
+    try expectRefusal(rig.send(&.{ .stop_command = stop }), .stale);
     hold.released.set(std.testing.io);
-    try waitCommandOutput(&rig);
-    try expectRefusal(rig.send(&.{ .stop_command = operation + 1 }), .stale);
-    try std.testing.expect(rig.send(&.{ .stop_command = operation }).accepted());
+    stop.command_id = try waitCommandOutput(&rig);
+    stop.operation += 1;
+    try expectRefusal(rig.send(&.{ .stop_command = stop }), .stale);
+    stop.operation = operation;
+    try std.testing.expect(rig.send(&.{ .stop_command = stop }).accepted());
     try rig.expectTurn(.stopped);
     try expectRequest(&rig, 1, "The user stopped the command after");
 }
 
-fn waitCommandOutput(rig: *testing.Rig) !void {
+fn waitCommandOutput(rig: *testing.Rig) !u64 {
     for (0..4096) |_| {
         const event = try rig.next();
         defer event.deinit(std.testing.allocator);
@@ -5390,7 +5560,7 @@ fn waitCommandOutput(rig: *testing.Rig) !void {
             .running => |*running| {
                 const progress = running.progress orelse continue;
                 switch (progress) {
-                    .bash => |bash| if (bash.output_bytes > 0) return,
+                    .bash => |bash| if (bash.output_bytes > 0) return bash.timing.command_id,
                     .subagent => {},
                 }
             },
@@ -5662,6 +5832,7 @@ test "a rewind moves the resume file and keeps the original without the draft on
             defer resumed.deinit(gpa);
             try testing.expectUsers(resumed.records, &.{"First."});
             try std.testing.expectEqualStrings("Unsent.", resumed.draft);
+            try std.testing.expectEqualDeep(&[_][]const u8{"Second."}, resumed.returned);
         }
 
         _ = rig.send(&.{ .send_message = "Replacement." });
@@ -5691,8 +5862,10 @@ test "a failed save refuses a clear or rewind without changing the session" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     for ([_]bool{ true, false }) |retain| {
+        var vtable = io.vtable.*;
         var rig: testing.Rig = undefined;
         try rig.init(&.{
+            .io = .{ .userdata = io.userdata, .vtable = &vtable },
             .config = if (retain)
                 "{\"session\":{\"resume\":true,\"retain\":true}}"
             else
@@ -5706,9 +5879,7 @@ test "a failed save refuses a clear or rewind without changing the session" {
         _ = rig.send(&.{ .keep_interface = .{ .draft = "Draft", .verbose = false, .raw = false } });
         const original = try gpa.dupe(u8, rig.controller.resumeFile().?);
         defer gpa.free(original);
-        const blocker = try std.mem.concat(gpa, u8, &.{ original, ".tmp" });
-        defer gpa.free(blocker);
-        try std.Io.Dir.cwd().createDirPath(io, blocker);
+        vtable.dirRename = testing.refuseOverwrite;
         for (&[_]Command{ .{ .rewind = id }, .new_conversation }) |*command| {
             rig.skip();
             const refused = rig.send(command);
@@ -5727,7 +5898,7 @@ test "a failed save refuses a clear or rewind without changing the session" {
         defer gpa.free(saved);
         try testing.expectContains(saved, "Keep this.");
         try testing.expectContains(saved, "Draft");
-        try std.Io.Dir.cwd().deleteTree(io, blocker);
+        vtable.dirRename = io.vtable.dirRename;
         const retried = rig.send(&.{ .rewind = id });
         try std.testing.expectEqualStrings("Keep this.", retried.recovered.?);
     }
@@ -5818,6 +5989,53 @@ test "a clear immediately after a removal retains only the turns before the canc
     try testing.expectUsers(saved.records, &.{"Keep this."});
 }
 
+test "a failed deletion or archive refuses quit and keeps the session available for retry" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |retain| {
+        var vtable = io.vtable.*;
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{
+            .io = .{ .userdata = io.userdata, .vtable = &vtable },
+            .config = if (retain) testing.config_retain else testing.config_resume,
+            .saving = .resumable,
+            .replies = &.{.{ .body = providers.testing.reply_stream }},
+        });
+        defer rig.deinit();
+        _ = rig.send(&.{ .send_message = "Task." });
+        try rig.expectTurn(.stopped);
+        _ = rig.send(&.{ .keep_interface = .{
+            .draft = "Private.",
+            .verbose = false,
+            .raw = false,
+        } });
+        const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+        defer gpa.free(path);
+        const cwd = std.Io.Dir.cwd();
+        if (retain) {
+            vtable.dirRename = testing.refuseRename;
+        } else {
+            try cwd.deleteFile(io, path);
+            try cwd.createDirPath(io, path);
+        }
+        try std.testing.expect(!rig.send(&.end_session).accepted());
+        try std.testing.expectEqualStrings(path, rig.controller.sessionFile().?);
+        const current = try rig.snapshot();
+        defer current.deinit(gpa);
+        try std.testing.expectEqualStrings("Private.", current.draft);
+        try std.testing.expect(testing.eventOf(current.records, .session_unsaved) != null);
+        vtable.dirRename = io.vtable.dirRename;
+        if (!retain) try cwd.deleteTree(io, path);
+        try std.testing.expect(rig.send(&.end_session).accepted());
+        try std.testing.expect(rig.controller.sessionFile() == null);
+        if (retain) {
+            const bytes = try cwd.readFileAlloc(io, path, gpa, .unlimited);
+            defer gpa.free(bytes);
+            try std.testing.expect(std.mem.find(u8, bytes, "Private.") == null);
+        }
+    }
+}
+
 test "quit saves the conversation if storage recovers after a failed start of retention" {
     const gpa = std.testing.allocator;
     var rig: testing.Rig = undefined;
@@ -5883,12 +6101,11 @@ test "a clear retains or deletes the old conversation by the retain key that it 
     try rig.tree.write(".drinky/config.json", "{}");
     try std.testing.expect(rig.send(&.new_conversation).accepted());
     try std.testing.expect(rig.controller.sessionFile() == null);
-    for ([_][]const u8{ dropped, temporary }) |path| {
-        try std.testing.expectError(
-            error.FileNotFound,
-            std.Io.Dir.cwd().access(std.testing.io, path, .{}),
-        );
-    }
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(std.testing.io, dropped, .{}),
+    );
+    try std.Io.Dir.cwd().access(std.testing.io, temporary, .{});
     const still = try retainedSessionText(gpa, &rig);
     defer gpa.free(still);
     try std.testing.expectEqualStrings(kept, still);
@@ -5951,11 +6168,18 @@ test "a new conversation deletes the session file, a draft keeps it, and an end 
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
 }
 
-test "a resume of a turn that the restart stopped offers a retry that sends the canceled call" {
+test "a restart warns before a rewind of a queued write or an unavailable subagent" {
+    try expectInterruptedCall("write", true);
+    try expectInterruptedCall("subagent", true);
+    try expectInterruptedCall("readonly_subagent", false);
+    try expectInterruptedCall("unknown", true);
+}
+
+fn expectInterruptedCall(name: []const u8, mutating: bool) !void {
     const gpa = std.testing.allocator;
-    const call: core.Tool.Call = .{ .id = "call_1", .name = "write", .arguments = "{}" };
+    const call: core.Tool.Call = .{ .id = "call_1", .name = name, .arguments = "{}" };
     const canceled: core.Tool.Output = .{
-        .content = "The call ended with the turn.",
+        .content = "Drinky did not run the call because the turn ended.",
         .conditions = .initOne(.canceled),
     };
     const pending = [_]core.Conversation.Item{
@@ -5983,7 +6207,7 @@ test "a resume of a turn that the restart stopped offers a retry that sends the 
             .id = 4,
             .range = .{ .start = 0, .end = 0 },
             .prompt = "Write it.",
-            .mutated = true,
+            .mutated = false,
             .joined = &.{},
             .ended = false,
         }},
@@ -6025,7 +6249,25 @@ test "a resume of a turn that the restart stopped offers a retry that sends the 
 
     try std.testing.expect(rig.send(&.retry).accepted());
     try rig.expectTurn(.stopped);
-    try testing.expectContains(rig.transport.requests.items[0], "The call ended with the turn.");
+    const uncertain = "The call can have completed some or all of its work.";
+    try testing.expectContains(result.output.content, uncertain);
+    try testing.expectContains(rig.transport.requests.items[0], uncertain);
+    try std.testing.expectEqual(mutating, rig.controller.listTurns()[0].drops_mutating_turn);
+}
+
+test "a resume of a missing session leaves an adjacent temporary file intact" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .files = &.{.{ "example.json.tmp", "only copy" }},
+        .saving = .{ .@"resume" = "example.json" },
+    });
+    defer rig.deinit();
+    const dir = rig.tree.tmp.dir;
+    try dir.access(std.testing.io, "example.json.tmp", .{});
+    try std.testing.expect(rig.send(&.end_session).accepted());
+    var buffer: [32]u8 = undefined;
+    const text = try dir.readFile(std.testing.io, "example.json.tmp", &buffer);
+    try std.testing.expectEqualStrings("only copy", text);
 }
 
 test "a resume refuses a locked, foreign, or broken file, keeps it, and starts a new file" {

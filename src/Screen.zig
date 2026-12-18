@@ -118,6 +118,7 @@ pub const Turn = struct {
     }
 
     fn work(self: *Turn, gpa: std.mem.Allocator, options: *const WorkOptions) !?layout.Work {
+        self.work_track.command = null;
         const box = try self.workBox(gpa, options) orelse {
             self.work_hash = null;
             return null;
@@ -781,13 +782,11 @@ pub fn animating(self: *const Screen) bool {
     };
 }
 
-pub fn showsCommand(self: *const Screen, now_ms: i64) bool {
-    const turn = switch (self.widget) {
-        .turn => |*turn| turn,
-        .prompt, .picking, .page => return false,
+pub fn shownCommandId(self: *const Screen) ?u64 {
+    return switch (self.widget) {
+        .turn => |*turn| turn.work_track.shownCommandId(&self.view),
+        .prompt, .picking, .page => null,
     };
-    const live: application.Live = .{ .calls = turn.calls.items };
-    return ui.WorkDetails.shownCommand(&live, now_ms) != null;
 }
 
 pub fn activePicker(self: *Screen) ?*ui.Picker {
@@ -3030,7 +3029,7 @@ test "Bash gets a dedicated line at the stop threshold and drops the timeout fir
     try rig.apply(&.{ .tool_started = call });
     rig.time.awake_ms = 16_000;
     try rig.apply(&.{ .tool_progress = .{ .call_id = call.id, .progress = .{ .bash = .{
-        .timing = .{ .started_ms = 16_000, .deadline_ms = 136_000 },
+        .timing = .{ .command_id = 1, .started_ms = 16_000, .deadline_ms = 136_000 },
         .output_bytes = 0,
     } } } });
     rig.time.awake_ms = 16_499;
@@ -3038,9 +3037,10 @@ test "Bash gets a dedicated line at the stop threshold and drops the timeout fir
     defer gpa.free(early);
     try expectSummary(early, "Work: agent runs bash · Time: 0s");
     try std.testing.expect(std.mem.find(u8, early, "Find slow tests") == null);
-    try std.testing.expect(!rig.screen.showsCommand(rig.time.awake_ms));
+    try std.testing.expect(rig.screen.shownCommandId() == null);
     rig.time.awake_ms = 16_500;
-    try std.testing.expect(rig.screen.showsCommand(rig.time.awake_ms));
+    try rig.screen.paint(.{ .columns = 120, .rows = 24 }, rig.time, &no_caption);
+    try std.testing.expectEqual(@as(?u64, 1), rig.screen.shownCommandId());
     rig.time.awake_ms = 21_000;
     const hint = ui.paint.separator ++ reference.stop_command_hint;
     for ([_]bool{ true, false }) |verbose| {
@@ -3072,10 +3072,10 @@ test "Bash gets a dedicated line at the stop threshold and drops the timeout fir
     const done = try rig.paintPlain(120);
     defer gpa.free(done);
     try std.testing.expect(std.mem.find(u8, done, "Bash: ") == null);
-    try std.testing.expect(!rig.screen.showsCommand(rig.time.awake_ms));
+    try std.testing.expect(rig.screen.shownCommandId() == null);
 }
 
-test "a narrow Bash row keeps the stop hint before the timeout" {
+test "a visible Bash row permits a stop even when the hint does not fit" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3091,11 +3091,16 @@ test "a narrow Bash row keeps the stop hint before the timeout" {
     rig.time.awake_ms = 16_000;
     try rig.apply(&.{ .tool_started = call });
     try rig.apply(&.{ .tool_progress = .{ .call_id = call.id, .progress = .{ .bash = .{
-        .timing = .{ .started_ms = 16_000, .deadline_ms = 22_000 },
+        .timing = .{ .command_id = 1, .started_ms = 16_000, .deadline_ms = 22_000 },
         .output_bytes = 0,
     } } } });
     rig.time.awake_ms = 21_000;
     const hint = ui.paint.separator ++ reference.stop_command_hint;
+    for ([_]usize{ 1, 8 }) |pages| {
+        rig.screen.window_pages = pages;
+        try rig.screen.paint(.{ .columns = 18, .rows = 1 }, rig.time, &no_caption);
+        try std.testing.expect(rig.screen.shownCommandId() == null);
+    }
     const cases = [_]struct { columns: usize, row: []const u8 }{
         .{ .columns = 41, .row = "Bash: ls · Timeout: 1s" ++ hint },
         .{ .columns = 40, .row = "Bash: ls" ++ hint },
@@ -3106,7 +3111,10 @@ test "a narrow Bash row keeps the stop hint before the timeout" {
         const painted = try rig.paintPlain(case.columns);
         defer gpa.free(painted);
         try expectSummary(painted, case.row);
+        try std.testing.expectEqual(@as(?u64, 1), rig.screen.shownCommandId());
     }
+    try rig.screen.paint(.{ .columns = 18, .rows = 1 }, rig.time, &no_caption);
+    try std.testing.expect(rig.screen.shownCommandId() == null);
 }
 
 test "a Bash clock tick keeps scrollback when only the gap above work is outside the window" {
@@ -3122,7 +3130,7 @@ test "a Bash clock tick keeps scrollback when only the gap above work is outside
         .arguments = "{\"command\":\"zig build test\",\"description\":\"Run the tests\"}",
     } });
     try rig.apply(&.{ .tool_progress = .{ .call_id = "build", .progress = .{ .bash = .{
-        .timing = .{ .started_ms = 0, .deadline_ms = 120_000 },
+        .timing = .{ .command_id = 1, .started_ms = 0, .deadline_ms = 120_000 },
         .output_bytes = 0,
     } } } });
     const size: terminal.View.Size = .{ .columns = 80, .rows = 8 };
@@ -3181,7 +3189,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     try rig.apply(&.{ .tool_progress = .{
         .call_id = "c1",
         .progress = .{ .bash = .{
-            .timing = .{ .started_ms = 0, .deadline_ms = 120_000 },
+            .timing = .{ .command_id = 1, .started_ms = 0, .deadline_ms = 120_000 },
             .output_bytes = 5,
         } },
     } });
@@ -3335,7 +3343,7 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
             .names = &.{"bash"},
             .command = .{
                 .description = "Run retry tests",
-                .timing = .{ .started_ms = 65_000, .deadline_ms = 185_000 },
+                .timing = .{ .command_id = 1, .started_ms = 65_000, .deadline_ms = 185_000 },
             },
         } },
         .phase_started_ms = 65_000,
@@ -3347,7 +3355,8 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
     try expectSummary(early, "Task: Fix the retry delay");
     try std.testing.expect(std.mem.find(u8, early, "Run retry tests") == null);
     rig.time.awake_ms = 65_500;
-    try std.testing.expect(rig.screen.showsCommand(rig.time.awake_ms));
+    try rig.screen.paint(.{ .columns = 120, .rows = 24 }, rig.time, &no_caption);
+    try std.testing.expectEqual(@as(?u64, 1), rig.screen.shownCommandId());
     rig.time.awake_ms = 70_000;
     const hint = ui.paint.separator ++ reference.stop_command_hint;
     for ([_]bool{ true, false }) |verbose| {

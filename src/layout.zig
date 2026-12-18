@@ -57,6 +57,13 @@ pub const Work = struct {
 pub const Track = struct {
     changed: bool = false,
     epoch: ?u64 = null,
+    command: ?ui.WorkDetails.RenderedCommand = null,
+
+    pub fn shownCommandId(self: *const Track, view: *const terminal.View) ?u64 {
+        const command = self.command orelse return null;
+        if (!view.shows(.{ .id = id_work, .line = command.line })) return null;
+        return command.id;
+    }
 };
 
 const EditorPresentation = struct {
@@ -118,7 +125,7 @@ const Component = union(enum) {
             .block => |block| try block.render(gpa, placement),
             .work => |*work| {
                 try ui.paint.box(placement, .text, &work.box);
-                try work.details.render(placement);
+                work.track.command = try work.details.render(placement);
             },
             .status => |info| try ui.status.render(placement, info),
             .editor => |presentation| try presentation.render(placement, viewport_rows),

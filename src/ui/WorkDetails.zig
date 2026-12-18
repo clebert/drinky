@@ -31,6 +31,7 @@ const Line = union(enum) {
     };
 
     const Command = struct {
+        id: u64,
         start: usize,
         label_end: usize,
         description_start: usize,
@@ -47,17 +48,7 @@ pub const Options = struct {
     now_ms: i64,
 };
 
-const ShownCommand = struct {
-    description: []const u8,
-    timing: application.ToolProgress.Timing,
-};
-
-pub fn shownCommand(live: *const application.Live, now_ms: i64) ?ShownCommand {
-    const command = live.runningCommand() orelse return null;
-    const timing = command.timing orelse return null;
-    if (now_ms - timing.started_ms < reference.command_stop_delay_ms) return null;
-    return .{ .description = command.description, .timing = timing };
-}
+pub const RenderedCommand = struct { id: u64, line: usize };
 
 pub fn write(
     self: *WorkDetails,
@@ -110,8 +101,9 @@ pub fn write(
         self.count += 1;
         if (self.count == self.buffer.len) return;
     }
-    const command = shownCommand(live, options.now_ms) orelse return;
-    const timing = command.timing;
+    const command = live.runningCommand() orelse return;
+    const timing = command.timing orelse return;
+    if (options.now_ms - timing.started_ms < reference.command_stop_delay_ms) return;
     const start = writer.buffered().len;
     try writer.writeAll("\nBash");
     const label_end = writer.buffered().len;
@@ -133,6 +125,7 @@ pub fn write(
     const timeout_end = writer.buffered().len;
     try writer.writeAll(paint.separator ++ reference.stop_command_hint);
     self.buffer[self.count] = .{ .command = .{
+        .id = timing.command_id,
         .start = start + 1,
         .label_end = label_end,
         .description_start = description_start,
@@ -144,18 +137,23 @@ pub fn write(
     self.count += 1;
 }
 
-pub fn render(self: *const WorkDetails, placement: *const paint.Placement) !void {
+pub fn render(self: *const WorkDetails, placement: *const paint.Placement) !?RenderedCommand {
     const text = self.text;
     const lines = self.buffer[0..self.count];
+    var rendered: ?RenderedCommand = null;
     for (lines, 0..) |*line, index| {
         const row = placement.base + 1 + index;
         if (!placement.begin(row)) continue;
         switch (line.*) {
             .task => |*task| try renderTask(text, task, placement),
-            .command => |*command| try renderCommand(text, command, placement),
+            .command => |*command| {
+                try renderCommand(text, command, placement);
+                rendered = .{ .id = command.id, .line = row };
+            },
         }
         placement.end(row);
     }
+    return rendered;
 }
 
 fn renderTask(
@@ -342,7 +340,7 @@ test "a narrow task row keeps its state color and the context that fits" {
         rig.init(std.testing.allocator);
         defer rig.deinit();
         const placement = try rig.begin(&.{ .columns = 40, .rows = 4 });
-        try details.render(&placement);
+        _ = try details.render(&placement);
         const painted = try rig.painted();
         const expected = try std.testing.allocator.print("{s}\x1b[2m{s}", .{
             case.color,

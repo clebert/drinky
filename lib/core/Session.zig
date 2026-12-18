@@ -96,6 +96,12 @@ pub const Shared = struct {
     pending: std.ArrayList(Conversation.Item),
     unfinished: std.ArrayList([]const u8),
     revision: u64,
+    checkpoint: ?Checkpoint = null,
+
+    const Checkpoint = struct {
+        ready: std.Io.Event = .unset,
+        saved: bool = false,
+    };
 
     const init: Shared = .{
         .mutex = .init,
@@ -104,7 +110,14 @@ pub const Shared = struct {
         .revision = 0,
     };
 
+    pub fn allowMutation(self: *Shared, io: std.Io) std.Io.Cancelable!bool {
+        const checkpoint = if (self.checkpoint) |*value| value else return true;
+        try checkpoint.ready.wait(io);
+        return checkpoint.saved;
+    }
+
     pub fn advance(self: *Shared) u64 {
+        if (self.checkpoint) |*checkpoint| checkpoint.ready.reset();
         self.revision += 1;
         return self.revision;
     }
@@ -150,6 +163,21 @@ pub const Durable = struct {
     prompts: []const Prompt,
     turn_count: usize,
     measured: ?Turn.Measured,
+
+    pub const interrupted_output: Tool.Output = .{
+        .content = "Drinky did not save a result for the call before the interruption. " ++
+            "The call can have completed some or all of its work.",
+        .conditions = .initOne(.canceled),
+    };
+
+    fn restoredItem(self: *const Durable, item: *const Conversation.Item) Conversation.Item {
+        if (item.* != .tool_result) return item.*;
+        for (self.unfinished) |id| {
+            if (std.mem.eql(u8, id, item.tool_result.call_id))
+                return .{ .tool_result = .{ .call_id = id, .output = interrupted_output } };
+        }
+        return item.*;
+    }
 
     pub fn beforeTurn(self: *const Durable, turn: usize) Durable {
         const kept = for (self.prompts, 0..) |entry, index| {
@@ -482,6 +510,21 @@ pub fn copyWaiting(self: *Session) error{OutOfMemory}!std.ArrayList([]const u8) 
     return self.waiting.copy(self.gpa, self.io);
 }
 
+pub fn requireCheckpoint(self: *Session, required: bool) void {
+    self.shared.lock(self.io);
+    defer self.shared.unlock(self.io);
+    self.shared.checkpoint = if (required) .{} else null;
+}
+
+pub fn confirmCheckpoint(self: *Session, revision: u64, saved: bool) void {
+    self.shared.lock(self.io);
+    defer self.shared.unlock(self.io);
+    if (revision != self.shared.revision) return;
+    const checkpoint = if (self.shared.checkpoint) |*value| value else return;
+    checkpoint.saved = saved;
+    checkpoint.ready.set(self.io);
+}
+
 pub fn lockDurable(self: *Session) Locked {
     self.shared.lock(self.io);
     return .{
@@ -524,9 +567,9 @@ pub fn restore(self: *Session, durable: *const Durable) RestoreError!void {
     }
     const items = &self.conversation.items;
     try items.ensureTotalCapacity(self.gpa, item_count);
-    for ([_][]const Conversation.Item{ durable.items, durable.pending }) |list| {
-        for (list) |*item| items.appendAssumeCapacity(try item.dupe(self.gpa));
-    }
+    for (durable.items) |*item| items.appendAssumeCapacity(try item.dupe(self.gpa));
+    for (durable.pending) |*item|
+        items.appendAssumeCapacity(try durable.restoredItem(item).dupe(self.gpa));
     try self.prompts.appendSlice(self.gpa, durable.prompts);
     if (durable.measured) |*measured| self.measured = try measured.dupe(self.gpa);
     self.turn_count = durable.turn_count;
@@ -2322,7 +2365,7 @@ fn checkRestore(gpa: std.mem.Allocator) RestoreError!void {
     Waiting.release(gpa, &copy);
 }
 
-test "the durable tail of a running call answers it as started and a later call as not run" {
+test "the durable tail treats both running and queued calls as uncertain until a result arrives" {
     var harness: testing.Harness = undefined;
     try harness.init(std.testing.allocator, std.testing.io, &.{});
     defer harness.deinit();
@@ -2337,12 +2380,9 @@ test "the durable tail of a running call answers it as started and a later call 
         .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
     });
     _ = try harness.turn("hi");
-    const expected = [_][]const u8{
-        fixture.canceled_text,
-        fixture.unstarted_text,
-        "done",
-        fixture.canceled_text,
-    };
+    const uncertain = "Drinky did not save a result for the call before the interruption. " ++
+        "The call can have completed some or all of its work.";
+    const expected = [_][]const u8{ uncertain, uncertain, "done", uncertain };
     const probed = harness.runner.probed.items;
     try std.testing.expectEqual(expected.len, probed.len);
     for (expected, probed) |text, content| try std.testing.expectEqualStrings(text, content);

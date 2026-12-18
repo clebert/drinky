@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const termination_signals = [_]std.posix.SIG{ .HUP, .INT, .TERM };
 pub const repeat_window_ms = 500;
 pub const reading_age_ms_max = 5 * std.time.ms_per_min;
 pub const information_age_ms_max = 5 * std.time.ms_per_s;

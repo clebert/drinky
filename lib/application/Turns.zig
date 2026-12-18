@@ -111,7 +111,7 @@ pub fn takeJoined(self: *Turns, index: usize) std.ArrayList([]const u8) {
     return turn.joined;
 }
 
-pub fn releaseJoined(gpa: std.mem.Allocator, joined: *std.ArrayList([]const u8)) void {
+fn releaseJoined(gpa: std.mem.Allocator, joined: *std.ArrayList([]const u8)) void {
     for (joined.items) |text| gpa.free(text);
     joined.deinit(gpa);
     joined.* = .empty;

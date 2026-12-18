@@ -237,7 +237,11 @@ test "a live activity puts thinking first and names only the running calls while
 }
 
 test "the running command of the agent or of its subagent carries the timing of its bash call" {
-    const timing: core.Tool.Progress.Timing = .{ .started_ms = 1_000, .deadline_ms = 9_000 };
+    const timing: core.Tool.Progress.Timing = .{
+        .command_id = 1,
+        .started_ms = 1_000,
+        .deadline_ms = 9_000,
+    };
     const agent: core.Tool.Agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high };
     const read = liveCall("read", .{ .running = .{ .started_ms = 0 } });
     var bash = liveCall("bash", .{ .running = .{

@@ -9,10 +9,11 @@ const command_line = @import("command_line.zig");
 const headless = @import("headless.zig");
 const Herdr = @import("Herdr.zig");
 const program_resume = @import("program_resume.zig");
+const reference = @import("reference.zig");
 
 const failure_exit_code = 1;
 
-const caught_signals = [_]std.posix.SIG{ .TERM, .HUP };
+var stop_pipe: ?std.Io.File = null;
 
 const TerminalStart = struct {
     directories: application.Directories,
@@ -69,6 +70,10 @@ fn run(init: *const std.process.Init) !void {
         .terminal => unreachable,
         .models => try headless.models(gpa, io, &options),
         .run => |request| run: {
+            if (environment.get(application.support.stop_environment)) |value| {
+                stop_pipe = try application.support.openStopPipe(io, value);
+                _ = environment.swapRemove(application.support.stop_environment);
+            }
             catchStopSignal();
             var stdin_buffer: [4096]u8 = undefined;
             var stdin = std.Io.File.stdin().readerStreaming(io, &stdin_buffer);
@@ -152,7 +157,7 @@ fn restoreAndPanic(message: []const u8, first_trace_address: ?usize) noreturn {
 }
 
 fn catchSignals() void {
-    for (caught_signals) |signal| {
+    for (reference.termination_signals) |signal| {
         var inherited: std.posix.Sigaction = undefined;
         std.posix.sigaction(signal, null, &inherited);
         if (inherited.handler.handler == std.posix.SIG.IGN) continue;
@@ -177,8 +182,8 @@ fn stopForUser(_: std.posix.SIG) callconv(.c) void {
         const errno = std.c._errno();
         const interrupted = errno.*;
         defer errno.* = interrupted;
-        application.support.stopForUser();
-    } else application.support.stopForUser();
+        application.support.stopForUser(stop_pipe);
+    } else application.support.stopForUser(stop_pipe);
 }
 
 fn restoreAndTerminate(signal: std.posix.SIG) callconv(.c) void {
@@ -232,25 +237,31 @@ const SandboxedIo = struct {
     }
 };
 
-test "a signal that the parent ignores stays ignored, and Drinky catches the other signal" {
-    var inherited: [caught_signals.len]std.posix.Sigaction = undefined;
-    for (caught_signals, &inherited) |signal, *action| std.posix.sigaction(signal, null, action);
-    defer for (caught_signals, &inherited) |signal, *action| {
-        std.posix.sigaction(signal, action, null);
-    };
-    setHandler(.HUP, std.posix.SIG.IGN);
-    setHandler(.TERM, std.posix.SIG.DFL);
+test "termination and interrupt use command cleanup unless the parent ignores the signal" {
+    const signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+    var inherited: [signals.len]std.posix.Sigaction = undefined;
+    for (signals, &inherited) |signal, *action| std.posix.sigaction(signal, null, action);
+    defer for (signals, &inherited) |signal, *action| std.posix.sigaction(signal, action, null);
 
+    for (signals) |signal| setHandler(signal, std.posix.SIG.DFL);
     catchSignals();
+    const expected: ?std.posix.Sigaction.handler_fn = restoreAndTerminate;
+    for (signals) |signal| try std.testing.expectEqual(expected, handlerOf(signal));
 
-    try std.testing.expectEqual(std.posix.SIG.IGN, handlerOf(.HUP));
-    try std.testing.expectEqual(
-        @as(?std.posix.Sigaction.handler_fn, restoreAndTerminate),
-        handlerOf(.TERM),
-    );
+    for (signals) |signal| setHandler(signal, std.posix.SIG.IGN);
+    catchSignals();
+    for (signals) |signal| try std.testing.expectEqual(std.posix.SIG.IGN, handlerOf(signal));
 }
 
-test "a run installs the handler of the stop signal" {
+test "one stop signal drains queued command ids beyond the signal batch limit" {
+    const tools = @import("tools");
+    const io = std.testing.io;
+    const files = try tools.process.pipe();
+    defer std.Io.File.closeMany(io, &files);
+    var buffer: [32]u8 = undefined;
+    const handle = try std.mem.print(&buffer, "{d}", .{files[0].handle});
+    stop_pipe = try application.support.openStopPipe(io, handle);
+    defer stop_pipe = null;
     const signal = application.support.stop_signal;
     var inherited: std.posix.Sigaction = undefined;
     std.posix.sigaction(signal, null, &inherited);
@@ -260,6 +271,11 @@ test "a run installs the handler of the stop signal" {
 
     const expected: ?std.posix.Sigaction.handler_fn = stopForUser;
     try std.testing.expectEqual(expected, handlerOf(signal));
+    const ids: [65]u64 = @splat(1);
+    try files[1].writeStreamingAll(io, std.mem.asBytes(&ids));
+    try std.posix.raise(signal);
+    const read = std.posix.system.read(files[0].handle, &buffer, buffer.len);
+    try std.testing.expectEqual(std.posix.E.AGAIN, std.posix.errno(read));
 }
 
 fn setHandler(signal: std.posix.SIG, handler: ?std.posix.Sigaction.handler_fn) void {

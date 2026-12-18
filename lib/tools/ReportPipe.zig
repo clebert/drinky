@@ -13,7 +13,7 @@ writer: ?std.Io.File,
 pub const environment = "DRINKY_REPORT_FD";
 pub const names_max = 4;
 
-const header = "drinky\x00\x07";
+const header = "drinky\x00\x08";
 const prefix_bytes = header.len + 1 + 2;
 const atomic_bytes_max = 512;
 const payload_bytes_max = atomic_bytes_max - prefix_bytes;
@@ -23,7 +23,7 @@ const description_bytes_max = 256;
 
 comptime {
     const tools_bytes = 1 + 1 + names_max * (1 + name_bytes_max) + 1 + 2 + description_bytes_max +
-        1 + 8 + 8;
+        1 + 8 + 8 + 8;
     std.debug.assert(tools_bytes <= payload_bytes_max);
 }
 
@@ -34,26 +34,35 @@ pub const Report = union(Kind) {
     quota: core.Provider.Quota,
     credits: core.Provider.Credits,
     context: core.Tool.Progress.Context,
+
+    pub fn commandTiming(self: *Report) ?*core.Tool.Progress.Timing {
+        if (self.* != .phase or self.phase != .running) return null;
+        const command = if (self.phase.running.command) |*value| value else return null;
+        return if (command.timing) |*timing| timing else null;
+    }
 };
 
 const Kind = enum(u8) { phase = 2, quota = 3, credits = 4, context = 5 };
 
 const PhaseTag = std.meta.Tag(core.Tool.Progress.Phase);
 
+pub fn openInherited(io: std.Io, value: []const u8) Error!std.Io.File {
+    const handle = std.fmt.parseInt(std.posix.fd_t, value, 10) catch return error.InvalidReport;
+    if (handle <= std.posix.STDERR_FILENO) return error.InvalidReport;
+    const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
+    const stat = file.stat(io) catch return error.ReportUnavailable;
+    if (stat.kind != .named_pipe) return error.InvalidReport;
+    setFlags(handle, .{ .command = std.posix.F.SETFD, .flags = std.posix.FD_CLOEXEC }) catch
+        return error.ReportUnavailable;
+    nonblocking(handle) catch return error.ReportUnavailable;
+    return file;
+}
+
 pub const Writer = struct {
     file: std.Io.File,
 
     pub fn fromEnvironment(io: std.Io, value: []const u8) Error!Writer {
-        const handle = std.fmt.parseInt(std.posix.fd_t, value, 10) catch
-            return error.InvalidReport;
-        if (handle <= std.posix.STDERR_FILENO) return error.InvalidReport;
-        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
-        const stat = file.stat(io) catch return error.ReportUnavailable;
-        if (stat.kind != .named_pipe) return error.InvalidReport;
-        setFlags(handle, .{ .command = std.posix.F.SETFD, .flags = std.posix.FD_CLOEXEC }) catch
-            return error.ReportUnavailable;
-        nonblocking(handle) catch return error.ReportUnavailable;
-        return .{ .file = file };
+        return .{ .file = try openInherited(io, value) };
     }
 
     pub fn send(self: Writer, report: *const Report) Error!void {
@@ -200,10 +209,15 @@ pub const Decoder = struct {
         const description = try payload.take(length);
         if (!std.unicode.utf8ValidateSlice(description)) return error.InvalidReport;
         const timing: ?core.Tool.Progress.Timing = if (try readPresence(payload)) timing: {
+            const command_id = try payload.takeInt(u64, .little);
             const started_ms = try payload.takeInt(i64, .little);
             const deadline_ms = try payload.takeInt(i64, .little);
             if (started_ms < 0 or deadline_ms < started_ms) return error.InvalidReport;
-            break :timing .{ .started_ms = started_ms, .deadline_ms = deadline_ms };
+            break :timing .{
+                .command_id = command_id,
+                .started_ms = started_ms,
+                .deadline_ms = deadline_ms,
+            };
         } else null;
         return .{ .running = .{
             .names = names,
@@ -287,6 +301,7 @@ fn writePhase(
     try payload.writeAll(shown);
     const timing = command.timing orelse return payload.writeByte(0);
     try payload.writeByte(1);
+    try payload.writeInt(u64, timing.command_id, .little);
     try payload.writeInt(i64, timing.started_ms, .little);
     try payload.writeInt(i64, timing.deadline_ms, .little);
 }
@@ -328,7 +343,7 @@ fn validPercent(percent: f64) bool {
     return std.math.isFinite(percent) and percent >= 0 and percent <= 100;
 }
 
-fn nonblocking(handle: std.posix.fd_t) error{ SystemResources, Unexpected }!void {
+pub fn nonblocking(handle: std.posix.fd_t) error{ SystemResources, Unexpected }!void {
     const flags: std.posix.O = .{ .NONBLOCK = true };
     try setFlags(handle, .{ .command = std.posix.F.SETFL, .flags = @bitCast(flags) });
 }
@@ -363,7 +378,11 @@ test "the report pipe carries phases, quotas, credits, and contexts in split rec
         .secondary = .{ .used_percent = 0, .window_minutes = 10_080 },
     };
     try writer.send(&.{ .phase = .thinking });
-    const timing: core.Tool.Progress.Timing = .{ .started_ms = 42_000, .deadline_ms = 162_000 };
+    const timing: core.Tool.Progress.Timing = .{
+        .command_id = 17,
+        .started_ms = 42_000,
+        .deadline_ms = 162_000,
+    };
     try writer.send(&.{ .phase = .{ .running = .{
         .names = &.{ "bash", long_name, "c", "d", "e" },
         .command = .{ .description = long_description, .timing = timing },
@@ -502,8 +521,8 @@ test "the report pipe rejects a command timing before zero or with a deadline be
     var record_buffer: [atomic_bytes_max]u8 = undefined;
     var payload_buffer: [payload_bytes_max]u8 = undefined;
     const timings = [_]core.Tool.Progress.Timing{
-        .{ .started_ms = -1, .deadline_ms = 5 },
-        .{ .started_ms = 10, .deadline_ms = 9 },
+        .{ .command_id = 1, .started_ms = -1, .deadline_ms = 5 },
+        .{ .command_id = 2, .started_ms = 10, .deadline_ms = 9 },
     };
     for (&timings) |*timing| {
         var payload: std.Io.Writer = .fixed(&payload_buffer);

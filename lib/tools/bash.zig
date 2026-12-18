@@ -132,10 +132,6 @@ fn runWithTimeout(
     const io = context.host.io;
     const limits = &context.host.bash;
     const started_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
-    const timing: core.Tool.Progress.Timing = .{
-        .started_ms = started_ms,
-        .deadline_ms = started_ms + @as(i64, @intCast(timeout_ms)),
-    };
     var captured: std.Io.Writer.Allocating = .init(gpa);
     defer captured.deinit();
     var stopped_for_user = false;
@@ -143,7 +139,10 @@ fn runWithTimeout(
         io,
         timeout_ms,
         collect,
-        .{ context, command, timing, &captured, &stopped_for_user },
+        .{ context, command, .{
+            .started_ms = started_ms,
+            .deadline_ms = started_ms + @as(i64, @intCast(timeout_ms)),
+        }, &captured, &stopped_for_user },
         null,
     );
     const elapsed_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - started_ms;
@@ -262,7 +261,7 @@ const CollectError = process.SpawnError || std.process.Child.WaitError ||
 fn collect(
     context: *const Context,
     command: []const u8,
-    timing: core.Tool.Progress.Timing,
+    timing: struct { started_ms: i64, deadline_ms: i64 },
     captured: *std.Io.Writer.Allocating,
     stopped_for_user: *bool,
 ) CollectError!std.process.Child.Term {
@@ -271,25 +270,23 @@ fn collect(
     var pipe_owned = true;
     defer if (pipe_owned) std.Io.File.closeMany(io, &output_files);
     var tracked = try spawnCommand(context, command, output_files[1]);
-    defer tracked.release();
     defer stopped_for_user.* = tracked.stoppedForUser();
     output_files[1].close(io);
     defer output_files[0].close(io);
     pipe_owned = false;
-    var reaped = false;
-    defer if (!reaped) tracked.stop(io);
+    defer tracked.deinit(io);
 
-    var progress: OutputProgress = .{ .context = context, .timing = timing };
+    var progress: OutputProgress = .{ .context = context, .timing = .{
+        .command_id = tracked.commandId(),
+        .started_ms = timing.started_ms,
+        .deadline_ms = timing.deadline_ms,
+    } };
     progress.emit(0);
     var read_buffer: [read_buffer_bytes]u8 = undefined;
     var reader = std.Io.File.Reader.initStreaming(output_files[0], io, &read_buffer);
     while (captured.written().len <= capture_bytes_max) {
         const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream => {
-                const term = try tracked.wait(io);
-                reaped = true;
-                return term;
-            },
+            error.EndOfStream => return tracked.wait(io),
             error.ReadFailed => return reader.err orelse error.ReadFailed,
         };
         captured.writer.writeAll(chunk) catch return error.OutOfMemory;
@@ -342,7 +339,6 @@ fn spawnCommand(
             .output = output_file.handle,
             .errors = output_file.handle,
         },
-        .user_stop = .kill,
     });
 }
 
@@ -551,7 +547,7 @@ test "a stop for the user ends the command and names the stop after the output" 
         _ = try testing.cancelRun(&future);
         return err;
     };
-    process.stopForUser();
+    process.stopForUser(null);
     const result = try future.await(io);
     defer result.deinit(gpa);
     try testing.expectConditions(&result, &.{.stopped});
@@ -560,11 +556,11 @@ test "a stop for the user ends the command and names the stop after the output" 
     try std.testing.expect(std.mem.endsWith(u8, result.content, processes_stopped ++ "]"));
 }
 
-test "a cancel and a stop of the commands also kill a process in another process group" {
-    for ([_]EscapeStop{ .cancel, .stop_commands }) |stop| try checkEscapeStop(stop);
+test "a cancel and a stop for the user also kill a process in another process group" {
+    for ([_]EscapeStop{ .cancel, .stop_for_user }) |stop| try checkEscapeStop(stop);
 }
 
-const EscapeStop = enum { cancel, stop_commands };
+const EscapeStop = enum { cancel, stop_for_user };
 
 const escape_script =
     \\echo $PPID > group
@@ -610,11 +606,11 @@ fn checkEscapeStop(stop: EscapeStop) !void {
     defer fifo.close(io);
     switch (stop) {
         .cancel => try std.testing.expect(try testing.cancelRun(&future)),
-        .stop_commands => {
-            process.stopCommands();
+        .stop_for_user => {
+            process.stopForUser(null);
             const result = try future.await(io);
             defer result.deinit(gpa);
-            try testing.expectConditions(&result, &.{.terminated});
+            try testing.expectConditions(&result, &.{.stopped});
         },
     }
     try core.timeout.run(io, escape_wait_ms, readToEnd, .{ io, fifo }, null);
@@ -1131,7 +1127,7 @@ const OutputClock = struct {
             .marker => self.fired.set(self.backendIo()),
             .end_after_marker => {},
             .stop_at_marker => {
-                process.stopForUser();
+                process.stopForUser(null);
                 self.fired.set(self.backendIo());
             },
         }

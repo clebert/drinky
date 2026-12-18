@@ -232,6 +232,7 @@ pub const Progress = union(enum) {
     };
 
     pub const Timing = struct {
+        command_id: u64,
         started_ms: i64,
         deadline_ms: i64,
     };

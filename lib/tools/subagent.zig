@@ -246,16 +246,18 @@ fn collect(
     defer closeOwned(io, &failure_files, &failure_owned);
     var reports = try ReportPipe.init();
     defer reports.deinit(io);
+    const stops = if (request.mode == .normal) try process.pipe() else null;
+    defer if (stops) |*files| std.Io.File.closeMany(io, files);
+    if (stops) |files| try ReportPipe.nonblocking(files[1].handle);
 
     var tracked = try spawnRun(context, request, &.{
         .input = input_files[0].handle,
         .output = reply_files[1].handle,
         .errors = failure_files[1].handle,
         .report = reports.writer.?.handle,
+        .stop = if (stops) |files| files[0].handle else null,
     });
-    defer tracked.release();
-    var reaped = false;
-    defer if (!reaped) tracked.stop(io);
+    defer tracked.deinit(io);
     closeAt(io, &input_files, &input_owned, 0);
     closeAt(io, &reply_files, &reply_owned, 1);
     closeAt(io, &failure_files, &failure_owned, 1);
@@ -281,14 +283,21 @@ fn collect(
         };
         var offset: usize = 0;
         while (offset < count) {
-            const decoded = try decoder.decode(buffer[offset..count]);
+            var decoded = try decoder.decode(buffer[offset..count]);
             offset += decoded.consumed;
-            if (decoded.report) |*report| try phases.apply(report);
+            const report = if (decoded.report) |*value| value else continue;
+            if (report.commandTiming()) |timing| {
+                const files = stops orelse return error.InvalidReport;
+                timing.command_id = tracked.relayCommand(.{
+                    .writer = files[1].handle,
+                    .command_id = timing.command_id,
+                });
+            }
+            try phases.apply(report);
         }
     }
     try decoder.finish();
     const term = try tracked.wait(io);
-    reaped = true;
     try reply_future.await(io);
     try failure_future.await(io);
     return term;
@@ -308,9 +317,13 @@ fn spawnRun(
         ReportPipe.environment,
         files.report.?,
     }, 0);
+    const variables: []const [:0]const u8 = if (files.stop) |handle| &.{
+        report,
+        try allocator.printSentinel("{s}={d}", .{ process.stop_environment, handle }, 0),
+    } else &.{report};
     const environ = try process.environ(allocator, context.host.environ, &.{
-        .set = &.{report},
-        .dropped = &.{bash.marker_variable},
+        .set = variables,
+        .dropped = &.{ bash.marker_variable, process.stop_environment },
     });
     const program = [_]?[*:0]const u8{
         executable.ptr,
@@ -325,7 +338,6 @@ fn spawnRun(
         .program = std.mem.sliceTo(&program, null),
         .environ = environ.ptr,
         .files = files.*,
-        .user_stop = .relay,
     });
 }
 
@@ -924,7 +936,7 @@ test "a cancel stops the subagent process and keeps its credit reading" {
     try std.testing.expectError(error.ProcessNotFound, probe);
 }
 
-test "a stop for the user reaches the subagent run as its signal, and the run continues" {
+test "repeated stops send one command id to the subagent and signal the run" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -934,13 +946,26 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
         \\cat > /dev/null
         \\mkfifo "${0%/*}/gate" || exit 1
         \\exec 0<>"${0%/*}/gate"
-        \\trap 'printf "Stopped.\n"; exit 0' USR1
+        \\stop() {
+        \\  trap '' USR1
+        \\  read -r release
+        \\  dd bs=16 count=1 <"/dev/fd/$DRINKY_STOP_FD" >"${0%/*}/target" 2>/dev/null
+        \\  printf 'Stopped.\n'
+        \\  exit 0
+        \\}
+        \\trap stop USR1
         \\cat "${0%/*}/readings" >"/dev/fd/$DRINKY_REPORT_FD" || exit 1
         \\read -r release
         \\exit 1
         \\
     ;
-    try testing.writeReadings(&tmp, &.{.{ .phase = .thinking }});
+    try testing.writeReadings(&tmp, &.{.{ .phase = .{ .running = .{
+        .names = &.{"bash"},
+        .command = .{
+            .description = "Wait",
+            .timing = .{ .command_id = 72, .started_ms = 1, .deadline_ms = 2 },
+        },
+    } } }});
     try tmp.dir.writeFile(io, .{
         .sub_path = "drinky",
         .data = script,
@@ -973,6 +998,8 @@ test "a stop for the user reaches the subagent run as its signal, and the run co
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("Stopped.", result.content);
+    const child_id: u64 = 72;
+    try expectFile(&tmp, "target", std.mem.asBytes(&child_id));
 }
 
 fn stopWhenReady(events: *testing.Events, dir: std.Io.Dir) !void {
@@ -980,6 +1007,9 @@ fn stopWhenReady(events: *testing.Events, dir: std.Io.Dir) !void {
     try events.waitFor(2);
     const gate = try dir.openFile(io, "gate", .{ .mode = .read_write });
     defer gate.close(io);
-    process.stopForUser();
-    try gate.writeStreamingAll(io, "\n");
+    const running = events.recorded()[1].progress.subagent.phase.running;
+    const id = running.command.?.timing.?.command_id;
+    try std.testing.expect(process.stopCommand(id));
+    try std.testing.expect(process.stopCommand(id));
+    try gate.writeStreamingAll(io, "\n\n");
 }

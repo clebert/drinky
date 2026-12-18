@@ -346,10 +346,7 @@ const Staging = struct {
             };
             try items.ensureUnusedCapacity(gpa, 1);
             try unfinished.ensureUnusedCapacity(gpa, 1);
-            const output = pending.output orelse Tool.Output{
-                .content = closedCallText(pending),
-                .conditions = .initOne(.canceled),
-            };
+            const output = pending.output orelse Session.Durable.interrupted_output;
             const result: Tool.Result = .{ .call_id = pending.call.id, .output = output };
             items.appendAssumeCapacity(.{ .tool_result = try result.dupe(gpa) });
             if (pending.output == null)
@@ -613,9 +610,17 @@ fn answer(self: *Turn, staging: *Staging) AnswerError!void {
         try self.io.checkCancel();
         const pending = staging.pendingAt(calls[position]);
         if (Tool.executionOf(self.options.tools, pending.call.name).mutates()) {
+            if (!try self.shared.allowMutation(self.io)) {
+                self.settle(staging, calls[position], .{
+                    .content = try self.gpa.dupe(u8, "Drinky could not save the pending call. " ++
+                        "Drinky did not run the call."),
+                    .conditions = .initOne(.failed),
+                });
+                position += 1;
+                continue;
+            }
             pending.started = true;
             self.emit(&.{ .tool_started = pending.call });
-            self.publishPending(staging);
             var sink: CallSink = .{ .turn = self, .pending = pending };
             const output = try self.options.runner.run(
                 self.gpa,
@@ -663,7 +668,6 @@ fn answerBatch(self: *Turn, staging: *Staging, calls: []const usize) AnswerError
     }
     if (spawned == 0) return error.ConcurrencyUnavailable;
     batch.ready.set(self.io);
-    self.publishPending(staging);
     defer for (futures[0..spawned], 0..) |*future, position| {
         if (sinks[position].pending.output != null) continue;
         const output = future.cancel(self.io) catch |err| switch (err) {
@@ -839,7 +843,7 @@ fn objectJson(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool
     return std.json.validate(gpa, trimmed);
 }
 
-test "a pending tail answers each unfinished call as the cancel of the turn would" {
+test "a pending tail keeps the results in call order and identifies unfinished calls" {
     const gpa = std.testing.allocator;
     var staging: Staging = .init(gpa);
     defer staging.deinit();
@@ -877,8 +881,7 @@ test "a pending tail answers each unfinished call as the cancel of the turn woul
     for (tags, items.items) |tag, item| try std.testing.expectEqual(tag, std.meta.activeTag(item));
     const results = items.items[5..];
     try std.testing.expectEqualStrings("done", results[0].tool_result.output.content);
-    try std.testing.expectEqualStrings(canceled_call_text, results[1].tool_result.output.content);
-    try std.testing.expectEqualStrings(unstarted_call_text, results[2].tool_result.output.content);
+    try std.testing.expect(results[1].tool_result.output.conditions.contains(.canceled));
     try std.testing.expect(results[2].tool_result.output.conditions.contains(.canceled));
     try std.testing.expectEqual(@as(usize, 2), unfinished.items.len);
     try std.testing.expectEqualStrings("c2", unfinished.items[0]);

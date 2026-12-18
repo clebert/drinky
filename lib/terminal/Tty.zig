@@ -11,6 +11,7 @@ var active: std.atomic.Value(?*Tty) = .init(null);
 
 io: std.Io,
 in_handle: std.posix.fd_t,
+input_stop: [2]std.posix.fd_t,
 out_handle: std.posix.fd_t,
 original: std.posix.termios,
 raw_state: RawState,
@@ -107,7 +108,7 @@ const PosixSetup = struct {
         raw.iflag.INPCK = false;
         raw.iflag.ISTRIP = false;
         raw.oflag.OPOST = false;
-        raw.cc[@backingInt(std.posix.V.MIN)] = 1;
+        raw.cc[@backingInt(std.posix.V.MIN)] = 0;
         raw.cc[@backingInt(std.posix.V.TIME)] = 0;
         try std.posix.tcsetattr(self.in_handle, .FLUSH, raw);
     }
@@ -139,6 +140,8 @@ const RestoreSetup = struct {
 };
 
 const device_vtable: Device.VTable = .{
+    .waitInput = waitInput,
+    .stopInput = stopInput,
     .read = read,
     .waitResize = waitResize,
     .size = size,
@@ -156,6 +159,8 @@ pub fn init(self: *Tty, io: std.Io) !void {
     self.raw_state = .{};
     self.original = try std.posix.tcgetattr(self.in_handle);
     self.out_stream = stdout.writerStreaming(io, &self.out_buffer);
+    self.input_stop = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    errdefer self.closeInputStop();
     try self.resize.init();
     errdefer self.resize.deinit();
     var setup: PosixSetup = .{ .in_handle = self.in_handle, .original = &self.original };
@@ -168,6 +173,11 @@ pub fn deinit(self: *Tty) void {
     var setup: PosixSetup = .{ .in_handle = self.in_handle, .original = &self.original };
     cleanupWith(&self.raw_state, &self.out_stream.interface, setup.termios());
     self.resize.deinit();
+    self.closeInputStop();
+}
+
+fn closeInputStop(self: *Tty) void {
+    for (self.input_stop) |handle| _ = std.posix.system.close(handle);
 }
 
 pub fn device(self: *Tty) Device {
@@ -181,6 +191,21 @@ pub fn restore() void {
     var setup: RestoreSetup = .{ .in_handle = tty.in_handle, .original = &tty.original };
     cleanupWith(&tty.raw_state, &output, setup.termios());
     writeHandle(tty.out_handle, output.buffered());
+}
+
+fn waitInput(ptr: *anyopaque) std.Io.File.ReadStreamingError!void {
+    const self: *Tty = @ptrCast(@alignCast(ptr));
+    var handles = [_]std.posix.pollfd{
+        .{ .fd = self.in_handle, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = self.input_stop[0], .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    _ = std.posix.poll(&handles, -1) catch return error.InputOutput;
+    if (handles[1].revents != 0) return error.Canceled;
+}
+
+fn stopInput(ptr: *anyopaque) void {
+    const self: *Tty = @ptrCast(@alignCast(ptr));
+    writeHandle(self.input_stop[1], "1");
 }
 
 fn read(ptr: *anyopaque, buffer: []u8) std.Io.File.ReadStreamingError!usize {
@@ -295,12 +320,18 @@ test "read returns the waiting bytes, and a closed input ends the stream" {
     const handles = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.posix.system.close(handles[0]);
     tty.in_handle = handles[0];
+    tty.input_stop = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer tty.closeInputStop();
     var buffer: [8]u8 = undefined;
     _ = std.posix.system.write(handles[1], "xy", 2);
+    try tty.device().waitInput();
     try std.testing.expectEqual(@as(usize, 2), try tty.device().read(&buffer));
     try std.testing.expectEqualStrings("xy", buffer[0..2]);
     _ = std.posix.system.close(handles[1]);
+    try tty.device().waitInput();
     try std.testing.expectError(error.EndOfStream, tty.device().read(&buffer));
+    tty.device().stopInput();
+    try std.testing.expectError(error.Canceled, tty.device().waitInput());
 }
 
 const TestControl = struct {

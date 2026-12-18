@@ -66,8 +66,9 @@ const keys_head =
 const keys_tail =
     \\
     \\Esc, Ctrl+C, and Ctrl+D end only the innermost step, page, sign-in, model fetch, or turn,
-    \\and the draft stays. Ctrl+C first clears a draft in the editor. At the prompt, Ctrl+D quits
-    \\Drinky, and a quick second Ctrl+C quits too. A quit discards the draft.
+    \\and the draft stays. Ctrl+C first clears an editable draft. At the prompt, Ctrl+D or two
+    \\quick consecutive presses of Ctrl+C quit Drinky. A quit discards the draft.
+    \\Drinky ignores input that it reads during a quit attempt, even if the attempt fails.
     \\
     \\When a key press has another meaning, Drinky warns first, and a second press of the same key
     \\confirms. Examples are Ctrl+D with a draft at the prompt, Ctrl+D right after a Ctrl+D that
@@ -88,8 +89,9 @@ const keys_tail =
     \\- After a canceled turn, Ctrl+N removes the turn from the conversation. Its line and each
     \\  message that joined it return to the editor. Tool changes stay. A canceled retry offers no
     \\  removal.
-    \\- Ctrl+K stops only a running `bash` command. The model receives the output
-    \\  so far and a note of the stop, and the turn continues.
+    \\- Ctrl+K stops only the `bash` command that Drinky shows. If the command is not visible or
+    \\  already ended, Ctrl+K does nothing. After a stop, the model receives the output so far
+    \\  and a note of the stop. The turn continues.
     \\
 ;
 
@@ -107,6 +109,7 @@ const sign_in = std.fmt.comptimePrint(
     \\
     \\A pick of an account with a key opens the key step, and the editor holds the saved key.
     \\Enter saves a new or changed key after a successful check, and then opens the model step.
+    \\During the check, the key is read-only. Esc, Ctrl+C, and Ctrl+D cancel only the check.
     \\Enter on an empty editor warns first and removes the saved key on the second press.
     \\
     \\A pick of `{[account]s}` lists the servers of `{[servers]s}` first. `{[logout]s}` and
@@ -174,7 +177,9 @@ const command_line_section = std.fmt.comptimePrint(
     \\`--effort` flag takes {[levels]s}.
     \\Drinky uses the nearest level that the model takes. A failure goes to stderr, and the exit
     \\code is then 1. A run that stops at a limit also fails, but its last reply text still
-    \\reaches stdout. {[stop_signal]s} stops the running `bash` command of a run.
+    \\reaches stdout. {[stop_signal]s} stops the running `bash` command of a standalone run.
+    \\Drinky reserves `{[report_pipe]s}` and `{[stop_pipe]s}` for subagent reports and command
+    \\stops. Do not set these variables.
     \\
     \\Each `bash` command gets these environment variables:
     \\
@@ -187,8 +192,8 @@ const command_line_section = std.fmt.comptimePrint(
     \\
     \\Each `bash` command and the browser of a sign-in start without `{[token]s}`.
     \\
-    \\On SIGHUP and SIGTERM, Drinky stops every process that it finds in the process tree of each
-    \\running command and subagent. A signal that the parent process ignores stays ignored, for
+    \\On {[termination_signals]s}, Drinky stops every process that it finds in the process tree
+    \\of each command and subagent. A signal that the parent process ignores stays ignored, for
     \\example SIGHUP under `nohup`.
     \\
 , .{
@@ -200,7 +205,18 @@ const command_line_section = std.fmt.comptimePrint(
     .levels = application.support.effort_levels,
     .mode_flags = command_line.mode_flags,
     .read_only_tools = read_only_tools,
+    .termination_signals = signals: {
+        var names: []const u8 = "";
+        for (reference.termination_signals, 0..) |signal, index| {
+            if (index != 0) names = names ++ ", ";
+            if (index + 1 == reference.termination_signals.len) names = names ++ "or ";
+            names = names ++ "SIG" ++ @tagName(signal);
+        }
+        break :signals names;
+    },
     .stop_signal = "SIG" ++ @tagName(application.support.stop_signal),
+    .report_pipe = application.report_environment,
+    .stop_pipe = application.support.stop_environment,
     .model = application.support.environment.model,
     .effort = application.support.environment.effort,
     .bash = application.support.environment.bash,
@@ -228,6 +244,8 @@ const program_resume_section = std.fmt.comptimePrint(
     \\- A resume returns the conversation, the waiting messages, and the last saved draft. Drinky
     \\  saves the draft after a pause in typing, and not during a sign-in.
     \\- A turn that the restart stopped ends as a failed turn, so Ctrl+N continues the work.
+    \\  A tool call can change files before Drinky saves its result. Drinky warns before a rewind
+    \\  that drops a call with possible file changes.
     \\
 , .{
     .token = program_resume.token_variable,

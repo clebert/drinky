@@ -73,11 +73,13 @@ device: terminal.Device,
 controller: *application.Controller,
 screen: Screen,
 input: terminal.Input,
+input_context: InputContext = .{},
+input_mutex: std.Io.Mutex = .init,
+partial_command_id: ?u64 = null,
 work: application.State.Work = .idle,
 offer: application.State.Offer = .none,
-running: bool = false,
 dirty: bool = false,
-ctrl_c_ms_last: i64 = -reference.repeat_window_ms,
+ctrl_c_ms_last: ?i64 = null,
 ctrl_d_ms_last: i64 = -reference.repeat_window_ms,
 waiting_end_ms: i64 = -reference.repeat_window_ms,
 escape: ?PendingEscape = null,
@@ -134,16 +136,21 @@ pub const ResumeOwner = struct {
     token: []const u8,
     executable: [:0]const u8,
 };
+const Batch = enum { idle, ticked, disconnected };
+
+const InputContext = struct { epoch: u64 = 0, command_id: ?u64 = null };
+
 const UiEvent = union(enum) {
-    keys: []u8,
+    keys: struct { bytes: []u8, context: InputContext },
     mail: application.Mail,
     tick: u64,
     resize,
+    disconnected,
     fn deinit(self: *const UiEvent, gpa: std.mem.Allocator) void {
         switch (self.*) {
-            .keys => |bytes| gpa.free(bytes),
+            .keys => |keys| gpa.free(keys.bytes),
             .mail => |*mail| mail.deinit(gpa),
-            .tick, .resize => {},
+            .tick, .resize, .disconnected => {},
         }
     }
 };
@@ -364,6 +371,7 @@ pub fn deinit(self: *App) void {
     self.input.deinit();
 }
 pub fn run(self: *App) !void {
+    defer self.stopTasks();
     defer self.prepareTerminalExit();
     try self.refresh();
     try self.reportProgramStatus();
@@ -371,8 +379,6 @@ pub fn run(self: *App) !void {
     try self.keepInterface(.at_once);
     self.frame_grid = .reset(self.nowNs());
 
-    self.running = true;
-    defer self.stopTasks();
     self.input_future = try self.io.concurrent(readInput, .{self});
     self.resize_future = try self.io.concurrent(readResize, .{self});
 
@@ -380,7 +386,14 @@ pub fn run(self: *App) !void {
 }
 
 fn prepareTerminalExit(self: *App) void {
-    self.endSession();
+    if (self.quitting) {
+        self.clearResume() catch {};
+    } else {
+        self.keepInterface(.at_once) catch application.support.outOfMemory();
+        while (self.controller.savePending()) {
+            self.finishEvent(self.queue.getOne(self.io) catch break);
+        }
+    }
     self.device.setAlternateScreen(false) catch return;
     self.screen.parkCursor() catch {};
     if (self.program_status == null) return;
@@ -406,15 +419,6 @@ fn resumeOwner(self: *App, owner: *const ResumeOwner) program_resume.Owner {
         .pid = std.posix.system.getpid(),
         .time_s = std.Io.Timestamp.now(self.io, .real).toSeconds(),
     };
-}
-
-fn endSession(self: *App) void {
-    if (!self.quitting) {
-        self.keepInterface(.at_once) catch application.support.outOfMemory();
-        return;
-    }
-    _ = self.controller.submit(&.end_session);
-    self.clearResume() catch {};
 }
 
 fn clearResume(self: *App) std.Io.Writer.Error!void {
@@ -493,6 +497,7 @@ fn unseenOfTurn(ended: *const application.Event.TurnEnd) ?Unseen {
 
 fn stopTasks(self: *App) void {
     self.stopQueue();
+    if (self.input_future != null) self.device.stopInput();
     self.cancelFuture(&self.input_future);
     self.cancelFuture(&self.resize_future);
     self.cancelTick();
@@ -526,18 +531,20 @@ fn drainQueue(self: *App) void {
 
 fn runLoop(self: *App) !void {
     var batch: [queue_capacity]UiEvent = undefined;
-    while (self.running) {
+    while (true) {
         const count = self.queue.get(self.io, &batch, 1) catch |err| switch (err) {
             error.Closed, error.Canceled => break,
         };
-        const ticked = try self.applyBatch(batch[0..count]);
-        try self.flushEscape();
+        const result = try self.applyBatch(batch[0..count]);
+        if (result == .disconnected) return;
+        if (!self.quitting) try self.flushEscape();
         self.herdr.sync(if (self.working())
             .working
         else if (self.offer == .retry) .blocked else .idle);
         try self.reportProgramStatus();
+        if (self.quitting) return;
         try self.keepInterface(.{ .after_typing = self.nowMs() });
-        if (ticked) {
+        if (result == .ticked) {
             const woke = self.awaitTick() == .wake;
             self.expireNotice();
             const activity_changed = self.screen.advanceFrame();
@@ -630,35 +637,60 @@ fn readResize(self: *App) void {
     }
 }
 
+fn replaceInputContext(self: *App, context: InputContext) void {
+    self.input_mutex.lockUncancelable(self.io);
+    defer self.input_mutex.unlock(self.io);
+    self.input_context = context;
+}
+
 fn readInput(self: *App) void {
     var buffer: [4096]u8 = undefined;
     while (true) {
-        const count = self.device.read(&buffer) catch |err| switch (err) {
+        const event = self.readKeys(&buffer) catch |err| switch (err) {
             error.Canceled => return,
             else => {
-                self.stopQueue();
+                self.queue.putOne(self.io, .disconnected) catch {};
                 return;
             },
         };
-        const copy = self.gpa.dupe(u8, buffer[0..count]) catch application.support.outOfMemory();
-        self.queue.putOne(self.io, .{ .keys = copy }) catch {
-            self.gpa.free(copy);
+        self.queue.putOne(self.io, event) catch {
+            event.deinit(self.gpa);
             return;
         };
     }
 }
 
-fn handleKeys(self: *App, bytes: []const u8) !void {
-    try self.input.feed(bytes);
+fn readKeys(self: *App, buffer: []u8) std.Io.File.ReadStreamingError!UiEvent {
+    try self.device.waitInput();
+    try self.input_mutex.lock(self.io);
+    defer self.input_mutex.unlock(self.io);
+    const count = try self.device.read(buffer);
+    return self.keyEvent(buffer[0..count]) catch application.support.outOfMemory();
+}
+
+fn keyEvent(self: *const App, bytes: []const u8) error{OutOfMemory}!UiEvent {
+    return .{ .keys = .{ .bytes = try self.gpa.dupe(u8, bytes), .context = self.input_context } };
+}
+
+fn handleKeys(self: *App, keys: *const @FieldType(UiEvent, "keys")) !void {
+    const command_id = keys.context.command_id;
+    var target = if (self.input.hasPending() and self.partial_command_id != command_id)
+        null
+    else
+        command_id;
+    try self.input.feed(keys.bytes);
     while (self.input.next()) |event| {
         const before = std.meta.activeTag(self.mode());
-        try self.handleKey(&event);
+        try self.handleKey(&event, target);
+        target = command_id;
+        if (self.quitting) return;
         try self.settle();
         if (before != std.meta.activeTag(self.mode()) and exitOf(&event) != null) {
             while (self.input.next()) |_| {}
             break;
         }
     }
+    self.partial_command_id = target;
     self.escape = if (self.input.pendingEscape())
         .{ .deadline_ms = self.nowMs() + escape_wait_ms, .mode = self.mode() }
     else
@@ -701,7 +733,7 @@ fn flushEscape(self: *App) !void {
     if (!self.input.takeEscape()) return;
     if (!std.meta.eql(pending.mode, self.mode())) return;
     self.dirty = true;
-    try self.handleKey(&.escape);
+    try self.handleKey(&.escape, null);
     try self.settle();
 }
 
@@ -753,6 +785,7 @@ fn clearDraft(self: *App) void {
 
 fn prependDraft(self: *App, text: []const u8) !void {
     try self.screen.editor.prependText(text);
+    self.kept = null;
 }
 
 fn returnDraft(self: *App, texts: []const []const u8) error{OutOfMemory}!void {
@@ -797,26 +830,23 @@ fn editKey(self: *App, event: *const terminal.Input.Key) !bool {
 
 fn clearOrQuit(self: *App) void {
     const now = self.nowMs();
-    if (now - self.ctrl_c_ms_last < reference.repeat_window_ms) {
-        self.quit();
-    } else {
-        self.clearDraft();
-        self.ctrl_c_ms_last = now;
+    if (self.ctrl_c_ms_last) |last| {
+        if (now - last < reference.repeat_window_ms) return self.quit();
     }
+    self.clearDraft();
+    self.ctrl_c_ms_last = now;
 }
 
 fn quit(self: *App) void {
-    self.running = false;
+    self.ctrl_c_ms_last = null;
+    self.confirmation = null;
     self.quitting = true;
 }
 
 fn quitOrWarn(self: *App) !void {
     const draft = !self.draftEmpty();
     const recent_exit = self.nowMs() - self.ctrl_d_ms_last < reference.repeat_window_ms;
-    if (self.armed(.quit) or (!draft and !recent_exit)) {
-        self.quit();
-        return;
-    }
+    if (self.armed(.quit) or (!draft and !recent_exit)) return self.quit();
     if (draft) {
         try self.reportNotice(
             .warning,
@@ -840,6 +870,11 @@ fn refresh(self: *App) !void {
     const time = self.screenTime();
     try self.screen.paint(size, time, &self.caption());
     self.painted_boot_ms = time.boot_ms;
+    const shown = self.screen.shownCommandId();
+    if (shown != self.input_context.command_id) self.replaceInputContext(.{
+        .epoch = self.input_context.epoch,
+        .command_id = shown,
+    });
 }
 
 fn screenTime(self: *App) Screen.Time {
@@ -898,23 +933,34 @@ fn waitingOf(work: *const application.State.Work) usize {
         .idle, .sign_in, .sign_out, .fetch => 0,
     };
 }
-fn applyBatch(self: *App, events: []const UiEvent) !bool {
+
+fn finishEvent(self: *App, event: UiEvent) void {
+    if (event == .mail) self.controller.receive(event.mail) else event.deinit(self.gpa);
+}
+
+fn applyBatch(self: *App, events: []const UiEvent) !Batch {
     var applied_count: usize = 0;
-    errdefer for (events[applied_count..]) |*event| event.deinit(self.gpa);
-    var ticked = false;
+    errdefer for (events[applied_count..]) |event| self.finishEvent(event);
+    var result: Batch = .idle;
     for (events) |event| {
         applied_count += 1;
         switch (event) {
             .tick => |id| if (self.tick) |*tick| {
-                ticked = ticked or tick.id == id;
+                if (tick.id == id and result != .disconnected) result = .ticked;
             },
             .resize => self.dirty = true,
-            .keys => |bytes| {
-                defer self.gpa.free(bytes);
+            .disconnected => result = .disconnected,
+            .keys => |*keys| {
+                defer self.gpa.free(keys.bytes);
+                if (self.quitting or keys.context.epoch != self.input_context.epoch) {
+                    try self.input.feed(keys.bytes);
+                    self.input.discard();
+                    continue;
+                }
                 self.dirty = true;
                 self.unseen = null;
                 _ = self.controller.submit(&.refresh_project);
-                try self.handleKeys(bytes);
+                try self.handleKeys(keys);
             },
             .mail => |mail| {
                 self.controller.receive(mail);
@@ -922,7 +968,19 @@ fn applyBatch(self: *App, events: []const UiEvent) !bool {
             },
         }
     }
-    return ticked;
+    if (self.quitting and !self.controller.submit(&.end_session).accepted()) {
+        self.quitting = false;
+        self.replaceInputContext(.{ .epoch = self.input_context.epoch +% 1 });
+        self.input.discard();
+        self.escape = null;
+        try self.settle();
+        try self.reportNotice(
+            .failure,
+            "Drinky could not quit. Check the session file and try again.",
+            .{},
+        );
+    }
+    return result;
 }
 fn applyEvent(self: *App, event: *const application.Event) !void {
     if (Screen.changeOf(event)) |*change| try self.screen.applyChange(change);
@@ -1100,7 +1158,6 @@ fn submit(self: *App) !void {
     defer self.gpa.free(text);
     switch (self.mode()) {
         .sign_in => |sign_in| {
-            if (self.key_step != null) return;
             const response = try self.send(&.{ .submit_callback = .{
                 .operation = sign_in.operation,
                 .line = text,
@@ -1487,7 +1544,8 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
     const current = self.mode();
     if (exit == .ctrl_d and current != .prompt) self.ctrl_d_ms_last = self.nowMs();
     const editing = switch (current) {
-        .prompt, .turn, .sign_in, .sign_out, .key => true,
+        .prompt, .turn, .sign_out, .key => true,
+        .sign_in => self.key_step == null,
         .picker, .picker_fetch, .page => false,
     };
     if (exit == .ctrl_c and editing and !self.draftEmpty()) {
@@ -1526,7 +1584,8 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
         .page => self.screen.closePage(),
     }
 }
-fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
+fn handleKey(self: *App, event: *const terminal.Input.Key, command_id: ?u64) !void {
+    if (exitOf(event) != .ctrl_c or self.mode() != .prompt) self.ctrl_c_ms_last = null;
     const wheel = event.* == .wheel_up or event.* == .wheel_down;
     if (wheel and self.mode() != .picker) return;
     self.disarm(event);
@@ -1535,6 +1594,7 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
     if (notice_shown and self.confirmation == null)
         _ = self.controller.submit(&.{ .dismiss_notice = self.screen.notice_id });
     if (exitOf(event)) |exit| return self.handleExit(exit, notice_shown);
+    if (self.work == .sign_in and self.key_step != null) return;
     switch (self.mode()) {
         .prompt, .turn, .sign_in, .key => {
             if (try self.editKey(event)) return;
@@ -1548,8 +1608,12 @@ fn handleKey(self: *App, event: *const terminal.Input.Key) !void {
                         .picker, .picker_fetch, .page, .sign_out => unreachable,
                     },
                     'k' => switch (self.mode()) {
-                        .turn => |operation| if (self.screen.showsCommand(self.nowMs())) {
-                            _ = try self.send(&.{ .stop_command = operation });
+                        .turn => |operation| if (command_id) |id| {
+                            if (self.screen.shownCommandId() != id) return;
+                            _ = try self.send(&.{ .stop_command = .{
+                                .operation = operation,
+                                .command_id = id,
+                            } });
                         },
                         .prompt, .sign_in, .key => {},
                         .picker, .picker_fetch, .page, .sign_out => unreachable,
@@ -2962,6 +3026,77 @@ test "the Bash row offers a stop after a short delay, and Ctrl+K stops only the 
     try expectRequested(&rig, "Also.");
 }
 
+test "a queued Ctrl+K cannot stop a command first shown after the read" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first = try std.mem.replaceOwned(
+        u8,
+        gpa,
+        sleep_call_stream,
+        "sleep 600",
+        "echo ready; kill -STOP $$",
+    );
+    defer gpa.free(first);
+    const script = try gpa.print("cd .zig-cache/tmp/{s} && mkfifo gate && echo ready && " ++
+        "read -r word <gate && echo $word", .{tmp.sub_path});
+    defer gpa.free(script);
+    const second = try std.mem.replaceOwned(u8, gpa, sleep_call_stream, "sleep 600", script);
+    defer gpa.free(second);
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .replies = &.{
+            .{ .body = first }, .{ .body = second }, .{ .body = providers.testing.reply_stream },
+        },
+    });
+    defer rig.deinit();
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("check\r")});
+    try waitBashOutput(&rig);
+    try rig.app.refresh();
+    const previous = rig.app.screen.shownCommandId().?;
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("\x0b")});
+    try waitBashOutput(&rig);
+    const io = rig.clock.io();
+    rig.app.input_future = try io.concurrent(readInput, .{&rig.app});
+    defer rig.app.stopTasks();
+    try rig.keys("x\x0b\x1b[10");
+    try rig.app.refresh();
+    try std.testing.expect(rig.app.screen.shownCommandId().? != previous);
+    try rig.keys("7;5uy");
+    var queued: [queue_capacity]UiEvent = undefined;
+    const count = try rig.app.queue.get(io, &queued, 0);
+    _ = try rig.app.applyBatch(queued[0..count]);
+    try std.testing.expectEqualStrings("xy", rig.app.screen.editor.visible());
+    const gate = try tmp.dir.openFile(std.testing.io, "gate", .{ .mode = .read_write });
+    defer gate.close(std.testing.io);
+    try gate.writeStreamingAll(std.testing.io, "completed\n");
+    for (0..queue_capacity) |_| {
+        if (rig.app.work == .idle) break;
+        _ = try rig.app.applyBatch(&.{try rig.app.queue.getOne(rig.clock.io())});
+    } else return error.TestExpectedTurnEnd;
+    try expectRequested(&rig, "ready\\ncompleted");
+}
+
+fn waitBashOutput(rig: *Rig) !void {
+    for (0..queue_capacity) |_| {
+        const event = try rig.app.queue.getOne(rig.clock.io());
+        const ready = event == .mail and event.mail == .session and
+            event.mail.session == .tool_progress and
+            event.mail.session.tool_progress.progress == .bash and
+            event.mail.session.tool_progress.progress.bash.output_bytes > 0;
+        _ = try rig.app.applyBatch(&.{event});
+        if (rig.app.work == .idle) return error.TestExpectedCommand;
+        if (ready) {
+            rig.clock.advance(reference.command_stop_delay_ms);
+            return;
+        }
+    }
+    return error.TestExpectedCommand;
+}
+
 test "a picker turns on mouse reports, rotates on a wheel step, and ends the reports on Esc" {
     var rig: Rig = undefined;
     try rig.init(&.{
@@ -4043,7 +4178,7 @@ test "the key step keeps the draft aside and returns it when the step ends" {
     try rig.waitFor(&.{ .{ .absent = xai_key_caption }, .{ .editor = "draft" } });
 }
 
-test "the key step checks a new key, keeps a refused key, and closes on Esc" {
+test "the key check locks edits, and the key step keeps a refused key until Esc" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
@@ -4056,9 +4191,10 @@ test "the key step checks a new key, keeps a refused key, and closes on Esc" {
     try rig.waitFor(&.{.{ .editor = "" }});
     try rig.keys("\r");
     try rig.waitFor(&.{ .{ .text = xai_key_caption }, .{ .editor = "" } });
-    try rig.keys("xai-bad\r");
+    try rig.keys("xai-bad\rmore");
     try stall.reached.wait(std.testing.io);
     try rig.waitFor(&.{.{ .text = "Sign in: xai · Esc: Cancel" }});
+    try rig.expectSees(&.{.{ .editor = "xai-bad" }});
     try rig.keys("\x1b");
     try rig.waitFor(&.{
         .{ .status = "You canceled the key check." },
@@ -4239,6 +4375,15 @@ test "an exit key that closes a page drops the rest of its read" {
     try rig.waitFor(&.{ .{ .alternate_screen = false }, .{ .editor = "" } });
     try rig.keys("abc");
     try rig.waitFor(&.{.{ .editor = "abc" }});
+}
+
+test "an edit between two quick presses of Ctrl+C prevents a quit" {
+    var rig: Rig = undefined;
+    try rig.init(&.{ .start = false, .keys = &.{.{ "openai", "sk-openai" }} });
+    defer rig.deinit();
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("first\x03next\x03")});
+    try std.testing.expect(!rig.app.quitting);
+    try std.testing.expect(rig.app.draftEmpty());
 }
 
 test "Ctrl+C clears the draft, and a second Ctrl+C at once quits" {
@@ -4473,7 +4618,7 @@ fn expectLogoutBatch(
     hold.released.set(io);
     _ = try rig.app.applyBatch(&.{
         try rig.app.queue.getOne(rig.clock.io()),
-        .{ .keys = try std.testing.allocator.dupe(u8, "x") },
+        try rig.app.keyEvent("x"),
     });
     try std.testing.expect(rig.app.work == .idle);
     try rig.app.refresh();
@@ -4957,6 +5102,40 @@ test "a retained session reports the new file after /new, and a quit clears it a
         try std.Io.Dir.cwd().access(std.testing.io, path, .{});
 }
 
+test "a disconnect before the first checkpoint keeps the prompt and the waiting message" {
+    const gpa = std.testing.allocator;
+    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .config = application.testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{.{ .stall = &stall }},
+    });
+    defer rig.deinit();
+    defer rig.app.stopTasks();
+    try rig.app.queue.putOne(rig.clock.io(), try rig.app.keyEvent("Task.\rAlso this.\r"));
+    rig.device.close();
+    rig.app.readInput();
+    try rig.app.runLoop();
+    rig.app.prepareTerminalExit();
+    const path = rig.app.controller.resumeFile().?;
+    const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, gpa, .unlimited);
+    defer gpa.free(saved);
+    var resumed: Rig = undefined;
+    try resumed.init(&.{
+        .start = false,
+        .files = &.{.{ ".drinky/copy.json", saved }},
+        .saving = .{ .@"resume" = ".drinky/copy.json" },
+    });
+    defer resumed.deinit();
+    try std.testing.expectEqualStrings("Task.", resumed.app.controller.listTurns()[0].prompt);
+    try std.testing.expectEqualStrings("Also this.", resumed.app.screen.editor.visible());
+    try std.testing.expect(resumed.app.offer == .retry);
+}
+
 test "a closed input keeps the session, its draft, and raw scrollback for a resume" {
     const gpa = std.testing.allocator;
     const sub_path = ".drinky/sessions/0123456789abcdef.json";
@@ -5063,6 +5242,214 @@ test "a typed draft is due one second after the last key press" {
     try std.testing.expectEqual(@as(i64, 700 + draft_delay_ms), later.deadline_ms);
 }
 
+test "a refused quit reports a newly available resume path before the next input" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .config = "{\"session\":{\"resume\":true,\"retain\":true}}",
+        .files = &.{.{ ".drinky/sessions", "blocker" }},
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .saving = .resumable,
+        .resume_owner = test_owner,
+    });
+    defer rig.deinit();
+    try rig.app.reportResume();
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("Task.\r")});
+    for (0..queue_capacity) |_| {
+        if (rig.app.work == .idle) break;
+        _ = try rig.app.applyBatch(&.{try rig.app.queue.getOne(rig.clock.io())});
+    } else return error.TestExpectedTurnEnd;
+    try std.testing.expect(rig.app.controller.resumeFile() == null);
+    try rig.tmp.dir.deleteFile(std.testing.io, ".drinky/sessions");
+    const rename = rig.clock.vtable.dirRename;
+    rig.clock.vtable.dirRename = application.testing.refuseRename;
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("\x04")});
+    rig.clock.vtable.dirRename = rename;
+    try std.testing.expect(!rig.app.quitting);
+    const path = rig.app.controller.resumeFile().?;
+    var reports = try resumeReports(gpa, &rig);
+    defer releaseReports(gpa, &reports);
+    try std.testing.expectEqual(2, reports.items.len);
+    try testing.expectContains(reports.items[0], ":clear=1:");
+    const reported = try reportedArgument(gpa, reports.items[1], 2);
+    defer gpa.free(reported);
+    try std.testing.expectEqualStrings(path, reported);
+}
+
+test "a refused quit keeps the prompt and the draft until storage recovers" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .config = application.testing.config_resume,
+        .saving = .resumable,
+    });
+    defer rig.deinit();
+    const gpa = std.testing.allocator;
+    const path = try gpa.dupe(u8, rig.app.controller.resumeFile().?);
+    defer gpa.free(path);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(std.testing.io, path);
+    _ = try rig.app.applyBatch(&.{
+        try rig.app.keyEvent("private\x04\x04more"),
+        try rig.app.keyEvent("later"),
+    });
+    try std.testing.expect(!rig.app.quitting);
+    try rig.app.refresh();
+    try rig.expectSees(&.{ .{ .editor = "private" }, .{ .text = "Drinky could not save" } });
+    try cwd.deleteTree(std.testing.io, path);
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("\x04\x04")});
+    try std.testing.expect(rig.app.quitting);
+}
+
+test "a refused quit ignores Enter read during deletion and accepts the next edit" {
+    const Refusal = struct {
+        fn delete(
+            userdata: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+        ) std.Io.Dir.DeleteFileError!void {
+            const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+            const clock: *testing.Clock = @fieldParentPtr("threaded", threaded);
+            const rig: *Rig = @alignCast(@fieldParentPtr("clock", clock));
+            rig.keys("\r") catch unreachable;
+            return error.AccessDenied;
+        }
+    };
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .config = application.testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+    });
+    defer rig.deinit();
+    const io = rig.clock.io();
+    rig.app.input_future = try io.concurrent(readInput, .{&rig.app});
+    defer rig.app.stopTasks();
+    {
+        const delete = rig.clock.vtable.dirDeleteFile;
+        defer rig.clock.vtable.dirDeleteFile = delete;
+        rig.clock.vtable.dirDeleteFile = Refusal.delete;
+        rig.clock.refuse_concurrency.store(true, .release);
+        defer rig.clock.refuse_concurrency.store(false, .release);
+        _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("private\x04\x04")});
+    }
+    try std.testing.expect(!rig.app.quitting);
+    try rig.keys("x");
+    rig.device.close();
+    try rig.app.runLoop();
+    try std.testing.expectEqual(0, rig.app.controller.listTurns().len);
+    try std.testing.expectEqualStrings("privatex", rig.app.screen.editor.visible());
+}
+
+test "a read that returns late after a refused quit cannot submit the draft" {
+    const Delayed = struct {
+        var deleting: std.Io.Event = .unset;
+        var acquired: std.Io.Event = .unset;
+        var resume_read: std.Io.Event = .unset;
+
+        fn waitInput(ptr: *anyopaque) std.Io.File.ReadStreamingError!void {
+            const device: *terminal.testing.FakeDevice = @ptrCast(@alignCast(ptr));
+            if (acquired.isSet()) return device.device().waitInput();
+            try deleting.wait(device.io);
+        }
+
+        fn wait(userdata: ?*anyopaque, pointer: *const u32, expected: u32) void {
+            if (acquired.isSet()) resume_read.set(std.testing.io);
+            Rig.waitUncancelable(userdata, pointer, expected);
+        }
+
+        fn read(ptr: *anyopaque, buffer: []u8) std.Io.File.ReadStreamingError!usize {
+            const device: *terminal.testing.FakeDevice = @ptrCast(@alignCast(ptr));
+            if (acquired.isSet()) return device.device().read(buffer);
+            buffer[0] = '\r';
+            acquired.set(device.io);
+            resume_read.wait(device.io) catch device.io.recancel();
+            return 1;
+        }
+
+        fn delete(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+        ) std.Io.Dir.DeleteFileError!void {
+            deleting.set(std.testing.io);
+            try acquired.wait(std.testing.io);
+            return error.AccessDenied;
+        }
+    };
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .config = application.testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+    });
+    defer rig.deinit();
+    var device = rig.app.device.vtable.*;
+    device.waitInput = Delayed.waitInput;
+    device.read = Delayed.read;
+    rig.app.device.vtable = &device;
+    rig.clock.vtable.futexWaitUncancelable = Delayed.wait;
+    rig.clock.vtable.dirDeleteFile = Delayed.delete;
+    rig.app.input_future = try rig.clock.io().concurrent(readInput, .{&rig.app});
+    defer rig.app.stopTasks();
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("private\x04\x04")});
+    try std.testing.expect(!rig.app.quitting);
+    Delayed.resume_read.set(std.testing.io);
+    try rig.keys("x");
+    rig.device.close();
+    try rig.app.runLoop();
+    try std.testing.expectEqual(0, rig.app.controller.listTurns().len);
+    try std.testing.expectEqualStrings("privatex", rig.app.screen.editor.visible());
+}
+
+test "a refused quit cannot turn a split paste into a submission" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .config = application.testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+    });
+    defer rig.deinit();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, rig.app.controller.resumeFile().?);
+    const first = "private\x04\x04" ++ terminal.escape.paste_begin ++ "pasted";
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent(first)});
+    try std.testing.expect(!rig.app.quitting);
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("\rtext" ++ terminal.escape.paste_end)});
+    try std.testing.expectEqual(0, rig.app.controller.listTurns().len);
+    try std.testing.expectEqualStrings("private", rig.app.screen.editor.visible());
+}
+
+test "a confirmed quit ignores Enter in the same read and later keys in the batch" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+    });
+    defer rig.deinit();
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("private\x04")});
+    try std.testing.expect(rig.app.armed(.quit));
+    _ = try rig.app.applyBatch(&.{
+        try rig.app.keyEvent("\x04\r"),
+        try rig.app.keyEvent("later\r"),
+    });
+    try std.testing.expect(rig.app.quitting);
+    try std.testing.expectEqual(0, rig.app.controller.listTurns().len);
+}
+
 test "Ctrl+D at an empty prompt ends the run" {
     var rig: Rig = undefined;
     try rig.init(&.{ .keys = &.{.{ "openai", "sk-openai" }} });
@@ -5091,17 +5478,17 @@ test "vertical movement uses the resized width before the next frame" {
         .window = .{ .columns = 8, .rows = 24 },
     });
     defer rig.deinit();
-    try rig.app.handleKeys("abcdef");
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("abcdef")});
     try rig.app.refresh();
     rig.device.window.columns = 4;
     _ = try rig.app.applyBatch(&.{
         .resize,
-        .{ .keys = try std.testing.allocator.dupe(u8, "\x1b[Ax") },
+        try rig.app.keyEvent("\x1b[Ax"),
     });
     try std.testing.expectEqualStrings("abxcdef", rig.app.screen.editor.visible());
 
     rig.device.window.columns = 0;
-    try rig.app.handleKeys("\x1b[By");
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("\x1b[By")});
     try std.testing.expectEqualStrings("abxcydef", rig.app.screen.editor.visible());
 }
 

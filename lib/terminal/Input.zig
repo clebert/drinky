@@ -8,6 +8,7 @@ gpa: std.mem.Allocator,
 pending: std.ArrayList(u8),
 start: usize,
 in_paste: bool,
+discarding: bool = false,
 
 pub const Key = union(enum) {
     char: u21,
@@ -64,8 +65,12 @@ pub fn feed(self: *Input, bytes: []const u8) !void {
     try self.pending.appendSlice(self.gpa, bytes);
 }
 
+pub fn hasPending(self: *const Input) bool {
+    return self.start < self.pending.items.len;
+}
+
 pub fn pendingEscape(self: *const Input) bool {
-    if (self.in_paste) return false;
+    if (self.in_paste or self.discarding) return false;
     const data = self.pending.items[self.start..];
     return data.len == 1 and data[0] == escape_start;
 }
@@ -76,22 +81,33 @@ pub fn takeEscape(self: *Input) bool {
     return true;
 }
 
+pub fn discard(self: *Input) void {
+    while (self.next()) |_| {}
+    self.discarding = self.in_paste or self.start < self.pending.items.len;
+}
+
 pub fn next(self: *Input) ?Key {
     while (self.start < self.pending.items.len) {
         const data = self.pending.items[self.start..];
-        const decoded = (if (self.in_paste) decodePasteBody(data) else decode(data)) orelse
-            return null;
+        const decoded = (if (self.in_paste)
+            decodePasteBody(data)
+        else
+            decode(data, self.discarding)) orelse return null;
         self.in_paste = decoded.in_paste;
         self.start += decoded.consumed;
+        if (self.discarding) {
+            self.discarding = decoded.in_paste;
+            continue;
+        }
         if (decoded.key) |key| return key;
     }
     return null;
 }
 
-fn decode(data: []const u8) ?Decoded {
+fn decode(data: []const u8, discarding: bool) ?Decoded {
     const byte = data[0];
     switch (byte) {
-        escape_start => return decodeEscape(data),
+        escape_start => return decodeEscape(data, discarding),
         '\r' => return .{ .key = .enter, .consumed = 1 },
         '\t' => return .{ .key = .tab, .consumed = 1 },
         0x08, 0x7f => return .{ .key = .backspace, .consumed = 1 },
@@ -114,8 +130,9 @@ fn decode(data: []const u8) ?Decoded {
     }
 }
 
-fn decodeEscape(data: []const u8) ?Decoded {
+fn decodeEscape(data: []const u8, discarding: bool) ?Decoded {
     if (data.len < 2) return null;
+    if (discarding and data[1] != '[') return .{ .key = null, .consumed = 1 };
     switch (data[1]) {
         '[' => return decodeControlSequence(data),
         'O' => {
@@ -447,6 +464,32 @@ test "an unterminated csi past the limit is abandoned as unknown" {
     try input.feed("a");
     try std.testing.expectEqualDeep(Key{ .char = 'a' }, input.next().?);
     try std.testing.expectEqual(@as(?Key, null), input.next());
+}
+
+test "a discarded paste stays discarded across every split and the escape timeout" {
+    const paste = escape.paste_begin ++ "a\rb" ++ escape.paste_end;
+    for (1..paste.len) |split| {
+        var input = Input.init(std.testing.allocator);
+        defer input.deinit();
+        try input.feed(paste[0..split]);
+        input.discard();
+        try std.testing.expect(!input.takeEscape());
+        try input.feed(paste[split..]);
+        try input.feed("x");
+        try std.testing.expectEqualDeep(Key{ .char = 'x' }, input.next().?);
+        try std.testing.expect(input.next() == null);
+    }
+}
+
+test "a discarded escape does not consume a new edit" {
+    var input = Input.init(std.testing.allocator);
+    defer input.deinit();
+    try input.feed("\x1b");
+    input.discard();
+    try std.testing.expect(!input.takeEscape());
+    try input.feed("x");
+    const edited = input.next() orelse return error.MissingKey;
+    try std.testing.expectEqualDeep(Key{ .char = 'x' }, edited);
 }
 
 test "a legacy escape byte waits, then takes effect on its own" {

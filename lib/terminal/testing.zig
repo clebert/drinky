@@ -32,6 +32,7 @@ pub const FakeDevice = struct {
     output: std.Io.Writer,
     keys: std.Io.Queue(u8),
     keys_buffer: [4096]u8,
+    ready_key: u8 = undefined,
     resizes: std.Io.Queue(u8),
     resizes_buffer: [64]u8,
 
@@ -44,6 +45,8 @@ pub const FakeDevice = struct {
     const WaitError = error{ TestDeviceStopped, TestDeviceTimeout };
 
     const vtable: Device.VTable = .{
+        .waitInput = waitInput,
+        .stopInput = stopInput,
         .read = read,
         .waitResize = waitResize,
         .size = size,
@@ -217,23 +220,37 @@ pub const FakeDevice = struct {
         return error.TestDeviceTimeout;
     }
 
-    fn read(ptr: *anyopaque, buffer: []u8) std.Io.File.ReadStreamingError!usize {
+    fn waitInput(ptr: *anyopaque) std.Io.File.ReadStreamingError!void {
         const self: *FakeDevice = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.io);
         self.keys_delivered = self.keys_taken;
         self.notify();
         self.mutex.unlock(self.io);
-        const count = self.keys.get(self.io, buffer, 1) catch |err| {
-            self.stop();
-            return switch (err) {
-                error.Canceled => error.Canceled,
-                error.Closed => error.EndOfStream,
-            };
+        self.ready_key = self.keys.getOne(self.io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Closed => {
+                self.stop();
+                return error.EndOfStream;
+            },
+        };
+    }
+
+    fn stopInput(ptr: *anyopaque) void {
+        const self: *FakeDevice = @ptrCast(@alignCast(ptr));
+        self.close();
+    }
+
+    fn read(ptr: *anyopaque, buffer: []u8) std.Io.File.ReadStreamingError!usize {
+        const self: *FakeDevice = @ptrCast(@alignCast(ptr));
+        buffer[0] = self.ready_key;
+        const rest = self.keys.get(self.io, buffer[1..], 0) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Closed => 0,
         };
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.keys_taken += count;
-        return count;
+        self.keys_taken += 1 + rest;
+        return 1 + rest;
     }
 
     fn waitResize(ptr: *anyopaque) std.Io.File.ReadStreamingError!void {

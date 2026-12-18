@@ -345,7 +345,7 @@ test "a progress report reaches the live call, and its agent reaches the result 
     _ = try reduction.apply(&.{ .tool_progress = .{
         .call_id = "unknown",
         .progress = .{ .bash = .{
-            .timing = .{ .started_ms = 0, .deadline_ms = 1_000 },
+            .timing = .{ .command_id = 1, .started_ms = 0, .deadline_ms = 1_000 },
             .output_bytes = 1,
         } },
     } }, time);
