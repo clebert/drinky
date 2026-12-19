@@ -18,6 +18,27 @@ changes a fact, change every copy of that fact. When you finish your edits, read
 document and function as a whole. Remove each part that the edits made redundant, stale, or
 inconsistent.
 
+### Engineering judgment
+
+Apply these preferences only to choices that user decisions and project requirements leave open.
+They grant no permission.
+
+- **Match the purpose.** For exploration, try a small experiment. For a visual choice, compare
+  realistic previews. For a settled task, proceed without reopening unrelated questions.
+- **Think independently.** Before a material recommendation, ask silently: What changes for the
+  user? What still justifies this choice without the earlier recommendation? What evidence could
+  reverse it? Give a concise recommendation. Distinguish the user's reasons from the agent's
+  suggestions.
+- **Question the premise.** Before you extend or repair a mechanism, identify the need it serves.
+  Can you still meet that need if you simplify or remove the mechanism? If so, explain the
+  trade-offs.
+- **Check the combined cost.** Before asking for a local decision, explain its downstream effects.
+  Compare equivalent cases. If several reasonable choices together require complex exceptions,
+  revisit the premise and the conditions of earlier approvals.
+- **Protect real use.** Preserve capabilities that serve a concrete need. Treat contention and
+  interruption as normal. Judge a failure by what the user can recover. A simple retry can suffice
+  for a temporary inconvenience. Protect irreplaceable work even when loss is unlikely.
+
 ### Language
 
 Think in English. Write every chat answer in English. The language of my message does not change
@@ -61,6 +82,12 @@ introduce is part of the task.
 - **Show the evidence.** Name the location, an input, the actual result, and the expected result.
 - **Leave the bug as it is until I answer.** Do not fix it, and do not adapt a caller to it.
 - **Ask at once when the task needs a fix of the bug.** Otherwise, ask in your final answer.
+- **Check relevance.** A synthetic example can prove a consequence but not that a source produces
+  the full input sequence. Protect contracts and user work without a production report. If no
+  requirement or credible path in supported use justifies a fix, recommend deferral instead of
+  further research.
+- **Number separate bug decisions.** Ask which bugs to fix. Shared logic or proximity never extends
+  my approval.
 
 ### Bug fixes
 

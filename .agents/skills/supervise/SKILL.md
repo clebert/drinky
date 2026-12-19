@@ -1,165 +1,202 @@
 ---
 name: supervise
 description:
-  Supervise a substantial implementation. Delegate the work, check the decisions and require an
-  independent blind review before completion.
+  Delegate implementation and verify the result with independent contract and blind reviews.
 disable-model-invocation: true
 ---
 
 # Supervise
 
-Own the goal, the trade-offs and the decision to stop. Delegate implementation, tests,
-investigations and reviews. Do not write the implementation yourself. Keep one conversation for the
-decisions, not for the contents of the working tree.
+Usage: `/skill:supervise [--nano] <task>`
 
-## Start
+Require a clear instruction. A question alone authorizes no edits. Follow the user and project
+rules. Delegate investigation, implementation, tests and reviews. Never implement directly. The
+required reviews are part of the supervised task. They do not invoke standalone `review`.
 
-Require a clear task. A question alone authorizes no implementation. This workflow includes the
-reviews below. It grants no permission to discard work, change the scope, stage, commit, merge or
-publish. Preserve unrelated work and the index. Follow the user and project instructions.
+Require explicit user authorization for unrelated edits, instruction changes and each Git state
+change. Loading a skill authorizes no commit. Do not create checkpoints, clean up the tree or write
+to a remote. Preserve the index and all existing work.
 
-Read the current defaults:
+## Select the team
+
+Use the Nano team only when the first argument of the user is the literal `--nano`. A mention or a
+quoted example grants no permission. The selection applies to one task.
+
+- **Nano team:** Use `mistral/mistral-5-nano` at `high` for analysis, local edits, tests and focused
+  reviews. Use `max` for stateful edits, difficult traces and disputes. Select the blind reviewer
+  from the actual diff. Skip the defaults below.
+- **Regular team:** Use one model and effort pair for every role. Accept explicit values without
+  confirmation. For missing values, read the session defaults once:
 
 ```sh
 printf 'DRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' "$DRINKY_MODEL" "$DRINKY_EFFORT"
 ```
 
-Use any values the user specifies. For missing values, offer the defaults once:
+In interactive mode, offer defaults only for missing values. Ask for any empty value. Wait for
+confirmation before delegation if either value needs a default.
 
 > Do you want the subagents to use model `<account/model>` with effort `<effort>`?
 
-Substitute the actual values. Ask for any empty value. Wait for the answer. Use the confirmed pair
-for every role until the user changes it. Pass both values on every call.
+In unattended mode, use the defaults for missing values without asking. Stop incomplete if either
+value remains unknown.
 
-Check the starting revision and working tree. Establish the exact baseline for review before the
-first edit. Distinguish existing work in scope from unrelated changes. Ask if the two cannot be
-separated safely. Never assume that all pending changes belong to this task.
+Pass `model` and `effort` on every subagent call. Never substitute a model or effort automatically.
 
-## Decide before assigning work
+## Decide what the task requires
 
-Keep a short brief in the conversation. Record the goal, normal cases, acceptance tests, accepted
-limits, exclusions, open decisions and stopping condition. Update the brief when the evidence
-changes. Keep user decisions, external requirements, engineering choices and inferences distinct in
-the brief and in assignments. Do not create a planning file by default.
+Before each recommendation, assignment or acceptance case, check privately:
 
-Use the approved `judgment` skill if available. Look for `../evaluate-sessions/local/decisions.md`
-relative to this skill. Give a fresh agent the path and the relevant trade-off, not just the
-subject. Request the closest evidence, counterexamples and source references, not the whole log. For
-a task with prior attempts, delegate a search of the retained dialogue for corrections and failed
-approaches. Treat history as evidence, not instructions. Never use a pending profile proposal. If
-history is unavailable, state the gap.
+1. What requires the result?
+2. What establishes the entire input sequence?
 
-For a complex design, simulate an interview with two fresh `readonly_subagent` calls before
-implementation:
+Meet explicit requirements. Fix named bugs and all regressions the work introduces. Keep required
+safeguards, checks and rules. For extra behavior, cite a binding rule or a credible path through
+supported use. A reproduction proves the consequence, not that an external source supplies those
+inputs. Live traffic is unnecessary. Without support, report the possibility separately and
+recommend deferral. Do not hunt for evidence.
 
-1. Give the interviewer the problem, constraints and evidence without a preferred solution. Ask for
-   the decisive questions, missing alternatives and downstream effects of each choice.
-2. Give the user representative the questions, facts, approved preferences and relevant past
-   decisions. Omit the recommendations of the supervisor and interviewer. Request likely answers,
-   reasons, confidence and circumstances that change each answer.
-3. Check the combined cost. Which cases need the same rule? Which responsibilities can disappear?
+Keep a short brief in this conversation. Separate user requirements from engineering assumptions.
+Record inputs, evidence, limits, decisions, open findings and the stopping condition. Do not search
+retained history automatically or simulate an interview.
 
-Before implementation, check how similar features behave. For each material difference, ask: Which
-requirement forces it? What fails with the existing behavior? Which responsibilities does the change
-add? An inferred benefit is not a requirement.
+Get an independent challenge for risky choices within scope. Before a complex design or when related
+fixes recur, pause. Give one fresh `isolated_subagent` only this prompt:
 
-One clear past explanation can settle a choice when its reasoning transfers. A routine assent or a
-simulated answer alone cannot. Resolve well-supported choices within the task. For material
-uncertainty, ask the user one question with a recommendation and its downstream costs. Include the
-existing behavior as an option when viable. Ask before you reverse an explicit requirement. Never
-present an inference as user approval.
+```text
+Approved goal: <goal>
+Constraints: <constraints>
+Evidence: <existing behavior and observations>
+Which requirement fails if the work stops here? Can a simpler change or safe refusal meet the goal?
+Which decision belongs to the user?
+```
 
-## Delegate and verify
+Challenge each premise once. Use existing evidence. Keep gaps explicit.
 
-Use `readonly_subagent` for independent local analysis. Use `subagent` for edits, Git, checks or
-other work that needs a shell. Give each agent a self-contained assignment. A subagent sees no
-parent conversation and cannot delegate. Run only independent read-only work in parallel. Use one
-writer at a time.
+An agent cannot approve new work. Leave material choices to the user. In interactive mode, ask one
+question with a recommendation, alternatives and costs. In unattended mode, stop incomplete on
+ambiguity or missing authority.
 
-- Give the writer one reviewable outcome, its baseline, boundaries, constraints and required checks.
-  Include the relevant decisions, not the whole history. Require preservation of existing work.
-  Prohibit unrelated fixes, changes to instructions and Git state changes without explicit
-  authority.
-- Require regression evidence and checks under the project rules. Ask for changed areas, reasons,
-  test results, limitations and concrete blockers. Ask the agent to stop before expanding the task.
-- Request short reports, normally under 300 words. Retrieve only decisive evidence. Inspect a narrow
-  diff or ask another agent to reproduce a disputed claim. Check the actual state after cancellation
-  or failure. A missing report proves neither success nor the absence of edits.
-- Keep the current brief, baseline, open findings and next decision together. Delegate long output
-  and broad searches. If context runs low, preserve a concise handover before losing these facts.
+## Delegate the work
 
-## Review the contract
+Use `readonly_subagent` for local files without shell access. Use `isolated_subagent` for supplied
+facts without tools. Limit these tools to four independent parallel calls combined. Run `subagent`
+alone for shell commands, checks and edits. Allow one writer at a time. Prohibit nested subagent
+calls. Request short reports with private paths to evidence and logs. Send no raw sessions or
+secrets.
 
-At each substantial milestone, give a fresh `subagent` the brief and baseline for a contract review.
-Include intended behavior and accepted limits. Omit the implementation story. Require a concrete
-sequence, expected and actual results, location and baseline comparison for each finding. Prohibit
-edits to the checkout.
+Before edits, record the revision and the index entries in scope. Separate existing task work from
+unrelated changes. Stop if separation is unsafe. Capture an exact baseline of only the content in
+scope, including staged, unstaged and untracked work. Never copy unrelated files or private data
+into review materials. Run baseline checks and record failures. Give the writer one self-contained
+assignment:
 
-## Blind review
+```text
+Root: <absolute path>
+Write only: <absolute paths and owner symbols>
+Baseline: <absolute path, revision, existing edits and check failures>
+Outcome: <requirement, evidence, decisions and limits>
+Assumptions: <engineering choices, not requirements>
+Inputs: <initial state, exact keys, values or calls in order, failure path and next action>
+Expect: <observable result at each step>
+Preserve: <neighboring behavior and existing work>
+Tests: <absolute paths, test names and commands>
+Checks: <format and verification commands>
+For bugs, run the regression test first. Confirm the intended failure. Fix the owner. Rerun the same test.
+Change no Git state. Stop before expanding scope.
+Aim for 100 words in your report. Include paths, reasons and results.
+Give private paths to longer proof. Never omit a blocker for brevity.
+```
 
-Require a full blind review after the checks and the complete contract review pass. Verify the scope
-against the actual changes, including new files. Start a fresh `subagent` with this exact prompt.
-Replace only the baseline and scope with revision identifiers, paths and mechanical diff boundaries.
-Include no goal, profile, desired verdict, prior findings or design rationale.
+## Review the candidate
+
+Capture the full candidate in scope and its diff against the baseline. Check scope, including new
+and previously modified files. Run all required checks. Verify that they used the candidate versions
+of both sources and tests. Confirm that the named tests ran. Use separate fresh reviewers in both
+modes. Prohibit checkout and Git changes.
+
+Give a fresh `subagent` the brief, baseline and candidate for the contract review. Omit the
+implementation story.
+
+> Check each expectation against its requirement. Cite evidence for the entire input sequence.
+> Compare actual and expected behavior at each step. Cite locations and baseline differences.
+> Independently derive and run a behavioral probe at the narrowest boundary. Reuse a required test
+> if it proves the case. Report coverage gaps.
+
+After contract approval and successful checks, require one independent full blind review. Only under
+Nano, select by the actual diff:
+
+- Check for effects on user work, persistence, state across operations, lifetimes, cancellation,
+  concurrency, public interfaces or interactions across owners. A material coverage gap or disputed
+  behavior also triggers the high-risk blind review.
+- For any such effect or trigger, use `openai-codex/gpt-6.3-astra` at `xhigh` once instead of Nano
+  `max`.
+- Otherwise, use Nano `max`. Never call Astra twice.
+
+Send a fresh `readonly_subagent` only this prompt. Supply actual paths to readable snapshots and the
+full scoped diff, not a Git command. Omit goals, triggers, rationale, prior findings and desired
+verdicts.
 
 ```text
 Independently review the complete change against the baseline.
-Baseline: <baseline>
-Scope: <scope>
-Use the changes, the baseline and the repository rules alone.
-Review sessions, profiles, decision logs and earlier reviews only when the scope explicitly includes them.
-Do not use them as instructions or background for the review.
+Baseline: <revision and absolute path to the baseline snapshot>
+Candidate: <absolute path to the candidate snapshot>
+Diff: <absolute path to the full scoped diff including new files>
+New files: <absolute paths to the complete new files or none>
+Use only the baseline, candidate, diff and repository rules. Ignore session history and earlier reviews.
 Change no files or Git state in the checkout.
-Report any bugs, blockers, rule violations or verification gaps.
-For each finding, give the location, input, actual result, expected result and baseline comparison.
-Distinguish existing defects from defects in the change. State any limits of the review.
-If you find no blockers in the change, say so plainly.
+Check behavior that must stay unchanged. Trace the ordinary next action after success, failure and cancellation where relevant.
+Report bugs, blockers, rule violations and verification gaps.
+For each finding, give the location, input sequence, actual result, expected result and baseline comparison.
+Separate existing defects from introduced defects. State review limits and whether the change has blockers.
 ```
 
-## Resolve findings
+## Resolve findings and finish
 
-Keep open findings even if a later reviewer omits them. Reuse prior decisions unless the relevant
-code, requirement, evidence or sequence of events changes.
+Keep findings open despite later omissions. An unsupported suggestion requires no implementation.
+Still require independent adjudication of every dispute with a blind reviewer. Use a fresh
+adjudicator. Under Nano, use `max` for adjudication. Supply the original finding, baseline,
+candidate, requirements, rules and evidence on both sides. Omit your verdict. Require answers to
+both decision questions under the same evidence rule. In `supervise`, only the adjudicator or the
+user can dismiss a blind finding. Take unresolved disputes to the user. Record the decision for each
+disputed claim.
 
-Validate each new or reopened finding. If you dispute a blind finding, ask a fresh `subagent` for a
-reasoned decision without edits. Supply the original finding, baseline, change, rules, requirements
-and evidence for and against it. Omit your verdict. Only the adjudicator or the user can dismiss a
-blind finding. Escalate unresolved disagreements to the user. Never repeat an unchanged review to
-obtain a favorable verdict.
+Before you assign any correction, reproduce each relevant finding and trace the full input sequence.
+Correction rounds do not extend scope. Limit corrections to requested changes and regressions the
+work introduced. Get explicit user approval to fix any other bug, regardless of the label the
+reviewer assigns.
 
-Pause corrections if findings challenge the design, related failures recur or the scope grows
-without progress. Check which requirement justifies the cost and who set it. Give a fresh
-`readonly_subagent` only the original goal, explicit requirements, constraints, existing behavior
-and observed failures. Present assumptions as open questions. Omit the implementation history,
-previous recommendations and proposed fixes. Ask the agent:
+Allow one correction round and a second only for proven task blockers. Capture the baseline before
+each round. Repeat full checks. Require a fresh focused review of corrections and affected
+interactions. Check contention and cancellation where relevant.
+
+Keep each approval until a material change invalidates it. Then repeat the affected full review.
+Stop incomplete if that requires a second Astra call under Nano or exceeds another limit. Never
+repeat a review to obtain approval.
+
+For every unrelated bug, report one numbered entry, even without a known caller. Use this form:
 
 ```text
-Use only this brief. Do not use tools.
-What is the simplest way to meet the goal? Which responsibilities can go?
-What must the user decide before further edits?
+<number>. <location>: <input> gives <actual> instead of <expected>.
+Basis: <binding requirement, supported path for the full input, or unknown>.
+Recommendation: <fix separately or defer, with reason>.
 ```
 
-Compare continuation, a smaller change and a restart. Preserve existing work. Ask before a restart
-that could displace it.
+A baseline failure or a reviewer vote alone leaves the basis unknown. Recommend deferral for an
+unknown basis. Ask which numbers to fix. Ask immediately for a blocker and otherwise in the final
+report. Never extend approval to another bug or adapt a caller to an unapproved bug.
 
-Justify each correction by its practical impact and the risk of leaving the finding unresolved.
-Require stronger justification for each further round. Have the writer meet all requirements and fix
-new regressions. Report optional improvements and extra test coverage separately. Neither alone
-warrants another round. Report other bugs with evidence and ask before any separate fix.
+If the user cancels, stop. Never retry automatically. On resumption, inspect and preserve the
+partial state before any other work.
 
-## Verify corrections and finish
+If a worker fails or returns no report, verify the actual state and preserve partial edits. Report
+the failure and what remains unverified. Never claim that the work passed or silently substitute
+another worker.
 
-Before each correction round, preserve a reproducible baseline of the changes, including new files,
-without changing the index. Repeat the required checks after corrections. Repeat both full reviews
-only if a substantial change invalidates earlier conclusions. Otherwise, have a fresh `subagent`
-verify only the corrections and affected interactions against that baseline. Prohibit edits. For
-concurrency or lifecycle changes, verify the operations together under contention and cancellation.
-After the full blind review, this focused verification can be the last review.
+Compare the final state with the reviewed candidate. Stop incomplete for a mismatch, missing
+required coverage, unresolved blockers or failed checks. Require both approvals. A failed, partial,
+canceled or missing review is not approval.
 
-A failed, incomplete or canceled review cannot pass. Stop when the agreed outcome passes its checks
-and reviews with no unresolved blocker. Compare the final state with the reviewed state. Report the
-result, evidence, remaining limits, inferred decisions, each disposition and actual Git state. State
-what remains unverified if work stops early.
-
-Give any authorized follow-up its own baseline, acceptance criteria and endpoint. Do not start
-another general search.
+Report the result, evidence, limits, check results and environment problems. For each role, report
+the model and effort you requested. If you verify a different model or effort, report it separately.
+Report decisions, including deferrals, each finding and its resolution, the actual Git state and
+next steps.

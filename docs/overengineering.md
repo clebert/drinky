@@ -22,14 +22,13 @@ same responsibilities reappeared, the supervisor stopped before another round of
 unusable credential require Drinky to switch accounts or change saved models? The user accepted a
 simpler outcome: stop the operation and ask the user to sign in again.
 
-This case led to three skills (`46517a99`): [supervision](../.agents/skills/supervise/SKILL.md),
-[preference evaluation](../.agents/skills/evaluate-sessions/SKILL.md) and a shared
-[judgment profile](../.agents/skills/judgment/SKILL.md).
+This case led to [supervision](../.agents/skills/supervise/SKILL.md) and
+[engineering judgment](../.agents/SYSTEM.md#engineering-judgment) (`46517a99`).
 
 ### Session retention (`4e4ac89c`)
 
-GPT-6.3 Astra read the judgment profile at the start. The profile already advised agents to question
-a premise when several reasonable choices require complex exceptions.
+At the start, GPT-6.3 Astra read the advice to question a premise when several reasonable choices
+require complex exceptions.
 
 The goal was to preserve the original conversation after `/rewind`. The second review found that a
 failed save could lose history or leave a stale resume path. The implementer assumed that `/new` and
@@ -55,13 +54,7 @@ number gives the implementer a trigger that does not depend on recognizing its o
 
 ## Open questions for future cases
 
-Does the assessment expose a consequential assumption before the next repair and without user
-intervention? Does it come too late, or mostly confirm obvious fixes? The answers matter more than
-the size of the diff or the number of reviews.
+Does the assessment expose a consequential assumption before the next repair? Does it come too late
+or only confirm obvious fixes? Judge by timing and value, not diff size or review count.
 
-The working recommendation is to keep the profile short and pause routine evaluations. Evidence of a
-missing preference can change that recommendation. A failure to apply a known preference points to a
-different problem.
-
-New cases belong here when they clarify what an agent could have noticed earlier, what helped, or
-which conclusion needs revision.
+New cases belong here when they clarify earlier evidence, useful help, or a revised conclusion.
