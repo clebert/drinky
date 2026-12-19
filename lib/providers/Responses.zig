@@ -16,7 +16,9 @@ options: Options,
 reply: Dialect.Reply,
 request_id: ?[]const u8 = null,
 incomplete_message: bool,
+message_open: bool,
 open_part: ?Part,
+open_reasoning: ?OpenReasoning,
 completed_item_ids: std.StringHashMapUnmanaged(void),
 call_item_id: std.ArrayList(u8),
 call_output_index: ?u64,
@@ -76,6 +78,26 @@ const Part = struct {
     }
 };
 
+const OpenReasoning = struct {
+    id: ?[]const u8 = null,
+    index: ?u64 = null,
+    successor_open: bool = false,
+
+    fn stream(self: *OpenReasoning, index: ?u64, starts_item: bool) void {
+        const follows = if (self.index != null and index != null)
+            index.? > self.index.?
+        else
+            starts_item;
+        if (follows) self.successor_open = true;
+    }
+
+    fn matches(self: *const OpenReasoning, id: []const u8, index: ?u64) bool {
+        const expected = self.id orelse return self.index != null and self.index == index;
+        if (!std.mem.eql(u8, expected, id)) return false;
+        return self.index == null or index == null or self.index == index;
+    }
+};
+
 const ItemStatus = enum { completed, incomplete };
 
 const Role = enum { developer, user, assistant };
@@ -110,7 +132,9 @@ pub fn init(gpa: std.mem.Allocator, options: Options) Responses {
         .options = options,
         .reply = .{},
         .incomplete_message = false,
+        .message_open = false,
         .open_part = null,
+        .open_reasoning = null,
         .completed_item_ids = .empty,
         .call_item_id = .empty,
         .call_output_index = null,
@@ -120,6 +144,7 @@ pub fn init(gpa: std.mem.Allocator, options: Options) Responses {
 
 pub fn deinit(self: *Responses) void {
     if (self.request_id) |id| self.gpa.free(id);
+    self.clearReasoning();
     self.clearItemIds();
     self.completed_item_ids.deinit(self.gpa);
     self.call_item_id.deinit(self.gpa);
@@ -439,11 +464,32 @@ fn reset(ptr: *anyopaque) void {
     const self: *Responses = @ptrCast(@alignCast(ptr));
     self.reply.reset();
     self.incomplete_message = false;
+    self.message_open = false;
     self.open_part = null;
+    self.clearReasoning();
     self.clearItemIds();
     self.call_item_id.clearRetainingCapacity();
     self.call_output_index = null;
     self.call_named = false;
+}
+
+fn trackReasoning(self: *Responses, maybe_id: ?[]const u8, index: ?u64) error{OutOfMemory}!void {
+    if (self.open_reasoning == null) {
+        if (maybe_id == null and index == null) return;
+        self.open_reasoning = .{};
+    }
+    const open = &self.open_reasoning.?;
+    if (open.id == null) {
+        if (maybe_id) |id| open.id = try self.gpa.dupe(u8, id);
+    }
+    if (open.index == null) open.index = index;
+    open.successor_open = false;
+}
+
+fn clearReasoning(self: *Responses) void {
+    const open = self.open_reasoning orelse return;
+    if (open.id) |id| self.gpa.free(id);
+    self.open_reasoning = null;
 }
 
 fn clearItemIds(self: *Responses) void {
@@ -486,16 +532,18 @@ fn decode(
         const delta = json.string(object.getPtr("delta")) orelse return .progress;
         if (delta.len == 0) return .progress;
         self.open_part = null;
+        if (self.open_reasoning) |*open| open.stream(outputIndex(object), !self.message_open);
+        self.message_open = true;
         try events.append(arena, .{ .text = delta });
         return .progress;
     }
     if (std.mem.eql(u8, kind, "response.reasoning_summary_text.delta")) {
         const delta = json.string(object.getPtr("delta")) orelse return .progress;
-        return self.reasoningDelta(arena, events, .summary, summaryIndex(object), delta);
+        return self.reasoningDelta(arena, object, events, .summary, delta);
     }
     if (std.mem.eql(u8, kind, "response.reasoning_text.delta")) {
         const delta = json.string(object.getPtr("delta")) orelse return .progress;
-        return self.reasoningDelta(arena, events, .text, contentIndex(object), delta);
+        return self.reasoningDelta(arena, object, events, .text, delta);
     }
     if (std.mem.eql(u8, kind, "response.reasoning_summary_part.added"))
         return self.reasoningPartAdded(arena, object, events);
@@ -657,6 +705,8 @@ fn outputItem(
     if (!try self.recordCompletedItem(id)) return reply.reject(.invalid);
 
     if (std.mem.eql(u8, item_kind, "message")) {
+        self.message_open = false;
+        if (self.open_reasoning) |*open| open.successor_open = false;
         if (item.getPtr("role")) |role_value| {
             const role = json.string(role_value) orelse return reply.reject(.invalid);
             if (!std.mem.eql(u8, role, "assistant")) return reply.reject(.invalid);
@@ -680,6 +730,13 @@ fn outputItem(
     }
     if (std.mem.eql(u8, item_kind, "reasoning")) {
         self.open_part = null;
+        var before_open = false;
+        if (self.open_reasoning) |*open| {
+            if (open.matches(id, outputIndex(object))) {
+                before_open = open.successor_open;
+                self.clearReasoning();
+            }
+        }
         if (status != .completed) return reply.reject(.invalid);
         const encrypted_value = item.getPtr("encrypted_content") orelse
             &@as(std.json.Value, .null);
@@ -707,10 +764,14 @@ fn outputItem(
         }
         const account = self.options.account;
         const proof = try Dialect.encodeProof(Stored, arena, account, &stored);
-        try events.append(arena, .{ .output = .{ .reasoning = proof } });
+        try events.append(arena, .{ .output = if (before_open)
+            .{ .reasoning_before_open = proof }
+        else
+            .{ .reasoning = proof } });
         return;
     }
     if (std.mem.eql(u8, item_kind, "function_call")) {
+        if (self.open_reasoning) |*open| open.successor_open = false;
         self.call_item_id.clearRetainingCapacity();
         self.call_output_index = null;
         self.call_named = false;
@@ -734,12 +795,17 @@ fn outputItem(
 fn reasoningDelta(
     self: *Responses,
     arena: std.mem.Allocator,
+    object: *const std.json.ObjectMap,
     events: *Dialect.Events,
     kind: Part.Kind,
-    maybe_index: ?u64,
     delta: []const u8,
 ) error{OutOfMemory}!Dialect.Decoded {
     if (delta.len == 0) return .progress;
+    try self.trackReasoning(json.string(object.getPtr("item_id")), outputIndex(object));
+    const maybe_index = switch (kind) {
+        .summary => summaryIndex(object),
+        .text => contentIndex(object),
+    };
     const index = maybe_index orelse if (self.open_part) |open| open.index else 0;
     const part: Part = .{ .kind = kind, .index = index };
     if (self.open_part == null or !self.open_part.?.eql(part)) {
@@ -756,12 +822,12 @@ fn reasoningPartAdded(
     object: *const std.json.ObjectMap,
     events: *Dialect.Events,
 ) error{OutOfMemory}!Dialect.Decoded {
-    const index = summaryIndex(object) orelse return .progress;
+    if (summaryIndex(object) == null) return .progress;
     const part = json.object(object.getPtr("part")) orelse return .progress;
     const kind = json.string(part.getPtr("type")) orelse return .progress;
     if (!std.mem.eql(u8, kind, "summary_text")) return .progress;
     const text = json.string(part.getPtr("text")) orelse return .progress;
-    return self.reasoningDelta(arena, events, .summary, index, text);
+    return self.reasoningDelta(arena, object, events, .summary, text);
 }
 
 fn summaryIndex(object: *const std.json.ObjectMap) ?u64 {
@@ -785,6 +851,11 @@ fn addedItem(
     self.open_part = null;
     const item = json.object(object.getPtr("item")) orelse return .progress;
     const kind = json.string(item.getPtr("type")) orelse return .progress;
+    if (std.mem.eql(u8, kind, "reasoning")) {
+        self.clearReasoning();
+        try self.trackReasoning(json.string(item.getPtr("id")), outputIndex(object));
+        return .progress;
+    }
     if (!std.mem.eql(u8, kind, "function_call")) return .progress;
     if (!self.acceptsCall(item)) {
         self.reply.reject(.unsupported);
@@ -800,6 +871,7 @@ fn addedItem(
         return .progress;
     };
     self.call_named = true;
+    if (self.open_reasoning) |*open| open.stream(self.call_output_index, true);
     try events.append(arena, .{ .tool_call_started = name });
     return .progress;
 }
@@ -1721,6 +1793,37 @@ test "reasoning parts stream with a start each, and the done item carries the pr
     );
 }
 
+test "an indexed reasoning delta places its proof before text without either item start" {
+    var options = test_options;
+    options.switches.plain_reasoning = true;
+    var rig: Rig = undefined;
+    rig.init(options);
+    defer rig.deinit();
+    try rig.frames.feed(&.{
+        \\{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,
+        \\"item_id":"rs_1","delta":"Go."}
+        ,
+        \\{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","delta":"Hel"}
+        ,
+        \\{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","delta":"\u006c"}
+        ,
+    });
+    try rig.frames.expect("reasoning_started\nreasoning:Go.\ntext:Hel\ntext:l\n");
+    try rig.frames.feed(&.{
+        \\{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning",
+        \\"id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"Go."}]}}
+        ,
+        \\{"type":"response.output_item.done","output_index":1,"item":{"type":"message",
+        \\"id":"msg_1","content":[{"type":"output_text","text":"Hello"}]}}
+        ,
+    });
+    try rig.frames.expect(
+        \\proof_before_open:xai:{"id":"rs_1","text":"","encrypted_content":"","raw_text":"Go."}
+        \\message:Hello
+        \\
+    );
+}
+
 test "raw reasoning text deltas stream like summary deltas" {
     var rig: Rig = undefined;
     rig.init(test_options);
@@ -1952,6 +2055,80 @@ test "a refusal and an invalid function call latch until the terminal usage" {
     try calls.frames.expect(
         \\usage:8/2/0/0
         \\failed:invalid_reply|-|
+        \\
+    );
+}
+
+test "a proof without a matching reasoning start stays standalone across a reset" {
+    var rig: Rig = undefined;
+    rig.init(test_options);
+    defer rig.deinit();
+    try rig.frames.feed(&.{
+        \\{"type":"response.output_item.added","item":{"id":"r","type":"reasoning"}}
+        ,
+        \\{"type":"response.output_text.delta","delta":"partial"}
+        ,
+        \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"other",
+        \\"encrypted_content":"enc"}}
+        ,
+    });
+    try rig.frames.expect(
+        \\text:partial
+        \\proof:xai:{"id":"other","text":"","encrypted_content":"enc","raw_text":""}
+        \\
+    );
+    rig.wire.dialect().reset();
+    try rig.frames.feed(&.{
+        \\{"type":"response.reasoning_text.delta","output_index":0,"delta":"new"}
+        ,
+        \\{"type":"response.output_text.delta","delta":"fresh"}
+        ,
+        \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"r",
+        \\"encrypted_content":"enc"}}
+        ,
+    });
+    try rig.frames.expect(
+        \\reasoning_started
+        \\reasoning:new
+        \\text:fresh
+        \\proof:xai:{"id":"r","text":"","encrypted_content":"enc","raw_text":""}
+        \\
+    );
+}
+
+test "only correlated arguments stream during an empty plain reasoning item" {
+    var options = test_options;
+    options.switches.plain_reasoning = true;
+    var rig: Rig = undefined;
+    rig.init(options);
+    defer rig.deinit();
+    try rig.frames.feed(&.{
+        \\{"type":"response.output_item.added","item":{"id":"rs_1","type":"reasoning"}}
+        ,
+        \\{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1",
+        \\"type":"function_call","call_id":"call_1","name":"read"}}
+        ,
+        \\{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{"}
+        ,
+        \\{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,
+        \\"delta":"wrong"}
+        ,
+    });
+    try rig.frames.expect("tool_call_started:read\ntool_call_arguments:{\n");
+    try rig.frames.feed(&.{
+        \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","summary":[]}}
+    });
+    try rig.frames.expect("");
+    try rig.frames.feed(&.{
+        \\{"type":"response.function_call_arguments.delta","output_index":1,"delta":"}"}
+        ,
+        \\{"type":"response.completed","response":{"usage":{"output_tokens":4}}}
+        ,
+    });
+    try rig.frames.expect(
+        \\tool_call_arguments:}
+        \\usage:0/4/0/0
+        \\failed:unsupported_reply|-|The stream named a block other than the open one.
         \\
     );
 }
@@ -2445,11 +2622,15 @@ test "quota percentages and resets reject values that are no measurement" {
 
 test "decoding frees its state at every allocation-failure point" {
     try Rig.checkDecodeAllocationFailures(test_options, &.{
+        \\{"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","delta":"hmm"}
+        ,
+        \\{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1",
+        \\"type":"function_call","call_id":"call_1","name":"read"}}
+        ,
+        \\{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{}"}
+        ,
         \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1",
         \\"summary":[{"type":"summary_text","text":"hmm"}],"encrypted_content":"enc"}}
-        ,
-        \\{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1",
-        \\"type":"function_call","call_id":"call_1","name":"read"}}
         ,
         \\{"type":"response.output_item.done","item":{"type":"message","id":"msg_1",
         \\"content":[{"type":"output_text","text":"one"}]}}

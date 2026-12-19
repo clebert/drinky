@@ -84,6 +84,9 @@ pub const waits: std.EnumArray(Account.Vendor, Wait) = .init(.{
         .idle_note = "The stream sends the reasoning in small events, so the default " ++
             "is the shared wait.",
     },
+    .mistral = .{
+        .idle_note = "The stream sends reasoning in chunks, so the default is the shared wait.",
+    },
     .server = .{
         .idle_ms = 600_000,
         .idle_note = "The stream can stay silent while the server processes a long prompt, " ++
@@ -797,6 +800,13 @@ pub fn findModel(self: *Registry, index: usize, name: []const u8) ?Model {
     return if (self.servesModel(index, &model)) model else null;
 }
 
+pub fn listsAlias(self: *Registry, index: usize, pair: *const core.Session.Event.ModelServed) bool {
+    return switch (Account.table[index].model_source) {
+        .mistral => self.catalog.listsAlias(index, pair),
+        .messages, .chatgpt, .codex, .responses, .tinker, .openrouter, .server => false,
+    };
+}
+
 pub fn offersModel(self: *Registry, index: usize) bool {
     switch (self.slots[index]) {
         .servers => for (self.servers.entries.items) |*entry| {
@@ -1024,30 +1034,16 @@ fn checkKey(
     const index = target.account;
     const deadline = core.timeout.Deadline.start(self.io, self.timeoutsOf(index).connect_ms);
     const row = &Account.table[index];
+    const attempted: providers.Credential.Token = .{ .value = candidate };
     const listed: FetchError![]Model = switch (row.model_source) {
         .openrouter => listed: {
             try openrouter.key.verify(self.gpa, self.io, self.transport, &deadline, candidate);
             break :listed openrouter.models.fetch(self.gpa, self.io, self.transport, &deadline);
         },
-        .messages => try self.requestMessages(row.dialect.messages.identity, &deadline, candidate),
-        .responses => try self.requestResponses(
-            fixedBase(row),
+        .messages, .responses, .server, .tinker, .mistral => try self.requestModels(
+            target,
             &deadline,
-            candidate,
-            .ignored,
-        ),
-        .server => try self.requestResponses(
-            self.serverBase(target),
-            &deadline,
-            candidate,
-            .listed,
-        ),
-        .tinker => try thinkingmachines.models.fetch(
-            self.gpa,
-            self.io,
-            self.transport,
-            &deadline,
-            candidate,
+            &attempted,
         ),
         .chatgpt, .codex => unreachable,
     };
@@ -1063,7 +1059,6 @@ fn checkKey(
     const commit = try key.commit(candidate);
     var result: Refresh = .{};
     if (listed) |models| {
-        const attempted: providers.Credential.Token = .{ .value = candidate };
         self.publishModels(
             target,
             &.unbounded,
@@ -1084,9 +1079,12 @@ fn serverBase(self: *const Registry, target: *const Target) []const u8 {
 }
 
 fn fixedBase(row: *const Account) []const u8 {
-    return switch (row.dialect.responses.base_url) {
-        .fixed => |url| url,
-        .configured => unreachable,
+    return switch (row.dialect) {
+        .responses => |*options| switch (options.base_url) {
+            .fixed => |url| url,
+            .configured => unreachable,
+        },
+        .messages => unreachable,
     };
 }
 
@@ -1337,7 +1335,13 @@ fn requestModels(
 ) FetchError![]Model {
     const row = &Account.table[target.account];
     return switch (row.model_source) {
-        .messages => self.requestMessages(row.dialect.messages.identity, deadline, token.value),
+        .messages => anthropic.models.fetch(self.gpa, self.io, self.transport, deadline, &.{
+            .identity = switch (row.dialect) {
+                .messages => |*options| options.identity,
+                .responses => unreachable,
+            },
+            .token = token.value,
+        }),
         .tinker => thinkingmachines.models.fetch(
             self.gpa,
             self.io,
@@ -1345,8 +1349,9 @@ fn requestModels(
             deadline,
             token.value,
         ),
-        .responses => self.requestResponses(fixedBase(row), deadline, token.value, .ignored),
-        .server => self.requestResponses(self.serverBase(target), deadline, token.value, .listed),
+        .responses => self.requestResponses(fixedBase(row), deadline, token.value, .responses),
+        .mistral => self.requestResponses(fixedBase(row), deadline, token.value, .mistral),
+        .server => self.requestResponses(self.serverBase(target), deadline, token.value, .server),
         .chatgpt => openai.models.fetchSubscription(self.gpa, self.io, self.transport, deadline, &.{
             .token = token.value,
             .route = .{ .chatgpt = fixedBase(row) },
@@ -1359,31 +1364,19 @@ fn requestModels(
     };
 }
 
-fn requestMessages(
-    self: *Registry,
-    identity: providers.Messages.Identity,
-    deadline: *const core.timeout.Deadline,
-    token: []const u8,
-) FetchError![]Model {
-    return anthropic.models.fetch(self.gpa, self.io, self.transport, deadline, &.{
-        .identity = identity,
-        .token = token,
-    });
-}
-
 fn requestResponses(
     self: *Registry,
     base_url: []const u8,
     deadline: *const core.timeout.Deadline,
     token: []const u8,
-    windows: responses.models.Windows,
+    source: responses.models.Source,
 ) FetchError![]Model {
     const endpoint = try modelsUrl(self.gpa, base_url);
     defer self.gpa.free(endpoint);
     return responses.models.fetch(self.gpa, self.io, self.transport, deadline, &.{
         .endpoint = endpoint,
         .token = token,
-        .windows = windows,
+        .source = source,
     });
 }
 
@@ -1672,10 +1665,11 @@ test "an account has a callback listener exactly when it has a callback login" {
     );
 }
 
-test "Anthropic and Thinking Machines keep the shared window, and every other stream waits longer" {
+test "each vendor shares the connection timeout and sets its own idle timeout" {
     const shared: providers.Transport.Timeouts = .{};
     try std.testing.expectEqual(shared, timeouts_default.get(.anthropic));
     try std.testing.expectEqual(shared, timeouts_default.get(.thinkingmachines));
+    try std.testing.expectEqual(shared, timeouts_default.get(.mistral));
     for ([_]Account.Vendor{ .openai, .xai, .openrouter, .deepseek }) |vendor| {
         try std.testing.expectEqual(shared.connect_ms, timeouts_default.get(vendor).connect_ms);
         try std.testing.expectEqual(@as(u64, 300_000), timeouts_default.get(vendor).idle_ms);
@@ -1691,6 +1685,7 @@ test "the model list of a Responses account is the models sibling of its base" {
         .{ .id = "xai-grok", .url = "https://api.x.ai/v1/models" },
         .{ .id = "xai", .url = "https://api.x.ai/v1/models" },
         .{ .id = "deepseek", .url = "https://api.deepseek.com/v1/models" },
+        .{ .id = "mistral", .url = "https://api.mistral.ai/v1/models" },
     };
     for (cases) |case| {
         const row = &Account.table[Account.index(case.id).?];
@@ -2378,6 +2373,343 @@ test "a key check saves a listed key, and a rejected key stays out of the store"
     defer file.deinit();
     const entry = file.entry("deepseek").?;
     try std.testing.expectEqualStrings("sk-right", entry.get("api_key").?.string);
+}
+
+test "a checked Mistral key and the Nano aliases keep their capabilities after a restart" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, io, &.{ .replies = &.{
+        .{ .status = .unauthorized },
+        .{ .body = nano_list },
+        .{ .body = nano_metadata },
+    } });
+    defer rig.deinit();
+    try rig.registry.start();
+    const account = testing.mistral;
+    try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "wrong" } });
+    try rig.recorder.expect("key_checked:mistral:failed:ModelListUnauthorized");
+    try std.testing.expect(!rig.registry.isAuthenticated(account));
+    try rig.registry.send(&.{ .check_key = .{ .account = account, .key = "checked" } });
+    try rig.recorder.expect("key_checked:mistral:saved:2");
+    const requests = rig.transport.requests.items;
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        requests[1],
+        "GET https://api.mistral.ai/v1/models\nauthorization: Bearer checked\n",
+    ));
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        requests[2],
+        "GET https://models.dev/experimental/v2.0/providers/mistral.json\n",
+    ));
+    try std.testing.expect(std.mem.find(u8, requests[2], "checked") == null);
+
+    var saved: testing.Rig = undefined;
+    try saved.init(gpa, io, &.{
+        .home = try testing.tmpHome(&rig.home_buffer, &rig.tmp.?),
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+    });
+    defer saved.deinit();
+    const target: Target = .{ .account = account };
+    try std.testing.expect(saved.registry.holdsKey(&target, "checked"));
+    const versioned = saved.registry.findModel(account, "mistral-5-0-nano").?;
+    const alias = saved.registry.findModel(account, "mistral-5-nano").?;
+    try std.testing.expect(saved.registry.listsAlias(account, &.{
+        .requested = alias.name(),
+        .served = versioned.name(),
+    }));
+    try std.testing.expect(saved.registry.listsAlias(account, &.{
+        .requested = versioned.name(),
+        .served = alias.name(),
+    }));
+    for ([_]*const Model{ &versioned, &alias }) |model| {
+        try std.testing.expect(model.servedName() == null);
+        try std.testing.expectEqual(@as(?u64, 1_048_576), model.context_window);
+        try std.testing.expectEqual(@as(?u32, 256_000), model.tokens_max);
+        try std.testing.expect(model.efforts.eql(.initMany(&.{ .low, .high, .max })));
+        try std.testing.expectEqual(core.Provider.Effort.low, model.fold(.medium).?);
+        try std.testing.expectEqual(core.Provider.Effort.high, model.fold(.xhigh).?);
+        try std.testing.expectEqual(core.Provider.Effort.max, model.fold(.max).?);
+    }
+    var client: Client = undefined;
+    try saved.registry.open(&client, account);
+    defer client.deinit();
+    var request = providers.testing.empty_request;
+    request.model = versioned.name();
+    request.effort = versioned.fold(.max);
+    gpa.free(try providers.testing.trace(gpa, client.provider(), &request));
+    const sent = saved.transport.requests.items[0];
+    try std.testing.expect(std.mem.find(u8, sent, "\"model\":\"mistral-5-0-nano\"") != null);
+    try std.testing.expect(std.mem.find(u8, sent, "\"effort\":\"max\"") != null);
+
+    try expectLogout(&saved.registry, &target);
+    try saved.registry.reloadCredentials();
+    try saved.registry.reloadModels();
+    try std.testing.expect(!saved.registry.isAuthenticated(account));
+    try std.testing.expect(!saved.registry.offersModel(account));
+}
+
+const nano_list =
+    \\{"data":[
+    \\{"id":"mistral-5-nano","aliases":["mistral-5-0-nano"],"max_context_length":1048576,
+    \\"capabilities":{"completion_chat":true,"function_calling":true,"reasoning":true}},
+    \\{"id":"mistral-5-0-nano","aliases":["mistral-5-nano"],"max_context_length":1048576,
+    \\"capabilities":{"completion_chat":true,"function_calling":true,"reasoning":true}}]}
+;
+
+const nano_metadata =
+    \\{"models":{"mistral-5-nano":{"id":"mistral-5-nano","type":"chat",
+    \\"limit":{"context":1048576,"output":256000},"capabilities":{"tools":{"supported":true},
+    \\"reasoning":{"supported":true,"effort":["low","high","max"]}},
+    \\"api":{"chat-completions":{}}}}}
+;
+
+test "Mistral requires chat and tools but no public protocol and prefers exact metadata" {
+    const listed =
+        \\{"data":[
+        \\{"id":"base","aliases":["base","exact","exact","bad name","no-tools"],
+        \\"capabilities":{"completion_chat":true,"function_calling":true}},
+        \\{"id":"fresh","capabilities":{"completion_chat":true,"function_calling":true}},
+        \\{"id":"no-tools","capabilities":{"completion_chat":true,"function_calling":false}},
+        \\{"id":"no-chat","capabilities":{"completion_chat":false,"function_calling":true}},
+        \\{"id":"unstated"},
+        \\{"id":"plain","max_context_length":8192,"capabilities":{"completion_chat":true,
+        \\"function_calling":true,"reasoning":false}},
+        \\{"id":"image","capabilities":{"completion_chat":true,"function_calling":true}},
+        \\{"id":"denied","capabilities":{"completion_chat":true,"function_calling":true}}]}
+    ;
+    const metadata =
+        \\{"models":{"base":{"id":"base","type":"chat","limit":{"context":4096},
+        \\"capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,
+        \\"effort":["low","high","max"]}}},
+        \\"exact":{"id":"exact","type":"chat","api":{"responses":{}},
+        \\"capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,
+        \\"effort":["none","high","unknown"]}}},
+        \\"plain":{"id":"plain","type":"chat","limit":{"context":4096},
+        \\"capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,
+        \\"effort":["high"]}}},
+        \\"unstated":{"id":"unstated","type":"chat","api":{"chat-completions":{}},
+        \\"capabilities":{"tools":{"supported":true}}},
+        \\"image":{"id":"image","type":"image","capabilities":{"tools":{"supported":true}}},
+        \\"denied":{"id":"denied","type":"chat","capabilities":{"tools":{"supported":false}}}}}
+    ;
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{
+        .keys = &.{.{ "mistral", "test" }},
+        .replies = &.{ .{ .body = listed }, .{ .body = metadata } },
+    });
+    defer rig.deinit();
+    try rig.registry.start();
+    const account = testing.mistral;
+    try rig.registry.send(&.{ .fetch = .{ .account = account } });
+    try rig.recorder.expect("fetch_ended:mistral:4");
+    const base = rig.registry.findModel(account, "base").?;
+    try std.testing.expectEqual(@as(?u64, 4096), base.context_window);
+    const exact = rig.registry.findModel(account, "exact").?;
+    try std.testing.expect(rig.registry.listsAlias(account, &.{
+        .requested = exact.name(),
+        .served = base.name(),
+    }));
+    try std.testing.expect(exact.efforts.eql(.initOne(.high)));
+    const fresh = rig.registry.findModel(account, "fresh").?;
+    try std.testing.expect(fresh.fold(.high) == null);
+    const plain = rig.registry.findModel(account, "plain").?;
+    try std.testing.expectEqual(@as(?u64, 8192), plain.context_window);
+    try std.testing.expect(plain.fold(.high) == null);
+}
+
+test "Mistral keeps direct alias metadata across list permutations and reloads" {
+    const capabilities =
+        \\"capabilities":{"completion_chat":true,"function_calling":true}}
+    ;
+    const a =
+        \\{"id":"a","aliases":["b","c","indirect"],
+    ++ capabilities;
+    const b =
+        \\{"id":"b","aliases":["a","c"],"max_context_length":8192,
+    ++ capabilities;
+    const c =
+        \\{"id":"c","aliases":["a","b"],"max_context_length":4096,
+    ++ capabilities;
+    const metadata =
+        \\{"models":{"c":{"id":"c","type":"chat","capabilities":{"tools":{"supported":true},
+        \\"reasoning":{"supported":true,"effort":["high"]}}}}}
+    ;
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{
+        .keys = &.{.{ "mistral", "test" }},
+        .replies = &.{
+            .{ .body = "{\"data\":[" ++ a ++ "," ++ b ++ "," ++ c ++ "]}" },
+            .{ .body = metadata },
+            .{ .body = "{\"data\":[" ++ c ++ "," ++ b ++ "," ++ a ++ "]}" },
+            .{ .body = metadata },
+        },
+    });
+    defer rig.deinit();
+    try rig.registry.start();
+    const account = testing.mistral;
+    for (0..2) |_| {
+        try rig.registry.send(&.{ .fetch = .{ .account = account } });
+        try rig.recorder.expect("fetch_ended:mistral:4");
+        for ([_]bool{ false, true }) |reload| {
+            if (reload) try rig.registry.reloadModels();
+            const windows = [_]?u64{ 8192, 8192, 4096 };
+            for ([_][]const u8{ "a", "b", "c" }, windows) |name, window| {
+                const model = rig.registry.findModel(account, name).?;
+                try std.testing.expect(model.efforts.eql(.initOne(.high)));
+                try std.testing.expectEqual(window, model.context_window);
+            }
+            const indirect = rig.registry.findModel(account, "indirect").?;
+            try std.testing.expect(indirect.fold(.high) == null);
+            try std.testing.expect(indirect.context_window == null);
+        }
+    }
+}
+
+test "an explicit non-chat type rules out a Mistral model even without a public chat entry" {
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{
+        .keys = &.{.{ "mistral", "test" }},
+        .replies = &.{
+            .{ .body = nano_list },
+            .{ .body =
+            \\{"models":{"mistral-5-nano":{"id":"mistral-5-nano","type":"image"}}}
+            },
+        },
+    });
+    defer rig.deinit();
+    try rig.registry.start();
+    try rig.registry.send(&.{ .fetch = .{ .account = testing.mistral } });
+    try rig.recorder.expect("fetch_ended:mistral:0");
+}
+
+test "Nano replays plain reasoning, a fragmented call and its result through Responses" {
+    @setEvalBranchQuota(4096);
+    const reasoning = comptime providers.testing.oneLine(
+        \\{"id":"rs_1","type":"reasoning","status":"completed","summary":[],
+        \\"content":[{"type":"reasoning_text","text":"check file"}]}
+    );
+    const call = comptime providers.testing.oneLine(
+        \\{"id":"fc_1","type":"function_call","status":"completed","call_id":"A1234567z",
+        \\"name":"read","arguments":"{\"path\":\"a\"}"}
+    );
+    const message = comptime providers.testing.oneLine(
+        \\{"id":"msg_1","type":"message","status":"completed","role":"assistant",
+        \\"content":[{"type":"output_text","text":"All done."}]}
+    );
+    const done =
+        \\data: {"type":"response.output_item.done","output_index":
+    ;
+    const completed = comptime providers.testing.oneLine(
+        \\data: {"type":"response.completed","response":{"status":"completed",
+        \\"model":"mistral-5-0-nano","output":[
+    );
+    const first = comptime providers.testing.oneLine(
+        \\data: {"type":"response.output_item.added","output_index":0,
+        \\"item":{"id":"rs_1","type":"reasoning","status":"in_progress","summary":[]}}
+    ) ++ "\n\n" ++
+        \\data: {"type":"response.reasoning_text.delta","item_id":"rs_1","delta":"check"}
+        \\
+        \\data: {"type":"response.reasoning_text.delta","item_id":"rs_1","delta":" file"}
+        \\
+        \\
+    ++ providers.testing.oneLine(
+        \\data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1",
+        \\"type":"function_call","call_id":"A1234567z","name":"read","arguments":""}}
+    ) ++ "\n\n" ++ providers.testing.oneLine(
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"fc_1",
+        \\"output_index":1,"delta":"{\"path\":"}
+    ) ++ "\n\n" ++ providers.testing.oneLine(
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"fc_1",
+        \\"output_index":1,"delta":"\"a\"}"}
+    ) ++ "\n\n" ++
+        done ++ "0,\"item\":" ++ reasoning ++ "}\n\n" ++
+        done ++ "1,\"item\":" ++ call ++ "}\n\n" ++
+        completed ++ reasoning ++ "," ++ call ++ "]," ++
+        "\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":60}," ++
+        "\"output_tokens\":20}}}\n\n";
+    const second = comptime
+        \\data: {"type":"response.output_item.added","item":{"id":"msg_1","type":"message"}}
+        \\
+        \\data: {"type":"response.output_text.delta","item_id":"msg_1","delta":"All "}
+        \\
+        \\data: {"type":"response.output_text.delta","item_id":"msg_1","delta":"done."}
+        \\
+        \\
+    ++ done ++ "0,\"item\":" ++ message ++ "}\n\n" ++
+        completed ++ message ++ "],\"usage\":{\"input_tokens\":130,\"output_tokens\":3}}}\n\n";
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, io, &.{
+        .keys = &.{.{ "mistral", "test" }},
+        .replies = &.{
+            .{ .body = nano_list }, .{ .body = nano_metadata },
+            .{ .body = first },     .{ .body = second },
+        },
+    });
+    defer rig.deinit();
+    try rig.registry.start();
+    const account = testing.mistral;
+    try rig.registry.send(&.{ .fetch = .{ .account = account } });
+    try rig.recorder.expect("fetch_ended:mistral:2");
+    const model = rig.registry.findModel(account, "mistral-5-nano").?;
+    var client: Client = undefined;
+    try rig.registry.open(&client, account);
+    defer client.deinit();
+    var harness: core.testing.Harness = undefined;
+    try harness.init(gpa, io, &.{ .offered = &providers.testing.tools });
+    defer harness.deinit();
+    try harness.session.send(&.{ .configure = .{
+        .provider = client.provider(),
+        .account = Account.table[account].id,
+        .model = model.name(),
+        .effort = model.fold(.xhigh),
+        .tokens_max = model.tokens_max,
+        .system = "System.",
+        .variables = &.{},
+        .retry = harness.retry,
+    } });
+    try harness.expect("setup_dropped");
+    try harness.expect("context:0");
+    const trace = try harness.turn("Read a.");
+    try std.testing.expect(std.mem.endsWith(u8, trace, "turn_ended:complete"));
+    for ([_][]const u8{
+        "reasoning_started\nreasoning:check\nreasoning: file\ntool_call_started:read",
+        "tool_call_arguments:{\"path\":\ntool_call_arguments:\"a\"}",
+        "usage:40/20/60/0",
+        "model_served:mistral-5-nano>mistral-5-0-nano",
+        "tool_result:A1234567z:done",
+        "text:All \ntext:done.",
+        "usage:130/3/0/0",
+    }) |line| try std.testing.expect(std.mem.find(u8, trace, line) != null);
+    try std.testing.expectEqual(@as(usize, 1), harness.runner.calls.items.len);
+    try std.testing.expectEqualStrings("read:{\"path\":\"a\"}", harness.runner.calls.items[0]);
+    const requests = rig.transport.requests.items;
+    try std.testing.expectEqual(@as(usize, 4), requests.len);
+    for (requests[2..]) |request| {
+        for ([_][]const u8{
+            "POST https://api.mistral.ai/v1/responses\n",
+            "authorization: Bearer test\n",
+            "accept: text/event-stream\n",
+            "\"model\":\"mistral-5-nano\"",
+            "\"reasoning\":{\"effort\":\"high\"",
+            "\"stream\":true",
+            "\"store\":false",
+            "\"tools\":[{\"type\":\"function\",\"name\":\"read\"",
+            "\"instructions\":\"System.\"",
+        }) |part| try std.testing.expect(std.mem.find(u8, request, part) != null);
+        try std.testing.expect(std.mem.find(u8, request, "encrypted_content") == null);
+    }
+    const replay = providers.testing.oneLine(
+        \\{"type":"reasoning","id":"rs_1","summary":[],
+        \\"content":[{"type":"reasoning_text","text":"check file"}]},
+        \\{"type":"function_call","call_id":"A1234567z","name":"read",
+        \\"arguments":"{\"path\":\"a\"}"},
+        \\{"type":"function_call_output","call_id":"A1234567z","output":"done"}
+    );
+    try std.testing.expect(std.mem.find(u8, requests[3], replay) != null);
 }
 
 test "a DeepSeek key check offers the reasoning levels that DeepSeek states" {

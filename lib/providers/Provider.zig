@@ -395,6 +395,17 @@ const Rig = struct {
         self.responses.deinit();
     }
 
+    fn startSession(self: *Rig, harness: *core.testing.Harness) !void {
+        try harness.init(std.testing.allocator, std.testing.io, &.{});
+        errdefer harness.deinit();
+        var setup = core.testing.Harness.setup(&harness.provider, "model-a");
+        setup.provider = self.provider.provider();
+        setup.account = self.responses.options.account;
+        try harness.session.send(&.{ .configure = setup });
+        try harness.expect("setup_dropped");
+        try harness.expect("context:0");
+    }
+
     fn expectTrace(self: *Rig, expected: []const u8) !void {
         const actual = try testing.trace(
             std.testing.allocator,
@@ -426,6 +437,253 @@ test "a complete stream yields its events through the seam and ends at the senti
     try expectLine(request, "user-agent: drinky\n");
     try expectLine(request, "accept: text/event-stream\n");
     try expectLine(request, "\n\n{\"model\":\"model-a\"");
+}
+
+const overlapping_text =
+    \\data: {"type":"response.output_item.added","item":{"id":"r","type":"reasoning"}}
+    \\data: {"type":"response.reasoning_text.delta","item_id":"r","delta":"Go."}
+    \\data: {"type":"response.output_item.added","item":{"id":"m","type":"message"}}
+    \\data: {"type":"response.output_text.delta","item_id":"m","delta":"partial"}
+    \\
+;
+
+fn expectPartial(harness: *core.testing.Harness, comptime outcome: []const u8) !void {
+    const expected =
+        \\reasoning_started
+        \\reasoning:Go.
+        \\text_started
+        \\text:partial
+        \\committed
+        \\turn_ended:
+    ;
+    try std.testing.expectEqualStrings(expected ++ outcome, try harness.until("turn_ended"));
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    try std.testing.expectEqual(2, locked.durable.items.len);
+    try std.testing.expectEqualStrings("partial", locked.durable.items[1].message.text);
+}
+
+test "EOF keeps the text that streamed before the proof" {
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{ .replies = &.{.{ .body = overlapping_text }} });
+    defer rig.deinit();
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    try harness.prompt("hi");
+    try expectPartial(&harness, "failed:invalid_reply:");
+}
+
+test "a timeout keeps the text that streamed before the proof" {
+    var clock: core.testing.StepClock = undefined;
+    clock.init(std.testing.allocator, 30);
+    defer clock.deinit();
+    const body = overlapping_text ++ core.text.repeat("data: {}\n", 8);
+    var rig: Rig = undefined;
+    rig.init(clock.io(), &.{ .replies = &.{.{ .body = body }}, .timeouts = .{ .idle_ms = 100 } });
+    defer rig.deinit();
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    try harness.prompt("hi");
+    try expectPartial(&harness, "failed:network:The stream failed because of error Timeout.");
+}
+
+test "a cancel keeps the text that streamed before the proof" {
+    var body: BlockedBody = .{};
+    var prefix = overlapping_text[0..overlapping_text.len].*;
+    body.reader.buffer = &prefix;
+    body.reader.end = prefix.len;
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{ .replies = &.{.{ .reader = &body.reader }} });
+    defer rig.deinit();
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    try harness.prompt("hi");
+    try body.reached.wait(std.testing.io);
+    try harness.session.send(&.cancel);
+    try expectPartial(&harness, "canceled");
+    try std.testing.expect(body.canceled);
+}
+
+test "an earlier message can finish while the proof for the next message is open" {
+    const body = comptime
+        \\data: {"type":"response.output_item.added","item":{"type":"message","id":"m0"}}
+        \\data: {"type":"response.output_text.delta","item_id":"m0","delta":"first"}
+        \\data: {"type":"response.output_item.added","item":{"type":"reasoning","id":"r1"}}
+        \\
+    ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","item":{"type":"message","id":"m0",
+        \\"content":[{"type":"output_text","text":"first"}]}}
+    ) ++ "\n" ++
+        \\data: {"type":"response.reasoning_text.delta","item_id":"r1","delta":"Go."}
+        \\data: {"type":"response.output_item.added","item":{"type":"message","id":"m2"}}
+        \\data: {"type":"response.output_text.delta","item_id":"m2","delta":"sec"}
+        \\
+    ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","item":{"type":"reasoning","id":"r1",
+        \\"content":[{"type":"reasoning_text","text":"Go."}]}}
+    ) ++ "\n" ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","item":{"type":"message","id":"m2",
+        \\"content":[{"type":"output_text","text":"second"}]}}
+    ) ++ "\ndata: {\"type\":\"response.completed\",\"response\":{}}\n";
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{ .replies = &.{.{ .body = body }} });
+    defer rig.deinit();
+    rig.responses.options.switches.plain_reasoning = true;
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    const trace = try harness.turn("hi");
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    const items = locked.durable.items;
+    try std.testing.expectEqual(4, items.len);
+    try std.testing.expectEqualStrings("first", items[1].message.text);
+    try std.testing.expectEqualStrings(
+        \\{"id":"r1","text":"","encrypted_content":"","raw_text":"Go."}
+    , items[2].reasoning.payload);
+    try std.testing.expectEqualStrings("second", items[3].message.text);
+    try std.testing.expectEqualStrings(
+        \\text_started
+        \\text:first
+        \\reasoning_started
+        \\reasoning:Go.
+        \\text_started
+        \\text:sec
+        \\committed
+        \\turn_ended:complete
+    , trace);
+}
+
+test "an id-only delta keeps the earlier message before the proof on replay" {
+    const body = comptime
+        \\data: {"type":"response.output_text.delta","output_index":0,"item_id":"m0","delta":"fir"}
+        \\
+    ++ testing.oneLine(
+        \\data: {"type":"response.output_item.added","output_index":1,
+        \\"item":{"type":"reasoning","id":"r1"}}
+    ) ++ "\n" ++
+        \\data: {"type":"response.output_text.delta","item_id":"m0","delta":"st"}
+        \\
+    ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning",
+        \\"id":"r1","encrypted_content":"enc"}}
+    ) ++ "\n" ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message",
+        \\"id":"m0","content":[{"type":"output_text","text":"first"}]}}
+    ) ++ "\n" ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":2,"item":{"type":"message",
+        \\"id":"m2","content":[{"type":"output_text","text":"second"}]}}
+    ) ++ "\ndata: {\"type\":\"response.completed\",\"response\":{}}\n";
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{ .replies = &.{.{ .body = body }} });
+    defer rig.deinit();
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    const trace = try harness.turn("hi");
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    try std.testing.expectEqualDeep(&[_]core.Conversation.Item{
+        .{ .message = .{ .role = .assistant, .text = "first" } },
+        .{ .reasoning = .{ .account = "openai", .payload =
+        \\{"id":"r1","text":"","encrypted_content":"enc","raw_text":""}
+        } },
+        .{ .message = .{ .role = .assistant, .text = "second" } },
+    }, locked.durable.items[1..]);
+    try std.testing.expectEqualStrings(
+        \\text_started
+        \\text:fir
+        \\text:st
+        \\reasoning_started
+        \\text_started
+        \\text:second
+        \\committed
+        \\turn_ended:complete
+    , trace);
+}
+
+test "text on both sides of a proof stays in one message if the stream breaks" {
+    const body = comptime overlapping_text ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","item":{"id":"r","type":"reasoning",
+        \\"encrypted_content":"enc"}}
+    ) ++ "\n" ++
+        \\data: {"type":"response.output_text.delta","item_id":"m","delta":" answer"}
+        \\
+    ;
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{ .replies = &.{.{ .body = body }} });
+    defer rig.deinit();
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    try std.testing.expectEqualStrings(
+        \\reasoning_started
+        \\reasoning:Go.
+        \\text_started
+        \\text:partial
+        \\text: answer
+        \\committed
+        \\turn_ended:failed:invalid_reply:
+    , try harness.turn("hi"));
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    const items = locked.durable.items;
+    try std.testing.expectEqual(3, items.len);
+    try std.testing.expect(items[1] == .reasoning);
+    try std.testing.expectEqualStrings("partial answer", items[2].message.text);
+}
+
+test "a late proof without an item start keeps one call start and precedes the call on replay" {
+    const body = comptime testing.oneLine(
+        \\data: {"type":"response.reasoning_text.delta","item_id":"r","output_index":0,
+        \\"delta":"Go."}
+    ) ++ "\n" ++ testing.oneLine(
+        \\data: {"type":"response.output_item.added","output_index":1,"item":{"id":"f",
+        \\"type":"function_call","call_id":"c","name":"read"}}
+    ) ++ "\n" ++
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"f","delta":"{"}
+        \\
+    ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"r",
+        \\"type":"reasoning","encrypted_content":"enc"}}
+    ) ++ "\n" ++
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"f","delta":"}"}
+        \\
+    ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"f",
+        \\"type":"function_call","call_id":"c","name":"read","arguments":"{}"}}
+    ) ++ "\ndata: {\"type\":\"response.completed\",\"response\":{}}\n";
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{
+        .replies = &.{ .{ .body = body }, .{ .body = testing.reply_stream } },
+    });
+    defer rig.deinit();
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    try std.testing.expectEqualStrings(
+        \\reasoning_started
+        \\reasoning:Go.
+        \\tool_call_started:read
+        \\tool_call_arguments:{
+        \\tool_call_arguments:}
+        \\tool_started:c
+        \\tool_result:c:done
+        \\committed
+        \\text_started
+        \\text:done
+        \\usage:10/2/0/0
+        \\context:12
+        \\committed
+        \\turn_ended:complete
+    , try harness.turn("hi"));
+    try expectLine(rig.transport.requests.items[1], testing.oneLine(
+        \\{"type":"reasoning","id":"r","summary":[],"encrypted_content":"enc"},
+        \\{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}
+    ));
 }
 
 test "a rejected credential renews once and the repeat carries the fresh token" {

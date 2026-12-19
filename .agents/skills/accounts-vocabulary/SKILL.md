@@ -26,7 +26,7 @@ models.dev provider, because the user names each server in the config. The `id` 
 is the only spelling of an identifier. A model under an account reads `account/model`.
 
 - **vendor**: The `Account.Vendor` tag: `anthropic`, `openai`, `xai`, `openrouter`, `deepseek`,
-  `thinkingmachines`, or `server`.
+  `thinkingmachines`, `server`, or `mistral`.
 - **plan**: A consumer subscription, as in Claude Pro or Max, ChatGPT, and SuperGrok.
 - **api**: The developer API of the vendor, billed per token.
 - **server**: A server that the user names in the `servers` map of the config. A model of a server

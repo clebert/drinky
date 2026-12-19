@@ -13,10 +13,10 @@ const body_bytes_max = 4 * 1024 * 1024;
 const List = struct {
     endpoint: []const u8,
     token: []const u8,
-    windows: Windows = .ignored,
+    source: Source = .responses,
 };
 
-pub const Windows = enum { ignored, listed };
+pub const Source = enum { responses, server, mistral };
 
 const window_fields = [_][]const u8{ "max_model_len", "context_length" };
 
@@ -48,7 +48,7 @@ fn request(
     }, body_bytes_max);
     defer gpa.free(body);
 
-    return parse(gpa, body, list.windows);
+    return parse(gpa, body, list.source);
 }
 
 fn release(models: *const []Model, args: *const std.meta.ArgsTuple(@TypeOf(request))) void {
@@ -58,7 +58,7 @@ fn release(models: *const []Model, args: *const std.meta.ArgsTuple(@TypeOf(reque
 fn parse(
     gpa: std.mem.Allocator,
     body: []const u8,
-    windows: Windows,
+    source: Source,
 ) error{ OutOfMemory, BadModelList }![]Model {
     const envelope = try json.envelope(gpa, body, &.{
         .field = "data",
@@ -66,16 +66,18 @@ fn parse(
     });
     defer envelope.deinit();
 
+    const windows = switch (source) {
+        .responses => false,
+        .server => true,
+        .mistral => return mistralModels(gpa, envelope.entries),
+    };
     var models: std.ArrayList(Model) = .empty;
     errdefer models.deinit(gpa);
     for (envelope.entries) |*value| {
         const entry = providers.json.object(value) orelse continue;
         const id = providers.json.string(entry.getPtr("id")) orelse continue;
         var model = Model.init(id) catch continue;
-        model.context_window = switch (windows) {
-            .ignored => null,
-            .listed => listedWindow(entry),
-        };
+        if (windows) model.context_window = listedWindow(entry);
         try models.append(gpa, model);
         if (providers.json.string(entry.getPtr("alias"))) |alias| {
             try appendAlias(gpa, &models, &model, alias);
@@ -84,6 +86,86 @@ fn parse(
         for (aliases.items) |*alias_value| {
             const alias = providers.json.string(alias_value) orelse continue;
             try appendAlias(gpa, &models, &model, alias);
+        }
+    }
+    return models.toOwnedSlice(gpa);
+}
+
+fn mistralModels(
+    gpa: std.mem.Allocator,
+    entries: []const std.json.Value,
+) error{ OutOfMemory, BadModelList }![]Model {
+    const Listed = struct {
+        model: Model,
+        sources: std.StaticBitSet(paging.entries_max) = .empty,
+
+        fn before(listed: []const @This(), left: usize, right: usize) bool {
+            return std.mem.lessThan(u8, listed[left].model.name(), listed[right].model.name());
+        }
+    };
+    var names: std.ArrayList(Listed) = .empty;
+    defer names.deinit(gpa);
+    var positions: std.StringHashMapUnmanaged(?usize) = .empty;
+    defer positions.deinit(gpa);
+    for (entries) |*value| {
+        const entry = providers.json.object(value) orelse continue;
+        const id = providers.json.string(entry.getPtr("id")) orelse continue;
+        var model = Model.init(id) catch continue;
+        const slot = try positions.getOrPut(gpa, id);
+        if (slot.found_existing) return error.BadModelList;
+        slot.value_ptr.* = null;
+        const capabilities = providers.json.object(entry.getPtr("capabilities")) orelse continue;
+        if (providers.json.boolean(capabilities.getPtr("completion_chat")) != true or
+            providers.json.boolean(capabilities.getPtr("function_calling")) != true) continue;
+        model.context_window = json.positive(u64, entry.getPtr("max_context_length"));
+        if (providers.json.boolean(capabilities.getPtr("reasoning"))) |supported|
+            model.thinking = if (supported) .supported else .unsupported;
+        slot.value_ptr.* = names.items.len;
+        try names.append(gpa, .{ .model = model });
+    }
+    for (entries) |*value| {
+        const entry = providers.json.object(value) orelse continue;
+        const id = providers.json.string(entry.getPtr("id")) orelse continue;
+        const position = (positions.get(id) orelse continue) orelse continue;
+        const aliases = providers.json.array(entry.getPtr("aliases")) orelse continue;
+        for (aliases.items) |*item| {
+            const alias = providers.json.string(item) orelse continue;
+            if (std.mem.eql(u8, id, alias)) continue;
+            const model = Model.init(alias) catch continue;
+            const slot = try positions.getOrPut(gpa, alias);
+            if (!slot.found_existing) {
+                if (names.items.len >= paging.entries_max) return error.BadModelList;
+                slot.value_ptr.* = names.items.len;
+                try names.append(gpa, .{ .model = model });
+            }
+            const named = &names.items[slot.value_ptr.* orelse continue];
+            named.sources.set(position);
+        }
+    }
+
+    var models: std.ArrayList(Model) = .empty;
+    errdefer models.deinit(gpa);
+    var buffer: [paging.entries_max]usize = undefined;
+    for (names.items) |*named| {
+        const count = named.sources.count();
+        if (models.items.len + @max(count, 1) > paging.entries_max) return error.BadModelList;
+        if (count == 0) {
+            try models.append(gpa, named.model);
+            continue;
+        }
+        const sources = buffer[0..count];
+        var iterator = named.sources.iterator(.{});
+        for (sources) |*source| source.* = iterator.next().?;
+        std.sort.pdq(usize, sources, names.items, Listed.before);
+        var model = named.model;
+        for (sources) |source| {
+            const served = &names.items[source].model;
+            if (model.context_window == null) model.context_window = served.context_window;
+            if (model.thinking == .unknown) model.thinking = served.thinking;
+        }
+        for (sources) |source| {
+            model.serveAs(names.items[source].model.name()) catch unreachable;
+            try models.append(gpa, model);
         }
     }
     return models.toOwnedSlice(gpa);
@@ -138,7 +220,7 @@ test parse {
         \\  { "object": "model", "created": 3 },
         \\  "not-an-object"
         \\] }
-    , .ignored);
+    , .responses);
     defer gpa.free(models);
 
     try std.testing.expectEqual(@as(usize, 5), models.len);
@@ -166,7 +248,7 @@ test "a server list takes the context window that the server lists, also for an 
         \\  { "id": "gemma4:latest", "owned_by": "library" },
         \\  { "id": "empty", "max_model_len": 0, "meta": { "n_ctx": 4096 } }
         \\] }
-    , .listed);
+    , .server);
     defer gpa.free(models);
 
     const expected = [_]struct { name: []const u8, window: ?u64 }{
@@ -198,7 +280,7 @@ test "a single alias names the model of its row, as MLX Serve lists it" {
         \\  { "alias": "same", "id": "same" },
         \\  { "alias": "bad name", "id": "kept" }
         \\] }
-    , .listed);
+    , .server);
     defer gpa.free(models);
 
     try std.testing.expectEqual(@as(usize, 4), models.len);
@@ -212,4 +294,53 @@ test "a single alias names the model of its row, as MLX Serve lists it" {
     try std.testing.expectEqualStrings("same", models[2].name());
     try std.testing.expect(models[2].servedName() == null);
     try std.testing.expectEqualStrings("kept", models[3].name());
+}
+
+test "Mistral lists only models that declare chat and function calls" {
+    const gpa = std.testing.allocator;
+    const models = try parse(gpa,
+        \\{"data":[{"id":"missing"},{"id":"partial","capabilities":{"completion_chat":true}},
+        \\{"id":"chat","capabilities":{"completion_chat":true,"function_calling":false}},
+        \\{"id":"other","capabilities":{"completion_chat":false,"function_calling":true}},
+        \\{"id":"ok","capabilities":{"completion_chat":true,"function_calling":true}}]}
+    , .mistral);
+    defer gpa.free(models);
+    try std.testing.expectEqual(1, models.len);
+    try std.testing.expectEqualStrings("ok", models[0].name());
+}
+
+test "Mistral rejects duplicate model ids in either order" {
+    const eligible =
+        \\{"id":"a","capabilities":{"completion_chat":true,"function_calling":true}}
+    ;
+    const denied =
+        \\{"id":"a","aliases":["invalid"],"capabilities":{
+        \\"completion_chat":true,"function_calling":false}}
+    ;
+    for ([_][]const u8{
+        "{\"data\":[" ++ denied ++ "," ++ eligible ++ "]}",
+        "{\"data\":[" ++ eligible ++ "," ++ denied ++ "]}",
+    }) |body| {
+        const result = parse(std.testing.allocator, body, .mistral);
+        defer if (result) |models| std.testing.allocator.free(models) else |_| {};
+        try std.testing.expectError(error.BadModelList, result);
+    }
+}
+
+test "a Mistral list releases the model names and the alias index on allocation failure" {
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        parseMistral,
+        .{},
+    );
+}
+
+fn parseMistral(gpa: std.mem.Allocator) !void {
+    const models = try parse(gpa,
+        \\{"data":[{"id":"a","aliases":["b","c"],"capabilities":{
+        \\"completion_chat":true,"function_calling":true}},{"id":"b","aliases":["a","c","c"],
+        \\"capabilities":{"completion_chat":true,"function_calling":true}}]}
+    , .mistral);
+    defer gpa.free(models);
+    try std.testing.expectEqual(@as(usize, 4), models.len);
 }

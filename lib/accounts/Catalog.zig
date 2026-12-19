@@ -78,9 +78,9 @@ const Offered = struct {
 
     fn next(self: *Offered) ?Model {
         const catalog = self.catalog;
-        switch (Account.table[self.index].model_source) {
+        const listed = catalog.lists[self.index];
+        const group_by_name = switch (Account.table[self.index].model_source) {
             .openrouter => {
-                const listed = catalog.lists[self.index];
                 if (self.position == listed.len) return null;
                 self.position += 1;
                 return listed[self.position - 1];
@@ -99,16 +99,20 @@ const Offered = struct {
                 }
                 return null;
             },
-            .messages, .chatgpt, .codex, .responses, .tinker => {
-                const listed = catalog.lists[self.index];
-                while (self.position < listed.len) {
-                    const merged = catalog.merge(self.index, &listed[self.position]);
+            .messages, .chatgpt, .codex, .responses, .tinker => false,
+            .mistral => true,
+        };
+        while (self.position < listed.len) {
+            const start = self.position;
+            self.position += 1;
+            if (group_by_name) {
+                while (self.position < listed.len and
+                    listed[self.position].sameName(listed[start].name()))
                     self.position += 1;
-                    if (merged) |model| return model;
-                }
-                return null;
-            },
+            }
+            if (catalog.merge(self.index, listed[start..self.position])) |model| return model;
         }
+        return null;
     }
 };
 
@@ -233,21 +237,40 @@ pub fn find(self: *Catalog, index: usize, name: []const u8) ?Model {
     return null;
 }
 
+pub fn listsAlias(self: *Catalog, index: usize, pair: *const core.Session.Event.ModelServed) bool {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    for (self.lists[index]) |*listed| {
+        if (listed.sameName(pair.requested) and listed.serves(pair.served)) return true;
+    }
+    return false;
+}
+
 fn offered(self: *const Catalog, index: usize) Offered {
     return .{ .catalog = self, .index = index, .server = 0, .position = 0 };
 }
 
-fn merge(self: *const Catalog, index: usize, listed: *const Model) ?Model {
+fn merge(self: *const Catalog, index: usize, group: []const Model) ?Model {
     const row = &Account.table[index];
     const metadata = self.metadata.getPtrConst(row.metadata_provider.?);
-    const direct = switch (row.model_source) {
-        .chatgpt => true,
-        .messages, .codex, .responses, .tinker, .openrouter, .server => false,
-    };
-    const entry = metadata.lookup(listed) orelse
-        return if (direct or describes(listed)) listed.* else null;
-    if (!direct and !entry.offers(protocolOf(row))) return null;
-    var merged = listed.*;
+    const found = for (group) |*candidate| {
+        if (metadata.lookup(candidate)) |entry| break entry;
+    } else null;
+    var merged = group[0];
+    switch (row.model_source) {
+        .chatgpt => {},
+        .mistral => {
+            if (found) |entry| {
+                if (!entry.chatWithTools()) return null;
+            }
+            merged.served_length = null;
+        },
+        .messages, .codex, .responses, .tinker => if (found) |entry| {
+            if (!entry.offers(protocolOf(row))) return null;
+        } else if (!describes(&merged)) return null,
+        .openrouter, .server => unreachable,
+    }
+    const entry = found orelse return merged;
     const extra = &entry.model;
     if (merged.context_window == null) merged.context_window = extra.context_window;
     if (merged.tokens_max == null) merged.tokens_max = extra.tokens_max;

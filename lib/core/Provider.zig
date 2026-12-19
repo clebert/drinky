@@ -58,6 +58,7 @@ pub const Event = union(enum) {
 pub const Output = union(enum) {
     message: []const u8,
     reasoning: Conversation.Proof,
+    reasoning_before_open: Conversation.Proof,
     tool_call: Tool.Call,
 };
 

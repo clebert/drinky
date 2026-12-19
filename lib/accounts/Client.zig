@@ -488,7 +488,7 @@ test "a server client routes by the server of the model and names the served mod
         \\reasoning:Go.
         \\tool_call_started:read
         \\tool_call_arguments:{"path":"notes.txt"}
-        \\proof:server:{"id":"rs_1","text":"","encrypted_content":"","raw_text":"Go."}
+        \\proof_before_open:server:{"id":"rs_1","text":"","encrypted_content":"","raw_text":"Go."}
         \\tool_call:call_1|read|{"path":"notes.txt"}
         \\usage:4/47/219/0
         \\stopped:complete|llama/qwen4

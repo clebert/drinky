@@ -20,7 +20,7 @@ that you can read, build from source, and change.
 - **No history, no telemetry.** Old conversations are a privacy risk, so Drinky keeps none by
   default. A quit ends the conversation. The [resume](#rex), which is off by default, keeps the open
   conversation in a file.
-- **No vendor lock-in.** Sign in with a Claude, ChatGPT, or Grok plan, or pay per token at six
+- **No vendor lock-in.** Sign in with a Claude, ChatGPT, or Grok plan, or pay per token at seven
   providers.
 
 ## Build and run
@@ -52,6 +52,7 @@ grapheme cluster processing gives the best experience.
 | OpenRouter        |         | API key          |
 | DeepSeek          |         | API key          |
 | Thinking Machines |         | API key          |
+| Mistral AI        |         | API key          |
 
 `/model` fetches the model list from the provider, so a new model needs no Drinky update.
 

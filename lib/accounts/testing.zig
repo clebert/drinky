@@ -23,6 +23,7 @@ pub const xai = Account.index("xai").?;
 pub const openrouter = Account.index("openrouter").?;
 pub const deepseek = Account.index("deepseek").?;
 pub const thinkingmachines = Account.index("thinkingmachines").?;
+pub const mistral = Account.index("mistral").?;
 pub const server = Account.index("server").?;
 
 const Recorder = core.testing.Recorder(Registry.Event, render);

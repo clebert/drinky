@@ -46,6 +46,7 @@ pub const Content = struct {
 };
 
 const format_without_agent_context: u64 = 4291891260485325583;
+const format_without_mistral: u64 = 12454414431020231092;
 const format: u64 = fingerprint: {
     @setEvalBranchQuota(200_000);
     var text: []const u8 = shape(Header) ++ shape(Content) ++ shape(core.Tool.Condition) ++
@@ -230,8 +231,10 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Load
         else => |cause| return .{ .unreadable = @errorName(cause) },
     };
     defer header.deinit();
-    if (header.value.format != format and header.value.format != format_without_agent_context)
-        return .foreign;
+    switch (header.value.format) {
+        format, format_without_mistral, format_without_agent_context => {},
+        else => return .foreign,
+    }
     const body = bytes[@min(header_end + 1, bytes.len)..];
     if (header.value.checksum != checksumOf(body))
         return .{ .unreadable = @errorName(error.ChecksumMismatch) };
@@ -456,28 +459,34 @@ test "a session file keeps its content through a write and a load" {
     try std.testing.expectEqual(@as(std.posix.mode_t, file_mode), mode);
 }
 
-test "a session file without subagent context keeps its model and effort" {
+test "both earlier session formats keep the subagent model and effort and the server account" {
     const gpa = std.testing.allocator;
     const body =
         \\{"awake_ms":0,"durable":{"items":[],"cache_key":"key","prompts":[],
         \\"turn_count":0,"measured":null},"records":[{"id":1,"survives_discard":false,
         \\"work":null,"source":{"tool_result":{"name":"subagent","description":{"subject":null},
         \\"output":{"content":"Done.","conditions":[],"measures":{}},"started_ms":0,
-        \\"arguments":"{}","agent":{"model":"a/m","effort":"low"}}}}],
+        \\"arguments":"{}","agent":{"model":"a/m","effort":"low"}}}},
+        \\{"id":2,"survives_discard":false,"work":null,"source":{"event":{"account_active":11}}}],
         \\"turns":[],"account":null,"model":null,"effort":"high","context_tokens":null,
         \\"offer":null,"waiting":[],"draft":"","verbose":true,"raw":false}
     ;
-    const bytes = try gpa.print("{{\"format\":4291891260485325583,\"checksum\":{d}}}\n{s}", .{
-        checksumOf(body), body,
-    });
-    defer gpa.free(bytes);
-    const loaded = try decode(gpa, bytes);
-    try std.testing.expect(loaded == .content);
-    defer loaded.content.deinit();
-    const agent = loaded.content.value.records[0].source.tool_result.agent.?;
-    try std.testing.expectEqualStrings("a/m", agent.model);
-    try std.testing.expectEqual(.low, agent.effort);
-    try std.testing.expect(agent.context == null);
+    for ([_]u64{ 4291891260485325583, 12454414431020231092 }) |version| {
+        const bytes = try gpa.print("{{\"format\":{d},\"checksum\":{d}}}\n{s}", .{
+            version, checksumOf(body), body,
+        });
+        defer gpa.free(bytes);
+        const loaded = try decode(gpa, bytes);
+        try std.testing.expectEqual(.content, std.meta.activeTag(loaded));
+        defer loaded.content.deinit();
+        const records = loaded.content.value.records;
+        const agent = records[0].source.tool_result.agent.?;
+        try std.testing.expectEqualStrings("a/m", agent.model);
+        try std.testing.expectEqual(.low, agent.effort);
+        try std.testing.expect(agent.context == null);
+        const account = records[1].source.event.account_active;
+        try std.testing.expectEqualStrings("server", accounts.Account.table[account].id);
+    }
 }
 
 test "a claim never deletes a lock file that already exists" {

@@ -22,6 +22,7 @@ pub const Vendor = enum {
     deepseek,
     thinkingmachines,
     server,
+    mistral,
 
     pub fn label(self: Vendor) []const u8 {
         return switch (self) {
@@ -32,6 +33,7 @@ pub const Vendor = enum {
             .deepseek => "DeepSeek",
             .thinkingmachines => "Thinking Machines",
             .server => "server",
+            .mistral => "Mistral AI",
         };
     }
 };
@@ -65,7 +67,16 @@ pub const Credential = union(enum) {
 
 pub const Login = enum { claude, console, chatgpt, codex, grok };
 
-const ModelSource = enum { messages, chatgpt, codex, responses, tinker, openrouter, server };
+const ModelSource = enum {
+    messages,
+    chatgpt,
+    codex,
+    responses,
+    tinker,
+    mistral,
+    openrouter,
+    server,
+};
 
 const Usage = union(enum) {
     none,
@@ -215,6 +226,18 @@ pub const table = [_]Account{
         .metadata_provider = null,
         .usage = .none,
     },
+    .{
+        .id = "mistral",
+        .vendor = .mistral,
+        .dialect = .{ .responses = .{
+            .base_url = .{ .fixed = "https://api.mistral.ai/v1" },
+            .switches = .{ .plain_reasoning = true },
+        } },
+        .credential = .key,
+        .model_source = .mistral,
+        .metadata_provider = .mistral,
+        .usage = .none,
+    },
 };
 
 comptime {
@@ -230,6 +253,7 @@ comptime {
             .codex => login == .codex,
             .responses => row.credential == .key or login == .grok,
             .tinker => row.dialect == .messages and row.credential == .key,
+            .mistral => row.dialect == .responses and row.credential == .key,
             .openrouter, .server => row.credential == .key,
         };
         if (!fetchable) {
@@ -239,7 +263,7 @@ comptime {
             @compileError("Only an OpenRouter row can take the OpenRouter model list.");
         }
         const merged = switch (row.model_source) {
-            .messages, .chatgpt, .codex, .responses, .tinker => true,
+            .messages, .chatgpt, .codex, .responses, .tinker, .mistral => true,
             .openrouter, .server => false,
         };
         if (merged != (row.metadata_provider != null)) {
@@ -269,7 +293,7 @@ pub fn index(id: []const u8) ?usize {
 pub fn hostsServers(self: *const Account) bool {
     return switch (self.model_source) {
         .server => true,
-        .messages, .chatgpt, .codex, .responses, .tinker, .openrouter => false,
+        .messages, .chatgpt, .codex, .responses, .tinker, .mistral, .openrouter => false,
     };
 }
 
@@ -305,7 +329,7 @@ test "a key uses its models.dev provider id and a login names its route or produ
         };
         const provider: ?[]const u8 = switch (account.credential) {
             .key => switch (account.vendor) {
-                .anthropic, .openai, .xai, .deepseek, .thinkingmachines => account.id,
+                .anthropic, .openai, .xai, .deepseek, .thinkingmachines, .mistral => account.id,
                 .openrouter, .server => null,
             },
             .login => |flow| switch (flow) {
@@ -320,7 +344,7 @@ test "a key uses its models.dev provider id and a login names its route or produ
         const named: ?[]const u8 = if (account.metadata_provider) |known| known.id() else null;
         try std.testing.expectEqualDeep(provider, named);
     }
-    try std.testing.expectEqual(@as(usize, 12), table.len);
+    try std.testing.expectEqual(@as(usize, 13), table.len);
     try std.testing.expect(index("anthropic_claude") == null);
     try std.testing.expect(index("anthropic-claude/claude-fable-5-1") == null);
     try std.testing.expect(index("") == null);
@@ -333,20 +357,20 @@ test "each Responses row takes the switches of its vendor, and only openai-codex
             .messages => continue,
         };
         const plain = switch (account.vendor) {
-            .openrouter, .deepseek, .server => true,
+            .openrouter, .deepseek, .mistral, .server => true,
             .anthropic, .openai, .xai, .thinkingmachines => false,
         };
         const routed = switch (account.vendor) {
             .openrouter => true,
-            .anthropic, .openai, .xai, .deepseek, .thinkingmachines, .server => false,
+            .anthropic, .openai, .xai, .deepseek, .thinkingmachines, .mistral, .server => false,
         };
         const system_message = switch (account.vendor) {
             .openai => account.model_source != .chatgpt,
-            .anthropic, .xai, .openrouter, .deepseek, .thinkingmachines, .server => false,
+            .anthropic, .xai, .openrouter, .deepseek, .thinkingmachines, .mistral, .server => false,
         };
         const empty_message = switch (account.vendor) {
             .server => true,
-            .anthropic, .openai, .xai, .openrouter, .deepseek, .thinkingmachines => false,
+            .anthropic, .openai, .xai, .openrouter, .deepseek, .thinkingmachines, .mistral => false,
         };
         const switches = options.switches;
         try std.testing.expectEqual(account.model_source == .chatgpt, switches.chatgpt);
@@ -380,7 +404,7 @@ test "a usage source belongs to the plan and the pool accounts alone" {
             .key => switch (account.vendor) {
                 .openrouter => .openrouter_credits,
                 .deepseek => .deepseek_balance,
-                .anthropic, .openai, .xai, .thinkingmachines, .server => .none,
+                .anthropic, .openai, .xai, .thinkingmachines, .mistral, .server => .none,
             },
         };
         try std.testing.expectEqual(expected, std.meta.activeTag(account.usage));

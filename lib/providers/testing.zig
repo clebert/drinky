@@ -208,7 +208,8 @@ fn writeEvent(writer: *std.Io.Writer, event: *const core.Provider.Event) !void {
         .tool_call_arguments => |delta| try writer.print("tool_call_arguments:{s}", .{delta}),
         .output => |output| switch (output) {
             .message => |text| try writer.print("message:{s}", .{text}),
-            .reasoning => |proof| try writer.print("proof:{s}:{s}", .{
+            .reasoning, .reasoning_before_open => |proof| try writer.print("{s}:{s}:{s}", .{
+                if (output == .reasoning) "proof" else "proof_before_open",
                 proof.account,
                 proof.payload,
             }),

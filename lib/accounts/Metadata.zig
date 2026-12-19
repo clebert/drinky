@@ -25,8 +25,12 @@ pub const Entry = struct {
     tools: bool,
     protocols: std.EnumSet(Protocol),
 
+    pub fn chatWithTools(self: *const Entry) bool {
+        return self.kind == .chat and self.tools;
+    }
+
     pub fn offers(self: *const Entry, protocol: Protocol) bool {
-        return self.kind == .chat and self.tools and self.protocols.contains(protocol);
+        return self.chatWithTools() and self.protocols.contains(protocol);
     }
 };
 
@@ -42,6 +46,7 @@ pub const Provider = enum {
     xai,
     deepseek,
     thinkingmachines,
+    mistral,
 
     pub fn id(self: Provider) []const u8 {
         return switch (self) {
@@ -52,6 +57,7 @@ pub const Provider = enum {
             .xai => "xai",
             .deepseek => "deepseek",
             .thinkingmachines => "thinkingmachines",
+            .mistral => "mistral",
         };
     }
 };
@@ -90,14 +96,18 @@ fn request(
         else => |other| return other,
     };
     defer gpa.free(body);
-    return parse(gpa, body);
+    return parse(gpa, body, provider);
 }
 
 fn release(metadata: *const Metadata, _: *const std.meta.ArgsTuple(@TypeOf(request))) void {
     metadata.deinit();
 }
 
-fn parse(gpa: std.mem.Allocator, body: []const u8) error{ OutOfMemory, BadMetadata }!Metadata {
+fn parse(
+    gpa: std.mem.Allocator,
+    body: []const u8,
+    provider: Provider,
+) error{ OutOfMemory, BadMetadata }!Metadata {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const root = try providers.json.parseObject(arena.allocator(), body) orelse
@@ -107,13 +117,24 @@ fn parse(gpa: std.mem.Allocator, body: []const u8) error{ OutOfMemory, BadMetada
 
     var entries: std.ArrayList(Entry) = .empty;
     errdefer entries.deinit(gpa);
-    var chat = false;
+    var readable = false;
     for (listed.values()) |*value| {
-        const entry = decode(value) orelse continue;
-        if (entry.kind == .chat) chat = true;
+        const object = providers.json.object(value) orelse continue;
+        const entry = decode(object) orelse continue;
+        readable = readable or switch (provider) {
+            .mistral => providers.json.string(object.getPtr("type")) != null,
+            .anthropic,
+            .openai,
+            .openai_chatgpt,
+            .openai_codex,
+            .xai,
+            .deepseek,
+            .thinkingmachines,
+            => entry.kind == .chat,
+        };
         try entries.append(gpa, entry);
     }
-    if (!chat) return error.BadMetadata;
+    if (!readable) return error.BadMetadata;
     return .{ .gpa = gpa, .entries = try entries.toOwnedSlice(gpa) };
 }
 
@@ -128,8 +149,7 @@ pub fn lookup(self: *const Metadata, model: *const Model) ?*const Entry {
     return null;
 }
 
-fn decode(value: *const std.json.Value) ?Entry {
-    const object = providers.json.object(value) orelse return null;
+fn decode(object: *const std.json.ObjectMap) ?Entry {
     const id = providers.json.string(object.getPtr("id")) orelse return null;
     const maybe_kind = providers.json.string(object.getPtr("type"));
     const chat = if (maybe_kind) |kind| std.mem.eql(u8, kind, "chat") else false;
@@ -243,7 +263,7 @@ const sample =
     \\} }
 ;
 
-test "a document without a readable chat entry is bad metadata" {
+test "an xAI document without a readable chat entry is bad metadata" {
     const gpa = std.testing.allocator;
     for ([_][]const u8{
         "not json",
@@ -254,5 +274,5 @@ test "a document without a readable chat entry is bad metadata" {
         "{\"models\":{\"a\":{\"id\":\"a\",\"type\":\"image\"}}}",
         "{\"models\":{\"a\":{\"id\":\"a\",\"kind\":\"chat\"}}}",
         "{\"models\":{\"a\":{\"name\":\"a\",\"type\":\"chat\"}}}",
-    }) |body| try std.testing.expectError(error.BadMetadata, parse(gpa, body));
+    }) |body| try std.testing.expectError(error.BadMetadata, parse(gpa, body, .xai));
 }

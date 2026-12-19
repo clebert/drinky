@@ -5,6 +5,7 @@ const fatal = @import("fatal.zig");
 const Provider = @import("Provider.zig");
 const Runner = @import("Runner.zig");
 const Session = @import("Session.zig");
+const testing = @import("testing.zig");
 const timeout = @import("timeout.zig");
 const Tool = @import("Tool.zig");
 
@@ -237,15 +238,22 @@ const Staging = struct {
                 self.text.clearRetainingCapacity();
                 self.entries.items[slot].kind = .{ .item = item };
             },
-            .reasoning => |*proof| {
+            .reasoning, .reasoning_before_open => |*proof| {
                 if (proof.account.len == 0 or proof.payload.len == 0) return error.Invalid;
                 const copy = try proof.dupe(self.gpa);
                 errdefer copy.deinit(self.gpa);
-                try self.entries.append(self.gpa, .{
+                const entry: Entry = .{
                     .kind = .{ .item = .{ .reasoning = copy } },
                     .block_end = self.blocks,
-                });
-                self.closeBlock(.reasoning);
+                };
+                if (output.* == .reasoning_before_open and self.open_block == .text) {
+                    const slot = self.text_slot orelse return error.Invalid;
+                    try self.entries.insert(self.gpa, slot, entry);
+                    self.text_slot = slot + 1;
+                } else {
+                    try self.entries.append(self.gpa, entry);
+                    if (output.* == .reasoning) self.closeBlock(.reasoning);
+                }
             },
             .tool_call => |*call| {
                 if (call.id.len == 0 or self.duplicate(call.id)) return error.Invalid;
@@ -543,6 +551,7 @@ fn read(self: *Turn, staging: *Staging, provider: Provider) Read {
                 switch (output.*) {
                     .reasoning => if (staging.open_block != .reasoning)
                         self.startReasoning(staging),
+                    .reasoning_before_open => {},
                     .tool_call => |*call| if (staging.open_block != .call)
                         self.startCall(staging, call.name),
                     .message => |text| if (staging.text_slot == null and text.len != 0)
@@ -841,6 +850,19 @@ fn objectJson(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') return false;
     return std.json.validate(gpa, trimmed);
+}
+
+test "staging releases the proof and both messages at every allocation failure" {
+    try std.testing.checkAllAllocationFailures(testing.no_resize_allocator, stageProof, .{});
+}
+
+fn stageProof(gpa: std.mem.Allocator) !void {
+    var staging: Staging = .init(gpa);
+    defer staging.deinit();
+    try staging.keep(&.{ .message = "first" });
+    _ = try staging.appendText("sec");
+    try staging.keep(&.{ .reasoning_before_open = .{ .account = "account-a", .payload = "p" } });
+    try staging.keep(&.{ .message = "second" });
 }
 
 test "a pending tail keeps the results in call order and identifies unfinished calls" {

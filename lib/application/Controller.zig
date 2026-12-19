@@ -1479,6 +1479,12 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
             self.activeTurn().waiting -= 1;
             try self.turns.join(text);
         },
+        .model_served => |*served| {
+            if (self.choice.account) |account| {
+                if (self.choice.usesModel(account, served.requested) and
+                    self.account_registry.listsAlias(account, served)) return;
+            }
+        },
         .turn_ended => return self.applyTurnEnd(event),
         .text_started,
         .text,
@@ -1494,7 +1500,6 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
         .quota,
         .credits,
         .context,
-        .model_served,
         .attempt_failed,
         .skill_loaded,
         .retry_started,
@@ -2905,6 +2910,80 @@ test "the server account refuses its selection without servers and opens after a
     try std.testing.expect(facts[account].servers);
     try std.testing.expect(facts[account].authenticated);
     try std.testing.expect(rig.send(&.{ .select_account = account }).accepted());
+}
+
+test "only current direct Mistral aliases suppress substitutions after a restart and a refresh" {
+    const listed =
+        \\{"data":[{"id":"a","aliases":["b","c"],
+        \\"capabilities":{"completion_chat":true,"function_calling":true}},
+        \\{"id":"b","aliases":["a","c"],
+        \\"capabilities":{"completion_chat":true,"function_calling":true}},
+        \\{"id":"c","aliases":["a","b"],
+        \\"capabilities":{"completion_chat":true,"function_calling":true}},
+        \\{"id":"d","aliases":["b"],
+        \\"capabilities":{"completion_chat":true,"function_calling":true}}]}
+    ;
+    const independent =
+        \\{"data":[{"id":"a","capabilities":{"completion_chat":true,"function_calling":true}},
+        \\{"id":"b","capabilities":{"completion_chat":true,"function_calling":true}},
+        \\{"id":"c","capabilities":{"completion_chat":true,"function_calling":true}}]}
+    ;
+    const metadata =
+        \\{"models":{"c":{"id":"c","type":"chat","capabilities":{"tools":{"supported":true}}}}}
+    ;
+    const created = "data: {\"type\":\"response.created\",\"response\":{\"model\":\"";
+    const reply = "\"}}\n\n" ++ providers.testing.reply_stream;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = listed },
+        .{ .body = metadata },
+        .{ .body = created ++ "b" ++ reply },
+        .{ .body = created ++ "c" ++ reply },
+        .{ .body = created ++ "d" ++ reply },
+        .{ .body = independent },
+        .{ .body = metadata },
+        .{ .body = created ++ "b" ++ reply },
+        .{ .body = created ++ "c" ++ reply },
+    } });
+    defer rig.deinit();
+    const account = accounts.testing.mistral;
+    try std.testing.expect(rig.send(&.{ .submit_key = .{
+        .account = account,
+        .value = "test",
+    } }).accepted());
+    const ended = try rig.eventOf(.sign_in_ended);
+    defer ended.deinit(std.testing.allocator);
+    try std.testing.expect(ended.sign_in_ended.signed_in);
+    try std.testing.expect(rig.send(&.{ .select_model = .{
+        .account = account,
+        .model = "a",
+    } }).accepted());
+    try rig.restart(.unresumable);
+    for (0..3) |_| {
+        try std.testing.expect(rig.send(&.{ .send_message = "Task." }).accepted());
+        try rig.expectTurn(.stopped);
+    }
+    const fetch = rig.send(&.{ .fetch_models = .{ .account = account } });
+    try std.testing.expect(fetch.accepted());
+    try expectFetchEnd(&rig, fetch.operation.?, true);
+    for (0..2) |_| {
+        try std.testing.expect(rig.send(&.{ .send_message = "Task." }).accepted());
+        try rig.expectTurn(.stopped);
+    }
+    const snapshot = try rig.snapshot();
+    defer snapshot.deinit(std.testing.allocator);
+    try std.testing.expect(snapshot.state.choice.usesModel(account, "a"));
+    const expected = [_][]const u8{ "d", "b", "c" };
+    var count: usize = 0;
+    for (snapshot.records) |*record| {
+        if (record.content != .event or record.content.event != .model_substituted) continue;
+        const notice = record.content.event.model_substituted;
+        try std.testing.expect(count < expected.len);
+        try std.testing.expectEqualStrings("a", notice.requested);
+        try std.testing.expectEqualStrings(expected[count], notice.served);
+        count += 1;
+    }
+    try std.testing.expectEqual(expected.len, count);
 }
 
 test "a key of one server signs in that server, and its sign-out keeps the model of another" {
