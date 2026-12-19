@@ -61,6 +61,7 @@ pub const Statistics = struct {
             .tool_result,
             .committed,
             .checkpoint,
+            .reasoning_orphaned,
             .tail_discarded,
             .model_served,
             .attempt_failed,
@@ -77,12 +78,12 @@ pub const Turn = struct {
     committed: usize,
     canceled: bool = false,
     blocks: std.ArrayList(Block) = .empty,
-    thinking_discarded: std.ArrayList(Transcript.Entry) = .empty,
+    thinking_discarded: std.ArrayList(Transcript.Held) = .empty,
     served_buffer: [accounts.Model.name_bytes_max]u8 = undefined,
     served_length: usize = 0,
 
     pub fn deinit(self: *Turn, gpa: std.mem.Allocator) void {
-        for (self.thinking_discarded.items) |*entry| entry.deinit(gpa);
+        for (self.thinking_discarded.items) |*item| item.entry.deinit(gpa);
         self.thinking_discarded.deinit(gpa);
         self.releaseBlocks(gpa, 0);
         self.blocks.deinit(gpa);
@@ -94,8 +95,13 @@ pub const Turn = struct {
     }
 
     pub fn lastBlock(self: *Turn, kind: Block.Kind) ?*Block {
-        const block = self.blocks.lastPtr() orelse return null;
-        return if (block.kind == kind) block else null;
+        var index = self.blocks.items.len;
+        while (index > 0) {
+            index -= 1;
+            const block = &self.blocks.items[index];
+            if (block.kind == kind) return block;
+        }
+        return null;
     }
 
     pub fn firstCall(self: *Turn, phases: []const std.meta.Tag(Call.Phase)) ?*Block {

@@ -102,8 +102,9 @@ const Listener = struct {
                 self.activity.observeRecord(record);
                 self.reportPhase();
             },
-            .record_text => |text| {
-                self.activity.observeText(text.id);
+            .record_text => |*delta| {
+                if (delta.text.len == 0) return;
+                self.activity.observeText(delta.id);
                 self.reportPhase();
             },
             .state => |*state| {
@@ -512,6 +513,17 @@ test "a subagent run reports a rejected grant and keeps the sign-in and the mode
         "If no saved credential works, use /logout and then /login in the Drinky terminal.");
     try std.testing.expect(try rig.listModels());
     try testing.expectContains(rig.stdout.written(), "openai-codex/gpt-5.6-sol");
+}
+
+test "a work update without text does not signal progress" {
+    var listener: Listener = undefined;
+    listener.init(std.testing.allocator, std.testing.io, null);
+    defer listener.deinit();
+    const work: application.Record.Work = .{ .started_ms = 1 };
+    Listener.emit(&listener, &.{ .record_text = .{ .id = 1, .text = "", .work = work } });
+    try std.testing.expect(!listener.activity.data);
+    Listener.emit(&listener, &.{ .record_text = .{ .id = 1, .text = "r", .work = work } });
+    try std.testing.expect(listener.activity.data);
 }
 
 test "a run reports each change of its phase for the subagent tool" {

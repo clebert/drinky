@@ -490,8 +490,12 @@ test "a timeout keeps the text that streamed before the proof" {
 }
 
 test "a cancel keeps the text that streamed before the proof" {
-    var body: BlockedBody = .{};
-    var prefix = overlapping_text[0..overlapping_text.len].*;
+    try expectCanceledPartial(overlapping_text);
+}
+
+fn expectCanceledPartial(comptime stream: []const u8) !void {
+    var body: testing.BlockedBody = .{};
+    var prefix = stream[0..stream.len].*;
     body.reader.buffer = &prefix;
     body.reader.end = prefix.len;
     var rig: Rig = undefined;
@@ -606,56 +610,742 @@ test "an id-only delta keeps the earlier message before the proof on replay" {
 }
 
 test "text on both sides of a proof stays in one message if the stream breaks" {
-    const body = comptime overlapping_text ++ testing.oneLine(
-        \\data: {"type":"response.output_item.done","item":{"id":"r","type":"reasoning",
-        \\"encrypted_content":"enc"}}
-    ) ++ "\n" ++
+    const body = overlapping_text ++ proof_done ++
         \\data: {"type":"response.output_text.delta","item_id":"m","delta":" answer"}
         \\
     ;
-    var rig: Rig = undefined;
-    rig.init(std.testing.io, &.{ .replies = &.{.{ .body = body }} });
-    defer rig.deinit();
-    var harness: core.testing.Harness = undefined;
-    try rig.startSession(&harness);
-    defer harness.deinit();
-    try std.testing.expectEqualStrings(
+    try expectMessageStream(.{ .stream = body, .terminal = null, .items = &.{
+        proof_item, .{ .message = .{ .role = .assistant, .text = "partial answer" } },
+    }, .live =
         \\reasoning_started
         \\reasoning:Go.
         \\text_started
         \\text:partial
         \\text: answer
-        \\committed
-        \\turn_ended:failed:invalid_reply:
-    , try harness.turn("hi"));
-    const locked = harness.session.lockDurable();
-    defer harness.session.unlockDurable();
-    const items = locked.durable.items;
-    try std.testing.expectEqual(3, items.len);
-    try std.testing.expect(items[1] == .reasoning);
-    try std.testing.expectEqualStrings("partial answer", items[2].message.text);
+        \\
+    });
 }
 
 test "a late proof without an item start keeps one call start and precedes the call on replay" {
-    const body = comptime testing.oneLine(
+    const stream = comptime testing.oneLine(
         \\data: {"type":"response.reasoning_text.delta","item_id":"r","output_index":0,
         \\"delta":"Go."}
-    ) ++ "\n" ++ testing.oneLine(
-        \\data: {"type":"response.output_item.added","output_index":1,"item":{"id":"f",
-        \\"type":"function_call","call_id":"c","name":"read"}}
-    ) ++ "\n" ++
+    ) ++ "\n" ++ call_added ++
         \\data: {"type":"response.function_call_arguments.delta","item_id":"f","delta":"{"}
         \\
-    ++ testing.oneLine(
-        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"r",
-        \\"type":"reasoning","encrypted_content":"enc"}}
-    ) ++ "\n" ++
+    ++ indexed_proof ++
         \\data: {"type":"response.function_call_arguments.delta","item_id":"f","delta":"}"}
         \\
+    ++ indexed_call;
+    try expectOverlappingCall(.{ .stream = stream, .live =
+        \\reasoning_started
+        \\reasoning:Go.
+        \\tool_call_started:read
+        \\tool_call_arguments:{
+        \\tool_call_arguments:}
+        \\
+    });
+}
+
+const reason_a =
+    \\data: {"type":"response.reasoning_text.delta","item_id":"r","output_index":0,"delta":"a"}
+    \\
+;
+const reason_b =
+    \\data: {"type":"response.reasoning_text.delta","item_id":"r","delta":"b"}
+    \\
+;
+const proof_done = testing.oneLine(
+    \\data: {"type":"response.output_item.done","item":{"id":"r","type":"reasoning",
+    \\"encrypted_content":"enc"}}
+) ++ "\n";
+const indexed_proof = testing.oneLine(
+    \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"r",
+    \\"type":"reasoning","encrypted_content":"enc"}}
+) ++ "\n";
+const proof_item: core.Conversation.Item = .{ .reasoning = .{ .account = "openai", .payload =
+    \\{"id":"r","text":"","encrypted_content":"enc","raw_text":""}
+} };
+const first_delta =
+    \\data: {"type":"response.output_text.delta","item_id":"m","output_index":1,"delta":"one"}
+    \\
+;
+const second_delta =
+    \\data: {"type":"response.output_text.delta","item_id":"m","delta":"two"}
+    \\
+;
+const message_done = testing.oneLine(
+    \\data: {"type":"response.output_item.done","item":{"id":"m","type":"message",
+    \\"content":[{"type":"output_text","text":"onetwo"}]}}
+) ++ "\n";
+const message_item: core.Conversation.Item = .{
+    .message = .{ .role = .assistant, .text = "onetwo" },
+};
+const completed = "data: {\"type\":\"response.completed\",\"response\":{}}\n";
+
+fn expectMessageStream(comptime options: struct {
+    stream: []const u8,
+    terminal: ?[]const u8 = completed,
+    switches: Responses.Switches = .{},
+    items: []const core.Conversation.Item,
+    live: []const u8,
+}) !void {
+    const body = options.stream ++ (options.terminal orelse "");
+    const outcome = if (options.terminal == null) "failed:invalid_reply:" else "complete";
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{ .replies = &.{.{ .body = body }} });
+    defer rig.deinit();
+    rig.responses.options.switches = options.switches;
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    const trace = try harness.turn("hi");
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    try std.testing.expectEqualDeep(options.items, locked.durable.items[1..]);
+    try std.testing.expectEqualStrings(options.live ++ "committed\nturn_ended:" ++ outcome, trace);
+}
+
+test "the addition of the next message does not repeat the streamed message" {
+    const stream = comptime
+        \\data: {"type":"response.output_text.delta","item_id":"m0","delta":"one"}
+        \\data: {"type":"response.output_item.added","item":{"id":"m1","type":"message"}}
+        \\
     ++ testing.oneLine(
-        \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"f",
-        \\"type":"function_call","call_id":"c","name":"read","arguments":"{}"}}
-    ) ++ "\ndata: {\"type\":\"response.completed\",\"response\":{}}\n";
+        \\data: {"type":"response.output_item.done","item":{"id":"m0","type":"message",
+        \\"content":[{"type":"output_text","text":"one"}]}}
+    ) ++ "\n" ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","item":{"id":"m1","type":"message",
+        \\"content":[{"type":"output_text","text":"two"}]}}
+    ) ++ "\n";
+    try expectMessageStream(.{
+        .stream = stream,
+        .items = &.{
+            .{ .message = .{ .role = .assistant, .text = "one" } },
+            .{ .message = .{ .role = .assistant, .text = "two" } },
+        },
+        .live = "text_started\ntext:one\ntext_started\ntext:two\n",
+    });
+}
+
+test "EOF keeps distinct partial messages on either side of a proof" {
+    const body =
+        \\data: {"type":"response.output_text.delta","item_id":"e","output_index":0,"delta":"first"}
+        \\
+    ++ later_reason ++ proof_done ++
+        \\data: {"type":"response.output_text.delta","item_id":"l","output_index":2,"delta":"last"}
+        \\
+    ;
+    try expectMessageStream(.{ .stream = body, .terminal = null, .items = &ladder, .live =
+        \\text_started
+        \\text:first
+        \\reasoning_started
+        \\reasoning:a
+        \\text_started
+        \\text:last
+        \\
+    });
+}
+
+test "a standalone completion leaves the active proof before its unindexed message" {
+    const body = comptime later_reason ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"p",
+        \\"type":"reasoning","encrypted_content":"enc"}}
+    ) ++ "\n" ++ second_delta ++ proof_done ++ message_done;
+    const terminal = comptime testing.oneLine(
+        \\data: {"type":"response.completed","response":{"output":[{"type":"reasoning","id":"p"},
+        \\{"type":"reasoning","id":"r"},{"type":"message","id":"m","content":[]}]}}
+    ) ++ "\n";
+    try expectMessageStream(.{
+        .stream = body,
+        .terminal = terminal,
+        .items = &.{
+            .{ .reasoning = .{ .account = "openai", .payload =
+            \\{"id":"p","text":"","encrypted_content":"enc","raw_text":""}
+            } },
+            proof_item,
+            message_item,
+        },
+        .live = "reasoning_started\nreasoning:a\ntext_started\ntext:two\n",
+    });
+}
+
+test "a separate proof before the answer does not keep trailing thinking" {
+    const delta = comptime testing.oneLine(
+        \\data: {"type":"response.reasoning_text.delta","item_id":"r2","output_index":2,
+        \\"delta":"drop"}
+    ) ++ "\n";
+    const next_part = comptime testing.oneLine(
+        \\data: {"type":"response.content_part.added","item_id":"r2","content_index":1,
+        \\"part":{"type":"reasoning_text","text":""}}
+    ) ++ "\n";
+    const done = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.done","item":{"id":"r2","type":"reasoning",
+        \\"encrypted_content":"drop"}}
+    ) ++ "\n";
+    inline for (.{ "", next_part }) |part| {
+        try expectMessageStream(.{
+            .stream = message_at_one ++ delta ++ part ++ indexed_proof ++ done,
+            .items = &.{ proof_item, ladder[0] },
+            .live = "text_started\ntext:first\nreasoning_started\nreasoning:drop\n" ++
+                "tail_discarded:1\n",
+        });
+    }
+}
+
+test "a late proof precedes the completed messages on replay" {
+    const body = reason_a ++ first_delta ++ message_done ++ later_done ++ proof_done;
+    const items = [_]core.Conversation.Item{ proof_item, message_item, ladder[2] };
+    try expectMessageStream(.{ .stream = body, .items = &items, .live =
+        \\reasoning_started
+        \\reasoning:a
+        \\text_started
+        \\text:one
+        \\text_started
+        \\text:last
+        \\
+    });
+}
+
+test "a matching message addition after text keeps the earlier proof and one text start" {
+    const added =
+        \\data: {"type":"response.output_item.added","item":{"id":"m","type":"message"}}
+        \\
+    ;
+    try expectMessageStream(.{
+        .stream = reason_a ++ first_delta ++ added ++ proof_done ++ message_done,
+        .items = &.{ proof_item, message_item },
+        .live = "reasoning_started\nreasoning:a\ntext_started\ntext:one\n",
+    });
+}
+
+const unindexed_last = testing.oneLine(
+    \\data: {"type":"response.output_item.done","item":{"id":"l",
+    \\"type":"message","content":[{"type":"output_text","text":"last"}]}}
+) ++ "\n";
+
+test "a completion by id retires the anonymous reasoning index before the next proof" {
+    const anonymous =
+        \\data: {"type":"response.reasoning_text.delta","output_index":0,"delta":"a"}
+        \\
+    ;
+    const second = comptime
+        \\data: {"type":"response.reasoning_text.delta","item_id":"s","delta":"b"}
+        \\
+    ++ testing.oneLine(
+        \\data: {"type":"response.output_item.done","item":{"id":"s","type":"reasoning",
+        \\"encrypted_content":"enc"}}
+    ) ++ "\n";
+    try expectMessageStream(.{
+        .stream = anonymous ++ proof_done ++ message_done ++ second ++ unindexed_last,
+        .items = &.{
+            proof_item, message_item,
+            .{ .reasoning = .{ .account = "openai", .payload =
+            \\{"id":"s","text":"","encrypted_content":"enc","raw_text":""}
+            } },
+            ladder[2],
+        },
+        .live = "reasoning_started\nreasoning:a\ntext_started\ntext:onetwo\n" ++
+            "reasoning_started\nreasoning:b\ntext_started\ntext:last\n",
+    });
+}
+
+test "a summary part without a part index places its proof before the completed message" {
+    const added = comptime testing.oneLine(
+        \\data: {"type":"response.reasoning_summary_part.added","item_id":"r","output_index":0,
+        \\"part":{"type":"summary_text","text":""}}
+    ) ++ "\n";
+    try expectMessageStream(.{
+        .stream = added ++ message_done ++ proof_done,
+        .items = &.{ proof_item, message_item },
+        .live = "text_started\ntext:onetwo\n",
+    });
+}
+
+test "a late proof gets its gap from its final index even with an unindexed message" {
+    const live =
+        \\text_started
+        \\text:one
+        \\reasoning_started
+        \\reasoning:b
+        \\text_started
+        \\text:last
+        \\
+    ;
+    const part_done = comptime testing.oneLine(
+        \\data: {"type":"response.reasoning_text.done","item_id":"r","output_index":0,
+        \\"content_index":0,"text":"b"}
+    ) ++ "\n";
+    const between = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":2,"item":{"id":"r",
+        \\"type":"reasoning","encrypted_content":"enc"}}
+    ) ++ "\n";
+    const prefix = first_delta ++ reason_b ++ message_done;
+    inline for (.{
+        later_done ++ indexed_proof,
+        unindexed_last ++ indexed_proof,
+        later_done ++ part_done ++ proof_done,
+    }) |suffix| {
+        try expectMessageStream(.{
+            .stream = prefix ++ suffix,
+            .items = &.{ proof_item, message_item, ladder[2] },
+            .live = live,
+        });
+    }
+    try expectMessageStream(.{
+        .stream = prefix ++ unindexed_last ++ between,
+        .items = &.{ message_item, proof_item, ladder[2] },
+        .live = live,
+    });
+}
+
+const proof_message_terminal = testing.oneLine(
+    \\data: {"type":"response.completed","response":{"output":[
+    \\{"type":"reasoning","id":"r","encrypted_content":"enc"},
+    \\{"type":"message","id":"m","content":[{"type":"output_text","text":"onetwo"}]}]}}
+) ++ "\n";
+const proof_call_terminal = testing.oneLine(
+    \\data: {"type":"response.completed","response":{"output":[
+    \\{"type":"reasoning","id":"r","encrypted_content":"enc"},
+    \\{"type":"function_call","id":"f","call_id":"c","name":"read","arguments":"{}"}]}}
+) ++ "\n";
+const empty_reasoning = testing.oneLine(
+    \\data: {"type":"response.output_item.done","output_index":0,
+    \\"item":{"type":"reasoning","id":"empty","summary":[]}}
+) ++ "\n";
+
+test "proof placement uses the index of the message addition" {
+    const added = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.added","output_index":1,
+        \\"item":{"id":"m","type":"message"}}
+    ) ++ "\n";
+    const conflicting = comptime testing.oneLine(
+        \\data: {"type":"response.completed","response":{"output":[
+        \\{"type":"message","id":"m","content":[]},{"type":"reasoning","id":"r"}]}}
+    ) ++ "\n";
+    inline for (.{ proof_message_terminal, conflicting, completed }) |terminal| {
+        try expectMessageStream(.{
+            .stream = added ++ reason_b ++ proof_done ++ message_done,
+            .terminal = terminal,
+            .items = &.{ proof_item, message_item },
+            .live = "reasoning_started\nreasoning:b\ntext_started\ntext:onetwo\n",
+        });
+    }
+}
+
+test "proof placement uses the index of the call addition" {
+    try expectOverlappingCall(.{
+        .stream = call_added ++ reason_b ++ proof_done ++ call_done,
+        .terminal = proof_call_terminal,
+        .live = "tool_call_started:read\nreasoning_started\nreasoning:b\n",
+    });
+}
+
+test "proof placement fills the gap between indexed messages" {
+    try expectMessageStream(.{
+        .stream = reason_b ++ earlier_done ++ proof_done ++ later_done,
+        .items = &ladder,
+        .live = "reasoning_started\nreasoning:b\ntext_started\ntext:first\n" ++
+            "text_started\ntext:last\n",
+    });
+}
+
+const message_at_one = testing.oneLine(
+    \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"e",
+    \\"type":"message","content":[{"type":"output_text","text":"first"}]}}
+) ++ "\n";
+
+test "proof placement fills the prefix when the first message has index one" {
+    const delta =
+        \\data: {"type":"response.output_text.delta","item_id":"l","output_index":3,"delta":"last"}
+        \\
+    ;
+    const last = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.done","item":{"id":"l",
+        \\"type":"message","content":[{"type":"output_text","text":"last"}]}}
+    ) ++ "\n";
+    inline for (.{ null, completed }) |terminal| {
+        try expectMessageStream(.{
+            .stream = message_at_one ++ message_done ++ reason_b ++ delta ++ proof_done ++ last,
+            .terminal = terminal,
+            .items = &.{ proof_item, ladder[0], message_item, ladder[2] },
+            .live = "text_started\ntext:first\ntext_started\ntext:onetwo\n" ++
+                "reasoning_started\nreasoning:b\ntext_started\ntext:last\n",
+        });
+    }
+}
+
+test "proof placement reserves the prefix for the message before index one" {
+    const last = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":3,"item":{"id":"l",
+        \\"type":"message","content":[{"type":"output_text","text":"last"}]}}
+    ) ++ "\n";
+    inline for (.{ null, completed }) |terminal| {
+        try expectMessageStream(.{
+            .stream = reason_b ++ message_done ++ message_at_one ++ proof_done ++ last,
+            .terminal = terminal,
+            .items = &.{ message_item, ladder[0], proof_item, ladder[2] },
+            .live = "reasoning_started\nreasoning:b\ntext_started\ntext:onetwo\n" ++
+                "text_started\ntext:first\ntext_started\ntext:last\n",
+        });
+    }
+}
+
+test "proof placement uses the terminal order when both indexes are absent" {
+    try expectMessageStream(.{
+        .stream = second_delta ++ reason_b ++ proof_done ++ message_done,
+        .terminal = proof_message_terminal,
+        .items = &.{ proof_item, message_item },
+        .live = "text_started\ntext:two\nreasoning_started\nreasoning:b\n",
+    });
+}
+
+test "proof placement keeps the slot of an ignored reasoning item" {
+    const unindexed =
+        \\data: {"type":"response.output_item.done","item":{"type":"reasoning","id":"empty"}}
+        \\
+    ;
+    inline for (.{ empty_reasoning, unindexed }) |empty| {
+        try expectMessageStream(.{
+            .stream = empty ++ later_reason ++ second_delta ++ proof_done ++ message_done,
+            .switches = .{ .plain_reasoning = true },
+            .items = &.{ proof_item, message_item },
+            .live = "reasoning_started\nreasoning:a\ntext_started\ntext:two\n",
+        });
+    }
+}
+
+test "proof placement keeps the slot of an allowed empty message" {
+    const empty = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":0,
+        \\"item":{"type":"message","id":"empty","content":[]}}
+    ) ++ "\n";
+    try expectMessageStream(.{
+        .stream = empty ++ later_reason ++ second_delta ++ proof_done ++ message_done,
+        .switches = .{ .empty_message = true },
+        .items = &.{ proof_item, message_item },
+        .live = "reasoning_started\nreasoning:a\ntext_started\ntext:two\n",
+    });
+}
+
+test "proof placement uses the partial message index at EOF" {
+    try expectMessageStream(.{
+        .stream = first_delta ++ reason_b ++ proof_done,
+        .terminal = null,
+        .items = &.{ proof_item, .{ .message = .{ .role = .assistant, .text = "one" } } },
+        .live = "text_started\ntext:one\nreasoning_started\nreasoning:b\n",
+    });
+}
+
+test "a proof between text deltas precedes one message at completion or EOF" {
+    const items = [_]core.Conversation.Item{ proof_item, message_item };
+    const live = "text_started\ntext:one\nreasoning_started\nreasoning:a\ntext:two\n";
+    const stream = reason_a ++ proof_done ++ second_delta;
+    try expectMessageStream(.{
+        .stream = first_delta ++ stream ++ message_done,
+        .items = &items,
+        .live = live,
+    });
+
+    const unindexed =
+        \\data: {"type":"response.output_text.delta","item_id":"m","delta":"one"}
+        \\
+    ;
+    try expectMessageStream(.{
+        .stream = unindexed ++ stream,
+        .terminal = null,
+        .items = &items,
+        .live = live,
+    });
+    try expectMessageStream(.{
+        .stream = unindexed ++ stream ++ message_done,
+        .terminal = proof_message_terminal,
+        .items = &items,
+        .live = live,
+    });
+}
+
+test "an id-only continuation keeps the index of a message that started before its reasoning" {
+    const added = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.added","output_index":0,
+        \\"item":{"type":"reasoning","id":"r"}}
+    ) ++ "\n";
+    try expectMessageStream(.{
+        .stream = first_delta ++ added ++ second_delta ++ proof_done ++ message_done,
+        .items = &.{ proof_item, message_item },
+        .live = "text_started\ntext:one\ntext:two\n",
+    });
+}
+
+test "one reasoning part continues across text from the next message" {
+    try expectMessageStream(.{
+        .stream = reason_a ++ first_delta ++ reason_b ++ proof_done ++ message_done,
+        .items = &.{ proof_item, message_item },
+        .live = "reasoning_started\nreasoning:a\ntext_started\ntext:one\nreasoning:b\n",
+    });
+}
+
+const earlier_done = testing.oneLine(
+    \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"e",
+    \\"type":"message","content":[{"type":"output_text","text":"first"}]}}
+) ++ "\n";
+const later_reason =
+    \\data: {"type":"response.reasoning_text.delta","item_id":"r","output_index":1,"delta":"a"}
+    \\
+;
+const later_done = testing.oneLine(
+    \\data: {"type":"response.output_item.done","output_index":2,"item":{"id":"l",
+    \\"type":"message","content":[{"type":"output_text","text":"last"}]}}
+) ++ "\n";
+const ladder = [_]core.Conversation.Item{
+    .{ .message = .{ .role = .assistant, .text = "first" } },
+    proof_item,
+    .{ .message = .{ .role = .assistant, .text = "last" } },
+};
+
+const earlier_added = testing.oneLine(
+    \\data: {"type":"response.output_item.added","output_index":0,
+    \\"item":{"id":"e","type":"message"}}
+) ++ "\n";
+const later_thought =
+    \\data: {"type":"response.reasoning_text.delta","item_id":"r","output_index":1,"delta":"Go."}
+    \\
+;
+const partial_delta =
+    \\data: {"type":"response.output_text.delta","item_id":"e","delta":"partial"}
+    \\
+;
+const added_before_proof = earlier_added ++ later_thought ++ proof_done ++ partial_delta;
+
+test "a message added before a proof precedes it even when the text starts later" {
+    const body = added_before_proof ++ earlier_done ++ later_done;
+    try expectMessageStream(.{ .stream = body, .items = &ladder, .live =
+        \\reasoning_started
+        \\reasoning:Go.
+        \\text_started
+        \\text:partial
+        \\text_started
+        \\text:last
+        \\
+    });
+}
+
+test "a cancel keeps the earlier partial message without the following proof" {
+    const text_done = comptime testing.oneLine(
+        \\data: {"type":"response.output_text.done","item_id":"e","output_index":0,
+        \\"content_index":0,"text":"partial"}
+    ) ++ "\n";
+    try expectCanceledPartial(added_before_proof);
+    const prefix = later_thought ++ partial_delta ++ proof_done;
+    try expectCanceledPartial(prefix ++ earlier_added);
+    try expectCanceledPartial(prefix ++ text_done);
+}
+
+test "the earlier message continues by id after the proof for the next message" {
+    const body =
+        \\data: {"type":"response.output_text.delta","item_id":"e","output_index":0,"delta":"fir"}
+        \\data: {"type":"response.output_item.added","item":{"id":"r","type":"reasoning"}}
+        \\data: {"type":"response.output_text.delta","item_id":"e","delta":"s"}
+        \\
+    ++ proof_done ++
+        \\data: {"type":"response.output_text.delta","item_id":"e","delta":"t"}
+        \\
+    ++ earlier_done ++ later_done;
+    try expectMessageStream(.{ .stream = body, .items = &ladder, .live =
+        \\text_started
+        \\text:fir
+        \\text:s
+        \\reasoning_started
+        \\text:t
+        \\text_started
+        \\text:last
+        \\
+    });
+}
+
+test "an earlier message and the next reasoning part continue across each other" {
+    const body =
+        \\data: {"type":"response.output_text.delta","item_id":"e","delta":"fir"}
+        \\
+    ++ later_reason ++
+        \\data: {"type":"response.output_text.delta","item_id":"e","delta":"st"}
+        \\
+    ++ earlier_done ++ reason_b ++ later_done ++ proof_done;
+    try expectMessageStream(.{ .stream = body, .items = &ladder, .live =
+        \\text_started
+        \\text:fir
+        \\reasoning_started
+        \\reasoning:a
+        \\text:st
+        \\reasoning:b
+        \\text_started
+        \\text:last
+        \\
+    });
+}
+
+test "an earlier message without deltas does not split a reasoning part" {
+    const body = later_reason ++ earlier_done ++ reason_b ++ proof_done ++ later_done;
+    try expectMessageStream(.{ .stream = body, .items = &ladder, .live =
+        \\reasoning_started
+        \\reasoning:a
+        \\text_started
+        \\text:first
+        \\reasoning:b
+        \\text_started
+        \\text:last
+        \\
+    });
+}
+
+const write_added = testing.oneLine(
+    \\data: {"type":"response.output_item.added","output_index":1,"item":{"id":"a",
+    \\"type":"function_call","call_id":"first","name":"write"}}
+) ++ "\n";
+const first_write = testing.oneLine(
+    \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"a",
+    \\"type":"function_call","call_id":"first","name":"write","arguments":"{\"n\":1}"}}
+) ++ "\n";
+const second_write = testing.oneLine(
+    \\data: {"type":"response.output_item.done","item":{"id":"b","type":"function_call",
+    \\"call_id":"second","name":"write","arguments":"{\"n\":2}"}}
+) ++ "\n";
+
+fn expectWrites(options: *const struct {
+    stream: []const u8,
+    calls: []const []const u8,
+    outcome: []const u8 = "turn_ended:complete",
+    replay: ?[]const u8 = null,
+}) !void {
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{ .replies = &.{
+        .{ .body = options.stream }, .{ .body = testing.reply_stream },
+    } });
+    defer rig.deinit();
+    rig.responses.options.switches.plain_reasoning = true;
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    const trace = try harness.turn("hi");
+    try std.testing.expectEqualDeep(options.calls, harness.runner.calls.items);
+    try expectLine(trace, options.outcome);
+    if (options.replay) |replay| {
+        try std.testing.expect(std.mem.find(u8, trace, "tool_call_arguments") == null);
+        try expectLine(rig.transport.requests.items[1], replay);
+    }
+}
+
+test "an ignored reasoning item does not move a later unindexed write ahead of the first" {
+    try expectWrites(&.{
+        .stream = empty_reasoning ++ first_write ++ second_write ++ completed,
+        .calls = &.{ "write:{\"n\":1}", "write:{\"n\":2}" },
+    });
+}
+
+test "an intervening message cannot hide a mismatched write argument" {
+    const message =
+        \\data: {"type":"response.output_item.added","item":{"type":"message","id":"m"}}
+        \\
+    ;
+    const wrong_id =
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"b","delta":"{}"}
+        \\
+    ;
+    const wrong_index =
+        \\data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"{}"}
+        \\
+    ;
+    inline for (.{
+        message ++ wrong_id ++ first_write ++ message_done,
+        message ++ reason_a ++ message_done ++ proof_done ++ wrong_index ++ first_write,
+    }) |suffix| {
+        try expectWrites(&.{
+            .stream = write_added ++ suffix ++ completed,
+            .calls = &.{},
+            .outcome = "turn_ended:failed:unsupported_reply:",
+        });
+    }
+}
+
+test "an early argument index keeps a proof between calls across an unrelated completion" {
+    const early = comptime testing.oneLine(
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"b",
+        \\"output_index":2,"delta":"ignored"}
+    ) ++ "\n";
+    const first = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"a",
+        \\"type":"function_call","call_id":"first","name":"write","arguments":"{}"}}
+    ) ++ "\n";
+    const added = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.added","output_index":0,"item":{"id":"a",
+        \\"type":"function_call","call_id":"first","name":"write"}}
+    ) ++ "\n";
+    inline for (.{ added, "" }) |start| {
+        try expectWrites(&.{
+            .stream = early ++ start ++ first ++ second_write ++ proof_done ++ completed,
+            .calls = &.{ "write:{}", "write:{\"n\":2}" },
+            .replay = testing.oneLine(
+                \\{"type":"function_call","call_id":"first","name":"write","arguments":"{}"},
+                \\{"type":"reasoning","id":"r","summary":[],"encrypted_content":"enc"},
+                \\{"type":"function_call","call_id":"second","name":"write","arguments":"{\"n\":2}"}
+            ),
+        });
+    }
+}
+
+test "early argument fragments for distinct calls do not open a call" {
+    const early =
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"b","delta":"{"}
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"a","delta":"{"}
+        \\
+    ;
+    const indexed = comptime testing.oneLine(
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"b",
+        \\"output_index":0,"delta":"{"}
+    ) ++ "\n" ++ testing.oneLine(
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"a",
+        \\"output_index":1,"delta":"{"}
+    ) ++ "\n";
+    inline for (.{ early, indexed }) |prefix| {
+        try expectWrites(&.{
+            .stream = prefix ++ second_write ++ write_added ++ first_write ++ completed,
+            .calls = &.{ "write:{\"n\":2}", "write:{\"n\":1}" },
+        });
+    }
+}
+
+const call_added = testing.oneLine(
+    \\data: {"type":"response.output_item.added","output_index":1,"item":{"id":"f",
+    \\"type":"function_call","call_id":"c","name":"read"}}
+) ++ "\n";
+const indexed_call = testing.oneLine(
+    \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"f",
+    \\"type":"function_call","call_id":"c","name":"read","arguments":"{}"}}
+) ++ "\n";
+const call_stream = call_added ++
+    \\data: {"type":"response.function_call_arguments.delta","item_id":"f","delta":"{}"}
+    \\
+;
+const call_done = testing.oneLine(
+    \\data: {"type":"response.output_item.done","item":{"id":"f","type":"function_call",
+    \\"call_id":"c","name":"read","arguments":"{}"}}
+) ++ "\n";
+
+const live_call =
+    \\reasoning_started
+    \\reasoning:a
+    \\tool_call_started:read
+    \\tool_call_arguments:{}
+    \\
+;
+
+fn expectOverlappingCall(comptime options: struct {
+    stream: []const u8,
+    terminal: []const u8 = completed,
+    before_proof: []const u8 = "",
+    live: []const u8,
+}) !void {
+    const body = options.stream ++ options.terminal;
     var rig: Rig = undefined;
     rig.init(std.testing.io, &.{
         .replies = &.{ .{ .body = body }, .{ .body = testing.reply_stream } },
@@ -664,12 +1354,15 @@ test "a late proof without an item start keeps one call start and precedes the c
     var harness: core.testing.Harness = undefined;
     try rig.startSession(&harness);
     defer harness.deinit();
-    try std.testing.expectEqualStrings(
-        \\reasoning_started
-        \\reasoning:Go.
-        \\tool_call_started:read
-        \\tool_call_arguments:{
-        \\tool_call_arguments:}
+    const trace = try harness.turn("hi");
+    try std.testing.expectEqual(1, harness.runner.calls.items.len);
+    const replay = comptime options.before_proof ++ testing.oneLine(
+        \\{"type":"reasoning","id":"r","summary":[],"encrypted_content":"enc"},
+        \\{"type":"function_call","call_id":"c","name":"read","arguments":"{}"},
+        \\{"type":"function_call_output","call_id":"c","output":"done"}
+    );
+    try expectLine(rig.transport.requests.items[1], replay);
+    try std.testing.expectEqualStrings(options.live ++
         \\tool_started:c
         \\tool_result:c:done
         \\committed
@@ -679,11 +1372,121 @@ test "a late proof without an item start keeps one call start and precedes the c
         \\context:12
         \\committed
         \\turn_ended:complete
+    , trace);
+}
+
+test "a proof precedes the completed call and its result on replay" {
+    try expectOverlappingCall(.{
+        .stream = reason_a ++ call_stream ++ call_done ++ proof_done,
+        .live = live_call,
+    });
+}
+
+test "one reasoning part continues across the start and arguments of a call" {
+    try expectOverlappingCall(.{
+        .stream = reason_a ++ call_stream ++ reason_b ++ proof_done ++ call_done,
+        .live = live_call ++ "reasoning:b\n",
+    });
+}
+
+const arguments_done = testing.oneLine(
+    \\data: {"type":"response.function_call_arguments.done","item_id":"f",
+    \\"output_index":1,"arguments":"{}"}
+) ++ "\n";
+
+test "early arguments place the call after its proof but do not stream" {
+    const fragment = comptime testing.oneLine(
+        \\data: {"type":"response.function_call_arguments.delta","item_id":"f",
+        \\"output_index":1,"delta":"{"}
+    ) ++ "\n";
+    inline for (.{ fragment ++ arguments_done, fragment, arguments_done }) |early| {
+        try expectOverlappingCall(.{
+            .stream = early ++ call_done ++ proof_done,
+            .live = "tool_call_started:read\nreasoning_started\n",
+        });
+    }
+}
+
+const unindexed_call = testing.oneLine(
+    \\data: {"type":"response.output_item.added","item":{"id":"f",
+    \\"type":"function_call","call_id":"c","name":"read"}}
+) ++ "\n";
+
+test "a standalone proof and the active proof both precede the unindexed call" {
+    const delta =
+        \\data: {"type":"response.reasoning_text.delta","item_id":"r0","output_index":0,"delta":"a"}
+        \\
+    ;
+    const done = comptime testing.oneLine(
+        \\data: {"type":"response.output_item.done","item":{"id":"r0","type":"reasoning",
+        \\"encrypted_content":"first"}}
+    ) ++ "\n";
+    try expectOverlappingCall(.{
+        .stream = delta ++ unindexed_call ++ proof_done ++ done ++ call_done,
+        .before_proof =
+        \\{"type":"reasoning","id":"r0","summary":[],"encrypted_content":"first"},
+        ,
+        .live = "reasoning_started\nreasoning:a\ntool_call_started:read\n",
+    });
+}
+
+test "a standalone proof precedes the call with or without a completion index" {
+    const prefix = unindexed_call ++ indexed_proof;
+    const live = "tool_call_started:read\nreasoning_started\n";
+    try expectOverlappingCall(.{ .stream = prefix ++ call_done, .live = live });
+    try expectOverlappingCall(.{ .stream = prefix ++ indexed_call, .live = live });
+    try expectOverlappingCall(.{ .stream = prefix ++ arguments_done ++ call_done, .live = live });
+
+    try expectOverlappingCall(.{
+        .stream = unindexed_call ++ proof_done ++ call_done,
+        .live = live,
+    });
+    const text_done =
+        \\data: {"type":"response.reasoning_text.done","item_id":"r","text":""}
+        \\
+    ;
+    try expectOverlappingCall(.{
+        .stream = unindexed_call ++ text_done ++ proof_done ++ call_done,
+        .terminal = proof_call_terminal,
+        .live = live,
+    });
+    inline for (.{ unindexed_call, call_added }) |start| {
+        inline for (.{ call_done, indexed_call }) |done| {
+            try expectOverlappingCall(.{
+                .stream = start ++ proof_done ++ done,
+                .terminal = proof_call_terminal,
+                .live = live,
+            });
+        }
+    }
+}
+
+test "a late proof before EOF keeps its message but drops the next call" {
+    const body = comptime reason_a ++ message_done ++ testing.oneLine(
+        \\data: {"type":"response.output_item.added","output_index":2,"item":{"id":"f",
+        \\"type":"function_call","call_id":"c","name":"read"}}
+    ) ++ "\n" ++ proof_done;
+    var rig: Rig = undefined;
+    rig.init(std.testing.io, &.{ .replies = &.{.{ .body = body }} });
+    defer rig.deinit();
+    var harness: core.testing.Harness = undefined;
+    try rig.startSession(&harness);
+    defer harness.deinit();
+    try std.testing.expectEqualStrings(
+        \\reasoning_started
+        \\reasoning:a
+        \\text_started
+        \\text:onetwo
+        \\tool_call_started:read
+        \\tail_discarded:1
+        \\committed
+        \\turn_ended:failed:invalid_reply:
     , try harness.turn("hi"));
-    try expectLine(rig.transport.requests.items[1], testing.oneLine(
-        \\{"type":"reasoning","id":"r","summary":[],"encrypted_content":"enc"},
-        \\{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}
-    ));
+    const locked = harness.session.lockDurable();
+    defer harness.session.unlockDurable();
+    try std.testing.expectEqualDeep(&[_]core.Conversation.Item{
+        proof_item, message_item,
+    }, locked.durable.items[1..]);
 }
 
 test "a rejected credential renews once and the repeat carries the fresh token" {
@@ -892,7 +1695,7 @@ test "a cancel in the credential or in the transport ends the request as Cancele
 
 test "a cancel during an error body read closes the transport before open returns" {
     const io = std.testing.io;
-    var body: BlockedBody = .{};
+    var body: testing.BlockedBody = .{};
     var rig: Rig = undefined;
     rig.init(io, &.{ .replies = &.{.{ .status = .bad_request, .reader = &body.reader }} });
     defer rig.deinit();
@@ -903,32 +1706,6 @@ test "a cancel during an error body read closes the transport before open return
     try std.testing.expect(body.canceled);
     try std.testing.expectEqual(@as(usize, 0), rig.transport.open_count);
 }
-
-const BlockedBody = struct {
-    reader: std.Io.Reader = .{
-        .vtable = &.{ .stream = stream },
-        .buffer = &.{},
-        .seek = 0,
-        .end = 0,
-    },
-    reached: std.Io.Event = .unset,
-    canceled: bool = false,
-
-    fn stream(
-        reader: *std.Io.Reader,
-        _: *std.Io.Writer,
-        _: std.Io.Limit,
-    ) std.Io.Reader.StreamError!usize {
-        const self: *BlockedBody = @fieldParentPtr("reader", reader);
-        self.reached.set(std.testing.io);
-        var never: std.Io.Event = .unset;
-        never.wait(std.testing.io) catch {
-            self.canceled = true;
-            return error.ReadFailed;
-        };
-        unreachable;
-    }
-};
 
 test "filler that makes no progress trips the idle window as a network failure" {
     const body = core.text.repeat("data: {\"type\":\"surprise.new.event\"}\n", 8);

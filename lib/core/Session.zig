@@ -277,6 +277,7 @@ pub const Event = union(enum) {
     tool_result: ToolResult,
     committed,
     checkpoint: u64,
+    reasoning_orphaned: BlockRange,
     tail_discarded: usize,
     usage: Provider.Usage,
     quota: Provider.Quota,
@@ -288,6 +289,8 @@ pub const Event = union(enum) {
     message_joined: []const u8,
     retry_started: RetryStart,
     turn_ended: Outcome,
+
+    pub const BlockRange = struct { first: usize, last: usize };
 
     pub const RetryStart = enum { resent, continue_requested };
 
@@ -369,6 +372,7 @@ pub const Event = union(enum) {
             .reasoning_started,
             .committed,
             .checkpoint,
+            .reasoning_orphaned,
             .tail_discarded,
             .usage,
             .quota,
@@ -411,6 +415,7 @@ pub const Event = union(enum) {
             .reasoning_started,
             .committed,
             .checkpoint,
+            .reasoning_orphaned,
             .tail_discarded,
             .usage,
             .quota,
@@ -2154,6 +2159,28 @@ test "a reply keeps its reasoning and tool calls in stream order" {
             "result:c2:done",
         harness.provider.requests.items[1],
     );
+}
+
+test "a standalone proof after the call start precedes the call and its result" {
+    var harness: testing.Harness = undefined;
+    try harness.init(std.testing.allocator, std.testing.io, &.{});
+    defer harness.deinit();
+    harness.provider.load(&.{
+        .{ .done = &.{
+            .{ .tool_call_started = "read" },
+            .{ .output = .{ .reasoning = fixture.proof } },
+            fixture.toolCall(fixture.call),
+            fixture.stop_complete,
+        } },
+        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+    });
+    const trace = try harness.turn("hi");
+    try std.testing.expectEqualStrings(
+        "model-a|user:hi|reasoning:account-a:p1|call:c1:read:{\"path\":\"a.txt\"}|result:c1:done",
+        harness.provider.requests.items[1],
+    );
+    try std.testing.expectEqual(1, std.mem.count(u8, trace, "tool_call_started:read"));
+    try std.testing.expectEqual(1, harness.runner.calls.items.len);
 }
 
 test "a reasoning item whose own call stays unanswered leaves with the call" {

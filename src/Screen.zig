@@ -290,9 +290,10 @@ pub fn applyChange(self: *Screen, change: *const Change) !void {
             errdefer block.deinit(self.gpa);
             try self.transcript.block_list.append(self.gpa, block);
         },
-        .record_text => |value| {
+        .record_text => |*value| {
             const block = &self.transcript.block_list.items[self.transcript.find(value.id).?];
             try block.appendText(self.gpa, value.text);
+            block.work = workFrom(&value.work);
         },
         .replace_record => |record| {
             const index = self.transcript.find(record.id).?;
@@ -331,11 +332,16 @@ fn blockFrom(self: *Screen, record: *const application.Record) !ui.Block {
         .authorization => |*authorization| try authorizationBlock(self.gpa, authorization),
     };
     block.record_id = record.id;
-    if (record.work) |work| block.work = .{
+    block.work = workFrom(&record.work);
+    return block;
+}
+
+fn workFrom(maybe_work: *const ?application.Record.Work) ?ui.Block.Work {
+    const work = maybe_work.* orelse return null;
+    return .{
         .started_ms = work.started_ms,
         .end = if (work.end) |end| .{ .time_ms = end.time_ms, .status = end.status } else null,
     };
-    return block;
 }
 
 fn authorizationBlock(
@@ -837,6 +843,245 @@ test "a turn streams reasoning and text into blocks, commits them, and ends at t
     defer std.testing.allocator.free(painted);
     try testing.expectContains(painted, "hello");
     try testing.expectContains(painted, "weigh it");
+}
+
+test "interleaved text and reasoning extend their first records and give one final answer" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    try rig.start("hi");
+    try rig.apply(&.text_started);
+    try rig.apply(&.{ .text = "one" });
+    try rig.apply(&.reasoning_started);
+    try rig.apply(&.{ .reasoning = "a" });
+    std.testing.allocator.free(try rig.paintPlain(80));
+    try rig.apply(&.{ .text = "two" });
+    try rig.apply(&.{ .reasoning = "b" });
+    const updated = try rig.paintPlain(80);
+    defer std.testing.allocator.free(updated);
+    try testing.expectContains(updated, "onetwo");
+    try rig.apply(&.committed);
+    _ = try rig.reduction.apply(&.{ .turn_ended = .{ .stopped = .complete } }, .{
+        .awake_ms = 1,
+        .boot_ms = 1,
+    });
+    const answer = for (rig.reduction.events.items) |*event| {
+        if (event.* == .turn_ended) break event.turn_ended.answer;
+    } else return error.TestExpectedTurnEnd;
+    try std.testing.expectEqualStrings("onetwo", answer);
+    try rig.expectKinds(&.{ .user, .model, .thinking });
+    try std.testing.expectEqualStrings("onetwo", rig.blocks()[1].content.model.items);
+    try std.testing.expectEqualStrings("ab", rig.blocks()[2].content.thinking.items);
+}
+
+test "a reasoning part continues in its record while the answer streams" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    try rig.start("hi");
+    try rig.apply(&.reasoning_started);
+    try rig.apply(&.{ .reasoning = "a" });
+    try rig.apply(&.text_started);
+    try rig.apply(&.{ .text = " " });
+    try rig.apply(&.{ .reasoning = "b" });
+    try rig.apply(&.{ .text = "answer" });
+    try rig.apply(&.{ .reasoning = "c" });
+    try rig.expectKinds(&.{ .user, .thinking, .model });
+    try std.testing.expectEqualStrings("abc", rig.blocks()[1].content.thinking.items);
+    try std.testing.expectEqualStrings(" answer", rig.blocks()[2].content.model.items);
+}
+
+test "resumed thinking reopens the same work row until a cancel" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.screen.setVerbose(false);
+    try rig.start("prompt");
+    try rig.apply(&.reasoning_started);
+    try rig.apply(&.{ .reasoning = "a" });
+    rig.time.awake_ms = 1_000;
+    try rig.apply(&.text_started);
+    try rig.apply(&.{ .text = "answer" });
+    try std.testing.expectEqual(.complete, rig.blocks()[1].work.?.end.?.status);
+    rig.time.awake_ms = 2_000;
+    try rig.apply(&.{ .reasoning = "b" });
+    try rig.expectKinds(&.{ .user, .thinking, .model });
+    try std.testing.expectEqualStrings("ab", rig.blocks()[1].content.thinking.items);
+    const active = try rig.paintPlain(80);
+    defer std.testing.allocator.free(active);
+    try expectSummary(active, "Work: agent thinks · Total: 2s");
+    try rig.apply(&.{ .text = "!" });
+    const end = rig.blocks()[1].work.?.end orelse return error.TestExpectedClosedWork;
+    try std.testing.expectEqual(.complete, end.status);
+    try rig.apply(&.{ .reasoning = "" });
+    try std.testing.expect(rig.blocks()[1].work.?.end == null);
+    try rig.apply(&.{ .reasoning = "c" });
+    rig.time.awake_ms = 3_000;
+    try rig.end(&.canceled);
+    const canceled = try rig.paintPlain(80);
+    defer std.testing.allocator.free(canceled);
+    try expectSummary(canceled, "Work: canceled · Total: 3s · Tool calls: 0");
+}
+
+test "a new reasoning part keeps the tool count of resumed work before the answer" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.screen.setVerbose(false);
+    try rig.start("prompt");
+    const call: core.Tool.Call = .{ .id = "r1", .name = "read", .arguments = "{}" };
+    try rig.apply(&.{ .tool_call_started = call.name });
+    try rig.apply(&.{ .tool_started = call });
+    try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{ .content = "x" } } });
+    try rig.apply(&.committed);
+    try rig.apply(&.reasoning_started);
+    try rig.apply(&.{ .reasoning = "A" });
+    rig.time.awake_ms = 1_000;
+    try rig.apply(&.text_started);
+    try rig.apply(&.{ .text = "answer" });
+    rig.time.awake_ms = 2_000;
+    try rig.apply(&.{ .reasoning = "B" });
+    rig.time.awake_ms = 3_000;
+    try rig.apply(&.reasoning_started);
+    try rig.apply(&.{ .reasoning = "C" });
+    rig.time.awake_ms = 5_000;
+    try rig.apply(&.committed);
+    try rig.end(&.{ .stopped = .complete });
+
+    try expectWorkAroundAnswer(&rig, &.{
+        .before = "Work: complete · Total: 3s · Tool calls: 1",
+        .after = "Work: complete · Total: 2s · Tool calls: 0",
+    });
+}
+
+test "a tool call closes resumed thinking before the answer in compact mode" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const call = try previewAfterResumedThinking(&rig);
+    try runCallAndCheckWork(&rig, &call);
+}
+
+test "a discarded tool preview leaves resumed thinking with the failure or cancel status" {
+    const cases = [_]struct { outcome: core.Session.Outcome, row: []const u8 }{
+        .{ .outcome = .canceled, .row = "Work: canceled · Total: 4s · Tool calls: 0" },
+        .{
+            .outcome = .{ .failed = .{ .reason = .invalid_reply } },
+            .row = "Work: failed · Total: 4s · Tool calls: 0",
+        },
+    };
+    for (&cases) |*case| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        _ = try previewAfterResumedThinking(&rig);
+        rig.time.awake_ms = 4_000;
+        try rig.apply(&.{ .tail_discarded = 1 });
+        try rig.apply(&.committed);
+        try rig.end(&case.outcome);
+        try expectWorkAroundAnswer(&rig, &.{ .before = case.row });
+    }
+}
+
+test "more thinking in the same part during a tool preview preserves both work summaries" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const call = try previewAfterResumedThinking(&rig);
+    rig.time.awake_ms = 4_000;
+    try rig.apply(&.{ .reasoning = "C" });
+    try runCallAndCheckWork(&rig, &call);
+}
+
+fn previewAfterResumedThinking(rig: *Rig) !core.Tool.Call {
+    rig.screen.setVerbose(false);
+    try rig.start("prompt");
+    try rig.apply(&.reasoning_started);
+    try rig.apply(&.{ .reasoning = "A" });
+    rig.time.awake_ms = 1_000;
+    try rig.apply(&.text_started);
+    try rig.apply(&.{ .text = "answer" });
+    rig.time.awake_ms = 2_000;
+    try rig.apply(&.{ .reasoning = "B" });
+    rig.time.awake_ms = 3_000;
+    const call: core.Tool.Call = .{ .id = "r1", .name = "read", .arguments = "{}" };
+    try rig.apply(&.{ .tool_call_started = call.name });
+    return call;
+}
+
+fn runCallAndCheckWork(rig: *Rig, call: *const core.Tool.Call) !void {
+    try rig.apply(&.{ .tool_started = call.* });
+    try rig.apply(&.{ .tool_result = .{ .call = call.*, .output = .{ .content = "x" } } });
+    try rig.apply(&.committed);
+    rig.time.awake_ms = 5_000;
+    try rig.apply(&.text_started);
+    try rig.apply(&.{ .text = "final" });
+    try rig.apply(&.committed);
+    try rig.end(&.{ .stopped = .complete });
+    try expectWorkAroundAnswer(rig, &.{
+        .before = "Work: complete · Total: 3s · Tool calls: 0",
+        .after = "Work: complete · Total: 2s · Tool calls: 1",
+    });
+}
+
+fn expectWorkAroundAnswer(
+    rig: *Rig,
+    rows: *const struct { before: []const u8, after: ?[]const u8 = null },
+) !void {
+    const streamed = try rig.paintPlain(80);
+    defer std.testing.allocator.free(streamed);
+    const surface = &rig.reduction.surface;
+    var buffer: [5]application.Record = undefined;
+    const records = buffer[0..surface.transcript.entries().len];
+    for (surface.transcript.entries(), records) |*entry, *record| record.* = entry.record;
+    try rig.screen.restore(&.{
+        .records = records,
+        .statistics = surface.statistics,
+        .state = rig.reduction.published,
+        .working_directory = "/work",
+        .home_directory = "/home",
+    });
+    const restored = try rig.paintPlain(80);
+    defer std.testing.allocator.free(restored);
+    for ([_][]const u8{ streamed, restored }) |painted| {
+        try expectSummary(painted, rows.before);
+        try testing.expectContains(painted, "answer");
+        if (rows.after) |after| try expectSummary(painted, after);
+        const count: usize = if (rows.after == null) 1 else 2;
+        try std.testing.expectEqual(count, std.mem.count(u8, painted, "Work: "));
+    }
+}
+
+test "only an interruption restores discarded thinking before the first visible answer text" {
+    const outcomes = [_]core.Session.Outcome{
+        .{ .stopped = .complete }, .canceled, .{ .failed = .{ .reason = .network } },
+    };
+    for (&outcomes) |*outcome| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        try rig.start("hi");
+        try rig.apply(&.text_started);
+        try rig.apply(&.{ .text = " " });
+        try rig.apply(&.reasoning_started);
+        try rig.apply(&.{ .reasoning = "later" });
+        try rig.apply(&.{ .text = "answer" });
+        try rig.expectKinds(&.{ .user, .thinking, .model });
+        const thinking = rig.blocks()[1].record_id;
+        const answer = rig.blocks()[2].record_id;
+        try rig.apply(&.{ .tail_discarded = 1 });
+        try rig.apply(&.committed);
+        try rig.expectKinds(&.{ .user, .model });
+        try std.testing.expectEqualStrings(" answer", rig.blocks()[1].content.model.items);
+        try rig.end(outcome);
+        if (outcome.* == .stopped) {
+            try rig.expectKinds(&.{ .user, .model });
+        } else {
+            try rig.expectKinds(&.{ .user, .thinking, .model, .event });
+            try std.testing.expectEqual(thinking, rig.blocks()[1].record_id);
+            try std.testing.expectEqual(answer, rig.blocks()[2].record_id);
+        }
+    }
 }
 
 fn testModel() accounts.Model {

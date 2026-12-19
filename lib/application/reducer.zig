@@ -16,26 +16,29 @@ pub fn apply(
         .setup_dropped => unreachable,
         .text_started => {
             finishThinking(self);
-            try beginText(self, turn);
+            _ = try beginText(self, turn);
         },
         .text => |delta| {
-            if (turn.lastBlock(.text) == null) {
-                finishThinking(self);
-                try beginText(self, turn);
-            }
+            const was_thinking = self.thinking_active != null;
+            finishThinking(self);
+            const opening = if (self.transcript.model.index == null)
+                turn.lastBlock(.text) orelse try beginText(self, turn)
+            else
+                null;
             try self.transcript.appendStream(.model, delta);
-            const block = turn.lastBlock(.text).?;
-            if (block.transcript_index == null) {
-                block.transcript_index = self.transcript.runIndex();
-                if (block.transcript_index != null)
-                    self.transcript.closeWork(&.{ .time_ms = time.awake_ms, .status = .complete });
-            }
+            if (opening) |block| {
+                if (block.transcript_index != null) return null;
+                block.transcript_index = self.transcript.model.index orelse return null;
+            } else if (!was_thinking) return null;
+            self.transcript.closeWork(&.{ .time_ms = time.awake_ms, .status = .complete });
         },
         .reasoning_started => try beginThinking(self, turn, time.awake_ms),
         .reasoning => |delta| {
-            if (turn.lastBlock(.reasoning) == null or self.thinking_active == null) {
+            if (self.transcript.thinking.index) |index| {
+                self.thinking_active = index;
+            } else if (turn.lastBlock(.reasoning) == null or self.thinking_active == null) {
                 try beginThinking(self, turn, time.awake_ms);
-            } else if (self.transcript.runIndex() != self.thinking_active) {
+            } else {
                 _ = try openThinking(self, time.awake_ms);
             }
             try self.transcript.appendStream(.thinking, delta);
@@ -63,6 +66,13 @@ pub fn apply(
             try self.transcript.writeAnswer(turn.committed, &self.answer);
             turn.committed = self.transcript.entries().len;
             turn.releaseBlocks(self.gpa, 0);
+        },
+        .reasoning_orphaned => |range| {
+            for (turn.blocks.items[range.first - 1 .. range.last]) |block| {
+                if (block.kind != .reasoning) continue;
+                const index = block.transcript_index orelse continue;
+                self.transcript.list.items[index].orphaned = true;
+            }
         },
         .tail_discarded => |count| try discardTail(self, turn, count),
         .checkpoint, .usage, .quota, .credits, .context => {},
@@ -139,14 +149,13 @@ fn finishThinking(self: *Surface) void {
     self.thinking_active = null;
 }
 
-fn beginText(self: *Surface, turn: *Surface.Turn) !void {
-    self.transcript.endMessage();
+fn beginText(self: *Surface, turn: *Surface.Turn) !*Surface.Block {
     try turn.blocks.append(self.gpa, .{ .kind = .text, .transcript_index = null, .call = null });
     self.transcript.beginRun(.model);
+    return turn.blocks.lastPtr().?;
 }
 
 fn startCall(self: *Surface, turn: *Surface.Turn, name: []const u8, now_ms: i64) !void {
-    self.transcript.endMessage();
     try self.reserveLive(turn.blocks.items.len + 1);
     try turn.blocks.ensureUnusedCapacity(self.gpa, 1);
     if (turn.firstCall(&.{.streaming})) |block| block.call.?.phase = .queued;
@@ -163,6 +172,11 @@ fn growCall(turn: *Surface.Turn, delta: []const u8) void {
     block.call.?.bytes += delta.len;
 }
 
+fn confirmCall(self: *Surface, call: *Surface.Call, actual: *const core.Tool.Call) !void {
+    try self.describeCall(call, actual);
+    self.transcript.beginWork(call.opened_ms);
+}
+
 fn runCall(
     self: *Surface,
     turn: *Surface.Turn,
@@ -171,7 +185,7 @@ fn runCall(
 ) !void {
     const block = turn.firstCall(&.{ .streaming, .queued }) orelse return;
     const call = &block.call.?;
-    try self.describeCall(call, started);
+    try confirmCall(self, call, started);
     const id = try self.gpa.dupe(u8, started.id);
     self.gpa.free(call.id);
     call.id = id;
@@ -189,7 +203,7 @@ fn settleCall(
         turn.firstCall(&.{ .running, .queued, .streaming }) orelse
         return self.appendUnknownResult(result, now_ms);
     const call = &block.call.?;
-    if (call.phase != .running) try self.describeCall(call, &result.call);
+    if (call.phase != .running) try confirmCall(self, call, &result.call);
     block.transcript_index = try self.appendCallResult(call, result, &.{
         .now_ms = now_ms,
         .canceled = result.output.conditions.contains(.canceled),
@@ -221,36 +235,45 @@ fn settleCall(
 }
 
 fn discardTail(self: *Surface, turn: *Surface.Turn, count: usize) !void {
-    self.transcript.endMessage();
     const kept = turn.blocks.items.len -| count;
-    var first: ?usize = null;
+    const entries = self.transcript.list.items;
+    var tail = entries.len;
     for (turn.blocks.items[kept..]) |block| {
+        tail = @min(tail, block.transcript_index orelse continue);
+    }
+    tail = @max(tail, turn.committed);
+    var first = tail;
+    for (turn.blocks.items[0..kept]) |*block| {
         const index = block.transcript_index orelse continue;
-        first = if (first) |found| @min(found, index) else index;
+        if (entries[index].orphaned) {
+            first = @min(first, index);
+            block.transcript_index = null;
+        } else if (index >= tail) entries[index].survives_discard = true;
     }
-    if (first) |index| {
-        const discarded = @max(index, turn.committed);
-        try self.transcript.takeThinking(discarded, &turn.thinking_discarded);
-        for (turn.blocks.items[0..kept]) |block| {
-            if (block.kind != .call) continue;
-            const retained = block.transcript_index orelse continue;
-            if (retained >= discarded) self.transcript.list.items[retained].survives_discard = true;
+    var scanned = first;
+    var removed: usize = 0;
+    for (turn.blocks.items[0..kept]) |*block| {
+        const retained = block.transcript_index orelse continue;
+        if (retained < first) continue;
+        if (retained < scanned) {
+            scanned = first;
+            removed = 0;
         }
-        for (turn.blocks.items[0..kept]) |*block| {
-            const retained = block.transcript_index orelse continue;
-            if (retained < discarded) continue;
-            var removed: usize = 0;
-            for (self.transcript.entries()[discarded..retained]) |*entry|
-                removed += @intFromBool(!entry.survives_discard);
-            block.transcript_index = retained - removed;
-        }
-        if (self.thinking_active) |active| if (active >= discarded) finishThinking(self);
-        self.transcript.discard(discarded);
+        for (entries[scanned..retained], scanned..) |*entry, index|
+            removed += @intFromBool(entry.discarded(index >= tail));
+        scanned = retained;
+        block.transcript_index = retained - removed;
     }
+    if (self.thinking_active) |active| if (active >= first) finishThinking(self);
+    try self.transcript.discard(.{ .start = first, .end = tail }, &turn.thinking_discarded);
     turn.releaseBlocks(self.gpa, kept);
 }
 
 fn restoreThinking(self: *Surface, turn: *Surface.Turn) void {
+    for (turn.thinking_discarded.items) |*item| {
+        if (item.index >= turn.committed) break;
+        turn.committed += 1;
+    }
     self.transcript.restoreThinking(&turn.thinking_discarded);
 }
 
@@ -442,6 +465,55 @@ test "a joined message stays in the transcript when a later attempt fails" {
         if (entry.record.content == .user and index > 0) break index;
     } else unreachable;
     try std.testing.expect(entries[joined - 1].record.work.?.end != null);
+}
+
+test "a retry that restores thinking before a committed answer does not repeat the answer" {
+    var reduction: testing.Reduction = undefined;
+    reduction.init(std.testing.allocator, .{ .effort = .high });
+    defer reduction.deinit();
+    try reduction.start("prompt");
+    const events = [_]core.Session.Event{
+        .text_started,
+        .{ .text = " " },
+        .reasoning_started,
+        .{ .text = "first" },
+        .{ .tail_discarded = 1 },
+        .committed,
+        .{ .skill_loaded = .{ .name = "skill", .source = "/SKILL.md" } },
+        .{ .attempt_failed = .{
+            .attempt = 1,
+            .failure = .{ .reason = .overloaded },
+            .delay_ms = 0,
+        } },
+        .text_started,
+        .{ .text = "last" },
+        .committed,
+        .{ .turn_ended = .{ .stopped = .complete } },
+    };
+    for (&events) |*event| _ = try reduction.apply(event, .{ .awake_ms = 1, .boot_ms = 1 });
+    const end = reduction.events.items[reduction.events.items.len - 1].turn_ended;
+    try std.testing.expectEqualStrings("last", end.answer);
+}
+
+test "alternating reasoning and answer deltas send each text byte once" {
+    var reduction: testing.Reduction = undefined;
+    reduction.init(std.testing.allocator, .{ .effort = .high });
+    defer reduction.deinit();
+    try reduction.start("prompt");
+    const time: Surface.Time = .{ .awake_ms = 1, .boot_ms = 1 };
+    const pairs = 32;
+    var bytes: usize = 0;
+    for (0..pairs) |_| {
+        reduction.clear();
+        _ = try reduction.apply(&.{ .reasoning = "r" }, time);
+        _ = try reduction.apply(&.{ .text = "a" }, time);
+        for (reduction.events.items) |*event| {
+            if (event.* == .append_record) bytes += event.append_record.streamedText().?.len;
+            if (event.* == .replace_record) bytes += event.replace_record.streamedText().?.len;
+            if (event.* == .record_text) bytes += event.record_text.text.len;
+        }
+    }
+    try std.testing.expectEqual(2 * pairs, bytes);
 }
 
 test "a turn reduction frees each partial allocation" {
