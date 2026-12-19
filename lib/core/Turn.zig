@@ -95,51 +95,27 @@ const AnswerError = Runner.Error || std.Io.ConcurrentError;
 const Staging = struct {
     gpa: std.mem.Allocator,
     entries: std.ArrayList(Entry),
-    order_hints: std.AutoHashMapUnmanaged(usize, Provider.Order) = .empty,
     text: std.ArrayList(u8),
     failure_message: std.ArrayList(u8),
-    text_start: ?TextStart,
-    text_order: ?Provider.Order,
-    call_block: ?usize,
-    reasoning_blocks: ?Session.Event.BlockRange,
+    text_slot: ?usize,
+    open_block: ?Block,
     blocks: usize,
     usage: ?Provider.Usage,
 
-    const TextStart = struct { block: usize, slot: usize };
-
-    const Slot = struct {
-        order: *Provider.Order,
-        ordinary_minimum: ?u64 = null,
-        merged: ?*Provider.Order = null,
-
-        fn before(_: void, left: Slot, right: Slot) bool {
-            const indexed = left.order.index != null;
-            if (indexed != (right.order.index != null)) return indexed;
-            return left.order.precedes(right.order);
-        }
-    };
-
     const Entry = struct {
         kind: Kind,
-        blocks: ?Session.Event.BlockRange,
-        order: Provider.Order,
+        block_end: usize,
 
         const Kind = union(enum) {
             item: Conversation.Item,
+            text,
             call: Pending,
         };
-
-        fn isProof(self: *const Entry) bool {
-            return self.kind == .item and self.kind.item == .reasoning;
-        }
-
-        fn precedes(_: void, left: Entry, right: Entry) bool {
-            return left.order.precedes(&right.order);
-        }
 
         fn deinit(self: *const Entry, gpa: std.mem.Allocator) void {
             switch (self.kind) {
                 .item => |item| item.deinit(gpa),
+                .text => {},
                 .call => |pending| {
                     pending.call.deinit(gpa);
                     if (pending.output) |output| output.deinit(gpa);
@@ -156,10 +132,11 @@ const Staging = struct {
         progress: ?Tool.Progress = null,
     };
 
+    const Block = enum { text, reasoning, call };
+
     const Kept = struct {
         count: usize,
         blocks: usize,
-        last_output_block: usize,
 
         fn empty(self: *const Kept) bool {
             return self.count == 0;
@@ -172,10 +149,8 @@ const Staging = struct {
             .entries = .empty,
             .text = .empty,
             .failure_message = .empty,
-            .text_start = null,
-            .text_order = null,
-            .call_block = null,
-            .reasoning_blocks = null,
+            .text_slot = null,
+            .open_block = null,
             .blocks = 0,
             .usage = null,
         };
@@ -184,19 +159,15 @@ const Staging = struct {
     fn deinit(self: *Staging) void {
         self.discard();
         self.entries.deinit(self.gpa);
-        self.order_hints.deinit(self.gpa);
         self.text.deinit(self.gpa);
         self.failure_message.deinit(self.gpa);
     }
 
     fn discard(self: *Staging) void {
         self.release(0);
-        self.order_hints.clearRetainingCapacity();
         self.failure_message.clearRetainingCapacity();
-        self.text_start = null;
-        self.text_order = null;
-        self.call_block = null;
-        self.reasoning_blocks = null;
+        self.text_slot = null;
+        self.open_block = null;
         self.blocks = 0;
         self.usage = null;
     }
@@ -207,212 +178,82 @@ const Staging = struct {
         self.text.clearRetainingCapacity();
     }
 
+    fn openBlock(self: *Staging, block: Block) void {
+        self.blocks += 1;
+        self.open_block = block;
+    }
+
+    fn closeBlock(self: *Staging, block: Block) void {
+        if (self.open_block == block) self.open_block = null;
+    }
+
     fn appendText(self: *Staging, delta: []const u8) error{OutOfMemory}!bool {
-        const started = self.text_start == null;
+        const started = self.open_block != .text;
         if (started) {
-            self.blocks += 1;
-            self.text_start = .{ .block = self.blocks, .slot = self.entries.items.len };
+            try self.flushText();
+            self.openBlock(.text);
         }
+        if (self.text_slot == null) try self.placeText();
         try self.text.appendSlice(self.gpa, delta);
         return started;
     }
 
+    fn placeText(self: *Staging) error{OutOfMemory}!void {
+        try self.entries.append(self.gpa, .{ .kind = .text, .block_end = self.blocks });
+        self.text_slot = self.entries.items.len - 1;
+    }
+
     fn flushText(self: *Staging) error{OutOfMemory}!void {
-        if (self.text.items.len != 0)
-            try self.keepMessage(try self.text.toOwnedSlice(self.gpa), self.text_order);
-    }
-
-    fn trackText(self: *Staging, order: *const Provider.Order) error{OutOfMemory}!void {
-        if (self.text_order) |previous| {
-            if (previous.appearance != order.appearance) try self.flushText();
+        const slot = self.text_slot orelse return;
+        if (self.text.items.len == 0) {
+            self.text_slot = null;
+            _ = self.entries.orderedRemove(slot);
+            return;
         }
-        self.text_order = order.*;
-    }
-
-    fn noteSequence(self: *Staging, sequence: []const usize) error{OutOfMemory}!void {
-        for (sequence, 1..) |appearance, rank| {
-            const hint = try self.order_hints.getOrPut(self.gpa, appearance);
-            if (hint.found_existing) {
-                hint.value_ptr.appearance = rank;
-            } else {
-                hint.value_ptr.* = .{ .appearance = rank };
-            }
-        }
-    }
-
-    fn resolveOrder(self: *Staging) error{OutOfMemory}!void {
-        const entries = self.entries.items;
-        var indexed: usize = 0;
-        var sequenced = false;
-        for (entries) |*entry| {
-            if (self.order_hints.fetchRemove(entry.order.appearance)) |hint| {
-                if (entry.isProof()) sequenced = true;
-                if (entry.order.index == null) entry.order = hint.value;
-            }
-            indexed += @intFromBool(entry.order.index != null);
-        }
-        if (indexed == 0 or indexed == entries.len) return;
-
-        const slots = try self.gpa.alloc(Slot, entries.len + self.order_hints.count());
-        defer self.gpa.free(slots);
-        var minimum: u64 = 0;
-        for (entries, slots[0..entries.len]) |*entry, *slot| {
-            slot.* = .{ .order = &entry.order };
-            if (entry.isProof()) continue;
-            slot.ordinary_minimum = minimum;
-            if (entry.order.index) |index| minimum = @max(minimum, index +| 1);
-        }
-        var reserved = self.order_hints.valueIterator();
-        for (slots[entries.len..]) |*slot| {
-            slot.* = .{ .order = reserved.next().? };
-            indexed += @intFromBool(slot.order.index != null);
-        }
-        std.mem.sort(Slot, slots, {}, Slot.before);
-        const missing = slots[indexed..];
-        const merged = !sequenced and mergeGaps(entries, slots[0..indexed], missing);
-        var occupied: usize = 0;
-        var next: u64 = 0;
-        for (missing) |slot| {
-            if (!merged) next = @max(next, slot.ordinary_minimum orelse 0);
-            while (occupied < indexed) : (occupied += 1) {
-                const index = slots[occupied].order.index.?;
-                if (index > next) break;
-                if (index == next) next +|= 1;
-            }
-            const order = if (merged) slot.merged.? else slot.order;
-            order.index = next;
-            next +|= 1;
-        }
-    }
-
-    fn mergeGaps(entries: []Entry, fixed: []const Slot, missing: []Slot) bool {
-        var floating: []const Slot = missing;
-        var written: usize = 0;
-        var start: usize = 0;
-        var previous: ?u64 = null;
-        for (0..fixed.len + 1) |rank| {
-            var limit = missing.len;
-            if (rank < fixed.len) {
-                const index = fixed[rank].order.index.?;
-                if (index == previous or index > rank + missing.len) return false;
-                previous = index;
-                if (fixed[rank].ordinary_minimum == null) continue;
-                limit = @as(usize, @intCast(index)) - rank;
-            }
-
-            var end = start;
-            var ordinary: usize = 0;
-            while (end < entries.len) : (end += 1) {
-                const entry = &entries[end];
-                if (entry.isProof()) continue;
-                if (entry.order.index != null) break;
-                ordinary += 1;
-            }
-            if (rank < fixed.len and (end == entries.len or
-                fixed[rank].order != &entries[end].order)) return false;
-            if (written + ordinary > limit) return false;
-            var quota = limit - written - ordinary;
-            for (missing[written..limit]) |*slot| {
-                while (start < end and entries[start].isProof()) start += 1;
-                if (quota != 0) {
-                    while (floating.len != 0 and floating[0].ordinary_minimum != null)
-                        floating = floating[1..];
-                    if (floating.len == 0) return false;
-                    if (start == end or floating[0].order.precedes(&entries[start].order)) {
-                        slot.merged = floating[0].order;
-                        floating = floating[1..];
-                        quota -= 1;
-                        continue;
-                    }
-                }
-                slot.merged = &entries[start].order;
-                start += 1;
-            }
-            written = limit;
-            start = end + 1;
-        }
-        return true;
-    }
-
-    fn finish(self: *Staging) error{OutOfMemory}!void {
-        try self.flushText();
-        const entries = self.entries.items;
-        var count: usize = 0;
-        for (entries) |*entry| count += @intFromBool(entry.isProof());
-        if (count == 0) return;
-        try self.resolveOrder();
-
-        const proofs = try self.gpa.alloc(Entry, count);
-        defer self.gpa.free(proofs);
-        var output = entries.len;
-        var source = entries.len;
-        while (source > 0) {
-            source -= 1;
-            const entry = &entries[source];
-            if (entry.isProof()) {
-                count -= 1;
-                proofs[count] = entry.*;
-            } else {
-                output -= 1;
-                entries[output] = entry.*;
-            }
-        }
-        std.sort.pdq(Entry, proofs, {}, Entry.precedes);
-        var proof: usize = 0;
-        for (entries) |*target| {
-            if (output == entries.len or proofs[proof].order.precedes(&entries[output].order)) {
-                target.* = proofs[proof];
-                proof += 1;
-                if (proof == proofs.len) break;
-            } else {
-                target.* = entries[output];
-                output += 1;
-            }
-        }
-    }
-
-    fn keepMessage(
-        self: *Staging,
-        text: []const u8,
-        order: ?Provider.Order,
-    ) error{OutOfMemory}!void {
-        errdefer self.gpa.free(text);
-        const start = self.text_start orelse TextStart{
-            .block = self.blocks,
-            .slot = self.entries.items.len,
+        const text = try self.text.toOwnedSlice(self.gpa);
+        self.entries.items[slot].kind = .{
+            .item = .{ .message = .{ .role = .assistant, .text = text } },
         };
-        try self.entries.insert(self.gpa, start.slot, .{
-            .kind = .{ .item = .{ .message = .{ .role = .assistant, .text = text } } },
-            .blocks = .{ .first = start.block, .last = start.block },
-            .order = order orelse .{ .appearance = start.slot + 1 },
-        });
-        self.text_start = null;
-        self.text_order = null;
-        self.text.clearRetainingCapacity();
+        self.text_slot = null;
     }
 
-    fn keep(
-        self: *Staging,
-        output: *const Provider.Output,
-        order: ?Provider.Order,
-    ) error{ Invalid, OutOfMemory }!void {
-        const completion = order orelse Provider.Order{ .appearance = self.entries.items.len + 1 };
+    fn keep(self: *Staging, output: *const Provider.Output) error{ Invalid, OutOfMemory }!void {
         switch (output.*) {
             .message => |text| {
                 if (text.len == 0) return error.Invalid;
-                try self.keepMessage(try self.gpa.dupe(u8, text), order);
+                const copy = try self.gpa.dupe(u8, text);
+                errdefer self.gpa.free(copy);
+                const item: Conversation.Item = .{
+                    .message = .{ .role = .assistant, .text = copy },
+                };
+                self.closeBlock(.text);
+                const slot = self.text_slot orelse {
+                    try self.entries.append(self.gpa, .{
+                        .kind = .{ .item = item },
+                        .block_end = self.blocks,
+                    });
+                    return;
+                };
+                self.text_slot = null;
+                self.text.clearRetainingCapacity();
+                self.entries.items[slot].kind = .{ .item = item };
             },
-            .reasoning, .late_reasoning, .detached_reasoning => |*proof| {
+            .reasoning, .reasoning_before_open => |*proof| {
                 if (proof.account.len == 0 or proof.payload.len == 0) return error.Invalid;
                 const copy = try proof.dupe(self.gpa);
                 errdefer copy.deinit(self.gpa);
-                const detached = output.* == .detached_reasoning;
-                try self.entries.append(self.gpa, .{
+                const entry: Entry = .{
                     .kind = .{ .item = .{ .reasoning = copy } },
-                    .blocks = if (detached) null else self.reasoning_blocks,
-                    .order = completion,
-                });
-                if (!detached) self.reasoning_blocks = null;
+                    .block_end = self.blocks,
+                };
+                if (output.* == .reasoning_before_open and self.open_block == .text) {
+                    const slot = self.text_slot orelse return error.Invalid;
+                    try self.entries.insert(self.gpa, slot, entry);
+                    self.text_slot = slot + 1;
+                } else {
+                    try self.entries.append(self.gpa, entry);
+                    if (output.* == .reasoning) self.closeBlock(.reasoning);
+                }
             },
             .tool_call => |*call| {
                 if (call.id.len == 0 or self.duplicate(call.id)) return error.Invalid;
@@ -425,13 +266,11 @@ const Staging = struct {
                 };
                 const copy = try source.dupe(self.gpa);
                 errdefer copy.deinit(self.gpa);
-                const block = self.call_block orelse self.blocks;
                 try self.entries.append(self.gpa, .{
                     .kind = .{ .call = .{ .call = copy, .output = null, .started = false } },
-                    .blocks = .{ .first = block, .last = block },
-                    .order = completion,
+                    .block_end = self.blocks,
                 });
-                self.call_block = null;
+                self.closeBlock(.call);
             },
         }
     }
@@ -439,7 +278,7 @@ const Staging = struct {
     fn duplicate(self: *const Staging, id: []const u8) bool {
         for (self.entries.items) |entry| switch (entry.kind) {
             .call => |pending| if (std.mem.eql(u8, pending.call.id, id)) return true,
-            .item => {},
+            .item, .text => {},
         };
         return false;
     }
@@ -475,27 +314,19 @@ const Staging = struct {
         };
     }
 
-    fn resolve(self: *const Staging) Kept {
+    fn resolve(self: *Staging) error{OutOfMemory}!Kept {
+        try self.flushText();
         const entries = self.entries.items;
         var count = entries.len;
-        var unanswered = self.call_block;
         for (entries, 0..) |entry, index| {
             if (entry.kind == .call and entry.kind.call.output == null) {
-                unanswered = entry.blocks.?.first;
                 count = index;
                 break;
             }
         }
-        while (count > 0 and entries[count - 1].isProof()) count -= 1;
-        var blocks: usize = 0;
-        var last_output_block: usize = 0;
-        for (entries[0..count]) |entry| {
-            const range = entry.blocks orelse continue;
-            blocks = @max(blocks, range.last);
-            if (!entry.isProof()) last_output_block = @max(last_output_block, range.last);
-        }
-        if (unanswered) |first| blocks = @max(last_output_block, @min(blocks, first -| 1));
-        return .{ .count = count, .blocks = blocks, .last_output_block = last_output_block };
+        while (count > 0 and entries[count - 1].kind == .item and
+            entries[count - 1].kind.item == .reasoning) count -= 1;
+        return .{ .count = count, .blocks = if (count > 0) entries[count - 1].block_end else 0 };
     }
 
     fn preview(
@@ -506,18 +337,20 @@ const Staging = struct {
         const gpa = self.gpa;
         const entries = self.entries.items;
         var count = entries.len;
-        while (count > 0 and entries[count - 1].isProof()) count -= 1;
+        while (count > 0 and entries[count - 1].kind == .item and
+            entries[count - 1].kind.item == .reasoning) count -= 1;
         for (entries[0..count]) |*entry| {
             try items.ensureUnusedCapacity(gpa, 1);
             items.appendAssumeCapacity(switch (entry.kind) {
                 .item => |*item| try item.dupe(gpa),
                 .call => |*pending| .{ .tool_call = try pending.call.dupe(gpa) },
+                .text => unreachable,
             });
         }
         for (entries[0..count]) |*entry| {
             const pending = switch (entry.kind) {
                 .call => |*pending| pending,
-                .item => continue,
+                .item, .text => continue,
             };
             try items.ensureUnusedCapacity(gpa, 1);
             try unfinished.ensureUnusedCapacity(gpa, 1);
@@ -675,16 +508,14 @@ fn reply(self: *Turn, staging: *Staging) Reply {
         error.OutOfMemory => fatal.outOfMemory(),
     };
     defer setup.provider.close();
-    const result = self.read(staging, setup.provider);
-    staging.finish() catch fatal.outOfMemory();
-    const stop = switch (result) {
+    const stop = switch (self.read(staging, setup.provider)) {
         .stopped => |stop| stop,
         .canceled => return .canceled,
         .failed => |failure| return .{ .failed = failure },
     };
     const calls = staging.hasCalls();
     if (calls and stop.reason != .complete) return .{ .failed = .{ .reason = .invalid_reply } };
-    const kept = staging.resolve();
+    const kept = staging.resolve() catch fatal.outOfMemory();
     if (!calls and kept.empty()) return .{ .failed = .{ .reason = .empty_reply } };
     if (staging.usage) |usage| self.measure(usage.total(), setup);
     if (stop.model.len != 0 and !std.mem.eql(u8, stop.model, setup.model)) {
@@ -709,11 +540,7 @@ fn read(self: *Turn, staging: *Staging, provider: Provider) Read {
                 return .{ .stopped = stop };
             },
             .failed => |*failure| return .{ .failed = staging.keepFailure(failure) },
-            .output, .ordered_output => {
-                const output = if (event == .output)
-                    &event.output
-                else
-                    &event.ordered_output.output;
+            .output => |*output| {
                 if (output.* == .tool_call) {
                     if (tool_calls == tool_calls_max) {
                         return .{ .failed = .{ .reason = .too_many_tool_calls } };
@@ -721,43 +548,28 @@ fn read(self: *Turn, staging: *Staging, provider: Provider) Read {
                     tool_calls += 1;
                 }
                 if (invalid) continue;
-                const order = if (event == .ordered_output) event.ordered_output.order else null;
                 switch (output.*) {
-                    .reasoning => if (staging.reasoning_blocks == null)
+                    .reasoning => if (staging.open_block != .reasoning)
                         self.startReasoning(staging),
-                    .late_reasoning, .detached_reasoning => {},
-                    .tool_call => |*call| if (staging.call_block == null)
+                    .reasoning_before_open => {},
+                    .tool_call => |*call| if (staging.open_block != .call)
                         self.startCall(staging, call.name),
-                    .message => |text| {
-                        if (order) |*value|
-                            staging.trackText(value) catch fatal.outOfMemory();
-                        if (staging.text_start == null and text.len != 0)
-                            self.showMessage(staging, text);
-                    },
+                    .message => |text| if (staging.text_slot == null and text.len != 0)
+                        self.showMessage(staging, text),
                 }
-                staging.keep(output, order) catch |err| switch (err) {
+                staging.keep(output) catch |err| switch (err) {
                     error.Invalid => invalid = true,
                     error.OutOfMemory => fatal.outOfMemory(),
                 };
             },
-            .reserved_output => |order| staging.order_hints.put(
-                self.gpa,
-                order.appearance,
-                order,
-            ) catch fatal.outOfMemory(),
-            .output_sequence => |sequence| staging.noteSequence(sequence) catch fatal.outOfMemory(),
-            .text, .ordered_text => {
-                const delta = if (event == .ordered_text) delta: {
-                    staging.trackText(&event.ordered_text.order) catch fatal.outOfMemory();
-                    break :delta event.ordered_text.delta orelse continue;
-                } else event.text;
+            .text => |delta| {
                 const started = staging.appendText(delta) catch fatal.outOfMemory();
                 if (started) self.emit(&.text_started);
                 self.emit(&.{ .text = delta });
             },
             .reasoning_started => self.startReasoning(staging),
             .reasoning => |delta| {
-                if (staging.reasoning_blocks == null) self.startReasoning(staging);
+                if (staging.open_block != .reasoning) self.startReasoning(staging);
                 self.emit(&.{ .reasoning = delta });
             },
             .tool_call_started => |name| self.startCall(staging, name),
@@ -771,23 +583,17 @@ fn read(self: *Turn, staging: *Staging, provider: Provider) Read {
 }
 
 fn startReasoning(self: *Turn, staging: *Staging) void {
-    staging.blocks += 1;
-    if (staging.reasoning_blocks) |*blocks| {
-        blocks.last = staging.blocks;
-    } else {
-        staging.reasoning_blocks = .{ .first = staging.blocks, .last = staging.blocks };
-    }
+    staging.openBlock(.reasoning);
     self.emit(&.reasoning_started);
 }
 
 fn startCall(self: *Turn, staging: *Staging, name: []const u8) void {
-    staging.blocks += 1;
-    staging.call_block = staging.blocks;
+    staging.openBlock(.call);
     self.emit(&.{ .tool_call_started = name });
 }
 
 fn showMessage(self: *Turn, staging: *Staging, text: []const u8) void {
-    staging.blocks += 1;
+    staging.openBlock(.text);
     self.emit(&.text_started);
     self.emit(&.{ .text = text });
 }
@@ -991,17 +797,9 @@ fn joinWaiting(self: *Turn) void {
 
 fn commit(self: *Turn, staging: *Staging) error{OutOfMemory}!void {
     defer staging.discard();
-    const kept = staging.resolve();
+    const kept = try staging.resolve();
     const dropped = staging.blocks - kept.blocks;
-    var orphaned = false;
-    for (staging.entries.items[kept.count..]) |entry| {
-        if (!entry.isProof()) continue;
-        const range = entry.blocks orelse continue;
-        if (range.last <= kept.last_output_block or range.first > kept.blocks) continue;
-        self.emit(&.{ .reasoning_orphaned = range });
-        orphaned = true;
-    }
-    if (dropped > 0 or orphaned) self.emit(&.{ .tail_discarded = dropped });
+    if (dropped > 0) self.emit(&.{ .tail_discarded = dropped });
     const revision = try self.appendKept(staging, kept.count) orelse return;
     if (kept.count > 0) self.emit(&.committed);
     self.emit(&.{ .checkpoint = revision });
@@ -1023,7 +821,7 @@ fn appendKept(self: *Turn, staging: *Staging, kept_count: usize) error{OutOfMemo
     try ids.ensureTotalCapacity(self.gpa, call_count);
     for (entries) |entry| switch (entry.kind) {
         .call => |pending| ids.appendAssumeCapacity(try self.gpa.dupe(u8, pending.call.id)),
-        .item => {},
+        .item, .text => {},
     };
     const items = &self.conversation.items;
     try items.ensureUnusedCapacity(self.gpa, count);
@@ -1031,6 +829,7 @@ fn appendKept(self: *Turn, staging: *Staging, kept_count: usize) error{OutOfMemo
     for (entries) |entry| switch (entry.kind) {
         .item => |item| items.appendAssumeCapacity(item),
         .call => |pending| items.appendAssumeCapacity(.{ .tool_call = pending.call }),
+        .text => unreachable,
     };
     var id_index: usize = 0;
     for (entries) |entry| switch (entry.kind) {
@@ -1041,7 +840,7 @@ fn appendKept(self: *Turn, staging: *Staging, kept_count: usize) error{OutOfMemo
             if (pending.progress) |progress| progress.deinit(self.gpa);
             id_index += 1;
         },
-        .item => {},
+        .item, .text => {},
     };
     staging.release(kept_count);
     return self.shared.advance();
@@ -1053,22 +852,17 @@ fn objectJson(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool
     return std.json.validate(gpa, trimmed);
 }
 
-test "staging releases the proof and complete and partial text at every allocation failure" {
+test "staging releases the proof and both messages at every allocation failure" {
     try std.testing.checkAllAllocationFailures(testing.no_resize_allocator, stageProof, .{});
 }
 
 fn stageProof(gpa: std.mem.Allocator) !void {
     var staging: Staging = .init(gpa);
     defer staging.deinit();
-    _ = try staging.appendText("fir");
-    try staging.keep(&.{ .message = "first" }, null);
+    try staging.keep(&.{ .message = "first" });
     _ = try staging.appendText("sec");
-    try staging.keep(&.{ .late_reasoning = .{ .account = "account-a", .payload = "p" } }, .{
-        .appearance = 3,
-        .index = 1,
-    });
-    try staging.noteSequence(&.{ 1, 3, 2 });
-    try staging.finish();
+    try staging.keep(&.{ .reasoning_before_open = .{ .account = "account-a", .payload = "p" } });
+    try staging.keep(&.{ .message = "second" });
 }
 
 test "a pending tail keeps the results in call order and identifies unfinished calls" {
@@ -1083,7 +877,7 @@ test "a pending tail keeps the results in call order and identifies unfinished c
         .{ .tool_call = .{ .id = "c3", .name = "write", .arguments = "{}" } },
         .{ .reasoning = .{ .account = "account-a", .payload = "p2" } },
     };
-    for (&outputs) |*output| try staging.keep(output, null);
+    for (&outputs) |*output| try staging.keep(output);
     var buffer: [tool_calls_max]usize = undefined;
     const calls = staging.callIndexes(&buffer);
     staging.pendingAt(calls[0]).output = .{ .content = try gpa.dupe(u8, "done") };

@@ -8,8 +8,8 @@ const Transcript = @This();
 
 gpa: std.mem.Allocator,
 list: std.ArrayList(Entry) = .empty,
-model: Stream = .{},
-thinking: Stream = .{},
+current: ?Stream = null,
+held: std.ArrayList(u8) = .empty,
 retained: usize = 0,
 removed: std.ArrayList(u64) = .empty,
 id_next: u64 = 1,
@@ -23,7 +23,6 @@ pub const Range = struct {
 pub const Entry = struct {
     record: Record,
     survives_discard: bool = false,
-    orphaned: bool = false,
     revision: u32 = 0,
     published: ?Mark = null,
 
@@ -40,19 +39,10 @@ pub const Entry = struct {
         };
     }
 
-    pub fn discarded(self: *const Entry, in_tail: bool) bool {
-        return self.orphaned or (in_tail and !self.survives_discard);
-    }
-
     fn mark(self: *const Entry) Mark {
         const text = self.record.streamedText() orelse "";
         return .{ .text_length = text.len, .work = self.record.work, .revision = self.revision };
     }
-};
-
-pub const Held = struct {
-    index: usize,
-    entry: Entry,
 };
 
 const Mark = struct {
@@ -62,15 +52,10 @@ const Mark = struct {
 };
 
 const Stream = struct {
-    index: ?usize = null,
-    held: std.ArrayList(u8) = .empty,
+    kind: Kind,
+    index: ?usize,
 
     const Kind = enum { model, thinking };
-
-    fn reset(self: *Stream) void {
-        self.index = null;
-        self.held.clearRetainingCapacity();
-    }
 };
 
 pub const Options = struct {
@@ -92,8 +77,7 @@ pub fn init(gpa: std.mem.Allocator) Transcript {
 pub fn deinit(self: *Transcript) void {
     for (self.list.items) |*entry| entry.deinit(self.gpa);
     self.list.deinit(self.gpa);
-    self.model.held.deinit(self.gpa);
-    self.thinking.held.deinit(self.gpa);
+    self.held.deinit(self.gpa);
     self.removed.deinit(self.gpa);
 }
 
@@ -145,29 +129,15 @@ fn revise(self: *Transcript, index: usize) void {
     self.dirty_from = @min(self.dirty_from, index);
 }
 
-fn stream(self: *Transcript, kind: Stream.Kind) *Stream {
-    return switch (kind) {
-        .model => &self.model,
-        .thinking => &self.thinking,
-    };
-}
-
 pub fn beginRun(self: *Transcript, kind: Stream.Kind) void {
-    self.stream(kind).reset();
-}
-
-pub fn beginWork(self: *Transcript, started_ms: i64) void {
-    if (self.list.lastPtr()) |last| {
-        if (last.record.content == .model)
-            self.closeWork(&.{ .time_ms = started_ms, .status = .complete });
-    }
+    self.current = .{ .kind = kind, .index = null };
+    self.held.clearRetainingCapacity();
 }
 
 pub fn beginThinking(self: *Transcript, started_ms: i64) !usize {
-    self.beginWork(started_ms);
     self.beginRun(.thinking);
     const index = try self.openRun(.thinking);
-    self.thinking.index = index;
+    self.current.?.index = index;
     self.list.items[index].record.work = .{ .started_ms = started_ms };
     return index;
 }
@@ -187,32 +157,34 @@ pub fn closeWork(self: *Transcript, end: *const Record.Work.End) void {
     }
 }
 
+pub fn runIndex(self: *const Transcript) ?usize {
+    const run = self.current orelse return null;
+    return run.index;
+}
+
 pub fn appendStream(self: *Transcript, kind: Stream.Kind, delta: []const u8) !void {
-    const run = self.stream(kind);
+    if (delta.len == 0) return;
+    if (self.current == null or self.current.?.kind != kind) self.beginRun(kind);
+    const run = &self.current.?;
     if (run.index == null) {
-        if (delta.len == 0) return;
         if (std.mem.findNone(u8, delta, reference.blank_bytes) == null)
-            return run.held.appendSlice(self.gpa, delta);
+            return self.held.appendSlice(self.gpa, delta);
         run.index = try self.openRun(kind);
     }
-    const index = run.index.?;
-    const record = &self.list.items[index].record;
-    try record.appendText(self.gpa, delta);
-    if (record.work) |*work| work.end = null;
-    self.dirty_from = @min(self.dirty_from, index);
+    try self.list.items[run.index.?].record.appendText(self.gpa, delta);
+    self.dirty_from = @min(self.dirty_from, run.index.?);
 }
 
 fn openRun(self: *Transcript, kind: Stream.Kind) !usize {
-    const run = self.stream(kind);
     const source: Record.Source = switch (kind) {
-        .thinking => .{ .thinking = run.held.items },
-        .model => .{ .model = run.held.items },
+        .thinking => .{ .thinking = self.held.items },
+        .model => .{ .model = self.held.items },
     };
     try self.reserve();
-    self.list.appendAssumeCapacity(.{
-        .record = try .init(self.gpa, self.allocateId(), &source),
-    });
-    run.held.clearRetainingCapacity();
+    var entry: Entry = .{ .record = try .init(self.gpa, self.allocateId(), &source) };
+    errdefer entry.deinit(self.gpa);
+    self.list.appendAssumeCapacity(entry);
+    self.held.clearRetainingCapacity();
     return self.list.items.len - 1;
 }
 
@@ -223,8 +195,8 @@ pub fn reserve(self: *Transcript) error{OutOfMemory}!void {
 }
 
 pub fn endMessage(self: *Transcript) void {
-    self.model.reset();
-    self.thinking.reset();
+    self.current = null;
+    self.held.clearRetainingCapacity();
 }
 
 pub fn truncate(self: *Transcript, count: usize) void {
@@ -248,50 +220,43 @@ pub fn clear(self: *Transcript) void {
     self.dirty_from = 0;
 }
 
-pub fn discard(
+pub fn takeThinking(
     self: *Transcript,
-    prefix: Range,
-    held: *std.ArrayList(Held),
+    count: usize,
+    held: *std.ArrayList(Entry),
 ) error{OutOfMemory}!void {
-    const tail = self.list.items[prefix.start..];
+    const tail = self.list.items[count..];
     var thinking: usize = 0;
-    for (tail, prefix.start..) |*entry, index| {
-        if (entry.record.content == .thinking and entry.discarded(index >= prefix.end))
-            thinking += 1;
-    }
+    for (tail) |*entry| thinking += @intFromBool(entry.record.content == .thinking);
     try held.ensureUnusedCapacity(self.gpa, thinking);
-    self.endMessage();
-    var kept = prefix.start;
-    for (tail, prefix.start..) |*entry, index| {
-        if (!entry.discarded(index >= prefix.end)) {
-            self.list.items[kept] = entry.*;
-            kept += 1;
-        } else if (entry.record.content == .thinking) {
-            self.unpublish(entry);
-            entry.orphaned = false;
-            held.appendAssumeCapacity(.{ .index = kept + held.items.len, .entry = entry.* });
-        } else self.drop(entry);
+    self.retained += thinking;
+    self.dirty_from = @min(self.dirty_from, count);
+    for (tail) |*entry| {
+        if (entry.record.content != .thinking) continue;
+        self.unpublish(entry);
+        held.appendAssumeCapacity(entry.*);
+        entry.* = .{ .record = .{ .id = 0, .content = .{ .thinking = .empty } } };
     }
-    self.retained = held.items.len;
-    self.list.shrinkRetainingCapacity(kept);
-    self.dirty_from = @min(self.dirty_from, prefix.start);
 }
 
-pub fn restoreThinking(self: *Transcript, held: *std.ArrayList(Held)) void {
-    if (held.items.len == 0) return;
-    const first = held.items[0].index;
-    for (self.list.items[first..]) |*entry| self.unpublish(entry);
-    self.dirty_from = @min(self.dirty_from, first);
-    _ = self.list.addManyAsSliceAssumeCapacity(held.items.len);
-    var index = self.list.items.len;
-    while (index > first) {
-        index -= 1;
-        self.list.items[index] = if (held.lastPtr().?.index == index)
-            held.pop().?.entry
-        else
-            self.list.items[index - held.items.len];
+pub fn restoreThinking(self: *Transcript, held: *std.ArrayList(Entry)) void {
+    self.list.appendSliceAssumeCapacity(held.items);
+    self.retained -= held.items.len;
+    held.clearRetainingCapacity();
+}
+
+pub fn discard(self: *Transcript, count: usize) void {
+    std.debug.assert(count <= self.list.items.len);
+    self.endMessage();
+    var kept = count;
+    for (self.list.items[count..]) |*entry| {
+        if (entry.survives_discard) {
+            self.list.items[kept] = entry.*;
+            kept += 1;
+        } else self.drop(entry);
     }
-    self.retained = 0;
+    self.list.shrinkRetainingCapacity(kept);
+    self.dirty_from = @min(self.dirty_from, count);
 }
 
 fn drop(self: *Transcript, entry: *Entry) void {
@@ -333,18 +298,14 @@ pub fn flush(self: *Transcript, sink: Controller.Sink, io: std.Io) void {
             sink.emit(io, &.{ .append_record = record.* });
             continue;
         };
-        const maybe_text = record.streamedText();
-        const work_changed = !std.meta.eql(mark.work, record.work);
-        if (mark.revision != entry.revision or (maybe_text == null and work_changed)) {
+        if (mark.revision != entry.revision or !std.meta.eql(mark.work, record.work)) {
             sink.emit(io, &.{ .replace_record = record.* });
             continue;
         }
-        const text = maybe_text orelse continue;
-        if (text.len == mark.text_length and !work_changed) continue;
-        sink.emit(io, &.{ .record_text = .{
+        const text = record.streamedText() orelse continue;
+        if (text.len > mark.text_length) sink.emit(io, &.{ .record_text = .{
             .id = record.id,
             .text = text[mark.text_length..],
-            .work = record.work,
         } });
     }
     self.dirty_from = self.list.items.len;
@@ -438,13 +399,13 @@ test "endMessage and beginRun force the next delta into a new block" {
     transcript.endMessage();
     try transcript.appendStream(.model, "b");
     try std.testing.expectEqual(@as(usize, 2), transcript.entries().len);
-    try std.testing.expectEqual(@as(?usize, 1), transcript.model.index);
+    try std.testing.expectEqual(@as(?usize, 1), transcript.runIndex());
 
     transcript.beginRun(.model);
-    try std.testing.expect(transcript.model.index == null);
+    try std.testing.expect(transcript.runIndex() == null);
     try transcript.appendStream(.model, "c");
     try std.testing.expectEqual(@as(usize, 3), transcript.entries().len);
-    try std.testing.expectEqual(@as(?usize, 2), transcript.model.index);
+    try std.testing.expectEqual(@as(?usize, 2), transcript.runIndex());
     try std.testing.expectEqualStrings("c", textAt(&transcript, 2));
 }
 
@@ -487,9 +448,7 @@ test "a discard preserves only marked events after its checkpoint" {
     try transcript.append(&textEvent("keep retry"), .{ .survives_discard = true });
     try transcript.append(&textEvent("drop ordinary event"), .{});
     try transcript.appendStream(.model, "drop partial reply");
-    var held: std.ArrayList(Held) = .empty;
-    defer held.deinit(gpa);
-    try transcript.discard(.{ .start = 1, .end = 1 }, &held);
+    transcript.discard(1);
 
     try std.testing.expectEqual(@as(usize, 2), transcript.entries().len);
     try std.testing.expectEqualStrings("keep before checkpoint", textAt(&transcript, 0));
@@ -533,7 +492,7 @@ test "a flush sends new records, added text, replacements, and removals by id on
     transcript.closeWork(&.{ .time_ms = 9, .status = .complete });
     try transcript.replaceEvent(0, &.{ .choices_corrupt = "edited" });
     transcript.flush(changes.sink(), std.testing.io);
-    try changes.expect(&.{ "replace 1 edited", "text 3 " });
+    try changes.expect(&.{ "replace 1 edited", "replace 3 weigh" });
     try std.testing.expectEqual(@as(usize, 2), started);
 
     transcript.remove(.{ .start = 1, .end = 3 });
@@ -548,9 +507,9 @@ test "discarded thinking leaves the published records and returns with its id" {
     defer transcript.deinit();
     var changes: Changes = .{};
     defer changes.deinit();
-    var held: std.ArrayList(Held) = .empty;
+    var held: std.ArrayList(Transcript.Entry) = .empty;
     defer {
-        for (held.items) |*item| item.entry.deinit(gpa);
+        for (held.items) |*entry| entry.deinit(gpa);
         held.deinit(gpa);
     }
 
@@ -561,7 +520,8 @@ test "discarded thinking leaves the published records and returns with its id" {
     transcript.flush(changes.sink(), std.testing.io);
     try changes.expect(&.{ "append 1 prompt", "append 2 weigh", "append 3 partial" });
 
-    try transcript.discard(.{ .start = 1, .end = 1 }, &held);
+    try transcript.takeThinking(1, &held);
+    transcript.discard(1);
     transcript.flush(changes.sink(), std.testing.io);
     try changes.expect(&.{"remove 2 3"});
 

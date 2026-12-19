@@ -616,9 +616,6 @@ fn writeEvent(writer: *std.Io.Writer, event: *const Session.Event) std.Io.Writer
         },
         .committed => try writer.writeAll("committed"),
         .checkpoint => {},
-        .reasoning_orphaned => |range| try writer.print("reasoning_orphaned:{d}-{d}", .{
-            range.first, range.last,
-        }),
         .tail_discarded => |blocks| try writer.print("tail_discarded:{d}", .{blocks}),
         .usage => |usage| try writer.print("usage:{d}/{d}/{d}/{d}", .{
             usage.input,

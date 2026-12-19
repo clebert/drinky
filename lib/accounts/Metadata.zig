@@ -96,18 +96,14 @@ fn request(
         else => |other| return other,
     };
     defer gpa.free(body);
-    return parse(gpa, body, provider);
+    return parse(gpa, body);
 }
 
 fn release(metadata: *const Metadata, _: *const std.meta.ArgsTuple(@TypeOf(request))) void {
     metadata.deinit();
 }
 
-fn parse(
-    gpa: std.mem.Allocator,
-    body: []const u8,
-    provider: Provider,
-) error{ OutOfMemory, BadMetadata }!Metadata {
+fn parse(gpa: std.mem.Allocator, body: []const u8) error{ OutOfMemory, BadMetadata }!Metadata {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const root = try providers.json.parseObject(arena.allocator(), body) orelse
@@ -117,24 +113,13 @@ fn parse(
 
     var entries: std.ArrayList(Entry) = .empty;
     errdefer entries.deinit(gpa);
-    var readable = false;
+    var chat = false;
     for (listed.values()) |*value| {
-        const object = providers.json.object(value) orelse continue;
-        const entry = decode(object) orelse continue;
-        readable = readable or switch (provider) {
-            .mistral => providers.json.string(object.getPtr("type")) != null,
-            .anthropic,
-            .openai,
-            .openai_chatgpt,
-            .openai_codex,
-            .xai,
-            .deepseek,
-            .thinkingmachines,
-            => entry.kind == .chat,
-        };
+        const entry = decode(value) orelse continue;
+        if (entry.kind == .chat) chat = true;
         try entries.append(gpa, entry);
     }
-    if (!readable) return error.BadMetadata;
+    if (!chat) return error.BadMetadata;
     return .{ .gpa = gpa, .entries = try entries.toOwnedSlice(gpa) };
 }
 
@@ -149,7 +134,8 @@ pub fn lookup(self: *const Metadata, model: *const Model) ?*const Entry {
     return null;
 }
 
-fn decode(object: *const std.json.ObjectMap) ?Entry {
+fn decode(value: *const std.json.Value) ?Entry {
+    const object = providers.json.object(value) orelse return null;
     const id = providers.json.string(object.getPtr("id")) orelse return null;
     const maybe_kind = providers.json.string(object.getPtr("type"));
     const chat = if (maybe_kind) |kind| std.mem.eql(u8, kind, "chat") else false;
@@ -263,7 +249,7 @@ const sample =
     \\} }
 ;
 
-test "an xAI document without a readable chat entry is bad metadata" {
+test "a document without a readable chat entry is bad metadata" {
     const gpa = std.testing.allocator;
     for ([_][]const u8{
         "not json",
@@ -274,5 +260,5 @@ test "an xAI document without a readable chat entry is bad metadata" {
         "{\"models\":{\"a\":{\"id\":\"a\",\"type\":\"image\"}}}",
         "{\"models\":{\"a\":{\"id\":\"a\",\"kind\":\"chat\"}}}",
         "{\"models\":{\"a\":{\"name\":\"a\",\"type\":\"chat\"}}}",
-    }) |body| try std.testing.expectError(error.BadMetadata, parse(gpa, body, .xai));
+    }) |body| try std.testing.expectError(error.BadMetadata, parse(gpa, body));
 }

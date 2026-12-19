@@ -43,15 +43,11 @@ pub const Request = struct {
 
 pub const Event = union(enum) {
     text: []const u8,
-    ordered_text: struct { order: Order, delta: ?[]const u8 },
     reasoning_started,
     reasoning: []const u8,
     tool_call_started: []const u8,
     tool_call_arguments: []const u8,
     output: Output,
-    ordered_output: struct { order: Order, output: Output },
-    reserved_output: Order,
-    output_sequence: []const usize,
     usage: Usage,
     quota: Quota,
     credits: Credits,
@@ -59,23 +55,10 @@ pub const Event = union(enum) {
     failed: Failure,
 };
 
-pub const Order = struct {
-    appearance: usize,
-    index: ?u64 = null,
-
-    pub fn precedes(self: *const Order, other: *const Order) bool {
-        if (self.index) |left| if (other.index) |right| {
-            if (left != right) return left < right;
-        };
-        return self.appearance < other.appearance;
-    }
-};
-
 pub const Output = union(enum) {
     message: []const u8,
     reasoning: Conversation.Proof,
-    late_reasoning: Conversation.Proof,
-    detached_reasoning: Conversation.Proof,
+    reasoning_before_open: Conversation.Proof,
     tool_call: Tool.Call,
 };
 

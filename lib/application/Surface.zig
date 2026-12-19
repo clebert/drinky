@@ -61,7 +61,6 @@ pub const Statistics = struct {
             .tool_result,
             .committed,
             .checkpoint,
-            .reasoning_orphaned,
             .tail_discarded,
             .model_served,
             .attempt_failed,
@@ -78,12 +77,12 @@ pub const Turn = struct {
     committed: usize,
     canceled: bool = false,
     blocks: std.ArrayList(Block) = .empty,
-    thinking_discarded: std.ArrayList(Transcript.Held) = .empty,
+    thinking_discarded: std.ArrayList(Transcript.Entry) = .empty,
     served_buffer: [accounts.Model.name_bytes_max]u8 = undefined,
     served_length: usize = 0,
 
     pub fn deinit(self: *Turn, gpa: std.mem.Allocator) void {
-        for (self.thinking_discarded.items) |*item| item.entry.deinit(gpa);
+        for (self.thinking_discarded.items) |*entry| entry.deinit(gpa);
         self.thinking_discarded.deinit(gpa);
         self.releaseBlocks(gpa, 0);
         self.blocks.deinit(gpa);
@@ -95,13 +94,8 @@ pub const Turn = struct {
     }
 
     pub fn lastBlock(self: *Turn, kind: Block.Kind) ?*Block {
-        var index = self.blocks.items.len;
-        while (index > 0) {
-            index -= 1;
-            const block = &self.blocks.items[index];
-            if (block.kind == kind) return block;
-        }
-        return null;
+        const block = self.blocks.lastPtr() orelse return null;
+        return if (block.kind == kind) block else null;
     }
 
     pub fn firstCall(self: *Turn, phases: []const std.meta.Tag(Call.Phase)) ?*Block {
@@ -117,7 +111,8 @@ pub const Turn = struct {
     pub fn callById(self: *Turn, id: []const u8) ?*Block {
         for (self.blocks.items) |*block| {
             const call = if (block.call) |*call| call else continue;
-            if (call.phase == .running and std.mem.eql(u8, call.id, id)) return block;
+            const call_id = call.id orelse continue;
+            if (call.phase == .running and std.mem.eql(u8, call_id, id)) return block;
         }
         return null;
     }
@@ -136,7 +131,7 @@ pub const Block = struct {
 
 pub const Call = struct {
     name: []const u8,
-    id: []const u8,
+    id: ?[]const u8 = null,
     record_id: u64,
     phase: Phase,
     bytes: usize = 0,
@@ -161,7 +156,6 @@ pub const Call = struct {
     }) !Call {
         return .{
             .name = try gpa.dupe(u8, options.name),
-            .id = "",
             .record_id = options.record_id,
             .phase = .streaming,
             .opened_ms = options.opened_ms,
@@ -170,7 +164,7 @@ pub const Call = struct {
 
     fn deinit(self: *Call, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
-        gpa.free(self.id);
+        if (self.id) |id| gpa.free(id);
         self.description.deinit(gpa);
         if (self.purpose) |*purpose| purpose.deinit(gpa);
         if (self.progress) |*progress| progress.deinit(gpa);

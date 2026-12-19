@@ -461,7 +461,7 @@ pub const Event = union(enum) {
     startup_refused: StartupRefusal,
     session_moved,
 
-    pub const RecordText = struct { id: u64, text: []const u8, work: ?Record.Work };
+    pub const RecordText = struct { id: u64, text: []const u8 };
     pub const TurnEnd = struct { outcome: core.Session.Outcome, answer: []const u8 };
     pub const SignInEnd = struct {
         operation: u64,
@@ -480,11 +480,9 @@ pub const Event = union(enum) {
                 @tagName(tag),
                 try value.dupe(gpa),
             ),
-            .record_text => |*value| .{ .record_text = .{
-                .id = value.id,
-                .text = try gpa.dupe(u8, value.text),
-                .work = value.work,
-            } },
+            .record_text => |value| .{
+                .record_text = .{ .id = value.id, .text = try gpa.dupe(u8, value.text) },
+            },
             .remove_records => |ids| .{ .remove_records = try gpa.dupe(u64, ids) },
             .live => |*value| .{ .live = try value.dupe(gpa) },
             .turn_ended => |*value| turn: {
@@ -1497,7 +1495,6 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
         .tool_progress,
         .tool_result,
         .committed,
-        .reasoning_orphaned,
         .tail_discarded,
         .usage,
         .quota,
@@ -2721,156 +2718,6 @@ test "a linked worktree starts with the saved effort of its main checkout" {
     defer initial.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("next", initial.state.branch.?);
     try std.testing.expectEqual(core.Provider.Effort.high, initial.state.choice.effort);
-}
-
-test "a completed answer drops only orphan reasoning and a cancel preserves its position" {
-    const stream = comptime
-        \\data: {"type":"response.output_text.delta","output_index":1,"item_id":"m","delta":"ok"}
-        \\data: {"type":"response.reasoning_text.delta","output_index":2,"item_id":"r2","delta":"x"}
-        \\data: {"type":"response.reasoning_text.delta","content_index":1,"delta":"y"}
-        \\
-    ++ providers.testing.oneLine(
-        \\data: {"type":"response.output_item.done","item":{"id":"r2","type":"reasoning",
-        \\"encrypted_content":"drop"}}
-    ) ++ "\n" ++
-        \\data: {"type":"response.reasoning_text.delta","output_index":0,"item_id":"r0","delta":"a"}
-        \\
-    ++ providers.testing.oneLine(
-        \\data: {"type":"response.output_item.done","item":{"id":"r0","type":"reasoning",
-        \\"encrypted_content":"keep"}}
-    ) ++ "\n" ++ providers.testing.oneLine(
-        \\data: {"type":"response.output_item.done","item":{"id":"m","type":"message",
-        \\"content":[{"type":"output_text","text":"ok"}]}}
-    ) ++ "\n";
-    for ([_]bool{ true, false }) |cancel| {
-        var blocked: providers.testing.BlockedBody = .{};
-        var prefix = stream[0..stream.len].*;
-        blocked.reader.buffer = &prefix;
-        blocked.reader.end = prefix.len;
-        var rig: testing.Rig = undefined;
-        try rig.init(&.{ .replies = &.{.{
-            .body = stream ++
-                \\data: {"type":"response.completed","response":{"model":"other"}}
-                \\
-            ,
-            .reader = if (cancel) &blocked.reader else null,
-        }} });
-        defer rig.deinit();
-        const sent = rig.send(&.{ .send_message = "Task." });
-        if (cancel) {
-            try blocked.reached.wait(std.testing.io);
-            try std.testing.expect(rig.send(&.{ .cancel = sent.operation.? }).accepted());
-            try rig.expectTurn(.canceled);
-            try std.testing.expect(blocked.canceled);
-        } else try rig.expectTurn(.stopped);
-        const snapshot = try rig.snapshot();
-        defer snapshot.deinit(std.testing.allocator);
-        const records = snapshot.records;
-        if (!cancel) try std.testing.expect(testing.eventOf(records, .model_substituted) != null);
-        try std.testing.expectEqual(@as(usize, if (cancel) 6 else 4), records.len);
-        try std.testing.expectEqualStrings("ok", records[1].content.model.items);
-        if (cancel) {
-            try std.testing.expectEqualStrings("x", records[2].content.thinking.items);
-            try std.testing.expectEqualStrings("y", records[3].content.thinking.items);
-        }
-        const kept = &records[if (cancel) 4 else 2];
-        try std.testing.expectEqualStrings("a", kept.content.thinking.items);
-    }
-}
-
-test "EOF and cancel discard the message after an unanswered call despite a late proof" {
-    const stream = comptime providers.testing.oneLine(
-        \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"m1",
-        \\"type":"message","content":[{"type":"output_text","text":"keep"}]}}
-    ) ++ "\n" ++ providers.testing.oneLine(
-        \\data: {"type":"response.output_item.done","output_index":2,"item":{"id":"f",
-        \\"type":"function_call","call_id":"c","name":"read","arguments":"{}"}}
-    ) ++ "\n" ++ providers.testing.oneLine(
-        \\data: {"type":"response.output_item.done","output_index":3,"item":{"id":"m3",
-        \\"type":"message","content":[{"type":"output_text","text":"drop"}]}}
-    ) ++ "\n" ++
-        \\data: {"type":"response.reasoning_text.delta","output_index":0,"item_id":"r","delta":"a"}
-        \\
-    ++ providers.testing.oneLine(
-        \\data: {"type":"response.output_item.done","item":{"id":"r","type":"reasoning",
-        \\"encrypted_content":"enc"}}
-    ) ++ "\n";
-    for ([_]bool{ false, true }) |cancel| {
-        var blocked: providers.testing.BlockedBody = .{};
-        var prefix = stream[0..stream.len].*;
-        blocked.reader.buffer = &prefix;
-        blocked.reader.end = prefix.len;
-        var rig: testing.Rig = undefined;
-        try rig.init(&.{
-            .config = "{\"request\":{\"attempts_max\":1}}",
-            .replies = &.{.{
-                .body = stream,
-                .reader = if (cancel) &blocked.reader else null,
-            }},
-        });
-        defer rig.deinit();
-        const sent = rig.send(&.{ .send_message = "Task." });
-        if (cancel) {
-            try blocked.reached.wait(std.testing.io);
-            try std.testing.expect(rig.send(&.{ .cancel = sent.operation.? }).accepted());
-        }
-        const event = try rig.eventOf(.turn_ended);
-        defer event.deinit(std.testing.allocator);
-        const turn = event.turn_ended;
-        if (cancel) {
-            try std.testing.expect(turn.outcome == .canceled and blocked.canceled);
-        } else try std.testing.expectEqual(.invalid_reply, turn.outcome.failed.reason);
-        try std.testing.expectEqualStrings("keep", turn.answer);
-        const snapshot = try rig.snapshot();
-        defer snapshot.deinit(std.testing.allocator);
-        try std.testing.expectEqual(0, snapshot.live.calls.len);
-        try std.testing.expectEqual(4, snapshot.records.len);
-        try std.testing.expectEqualStrings("keep", snapshot.records[1].content.model.items);
-        try std.testing.expectEqualStrings("a", snapshot.records[2].content.thinking.items);
-    }
-}
-
-test "running calls keep their own argument bytes when indexes descend" {
-    const stream = comptime providers.testing.oneLine(
-        \\data: {"type":"response.output_item.added","output_index":1,
-        \\"item":{"type":"function_call","id":"f","name":"find"}}
-    ) ++ "\n" ++
-        \\data: {"type":"response.function_call_arguments.delta","item_id":"f","delta":"{\"a\":1}"}
-        \\
-    ++ providers.testing.oneLine(
-        \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"f",
-        \\"type":"function_call","call_id":"first","name":"find","arguments":"{\"a\":1}"}}
-    ) ++ "\n" ++ providers.testing.oneLine(
-        \\data: {"type":"response.output_item.added","output_index":0,
-        \\"item":{"type":"function_call","id":"r","name":"read"}}
-    ) ++ "\n" ++
-        \\data: {"type":"response.function_call_arguments.delta","item_id":"r","delta":"{}"}
-        \\
-    ++ providers.testing.oneLine(
-        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"r",
-        \\"type":"function_call","call_id":"last","name":"read","arguments":"{}"}}
-    ) ++ "\n" ++
-        \\data: {"type":"response.completed","response":{}}
-        \\
-    ;
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{
-        .{ .body = stream }, .{ .body = providers.testing.reply_stream },
-    } });
-    defer rig.deinit();
-    try std.testing.expect(rig.send(&.{ .send_message = "Task." }).accepted());
-    for (0..32) |_| {
-        const event = try rig.eventOf(.live);
-        defer event.deinit(std.testing.allocator);
-        const calls = event.live.calls;
-        if (calls.len != 2 or calls[1].phase != .running) continue;
-        try std.testing.expectEqualStrings("find", calls[0].name);
-        try std.testing.expectEqual(7, calls[0].argument_bytes);
-        try std.testing.expectEqualStrings("read", calls[1].name);
-        try std.testing.expectEqual(2, calls[1].argument_bytes);
-        break;
-    } else return error.TestExpectedRunningCalls;
-    try rig.expectTurn(.stopped);
 }
 
 test "a running turn refuses a session file report and keeps its streamed text in snapshots" {

@@ -142,11 +142,9 @@ pub fn present(self: *Transcript, mode: ui.Block.Mode) void {
 
 pub fn openWork(self: *const Transcript) ?Run {
     const items = self.block_list.items;
-    var end = items.len;
-    while (end > 0 and items[end - 1].content == .model) end -= 1;
-    var start = end;
+    var start = items.len;
     while (start > 0 and items[start - 1].work != null) start -= 1;
-    if (start == end or items[end - 1].work.?.end != null) return null;
+    if (start == items.len or items[items.len - 1].work.?.end != null) return null;
     return runAt(items, start);
 }
 

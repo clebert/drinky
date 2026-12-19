@@ -2567,23 +2567,6 @@ test "Mistral keeps direct alias metadata across list permutations and reloads" 
     }
 }
 
-test "an explicit non-chat type rules out a Mistral model even without a public chat entry" {
-    var rig: testing.Rig = undefined;
-    try rig.init(std.testing.allocator, std.testing.io, &.{
-        .keys = &.{.{ "mistral", "test" }},
-        .replies = &.{
-            .{ .body = nano_list },
-            .{ .body =
-            \\{"models":{"mistral-5-nano":{"id":"mistral-5-nano","type":"image"}}}
-            },
-        },
-    });
-    defer rig.deinit();
-    try rig.registry.start();
-    try rig.registry.send(&.{ .fetch = .{ .account = testing.mistral } });
-    try rig.recorder.expect("fetch_ended:mistral:0");
-}
-
 test "Nano replays plain reasoning, a fragmented call and its result through Responses" {
     @setEvalBranchQuota(4096);
     const reasoning = comptime providers.testing.oneLine(

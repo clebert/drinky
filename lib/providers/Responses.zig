@@ -16,13 +16,10 @@ options: Options,
 reply: Dialect.Reply,
 request_id: ?[]const u8 = null,
 incomplete_message: bool,
-open_message: ?OpenOutput = null,
-open_call: ?OpenOutput = null,
-argument_hint: ?struct { id: []const u8, index: ?u64 } = null,
-open_reasoning: ?OpenReasoning = null,
-last_output: ?core.Provider.Order = null,
-appearance: usize = 0,
-completed_item_ids: std.StringHashMapUnmanaged(?usize),
+open_part: ?Part,
+open_reasoning: ?OpenReasoning,
+completed_item_ids: std.StringHashMapUnmanaged(?CallIdentity),
+open_call: ?OpenCall,
 
 pub const Options = struct {
     account: []const u8,
@@ -70,61 +67,42 @@ const Stored = struct {
 const Part = struct {
     kind: Kind,
     index: u64,
-    started: bool = false,
 
     const Kind = enum { summary, text };
-};
 
-const Identity = struct {
-    id: ?[]const u8 = null,
-    order: core.Provider.Order,
-
-    const Match = enum { same, different, unknown };
-
-    fn match(self: *const Identity, maybe_id: ?[]const u8, index: ?u64) Match {
-        var result: Match = .unknown;
-        if (self.id) |expected| if (maybe_id) |id| {
-            if (!std.mem.eql(u8, expected, id)) return .different;
-            result = .same;
-        };
-        if (self.order.index != null and index != null) {
-            if (self.order.index != index) return .different;
-            result = .same;
-        }
-        return result;
+    fn eql(self: Part, other: Part) bool {
+        return self.kind == other.kind and self.index == other.index;
     }
-
-    fn learn(
-        self: *Identity,
-        gpa: std.mem.Allocator,
-        maybe_id: ?[]const u8,
-        index: ?u64,
-    ) error{OutOfMemory}!void {
-        if (self.id == null) {
-            if (maybe_id) |id| self.id = try gpa.dupe(u8, id);
-        }
-        if (self.order.index == null) self.order.index = index;
-    }
-
-    fn deinit(self: *const Identity, gpa: std.mem.Allocator) void {
-        if (self.id) |id| gpa.free(id);
-    }
-};
-
-const OpenOutput = struct {
-    identity: Identity,
-    streaming: bool = false,
 };
 
 const OpenReasoning = struct {
-    identity: Identity,
-    part: ?Part = null,
-    streaming: bool = false,
+    id: []const u8,
+    successor_open: bool = false,
 };
 
-const ReasoningEnd = struct {
-    order: core.Provider.Order,
-    stream: enum { none, matching, unrelated } = .none,
+const OpenCall = struct {
+    item_id: ?[]const u8 = null,
+    output_index: ?u64,
+    call_id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+
+    fn conflicts(self: *const OpenCall, maybe_id: ?[]const u8, index: ?u64) bool {
+        if (index != null and self.output_index != null and index != self.output_index) return true;
+        const id = maybe_id orelse return false;
+        const expected = self.item_id orelse return false;
+        return !std.mem.eql(u8, id, expected);
+    }
+};
+
+const CallIdentity = struct {
+    call_id: []const u8,
+    name: []const u8,
+
+    fn dupe(self: *const CallIdentity, gpa: std.mem.Allocator) !CallIdentity {
+        const call_id = try gpa.dupe(u8, self.call_id);
+        errdefer gpa.free(call_id);
+        return .{ .call_id = call_id, .name = try gpa.dupe(u8, self.name) };
+    }
 };
 
 const ItemStatus = enum { completed, incomplete };
@@ -161,7 +139,10 @@ pub fn init(gpa: std.mem.Allocator, options: Options) Responses {
         .options = options,
         .reply = .{},
         .incomplete_message = false,
+        .open_part = null,
+        .open_reasoning = null,
         .completed_item_ids = .empty,
+        .open_call = null,
     };
 }
 
@@ -170,9 +151,7 @@ pub fn deinit(self: *Responses) void {
     self.clearReasoning();
     self.clearItemIds();
     self.completed_item_ids.deinit(self.gpa);
-    self.clearOutput(&self.open_message);
-    self.clearOutput(&self.open_call);
-    self.clearArgumentHint();
+    self.clearCall();
     self.reply.deinit(self.gpa);
 }
 
@@ -489,102 +468,34 @@ fn reset(ptr: *anyopaque) void {
     const self: *Responses = @ptrCast(@alignCast(ptr));
     self.reply.reset();
     self.incomplete_message = false;
-    self.clearOutput(&self.open_message);
-    self.clearOutput(&self.open_call);
-    self.clearArgumentHint();
-    self.last_output = null;
-    self.appearance = 0;
+    self.open_part = null;
     self.clearReasoning();
     self.clearItemIds();
+    self.clearCall();
 }
 
-fn nextOrder(self: *Responses, index: ?u64) core.Provider.Order {
-    self.appearance += 1;
-    return .{ .appearance = self.appearance, .index = index };
-}
-
-fn trackReasoning(self: *Responses, id: ?[]const u8, index: ?u64) error{OutOfMemory}!void {
-    if (self.open_reasoning) |*open| {
-        if (open.identity.match(id, index) == .different) self.clearReasoning();
-    }
-    if (self.open_reasoning == null) self.open_reasoning = .{
-        .identity = .{ .order = self.nextOrder(index) },
-    };
-    try self.open_reasoning.?.identity.learn(self.gpa, id, index);
-}
-
-fn trackOutput(
-    self: *Responses,
-    slot: *?OpenOutput,
-    id: ?[]const u8,
-    index: ?u64,
-) error{OutOfMemory}!*OpenOutput {
-    if (slot.*) |*open| {
-        if (open.identity.match(id, index) == .different) self.clearOutput(slot);
-    }
-    if (slot.* == null) slot.* = .{ .identity = .{ .order = self.nextOrder(index) } };
-    const output = &slot.*.?;
-    try output.identity.learn(self.gpa, id, index);
-    return output;
+fn clearCall(self: *Responses) void {
+    const open = &(self.open_call orelse return);
+    if (open.item_id) |id| self.gpa.free(id);
+    if (open.call_id) |id| self.gpa.free(id);
+    if (open.name) |name| self.gpa.free(name);
+    self.open_call = null;
 }
 
 fn clearReasoning(self: *Responses) void {
-    if (self.open_reasoning) |*open| open.identity.deinit(self.gpa);
+    if (self.open_reasoning) |open| self.gpa.free(open.id);
     self.open_reasoning = null;
 }
 
-fn clearOutput(self: *Responses, slot: *?OpenOutput) void {
-    if (slot.*) |*open| open.identity.deinit(self.gpa);
-    slot.* = null;
-}
-
-fn clearArgumentHint(self: *Responses) void {
-    if (self.argument_hint) |hint| self.gpa.free(hint.id);
-    self.argument_hint = null;
-}
-
-fn finishOutput(
-    self: *Responses,
-    slot: *?OpenOutput,
-    id: []const u8,
-    index: ?u64,
-) core.Provider.Order {
-    defer self.clearOutput(slot);
-    const output = if (slot.*) |*open| open else return self.nextOrder(index);
-    if (output.identity.match(id, index) == .different) return self.nextOrder(index);
-    if (index != null) output.identity.order.index = index;
-    return output.identity.order;
-}
-
-fn finishReasoning(self: *Responses, id: []const u8, index: ?u64) ReasoningEnd {
-    const open = if (self.open_reasoning) |*open| open else return .{
-        .order = self.nextOrder(index),
-    };
-    const match = open.identity.match(id, index);
-    if (match == .different) return .{
-        .order = self.nextOrder(index),
-        .stream = if (open.streaming) .unrelated else .none,
-    };
-    defer self.clearReasoning();
-    if (index != null) open.identity.order.index = index;
-    return .{
-        .order = if (match == .same) open.identity.order else self.nextOrder(index),
-        .stream = if (open.streaming) .matching else .none,
-    };
-}
-
-fn lateProof(self: *const Responses, order: *const core.Provider.Order) bool {
-    if (self.last_output) |*last| if (order.precedes(last)) return true;
-    for ([_]*const ?OpenOutput{ &self.open_message, &self.open_call }) |slot| {
-        const output = if (slot.*) |*open| open else continue;
-        if (output.streaming and order.precedes(&output.identity.order)) return true;
-    }
-    return false;
-}
-
 fn clearItemIds(self: *Responses) void {
-    var ids = self.completed_item_ids.keyIterator();
-    while (ids.next()) |id| self.gpa.free(id.*);
+    var items = self.completed_item_ids.iterator();
+    while (items.next()) |item| {
+        self.gpa.free(item.key_ptr.*);
+        if (item.value_ptr.*) |call| {
+            self.gpa.free(call.call_id);
+            self.gpa.free(call.name);
+        }
+    }
     self.completed_item_ids.clearRetainingCapacity();
 }
 
@@ -618,50 +529,33 @@ fn decode(
         try self.outputItem(arena, object, events);
         return .progress;
     }
-    const item_id = json.string(object.getPtr("item_id"));
-    const index = outputIndex(object);
-    const content_added = std.mem.eql(u8, kind, "response.content_part.added");
-    if (content_added or std.mem.eql(u8, kind, "response.content_part.done")) {
-        const part = json.object(object.getPtr("part")) orelse return .progress;
-        const part_kind = json.string(part.getPtr("type")) orelse return .progress;
-        if (std.mem.eql(u8, part_kind, "output_text"))
-            return self.messageText(arena, &.{ .id = item_id, .index = index }, events);
-        if (std.mem.eql(u8, part_kind, "reasoning_text")) {
-            if (content_added) return self.reasoningPart(arena, object, events, .text, "");
-            try self.trackReasoning(item_id, index);
-        }
+    if (std.mem.eql(u8, kind, "response.output_text.delta")) {
+        const delta = json.string(object.getPtr("delta")) orelse return .progress;
+        if (delta.len == 0) return .progress;
+        self.open_part = null;
+        if (self.open_reasoning) |*open| open.successor_open = true;
+        try events.append(arena, .{ .text = delta });
         return .progress;
-    }
-    if (std.mem.eql(u8, kind, "response.output_text.delta") or
-        std.mem.eql(u8, kind, "response.output_text.done"))
-    {
-        return self.messageText(arena, &.{
-            .id = item_id,
-            .index = index,
-            .delta = json.string(object.getPtr("delta")),
-        }, events);
     }
     if (std.mem.eql(u8, kind, "response.reasoning_summary_text.delta")) {
         const delta = json.string(object.getPtr("delta")) orelse return .progress;
-        return self.reasoningPart(arena, object, events, .summary, delta);
+        return self.reasoningDelta(arena, events, .summary, summaryIndex(object), delta);
     }
     if (std.mem.eql(u8, kind, "response.reasoning_text.delta")) {
         const delta = json.string(object.getPtr("delta")) orelse return .progress;
-        return self.reasoningPart(arena, object, events, .text, delta);
+        return self.reasoningDelta(arena, events, .text, contentIndex(object), delta);
     }
     if (std.mem.eql(u8, kind, "response.reasoning_summary_part.added"))
-        return self.reasoningPart(arena, object, events, .summary, summaryPartText(object));
+        return self.reasoningPartAdded(arena, object, events);
     if (std.mem.eql(u8, kind, "response.output_item.added"))
         return self.addedItem(arena, object, events);
-    if (std.mem.eql(u8, kind, "response.function_call_arguments.delta"))
-        return self.callArguments(arena, object, events, .delta);
-    if (std.mem.eql(u8, kind, "response.function_call_arguments.done"))
-        return self.callArguments(arena, object, events, .done);
+    if (std.mem.eql(u8, kind, "response.function_call_arguments.delta") or
+        std.mem.eql(u8, kind, "response.function_call_arguments.done"))
+        return self.callArguments(arena, object, events);
     if (std.mem.eql(u8, kind, "response.reasoning_summary_text.done") or
         std.mem.eql(u8, kind, "response.reasoning_summary_part.done") or
         std.mem.eql(u8, kind, "response.reasoning_text.done"))
     {
-        try self.trackReasoning(item_id, index);
         return .progress;
     }
 
@@ -686,13 +580,15 @@ fn terminal(
     reason: core.Provider.Stop.Reason,
     events: *Dialect.Events,
 ) error{OutOfMemory}!void {
-    if (reason == .complete and self.incomplete_message) self.reply.reject(.invalid);
     if (json.object(object.getPtr("response"))) |response| {
-        try self.reconcileTerminalOutput(arena, response, events);
+        try self.reconcileTerminalOutput(arena, response);
         try self.captureServedModel(response);
     } else {
         self.reply.reject(.invalid);
     }
+    if (reason == .complete and self.incomplete_message) self.reply.reject(.invalid);
+    if (reason == .complete and self.open_call != null and self.hasCompletedCall())
+        self.reply.reject(.unsupported);
     if (completedUsage(object)) |usage| {
         mergeUsage(&self.reply.usage, usage);
         try events.append(arena, .{ .usage = self.reply.usage });
@@ -713,14 +609,22 @@ fn itemStatus(item: *const std.json.ObjectMap) ?ItemStatus {
     return null;
 }
 
-fn recordCompletedItem(self: *Responses, id: []const u8) !?*?usize {
-    if (id.len == 0) return null;
+fn recordCompletedItem(self: *Responses, id: []const u8) !bool {
+    if (id.len == 0) return false;
     const result = try self.completed_item_ids.getOrPut(self.gpa, id);
-    if (result.found_existing) return null;
+    if (result.found_existing) return false;
     errdefer _ = self.completed_item_ids.remove(id);
     result.key_ptr.* = try self.gpa.dupe(u8, id);
     result.value_ptr.* = null;
-    return result.value_ptr;
+    return true;
+}
+
+fn hasCompletedCall(self: *const Responses) bool {
+    var items = self.completed_item_ids.iterator();
+    while (items.next()) |item| {
+        if (item.value_ptr.* != null) return true;
+    }
+    return false;
 }
 
 fn acceptsCall(self: *const Responses, item: *const std.json.ObjectMap) bool {
@@ -733,7 +637,14 @@ fn markTerminalItemRejection(self: *Responses, item: *const std.json.ObjectMap) 
     const kind = json.string(item.getPtr("type")) orelse return self.reply.reject(.invalid);
     if (std.mem.eql(u8, kind, "reasoning")) return;
     if (std.mem.eql(u8, kind, "function_call")) {
-        if (!self.acceptsCall(item)) self.reply.reject(.unsupported);
+        if (!self.acceptsCall(item)) return self.reply.reject(.unsupported);
+        const id = json.string(item.getPtr("id")) orelse return;
+        const completed = self.completed_item_ids.getPtr(id) orelse return;
+        const call = completed.* orelse return;
+        const call_id = json.string(item.getPtr("call_id")) orelse call.call_id;
+        const name = json.string(item.getPtr("name")) orelse call.name;
+        if (!std.mem.eql(u8, call.call_id, call_id) or !std.mem.eql(u8, call.name, name))
+            self.reply.reject(.uncorrelated);
         return;
     }
     if (!std.mem.eql(u8, kind, "message")) return self.reply.reject(.unsupported);
@@ -750,7 +661,6 @@ fn reconcileTerminalOutput(
     self: *Responses,
     arena: std.mem.Allocator,
     response: *const std.json.ObjectMap,
-    events: *Dialect.Events,
 ) !void {
     const output_value = response.getPtr("output") orelse return;
     const output = json.array(output_value) orelse {
@@ -759,8 +669,7 @@ fn reconcileTerminalOutput(
     };
     if (output.items.len == 0) return;
     var terminal_ids: std.StringHashMapUnmanaged(void) = .empty;
-    const sequence = try arena.alloc(usize, output.items.len);
-    for (output.items, sequence) |*value, *appearance| {
+    for (output.items) |*value| {
         const item = json.object(value) orelse {
             self.reply.reject(.invalid);
             continue;
@@ -775,14 +684,9 @@ fn reconcileTerminalOutput(
             self.reply.reject(.invalid);
             continue;
         }
-        const recorded = self.completed_item_ids.get(id) orelse {
-            self.reply.reject(.invalid);
-            continue;
-        };
-        if (self.reply.rejection == null) appearance.* = recorded.?;
+        if (!self.completed_item_ids.contains(id)) self.reply.reject(.invalid);
     }
     if (terminal_ids.count() != self.completed_item_ids.count()) self.reply.reject(.invalid);
-    if (self.reply.rejection == null) try events.append(arena, .{ .output_sequence = sequence });
 }
 
 fn joinedReasoning(
@@ -816,7 +720,8 @@ fn outputItem(
     const item_kind = json.string(item.getPtr("type")) orelse return reply.reject(.invalid);
     const id = json.string(item.getPtr("id")) orelse return reply.reject(.invalid);
     const status = itemStatus(item) orelse return reply.reject(.invalid);
-    const appearance = try self.recordCompletedItem(id) orelse return reply.reject(.invalid);
+    if (!try self.recordCompletedItem(id)) return reply.reject(.invalid);
+    defer self.clearReasoning();
 
     if (std.mem.eql(u8, item_kind, "message")) {
         if (item.getPtr("role")) |role_value| {
@@ -832,24 +737,16 @@ fn outputItem(
             const part_text = json.string(part.getPtr("text")) orelse return reply.reject(.invalid);
             try text.appendSlice(arena, part_text);
         }
-        const order = self.finishOutput(&self.open_message, id, outputIndex(object));
-        appearance.* = order.appearance;
         if (text.items.len == 0) {
-            if (!self.options.switches.empty_message) return reply.reject(.invalid);
-            return events.append(arena, .{ .reserved_output = order });
+            if (!self.options.switches.empty_message) reply.reject(.invalid);
+            return;
         }
         if (status == .incomplete) self.incomplete_message = true;
-        self.last_output = order;
-        try events.append(arena, .{ .ordered_output = .{
-            .order = order,
-            .output = .{ .message = text.items },
-        } });
+        try events.append(arena, .{ .output = .{ .message = text.items } });
         return;
     }
     if (std.mem.eql(u8, item_kind, "reasoning")) {
-        const end = self.finishReasoning(id, outputIndex(object));
-        const order = end.order;
-        appearance.* = order.appearance;
+        self.open_part = null;
         if (status != .completed) return reply.reject(.invalid);
         const encrypted_value = item.getPtr("encrypted_content") orelse
             &@as(std.json.Value, .null);
@@ -872,27 +769,23 @@ fn outputItem(
             .raw_text = raw_text,
         };
         if (!stored.replayable(&self.options.switches)) {
-            if (!self.options.switches.plain_reasoning) return reply.reject(.invalid);
-            return events.append(arena, .{ .reserved_output = order });
+            if (!self.options.switches.plain_reasoning) reply.reject(.invalid);
+            return;
         }
         const account = self.options.account;
         const proof = try Dialect.encodeProof(Stored, arena, account, &stored);
-        try events.append(arena, .{ .ordered_output = .{
-            .order = order,
-            .output = switch (end.stream) {
-                .unrelated => .{ .detached_reasoning = proof },
-                .matching, .none => if (self.lateProof(&order))
-                    .{ .late_reasoning = proof }
-                else
-                    .{ .reasoning = proof },
-            },
-        } });
-        if (end.stream != .matching) if (self.open_call) |*call| {
-            call.identity.order.appearance = self.nextOrder(null).appearance;
-        };
+        const before_open = if (self.open_reasoning) |open|
+            open.successor_open and std.mem.eql(u8, open.id, id)
+        else
+            false;
+        try events.append(arena, .{ .output = if (before_open)
+            .{ .reasoning_before_open = proof }
+        else
+            .{ .reasoning = proof } });
         return;
     }
     if (std.mem.eql(u8, item_kind, "function_call")) {
+        defer self.clearCall();
         if (!self.acceptsCall(item)) return reply.reject(.unsupported);
         if (status != .completed) return reply.reject(.invalid);
         const call_id = json.string(item.getPtr("call_id")) orelse return reply.reject(.invalid);
@@ -900,80 +793,54 @@ fn outputItem(
         const arguments = json.string(item.getPtr("arguments")) orelse
             return reply.reject(.invalid);
         if (call_id.len == 0) return reply.reject(.invalid);
-        var order = self.finishOutput(&self.open_call, id, outputIndex(object));
-        if (self.argument_hint) |hint| {
-            if (std.mem.eql(u8, hint.id, id)) {
-                if (order.index == null) order.index = hint.index;
-                self.clearArgumentHint();
-            }
+        if (self.open_call) |*open| {
+            if (open.conflicts(id, outputIndex(object)) or
+                !std.mem.eql(u8, open.call_id orelse call_id, call_id) or
+                !std.mem.eql(u8, open.name orelse name, name)) return reply.reject(.uncorrelated);
         }
-        appearance.* = order.appearance;
-        self.last_output = order;
-        try events.append(arena, .{ .ordered_output = .{
-            .order = order,
-            .output = .{ .tool_call = .{ .id = call_id, .name = name, .arguments = arguments } },
-        } });
+        const identity: CallIdentity = .{ .call_id = call_id, .name = name };
+        self.completed_item_ids.getPtr(id).?.* = try identity.dupe(self.gpa);
+        try events.append(arena, .{ .output = .{ .tool_call = .{
+            .id = call_id,
+            .name = name,
+            .arguments = arguments,
+        } } });
         return;
     }
     return reply.reject(.unsupported);
 }
 
-fn messageText(
+fn reasoningDelta(
     self: *Responses,
     arena: std.mem.Allocator,
-    frame: *const struct { id: ?[]const u8, index: ?u64, delta: ?[]const u8 = null },
-    events: *Dialect.Events,
-) error{OutOfMemory}!Dialect.Decoded {
-    const delta = frame.delta orelse "";
-    var indexed = false;
-    if (self.open_message) |*open| {
-        if (delta.len == 0 and open.streaming and
-            open.identity.match(frame.id, frame.index) == .different) return .progress;
-        indexed = open.identity.order.index != null;
-    }
-    const output = try self.trackOutput(&self.open_message, frame.id, frame.index);
-    if (delta.len == 0 and (!output.streaming or indexed or frame.index == null)) return .progress;
-    output.streaming = true;
-    try events.append(arena, .{ .ordered_text = .{
-        .order = output.identity.order,
-        .delta = if (delta.len == 0) null else delta,
-    } });
-    return .progress;
-}
-
-fn reasoningPart(
-    self: *Responses,
-    arena: std.mem.Allocator,
-    object: *const std.json.ObjectMap,
     events: *Dialect.Events,
     kind: Part.Kind,
+    maybe_index: ?u64,
     delta: []const u8,
 ) error{OutOfMemory}!Dialect.Decoded {
-    try self.trackReasoning(json.string(object.getPtr("item_id")), outputIndex(object));
-    const maybe_index = switch (kind) {
-        .summary => summaryIndex(object),
-        .text => contentIndex(object),
-    };
-    if (maybe_index == null and delta.len == 0) return .progress;
-    const open = &self.open_reasoning.?;
-    const index = maybe_index orelse if (open.part) |part| part.index else 0;
-    if (open.part == null or open.part.?.kind != kind or open.part.?.index != index)
-        open.part = .{ .kind = kind, .index = index };
     if (delta.len == 0) return .progress;
-    if (!open.part.?.started) {
+    const index = maybe_index orelse if (self.open_part) |open| open.index else 0;
+    const part: Part = .{ .kind = kind, .index = index };
+    if (self.open_part == null or !self.open_part.?.eql(part)) {
+        self.open_part = part;
         try events.append(arena, .reasoning_started);
-        open.streaming = true;
-        open.part.?.started = true;
     }
     try events.append(arena, .{ .reasoning = delta });
     return .progress;
 }
 
-fn summaryPartText(object: *const std.json.ObjectMap) []const u8 {
-    const part = json.object(object.getPtr("part")) orelse return "";
-    const kind = json.string(part.getPtr("type")) orelse return "";
-    if (!std.mem.eql(u8, kind, "summary_text")) return "";
-    return json.string(part.getPtr("text")) orelse "";
+fn reasoningPartAdded(
+    self: *Responses,
+    arena: std.mem.Allocator,
+    object: *const std.json.ObjectMap,
+    events: *Dialect.Events,
+) error{OutOfMemory}!Dialect.Decoded {
+    const index = summaryIndex(object) orelse return .progress;
+    const part = json.object(object.getPtr("part")) orelse return .progress;
+    const kind = json.string(part.getPtr("type")) orelse return .progress;
+    if (!std.mem.eql(u8, kind, "summary_text")) return .progress;
+    const text = json.string(part.getPtr("text")) orelse return .progress;
+    return self.reasoningDelta(arena, events, .summary, index, text);
 }
 
 fn summaryIndex(object: *const std.json.ObjectMap) ?u64 {
@@ -994,27 +861,40 @@ fn addedItem(
     object: *const std.json.ObjectMap,
     events: *Dialect.Events,
 ) !Dialect.Decoded {
+    self.open_part = null;
     const item = json.object(object.getPtr("item")) orelse return .progress;
     const kind = json.string(item.getPtr("type")) orelse return .progress;
-    const id = json.string(item.getPtr("id"));
-    const index = outputIndex(object);
     if (std.mem.eql(u8, kind, "reasoning")) {
-        try self.trackReasoning(id, index);
+        self.clearReasoning();
+        const id = try self.copyField(item.getPtr("id")) orelse return .progress;
+        self.open_reasoning = .{ .id = id };
         return .progress;
     }
-    if (std.mem.eql(u8, kind, "message"))
-        return self.messageText(arena, &.{ .id = id, .index = index }, events);
     if (!std.mem.eql(u8, kind, "function_call")) return .progress;
     if (!self.acceptsCall(item)) {
         self.reply.reject(.unsupported);
         return .progress;
     }
-    const output = try self.trackOutput(&self.open_call, id, index);
-    if (output.streaming) return .progress;
-    const name = json.string(item.getPtr("name")) orelse return .progress;
-    output.streaming = true;
+
+    if (self.open_call != null) {
+        self.reply.reject(.uncorrelated);
+        return .progress;
+    }
+    self.open_call = .{ .output_index = outputIndex(object) };
+    const call = &self.open_call.?;
+    call.item_id = try self.copyField(item.getPtr("id"));
+    call.call_id = try self.copyField(item.getPtr("call_id"));
+    call.name = try self.copyField(item.getPtr("name"));
+    const name = call.name orelse return .progress;
+    if (self.open_reasoning) |*open| open.successor_open = true;
     try events.append(arena, .{ .tool_call_started = name });
     return .progress;
+}
+
+fn copyField(self: *Responses, value: ?*const std.json.Value) !?[]const u8 {
+    const text = json.string(value) orelse return null;
+    if (text.len == 0) return null;
+    return try self.gpa.dupe(u8, text);
 }
 
 fn callArguments(
@@ -1022,28 +902,17 @@ fn callArguments(
     arena: std.mem.Allocator,
     object: *const std.json.ObjectMap,
     events: *Dialect.Events,
-    kind: enum { delta, done },
 ) error{OutOfMemory}!Dialect.Decoded {
+    const call = &(self.open_call orelse return .progress);
     const id = json.string(object.getPtr("item_id"));
     const index = outputIndex(object);
-    const output = if (self.open_call) |*call| call else {
-        if (id == null or index == null) return .progress;
-        if (self.argument_hint) |*hint| {
-            if (hint.index != index or !std.mem.eql(u8, hint.id, id.?)) hint.index = null;
-        } else {
-            self.argument_hint = .{ .id = try self.gpa.dupe(u8, id.?), .index = index };
-        }
+    if (call.conflicts(id, index)) {
+        self.reply.reject(.uncorrelated);
         return .progress;
-    };
-    switch (output.identity.match(id, index)) {
-        .different => {
-            if (kind == .delta) self.reply.reject(.uncorrelated);
-            return .progress;
-        },
-        .unknown => return .progress,
-        .same => try output.identity.learn(self.gpa, id, index),
     }
-    if (kind == .done or !output.streaming) return .progress;
+    const matched = (id != null and call.item_id != null) or
+        (index != null and call.output_index != null);
+    if (!matched or call.name == null) return .progress;
     const delta = json.string(object.getPtr("delta")) orelse return .progress;
     try events.append(arena, .{ .tool_call_arguments = delta });
     return .progress;
@@ -1906,66 +1775,30 @@ test "reasoning parts stream with a start each, and the done item carries the pr
     rig.init(test_options);
     defer rig.deinit();
     try rig.frames.feed(&.{
-        \\{"type":"response.reasoning_summary_text.delta","item_id":"r","summary_index":0,
+        \\{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,
         \\"delta":"a"}
         ,
-        \\{"type":"response.reasoning_summary_part.done","item_id":"r","summary_index":0,
-        \\"part":{"type":"summary_text","text":"a"}}
-        ,
-        \\{"type":"response.output_text.delta","item_id":"m","delta":"answer"}
-        ,
-        \\{"type":"response.reasoning_summary_part.added","item_id":"r","summary_index":1,
+        \\{"type":"response.reasoning_summary_part.added","item_id":"rs_1","summary_index":1,
         \\"part":{"type":"summary_text","text":""}}
         ,
-    });
-    try rig.frames.expect("reasoning_started\nreasoning:a\ntext:answer\n");
-    try rig.frames.feed(&.{
-        \\{"type":"response.reasoning_summary_text.delta","item_id":"r","delta":"b"}
+        \\{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":1,
+        \\"delta":"b"}
         ,
-        \\{"type":"response.reasoning_summary_text.delta","item_id":"r","summary_index":1,
+        \\{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":1,
         \\"delta":"c"}
         ,
-        \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"r",
+        \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1",
         \\"status":"completed","summary":[{"type":"summary_text","text":"x"},
         \\{"type":"summary_text","text":"y"}],"encrypted_content":"enc"}}
         ,
     });
     try rig.frames.expect(
         \\reasoning_started
+        \\reasoning:a
+        \\reasoning_started
         \\reasoning:b
         \\reasoning:c
-        \\proof_before_open:xai:{"id":"r","text":"x\n\ny","encrypted_content":"enc","raw_text":""}
-        \\
-    );
-}
-
-test "an indexed reasoning delta places its proof before text without either item start" {
-    var options = test_options;
-    options.switches.plain_reasoning = true;
-    var rig: Rig = undefined;
-    rig.init(options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
-        \\{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,
-        \\"item_id":"rs_1","delta":"Go."}
-        ,
-        \\{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","delta":"Hel"}
-        ,
-        \\{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","delta":"\u006c"}
-        ,
-    });
-    try rig.frames.expect("reasoning_started\nreasoning:Go.\ntext:Hel\ntext:l\n");
-    try rig.frames.feed(&.{
-        \\{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning",
-        \\"id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"Go."}]}}
-        ,
-        \\{"type":"response.output_item.done","output_index":1,"item":{"type":"message",
-        \\"id":"msg_1","content":[{"type":"output_text","text":"Hello"}]}}
-        ,
-    });
-    try rig.frames.expect(
-        \\proof_before_open:xai:{"id":"rs_1","text":"","encrypted_content":"","raw_text":"Go."}
-        \\message:Hello
+        \\proof:xai:{"id":"rs_1","text":"x\n\ny","encrypted_content":"enc","raw_text":""}
         \\
     );
 }
@@ -2001,28 +1834,7 @@ test "raw reasoning text deltas stream like summary deltas" {
     );
 }
 
-test "a raw part addition starts its first delta by id after answer text" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
-        \\{"type":"response.reasoning_text.delta","item_id":"r","content_index":0,"delta":"a"}
-        ,
-        \\{"type":"response.content_part.added","item_id":"r","content_index":1,
-        \\"part":{"type":"reasoning_text","text":""}}
-        ,
-        \\{"type":"response.output_text.delta","item_id":"m","delta":"answer"}
-        ,
-        \\{"type":"response.reasoning_text.delta","item_id":"r","delta":"b"}
-        ,
-        \\{"type":"response.reasoning_text.delta","item_id":"r","content_index":1,"delta":"c"}
-        ,
-    });
-    try rig.frames.expect("reasoning_started\nreasoning:a\ntext:answer\n" ++
-        "reasoning_started\nreasoning:b\nreasoning:c\n");
-}
-
-test "a new reasoning item or index starts a new part but answer text does not" {
+test "a new reasoning item, a rising index, and answer text each start a new part" {
     var rig: Rig = undefined;
     rig.init(test_options);
     defer rig.deinit();
@@ -2050,10 +1862,10 @@ test "a new reasoning item or index starts a new part but answer text does not" 
         \\{"type":"response.reasoning_summary_text.delta","item_id":"rs_2","summary_index":1,
         \\"delta":""}
         ,
-        \\{"type":"response.output_text.delta","item_id":"msg_1","delta":"answer"}
-        ,
         \\{"type":"response.reasoning_summary_text.delta","item_id":"rs_2","summary_index":1,
         \\"delta":"e"}
+        ,
+        \\{"type":"response.output_text.delta","item_id":"msg_1","delta":"answer"}
         ,
         \\{"type":"response.reasoning_summary_text.delta","item_id":"rs_3","summary_index":1,
         \\"delta":"f"}
@@ -2068,8 +1880,8 @@ test "a new reasoning item or index starts a new part but answer text does not" 
         \\reasoning_started
         \\reasoning:**c**
         \\reasoning:d
-        \\text:answer
         \\reasoning:e
+        \\text:answer
         \\reasoning_started
         \\reasoning:f
         \\
@@ -2222,80 +2034,6 @@ test "a refusal and an invalid function call latch until the terminal usage" {
     try calls.frames.expect(
         \\usage:8/2/0/0
         \\failed:invalid_reply|-|
-        \\
-    );
-}
-
-test "a proof without a matching reasoning start stays standalone across a reset" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
-        \\{"type":"response.output_item.added","item":{"id":"r","type":"reasoning"}}
-        ,
-        \\{"type":"response.output_text.delta","delta":"partial"}
-        ,
-        \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"other",
-        \\"encrypted_content":"enc"}}
-        ,
-    });
-    try rig.frames.expect(
-        \\text:partial
-        \\proof:xai:{"id":"other","text":"","encrypted_content":"enc","raw_text":""}
-        \\
-    );
-    rig.wire.dialect().reset();
-    try rig.frames.feed(&.{
-        \\{"type":"response.reasoning_text.delta","output_index":0,"delta":"new"}
-        ,
-        \\{"type":"response.output_text.delta","delta":"fresh"}
-        ,
-        \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"r",
-        \\"encrypted_content":"enc"}}
-        ,
-    });
-    try rig.frames.expect(
-        \\reasoning_started
-        \\reasoning:new
-        \\text:fresh
-        \\proof:xai:{"id":"r","text":"","encrypted_content":"enc","raw_text":""}
-        \\
-    );
-}
-
-test "only correlated arguments stream during an empty plain reasoning item" {
-    var options = test_options;
-    options.switches.plain_reasoning = true;
-    var rig: Rig = undefined;
-    rig.init(options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
-        \\{"type":"response.output_item.added","item":{"id":"rs_1","type":"reasoning"}}
-        ,
-        \\{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1",
-        \\"type":"function_call","call_id":"call_1","name":"read"}}
-        ,
-        \\{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{"}
-        ,
-        \\{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,
-        \\"delta":"wrong"}
-        ,
-    });
-    try rig.frames.expect("tool_call_started:read\ntool_call_arguments:{\n");
-    try rig.frames.feed(&.{
-        \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","summary":[]}}
-    });
-    try rig.frames.expect("");
-    try rig.frames.feed(&.{
-        \\{"type":"response.function_call_arguments.delta","output_index":1,"delta":"}"}
-        ,
-        \\{"type":"response.completed","response":{"usage":{"output_tokens":4}}}
-        ,
-    });
-    try rig.frames.expect(
-        \\tool_call_arguments:}
-        \\usage:0/4/0/0
-        \\failed:unsupported_reply|-|The stream named a block other than the open one.
         \\
     );
 }
@@ -2789,10 +2527,9 @@ test "quota percentages and resets reject values that are no measurement" {
 
 test "decoding frees its state at every allocation-failure point" {
     try Rig.checkDecodeAllocationFailures(test_options, &.{
-        \\{"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","delta":"hmm"}
+        \\{"type":"response.output_item.added","item":{"id":"rs_1","type":"reasoning"}}
         ,
-        \\{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,
-        \\"delta":"{"}
+        \\{"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","delta":"hmm"}
         ,
         \\{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1",
         \\"type":"function_call","call_id":"call_1","name":"read"}}
@@ -2802,10 +2539,11 @@ test "decoding frees its state at every allocation-failure point" {
         \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1",
         \\"summary":[{"type":"summary_text","text":"hmm"}],"encrypted_content":"enc"}}
         ,
+        \\{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_1",
+        \\"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}}
+        ,
         \\{"type":"response.output_item.done","item":{"type":"message","id":"msg_1",
         \\"content":[{"type":"output_text","text":"one"}]}}
-        ,
-        \\{"type":"response.output_text.delta","item_id":"msg_2","output_index":2,"delta":"t"}
         ,
         \\{"type":"response.output_item.done","item":{"type":"message","id":"msg_2",
         \\"content":[{"type":"output_text","text":"two"}]}}
