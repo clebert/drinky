@@ -19,7 +19,7 @@ incomplete_message: bool,
 open_part: ?Part,
 open_reasoning: ?OpenReasoning,
 completed_item_ids: std.StringHashMapUnmanaged(?CallIdentity),
-open_call: ?OpenCall,
+open_calls: std.ArrayList(OpenCall),
 
 pub const Options = struct {
     account: []const u8,
@@ -85,6 +85,29 @@ const OpenCall = struct {
     output_index: ?u64,
     call_id: ?[]const u8 = null,
     name: ?[]const u8 = null,
+    progress: Progress = .idle,
+
+    const Progress = enum { idle, streaming, queued };
+
+    fn deinit(self: *OpenCall, gpa: std.mem.Allocator) void {
+        if (self.item_id) |id| gpa.free(id);
+        if (self.call_id) |id| gpa.free(id);
+        if (self.name) |name| gpa.free(name);
+    }
+
+    fn fullyIdentified(self: *const OpenCall) bool {
+        return self.item_id != null and self.output_index != null and
+            self.call_id != null and self.name != null;
+    }
+
+    fn sharesIdentity(self: *const OpenCall, other: *const OpenCall) bool {
+        if (self.item_id != null and other.item_id != null and
+            std.mem.eql(u8, self.item_id.?, other.item_id.?)) return true;
+        if (self.output_index != null and other.output_index != null and
+            self.output_index.? == other.output_index.?) return true;
+        return self.call_id != null and other.call_id != null and
+            std.mem.eql(u8, self.call_id.?, other.call_id.?);
+    }
 
     fn conflicts(self: *const OpenCall, maybe_id: ?[]const u8, index: ?u64) bool {
         if (index != null and self.output_index != null and index != self.output_index) return true;
@@ -142,7 +165,7 @@ pub fn init(gpa: std.mem.Allocator, options: Options) Responses {
         .open_part = null,
         .open_reasoning = null,
         .completed_item_ids = .empty,
-        .open_call = null,
+        .open_calls = .empty,
     };
 }
 
@@ -151,7 +174,8 @@ pub fn deinit(self: *Responses) void {
     self.clearReasoning();
     self.clearItemIds();
     self.completed_item_ids.deinit(self.gpa);
-    self.clearCall();
+    self.clearCalls();
+    self.open_calls.deinit(self.gpa);
     self.reply.deinit(self.gpa);
 }
 
@@ -471,15 +495,17 @@ fn reset(ptr: *anyopaque) void {
     self.open_part = null;
     self.clearReasoning();
     self.clearItemIds();
-    self.clearCall();
+    self.clearCalls();
 }
 
-fn clearCall(self: *Responses) void {
-    const open = &(self.open_call orelse return);
-    if (open.item_id) |id| self.gpa.free(id);
-    if (open.call_id) |id| self.gpa.free(id);
-    if (open.name) |name| self.gpa.free(name);
-    self.open_call = null;
+fn clearCalls(self: *Responses) void {
+    for (self.open_calls.items) |*call| call.deinit(self.gpa);
+    self.open_calls.clearRetainingCapacity();
+}
+
+fn removeCall(self: *Responses) void {
+    var call = self.open_calls.orderedRemove(0);
+    call.deinit(self.gpa);
 }
 
 fn clearReasoning(self: *Responses) void {
@@ -587,7 +613,7 @@ fn terminal(
         self.reply.reject(.invalid);
     }
     if (reason == .complete and self.incomplete_message) self.reply.reject(.invalid);
-    if (reason == .complete and self.open_call != null and self.hasCompletedCall())
+    if (reason == .complete and self.open_calls.items.len != 0 and self.hasCompletedCall())
         self.reply.reject(.unsupported);
     if (completedUsage(object)) |usage| {
         mergeUsage(&self.reply.usage, usage);
@@ -785,7 +811,11 @@ fn outputItem(
         return;
     }
     if (std.mem.eql(u8, item_kind, "function_call")) {
-        defer self.clearCall();
+        const had_open_call = self.open_calls.items.len != 0;
+        var remove_open_call = self.open_calls.items.len == 1;
+        defer {
+            if (remove_open_call) self.removeCall();
+        }
         if (!self.acceptsCall(item)) return reply.reject(.unsupported);
         if (status != .completed) return reply.reject(.invalid);
         const call_id = json.string(item.getPtr("call_id")) orelse return reply.reject(.invalid);
@@ -793,10 +823,12 @@ fn outputItem(
         const arguments = json.string(item.getPtr("arguments")) orelse
             return reply.reject(.invalid);
         if (call_id.len == 0) return reply.reject(.invalid);
-        if (self.open_call) |*open| {
+        if (had_open_call) {
+            const open = &self.open_calls.items[0];
             if (open.conflicts(id, outputIndex(object)) or
                 !std.mem.eql(u8, open.call_id orelse call_id, call_id) or
                 !std.mem.eql(u8, open.name orelse name, name)) return reply.reject(.uncorrelated);
+            remove_open_call = true;
         }
         const identity: CallIdentity = .{ .call_id = call_id, .name = name };
         self.completed_item_ids.getPtr(id).?.* = try identity.dupe(self.gpa);
@@ -876,18 +908,36 @@ fn addedItem(
         return .progress;
     }
 
-    if (self.open_call != null) {
-        self.reply.reject(.uncorrelated);
-        return .progress;
+    {
+        var call: OpenCall = .{ .output_index = outputIndex(object) };
+        var appended = false;
+        defer {
+            if (!appended) call.deinit(self.gpa);
+        }
+        call.item_id = try self.copyField(item.getPtr("id"));
+        call.call_id = try self.copyField(item.getPtr("call_id"));
+        call.name = try self.copyField(item.getPtr("name"));
+        if (self.open_calls.items.len != 0) {
+            if (self.open_calls.items[0].progress != .streaming or !call.fullyIdentified()) {
+                self.reply.reject(.uncorrelated);
+                return .progress;
+            }
+            for (self.open_calls.items) |*open| {
+                if (!open.fullyIdentified() or call.sharesIdentity(open)) {
+                    self.reply.reject(.uncorrelated);
+                    return .progress;
+                }
+            }
+            call.progress = .queued;
+        }
+        try self.open_calls.append(self.gpa, call);
+        appended = true;
     }
-    self.open_call = .{ .output_index = outputIndex(object) };
-    const call = &self.open_call.?;
-    call.item_id = try self.copyField(item.getPtr("id"));
-    call.call_id = try self.copyField(item.getPtr("call_id"));
-    call.name = try self.copyField(item.getPtr("name"));
-    const name = call.name orelse return .progress;
-    if (self.open_reasoning) |*open| open.successor_open = true;
-    try events.append(arena, .{ .tool_call_started = name });
+    if (self.open_calls.items.len == 1) {
+        const name = self.open_calls.items[0].name orelse return .progress;
+        if (self.open_reasoning) |*open| open.successor_open = true;
+        try events.append(arena, .{ .tool_call_started = name });
+    }
     return .progress;
 }
 
@@ -903,17 +953,35 @@ fn callArguments(
     object: *const std.json.ObjectMap,
     events: *Dialect.Events,
 ) error{OutOfMemory}!Dialect.Decoded {
-    const call = &(self.open_call orelse return .progress);
+    if (self.open_calls.items.len == 0) return .progress;
     const id = json.string(object.getPtr("item_id"));
     const index = outputIndex(object);
-    if (call.conflicts(id, index)) {
+    var matched_call: ?usize = null;
+    var conflicted = false;
+    for (self.open_calls.items, 0..) |*call, call_index| {
+        if (call.conflicts(id, index)) {
+            conflicted = true;
+            continue;
+        }
+        const matched = (id != null and call.item_id != null) or
+            (index != null and call.output_index != null);
+        if (!matched) continue;
+        matched_call = call_index;
+        break;
+    }
+    const call_index = matched_call orelse {
+        if (self.open_calls.items.len == 1 and !conflicted) return .progress;
         self.reply.reject(.uncorrelated);
         return .progress;
+    };
+    const call = &self.open_calls.items[call_index];
+    if (call.name == null) return .progress;
+    switch (call.progress) {
+        .queued => return .progress,
+        .idle, .streaming => {},
     }
-    const matched = (id != null and call.item_id != null) or
-        (index != null and call.output_index != null);
-    if (!matched or call.name == null) return .progress;
     const delta = json.string(object.getPtr("delta")) orelse return .progress;
+    if (call.progress == .idle) call.progress = .streaming;
     try events.append(arena, .{ .tool_call_arguments = delta });
     return .progress;
 }
@@ -2034,6 +2102,76 @@ test "a refusal and an invalid function call latch until the terminal usage" {
     try calls.frames.expect(
         \\usage:8/2/0/0
         \\failed:invalid_reply|-|
+        \\
+    );
+}
+
+test "overlapping function calls keep separate arguments and complete in order" {
+    const options: Options = .{
+        .account = "mistral",
+        .endpoint = "e",
+        .switches = .{ .plain_reasoning = true },
+    };
+    const frames = [_][]const u8{
+        \\{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning",
+        \\"id":"rs_1"}}
+        ,
+        \\{"type":"response.reasoning_text.delta","item_id":"rs_1","output_index":0,
+        \\"content_index":0,"delta":"think"}
+        ,
+        \\{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call",
+        \\"id":"fc_a","call_id":"call_a","name":"read"}}
+        ,
+        \\{"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":1,
+        \\"delta":"{\"path\":\"a\"}"}
+        ,
+        \\{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call",
+        \\"id":"fc_b","call_id":"call_b","name":"read"}}
+        ,
+        \\{"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":2,
+        \\"delta":"{\"path\":\"b\"}"}
+        ,
+        \\{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning",
+        \\"id":"rs_1","status":"completed","summary":[],"content":[{"type":"reasoning_text",
+        \\"text":"think"}]}}
+        ,
+        \\{"type":"response.function_call_arguments.done","item_id":"fc_a","output_index":1,
+        \\"arguments":"{\"path\":\"a\"}"}
+        ,
+        \\{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call",
+        \\"id":"fc_a","status":"completed","call_id":"call_a","name":"read",
+        \\"arguments":"{\"path\":\"a\"}"}}
+        ,
+        \\{"type":"response.function_call_arguments.done","item_id":"fc_b","output_index":2,
+        \\"arguments":"{\"path\":\"b\"}"}
+        ,
+        \\{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call",
+        \\"id":"fc_b","status":"completed","call_id":"call_b","name":"read",
+        \\"arguments":"{\"path\":\"b\"}"}}
+        ,
+        \\{"type":"response.completed","response":{"status":"completed","output":[
+        \\{"type":"reasoning","id":"rs_1","status":"completed","summary":[],"content":[
+        \\{"type":"reasoning_text","text":"think"}]},
+        \\{"type":"function_call","id":"fc_a","status":"completed","call_id":"call_a",
+        \\"name":"read","arguments":"{\"path\":\"a\"}"},
+        \\{"type":"function_call","id":"fc_b","status":"completed","call_id":"call_b",
+        \\"name":"read","arguments":"{\"path\":\"b\"}"}]}}
+    };
+    try Rig.checkDecodeAllocationFailures(options, &frames);
+    var rig: Rig = undefined;
+    rig.init(options);
+    defer rig.deinit();
+    try rig.frames.feed(&frames);
+    try rig.frames.expect(
+        \\reasoning_started
+        \\reasoning:think
+        \\tool_call_started:read
+        \\tool_call_arguments:{"path":"a"}
+    ++ "\nproof_before_open:mistral:{\"id\":\"rs_1\",\"text\":\"\"," ++
+        "\"encrypted_content\":\"\",\"raw_text\":\"think\"}\n" ++
+        \\tool_call:call_a|read|{"path":"a"}
+        \\tool_call:call_b|read|{"path":"b"}
+        \\stopped:complete|
         \\
     );
 }
