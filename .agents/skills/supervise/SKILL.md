@@ -1,202 +1,203 @@
 ---
 name: supervise
-description:
-  Delegate implementation and verify the result with independent contract and blind reviews.
+description: Delegate implementation and verify the result independently.
 disable-model-invocation: true
 ---
 
 # Supervise
 
-Usage: `/skill:supervise [--nano] <task>`
+Usage: `/skill:supervise <task>`
 
-Require a clear instruction. A question alone authorizes no edits. Follow the user and project
-rules. Delegate investigation, implementation, tests and reviews. Never implement directly. The
-required reviews are part of the supervised task. They do not invoke standalone `review`.
+Follow user and project rules. Decide within scope. Never implement directly. Normally assign one
+implementation owner and one fresh independent verifier. Add roles only for distinct needs. Keep
+standalone `review` separate.
 
-Require explicit user authorization for unrelated edits, instruction changes and each Git state
-change. Loading a skill authorizes no commit. Do not create checkpoints, clean up the tree or write
-to a remote. Preserve the index and all existing work.
+Require clear instructions for edits. Questions authorize none. Change instructions only by explicit
+request. Preserve existing work and the index. Exclude unrelated edits. This skill grants no Git
+authority. Never create checkpoints, clean the tree or write to a remote.
 
-## Select the team
+## Choose the workers
 
-Use the Nano team only when the first argument of the user is the literal `--nano`. A mention or a
-quoted example grants no permission. The selection applies to one task.
-
-- **Nano team:** Use `mistral/mistral-5-nano` at `high` for analysis, local edits, tests and focused
-  reviews. Use `max` for stateful edits, difficult traces and disputes. Select the blind reviewer
-  from the actual diff. Skip the defaults below.
-- **Regular team:** Use one model and effort pair for every role. Accept explicit values without
-  confirmation. For missing values, read the session defaults once:
+The session model and effort form the supervisor pair. Read them at the start of the task:
 
 ```sh
 printf 'DRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' "$DRINKY_MODEL" "$DRINKY_EFFORT"
 ```
 
-In interactive mode, offer defaults only for missing values. Ask for any empty value. Wait for
-confirmation before delegation if either value needs a default.
+Accept a worker selection in the request or the reply without confirmation. A model alone uses the
+session effort. An effort alone uses the current worker model or, by default, the session model.
+Ignore examples and choices for other skills.
 
-> Do you want the subagents to use model `<account/model>` with effort `<effort>`?
+**Interactive:** Reuse the worker pair in this conversation until the user changes it. If the user
+has not chosen workers, ask once before delegation. Insert the actual session values:
 
-In unattended mode, use the defaults for missing values without asking. Stop incomplete if either
-value remains unknown.
+> Use `<account/model>` at `<effort>` for workers in this conversation?
 
-Pass `model` and `effort` on every subagent call. Never substitute a model or effort automatically.
+A `yes` accepts that pair. Accept a different choice directly. Ask for clarification only if the
+choice is unclear. Keep the selection in the conversation, not in a file.
 
-## Decide what the task requires
+**Unattended:** Start each task with the session pair. Apply explicit worker choices only to that
+task. Never ask or change the interactive selection.
 
-Before each recommendation, assignment or acceptance case, check privately:
+Pass `model` and `effort` on every subagent call. Stop incomplete if a required value or model is
+unavailable. Never substitute another pair.
 
-1. What requires the result?
-2. What establishes the entire input sequence?
+Use the worker pair for all roles unless a responsibility below needs the supervisor pair. Keep one
+worker effort regardless of task complexity.
 
-Meet explicit requirements. Fix named bugs and all regressions the work introduces. Keep required
-safeguards, checks and rules. For extra behavior, cite a binding rule or a credible path through
-supported use. A reproduction proves the consequence, not that an external source supplies those
-inputs. Live traffic is unnecessary. Without support, report the possibility separately and
-recommend deferral. Do not hunt for evidence.
+- Use the supervisor pair for an essential independent architecture challenge.
+- For high-risk changes, use the supervisor pair for combined or blind verification instead of the
+  worker pair. Assess the actual diff. High risk includes effects on user work, persistence, later
+  operations, ownership, lifetimes, cancellation, concurrency, public contracts and interactions
+  across owners. Include material coverage gaps and disagreements.
 
-Keep a short brief in this conversation. Separate user requirements from engineering assumptions.
-Record inputs, evidence, limits, decisions, open findings and the stopping condition. Do not search
-retained history automatically or simulate an interview.
+If the pairs differ, allow one verification with the supervisor pair per task. Require explicit
+approval for each additional one.
 
-Get an independent challenge for risky choices within scope. Before a complex design or when related
-fixes recur, pause. Give one fresh `isolated_subagent` only this prompt:
+## Establish scope
+
+Separate requirements from assumptions. Privately check what requires each result and what supports
+the full input sequence. A reproduction proves the effect, not that a source supplies those inputs.
+Protect contracts and user work without a production report. Never pursue speculative extensions.
+
+Reuse approved diagnoses across turns while evidence holds. Never search history automatically. For
+investigation only, delegate one bounded inquiry within permission. Verify decisive evidence
+yourself. Report and stop without edits or implementation reviews.
+
+Challenge unresolved material choices and recurring premises. For a premise challenge, give one
+fresh `isolated_subagent` only the approved goal, constraints and evidence. Ask which requirement
+still fails. Can simplification, removal or safe refusal meet the goal? What justifies further work?
+
+Reserve material decisions for the user. Ask one question per decision with alternatives, costs and
+a recommendation. In unattended mode, stop incomplete on ambiguity or missing authority.
+
+## Assign the work
+
+Assign each job once per revision. Fresh calls cannot resume each other. Within a conversation,
+reuse unchanged evidence and previously loaded rules. Share brief results and private evidence
+paths, not logs or whole files. Exclude secrets, raw sessions and unrelated data.
+
+Keep a short handoff in context, not in a new file. Include the goal, authority, verified inputs,
+decisions, open blockers and next action as applicable.
+
+Use `readonly_subagent` for files without shell access and `isolated_subagent` for supplied facts
+without tools. Default to serial calls on local, constrained or unknown capacity. Parallelize only
+necessary independent work when that saves time. Limit both tools to four concurrent calls combined.
+Run each `subagent` alone, even for shell commands and checks. Never nest calls or divide work by
+file alone.
+
+Assign each check to one owner. The host can execute small mechanical operations itself instead of
+delegating them. Run bounded commands directly for status, counts, private snapshots, diffs, checks
+and final comparisons. Read narrow ranges only for named decisions, discrepancies or blockers.
+
+Before edits, record the revision, status and scoped index entries. Snapshot the exact baseline in
+scope, including staged, unstaged and untracked work. Stop if separation is unsafe. Run required
+baseline checks and record failures. Scope and baseline checks authorize no additional edits.
+
+Give the owner one `subagent` call for diagnosis, the regression test and the fix. Omit irrelevant
+fields.
 
 ```text
-Approved goal: <goal>
-Constraints: <constraints>
-Evidence: <existing behavior and observations>
-Which requirement fails if the work stops here? Can a simpler change or safe refusal meet the goal?
-Which decision belongs to the user?
-```
-
-Challenge each premise once. Use existing evidence. Keep gaps explicit.
-
-An agent cannot approve new work. Leave material choices to the user. In interactive mode, ask one
-question with a recommendation, alternatives and costs. In unattended mode, stop incomplete on
-ambiguity or missing authority.
-
-## Delegate the work
-
-Use `readonly_subagent` for local files without shell access. Use `isolated_subagent` for supplied
-facts without tools. Limit these tools to four independent parallel calls combined. Run `subagent`
-alone for shell commands, checks and edits. Allow one writer at a time. Prohibit nested subagent
-calls. Request short reports with private paths to evidence and logs. Send no raw sessions or
-secrets.
-
-Before edits, record the revision and the index entries in scope. Separate existing task work from
-unrelated changes. Stop if separation is unsafe. Capture an exact baseline of only the content in
-scope, including staged, unstaged and untracked work. Never copy unrelated files or private data
-into review materials. Run baseline checks and record failures. Give the writer one self-contained
-assignment:
-
-```text
-Root: <absolute path>
-Write only: <absolute paths and owner symbols>
-Baseline: <absolute path, revision, existing edits and check failures>
-Outcome: <requirement, evidence, decisions and limits>
-Assumptions: <engineering choices, not requirements>
-Inputs: <initial state, exact keys, values or calls in order, failure path and next action>
-Expect: <observable result at each step>
+Scope: <absolute root, write limits, permitted commands, owner symbols and read anchors>
+Baseline: <exact snapshot path, existing edits, failures and relevant decisions>
+Task: <goal, initial state, supported input sequence, expected result and next action>
 Preserve: <neighboring behavior and existing work>
-Tests: <absolute paths, test names and commands>
-Checks: <format and verification commands>
-For bugs, run the regression test first. Confirm the intended failure. Fix the owner. Rerun the same test.
-Change no Git state. Stop before expanding scope.
-Aim for 100 words in your report. Include paths, reasons and results.
-Give private paths to longer proof. Never omit a blocker for brevity.
+Checks: <test paths, names and commands>
+Trace relevant calls from the anchors. Read narrow ranges, then follow necessary dependencies.
+For bugs, write the narrow regression test first. Confirm it fails for the bug.
+Fix the owning logic. Run the same test again and confirm it passes.
+Follow project test exceptions. Run assigned checks. Never expand scope or change Git state.
+Report changes and results briefly with evidence paths for this snapshot. Never omit blockers.
 ```
 
-## Review the candidate
+## Verify the candidate
 
-Capture the full candidate in scope and its diff against the baseline. Check scope, including new
-and previously modified files. Run all required checks. Verify that they used the candidate versions
-of both sources and tests. Confirm that the named tests ran. Use separate fresh reviewers in both
-modes. Prohibit checkout and Git changes.
+Snapshot the candidate. Diff the entire scope against the original baseline, including new files.
+Stop on scope violations. Require full project checks on the final candidate and after each
+correction round. Verify which source and test versions the checks used. Confirm each named test
+ran. Never repeat checks or probes with sufficient verified evidence on identical inputs.
 
-Give a fresh `subagent` the brief, baseline and candidate for the contract review. Omit the
-implementation story.
+Choose one path in either mode:
 
-> Check each expectation against its requirement. Cite evidence for the entire input sequence.
-> Compare actual and expected behavior at each step. Cite locations and baseline differences.
-> Independently derive and run a behavioral probe at the narrowest boundary. Reuse a required test
-> if it proves the case. Report coverage gaps.
+- **Normal:** Use one fresh `subagent` for combined verification against the contract.
+- **Exception:** Use two reviewers instead if the user requests blind review or a concrete shared
+  premise needs it. Start with a fresh contract `subagent` using the worker pair.
 
-After contract approval and successful checks, require one independent full blind review. Only under
-Nano, select by the actual diff:
-
-- Check for effects on user work, persistence, state across operations, lifetimes, cancellation,
-  concurrency, public interfaces or interactions across owners. A material coverage gap or disputed
-  behavior also triggers the high-risk blind review.
-- For any such effect or trigger, use `openai-codex/gpt-6.3-astra` at `xhigh` once instead of Nano
-  `max`.
-- Otherwise, use Nano `max`. Never call Astra twice.
-
-Send a fresh `readonly_subagent` only this prompt. Supply actual paths to readable snapshots and the
-full scoped diff, not a Git command. Omit goals, triggers, rationale, prior findings and desired
-verdicts.
+Give the first verifier this assignment. Withhold implementation history and prior verdicts. Use the
+same verdicts for every review.
 
 ```text
-Independently review the complete change against the baseline.
-Baseline: <revision and absolute path to the baseline snapshot>
-Candidate: <absolute path to the candidate snapshot>
-Diff: <absolute path to the full scoped diff including new files>
-New files: <absolute paths to the complete new files or none>
-Use only the baseline, candidate, diff and repository rules. Ignore session history and earlier reviews.
-Change no files or Git state in the checkout.
-Check behavior that must stay unchanged. Trace the ordinary next action after success, failure and cancellation where relevant.
-Report bugs, blockers, rule violations and verification gaps.
-For each finding, give the location, input sequence, actual result, expected result and baseline comparison.
-Separate existing defects from introduced defects. State review limits and whether the change has blockers.
+Contract: <requirements, rules and evidence for supported inputs>
+Baseline: <revision, snapshot path and check results>
+Candidate: <paths to snapshot, complete diff, new files and check evidence>
+Before opening the diff, derive a concrete acceptance case and an adverse or follow-on case.
+Inspect the entire scoped diff and new files. Trace relevant calls and neighboring behavior.
+Compare both versions with expectations at each step. Include failure and cancellation where relevant.
+Prove each case independently with a narrow probe or a verified exact test run.
+Run only missing checks in an isolated scratch copy. Never edit the checkout or change Git state.
+Report one verdict with findings, evidence and limits:
+PASS: Review complete, no blockers.
+BLOCK: Review complete, with named blockers.
+INCOMPLETE: Missing required coverage.
 ```
 
-## Resolve findings and finish
+For the two-reviewer path, apply the same resolution rules to the contract verdict. Wait for PASS or
+a cleared, fully covered BLOCK before the blind review. Give a fresh `readonly_subagent` readable
+paths to both snapshots, the full diff and new files. Omit the contract, intent and prior
+conclusions. Require an independent verdict on the complete change, next actions and repository
+rules. Do not also run the combined review.
 
-Keep findings open despite later omissions. An unsupported suggestion requires no implementation.
-Still require independent adjudication of every dispute with a blind reviewer. Use a fresh
-adjudicator. Under Nano, use `max` for adjudication. Supply the original finding, baseline,
-candidate, requirements, rules and evidence on both sides. Omit your verdict. Require answers to
-both decision questions under the same evidence rule. In `supervise`, only the adjudicator or the
-user can dismiss a blind finding. Take unresolved disputes to the user. Record the decision for each
-disputed claim.
+## Resolve findings
 
-Before you assign any correction, reproduce each relevant finding and trace the full input sequence.
-Correction rounds do not extend scope. Limit corrections to requested changes and regressions the
-work introduced. Get explicit user approval to fix any other bug, regardless of the label the
-reviewer assigns.
-
-Allow one correction round and a second only for proven task blockers. Capture the baseline before
-each round. Repeat full checks. Require a fresh focused review of corrections and affected
-interactions. Check contention and cancellation where relevant.
-
-Keep each approval until a material change invalidates it. Then repeat the affected full review.
-Stop incomplete if that requires a second Astra call under Nano or exceeds another limit. Never
-repeat a review to obtain approval.
-
-For every unrelated bug, report one numbered entry, even without a known caller. Use this form:
+Keep findings open until resolution despite later omissions.
 
 ```text
-<number>. <location>: <input> gives <actual> instead of <expected>.
-Basis: <binding requirement, supported path for the full input, or unknown>.
-Recommendation: <fix separately or defer, with reason>.
+<number>. <location>: <input sequence> gives <actual> instead of <expected>.
+Baseline: <existing or introduced>. Basis: <binding rule, credible supported path or unknown>.
+Recommendation: <action and reason>.
 ```
 
-A baseline failure or a reviewer vote alone leaves the basis unknown. Recommend deferral for an
-unknown basis. Ask which numbers to fix. Ask immediately for a blocker and otherwise in the final
-report. Never extend approval to another bug or adapt a caller to an unapproved bug.
+Votes and baseline failures alone establish no basis. For an unknown basis, recommend deferral
+without further investigation.
 
-If the user cancels, stop. Never retry automatically. On resumption, inspect and preserve the
-partial state before any other work.
+Refer only genuine blocker disputes to a fresh independent adjudicator or the user. Supply the
+original finding, both snapshots (before and after), requirements, rules and both sides' arguments
+and evidence. Withhold your verdict. Require a binding rule or a credible supported path to uphold a
+blocker.
 
-If a worker fails or returns no report, verify the actual state and preserve partial edits. Report
-the failure and what remains unverified. Never claim that the work passed or silently substitute
-another worker.
+Only the adjudicator or the user can dismiss a disputed blocker. An upheld blocker stays open until
+a verified correction resolves it. Take unresolved disputes to the user. Record each disposition and
+its basis with the original finding.
 
-Compare the final state with the reviewed candidate. Stop incomplete for a mismatch, missing
-required coverage, unresolved blockers or failed checks. Require both approvals. A failed, partial,
-canceled or missing review is not approval.
+Reproduce findings and trace the full input sequence before correction. Correct only requested
+issues and introduced regressions. Ask which other numbered bugs to fix, even without known callers.
+Ask immediately for blockers and otherwise in the final report. Never extend approval or adapt
+callers to unapproved bugs.
 
-Report the result, evidence, limits, check results and environment problems. For each role, report
-the model and effort you requested. If you verify a different model or effort, report it separately.
-Report decisions, including deferrals, each finding and its resolution, the actual Git state and
-next steps.
+Allow one correction round. Consider a second only for proven blockers. Before the second round,
+require the independent premise challenge from **Establish scope**. Reuse an earlier challenge if it
+covered the same outcome. Snapshot before each round. After each round, require fresh focused
+verification of the behavior and interactions that each correction affects. Include contention and
+cancellation where relevant. Only material changes invalidate prior approvals. For a material
+change, require a full replacement review instead of focused verification. Stop incomplete if you
+lack approval or capacity for the replacement. Never repeat a review for a favorable verdict.
+
+## Finish
+
+Stop on user cancellation. Do not retry automatically. Inspect partial state on resumption. After
+failures or missing reports, inspect and preserve partial work. Never silently replace a worker.
+
+If unaffected coverage stands, a complete BLOCK can clear with both of these:
+
+- A fresh focused PASS for every correction.
+- Independent dismissal of each remaining disputed blocker.
+
+Compare the final state with the reviewed candidate. Stop incomplete for any of these conditions:
+
+- A different candidate, missing coverage or missing required evidence.
+- A failed check or an unresolved blocker.
+- A failed, canceled, missing or invalidated approval.
+
+Report decisions, open and resolved findings, evidence, limits, check results, environment problems,
+actual Git state and next steps. Distinguish requested model and effort per role from verified
+effective values. Omit private reasoning.

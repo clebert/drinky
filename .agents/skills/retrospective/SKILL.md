@@ -11,8 +11,8 @@ disable-model-invocation: true
 
 Call `describe_drinky` before you inspect the session the user requests. If the selection is
 unclear, ask the user to identify the session and dialogue. Do not search session history or inspect
-other sessions. If `docs/overengineering.md` exists, use earlier cases and open questions only as
-context.
+other sessions. If `../../../docs/overengineering.md` exists, use earlier cases and open questions
+only as context.
 
 Inspect metadata first. Extract only the dialogue and tool evidence the user selects. Never load
 thinking. Redact secrets locally before you display or send any excerpt. Never read, display or send
@@ -56,6 +56,6 @@ could reverse the recommendation.
 
 Stop after the assessment. Do not implement the recommendation without a separate request.
 
-If the user later requests a case record, discuss the update to `docs/overengineering.md` first.
-Wait for approval before you record the case or revise any conclusion. Limit revisions to
+If the user later requests a case record, discuss the update to `../../../docs/overengineering.md`
+first. Wait for approval before you record the case or revise any conclusion. Limit revisions to
 conclusions that the evidence changes. Omit private details and raw dialogue.

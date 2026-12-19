@@ -6,15 +6,12 @@ disable-model-invocation: true
 
 # Implement
 
-Usage: `/skill:implement [--nano] <task>`
+Usage: `/skill:implement <task>`
 
-Read `../supervise/SKILL.md` in full. Resolve the path relative to this loaded skill file, not the
-project directory. Follow its entire workflow in unattended mode in this session. Do not invoke
-either skill recursively.
+Read `../supervise/SKILL.md` in full. Resolve the path relative to this skill file, not the project
+directory. Stop incomplete if you cannot read it. Follow the entire workflow in unattended mode in
+this session. Never invoke either skill recursively.
 
-Use the team selection rules in `supervise`. If that file is unavailable, stop and report the
-missing workflow.
-
-Delegate the work. Require both independent reviews. Decide only reversible details within the
-specification. Stop incomplete on ambiguity, missing authority or an unavailable team. Report the
-decision or evidence that the work needs. This skill grants no Git authority.
+Keep the same team selection and verification rules. Use the session pair unless the task explicitly
+selects workers. Decide only reversible details within scope. Stop incomplete on ambiguity, missing
+authority or an unavailable team. Report what the task needs. This skill grants no Git authority.
