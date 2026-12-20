@@ -1248,15 +1248,20 @@ fn submitLine(self: *App, line: []const u8) !void {
     try self.runCommand(command.lookup(command_name).?, .line);
 }
 fn submitDuringTurn(self: *App, line: []const u8) !void {
+    const command_name = command.name(line) orelse return self.sendMessage(line);
     const skills = self.controller.listSkills();
-    if (try command.check(self.gpa, line, skills)) |message|
-        return self.confirm(.message, message);
+    const exact = command.isExact(command_name) or command.skillName(command_name) != null;
+    if (exact) {
+        if (try command.check(self.gpa, line, skills)) |message|
+            return self.confirm(.message, message);
+    }
     if (try command.checkDuringTurn(self.gpa, line, skills)) |message| {
+        if (!exact and message.severity == .warning)
+            return self.confirm(.message, message);
         defer message.deinit(self.gpa);
         return self.showMessage(&message);
     }
-    const command_name = command.name(line) orelse return self.sendMessage(line);
-    try self.runCommand(command.lookup(command_name).?, .line);
+    try self.runCommand(command.lookupDuringTurn(command_name).?, .line);
 }
 fn sendMessage(self: *App, line: []const u8) !void {
     const value: application.Command = switch (self.mode()) {
@@ -2775,6 +2780,27 @@ test "a signed-out submit and a submit without a model are refused with a notice
 
 const effort_picker = "Effort · ↑/↓";
 
+test "prefixes use the existing command paths" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+    });
+    defer rig.deinit();
+
+    try rig.keys("/eff\r");
+    try rig.waitFor(&.{.{ .text = effort_picker }});
+    try rig.keys("\x1b");
+    try rig.waitFor(&.{ .{ .absent = effort_picker }, .{ .editor = "" } });
+
+    try rig.keys("/n\r");
+    try rig.waitFor(&.{
+        .{ .status = refusal_offer ++ " · Drinky does not recognize the command /n." },
+        .{ .editor = "/n" },
+        .{ .absent = "Command · ↑/↓" },
+    });
+}
+
 test "a slash command opens its picker, a pick applies, and Esc leaves with a notice" {
     var rig: Rig = undefined;
     try rig.init(&.{
@@ -3239,6 +3265,26 @@ test "Ctrl+C and Ctrl+D in a picker end its command with its notice" {
 
 const refusal_offer = "Enter: Send as a message";
 
+test "ambiguous prefixes keep the unknown command confirmation" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+        .model = "gpt-5.6-sol",
+    });
+    defer rig.deinit();
+
+    try rig.keys("/s\r");
+    try rig.waitFor(&.{
+        .{ .status = refusal_offer ++ " · Drinky does not recognize the command /s." },
+        .{ .editor = "/s" },
+        .{ .absent = "Command · ↑/↓" },
+    });
+    try rig.keys("\r");
+    try rig.waitFor(&.{ .{ .rows = &.{ "/s", "done" } }, .{ .activity = false } });
+    try expectRequested(&rig, "\"text\":\"/s\"");
+}
+
 test "a refused command line reaches the model on the next Enter" {
     var rig: Rig = undefined;
     try rig.init(&.{
@@ -3424,6 +3470,53 @@ test "verbose uses the startup config and toggles during a turn without sending 
         "{\"interface\":{\"verbose\":false}}",
         configured,
     );
+}
+
+test "during-turn prefixes reuse command draft handling" {
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .replies = &.{.{ .body = providers.testing.reply_stream, .hold = &hold }},
+        .model = "gpt-5.6-sol",
+    });
+    defer rig.deinit();
+    defer hold.released.set(std.testing.io);
+    try rig.keys("hello\r");
+    try hold.reached.wait(std.testing.io);
+
+    try rig.keys("/r\r");
+    try rig.waitFor(&.{
+        .{ .status = "Raw scrollback is on." },
+        .{ .editor = "" },
+        .{ .activity = true },
+    });
+    try rig.keys("/v\r");
+    try rig.waitFor(&.{ .{ .status = "Verbose output is on." }, .{ .editor = "" } });
+    try rig.keys("/h\r");
+    try rig.waitFor(&.{
+        .{ .status = "Commands during a turn: /raw, /verbose." },
+        .{ .editor = "/h" },
+        .{ .activity = true },
+    });
+    try rig.keys("\x03");
+    try rig.waitFor(&.{.{ .editor = "" }});
+
+    try rig.keys("/effort\r");
+    try rig.waitFor(&.{
+        .{ .status = "The command /effort cannot run while a turn runs." },
+        .{ .editor = "/effort" },
+        .{ .absent = refusal_offer },
+        .{ .activity = true },
+    });
+    try rig.keys("\x03/eff\r");
+    try rig.waitFor(&.{
+        .{ .status = refusal_offer },
+        .{ .editor = "/eff" },
+        .{ .activity = true },
+    });
+    hold.released.set(std.testing.io);
+    try rig.waitFor(&.{ .{ .activity = false }, .{ .editor = "/eff" } });
 }
 
 test "local commands run during a turn, and a second Enter sends an unknown command" {

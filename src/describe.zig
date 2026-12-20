@@ -29,10 +29,14 @@ const head =
 
 const commands_tail = std.fmt.comptimePrint(
     \\
+    \\A nonempty unique prefix resolves to its command. Exact commands, aliases, and `/skill:name`
+    \\keep their behavior. Prefixes never resolve to `{[new]s}`.
+    \\Unknown and ambiguous prefixes keep the unknown-command refusal.
+    \\
     \\A command refuses text after its name unless its row names trailing text. These commands
     \\also work while a turn runs: {[turn]s}. During a turn, the line `/` or `{[help]s}` lists the
-    \\commands that work then. Drinky refuses other commands during a turn. The draft stays in both
-    \\cases.
+    \\commands that work then. Prefix matching includes only commands available during a turn.
+    \\Drinky refuses other commands during a turn. The draft stays in both cases.
     \\
     \\`{[raw]s}` lets the terminal wrap the source text of the transcript. In raw scrollback,
     \\`{[verbose]s}` also shows the thinking text and tool calls. Each toggle clears the terminal
@@ -51,6 +55,7 @@ const commands_tail = std.fmt.comptimePrint(
     .raw = reference.line(.raw),
     .verbose = reference.line(.verbose),
     .help = reference.line(.help),
+    .new = reference.line(.new),
     .rewind = reference.line(.rewind),
 });
 
@@ -302,4 +307,25 @@ fn checkReference(gpa: std.mem.Allocator) !void {
         defer gpa.free(row);
         try std.testing.expect(std.mem.find(u8, text[keys..], row) != null);
     }
+    try std.testing.expect(std.mem.find(
+        u8,
+        text,
+        "A nonempty unique prefix resolves to its command.",
+    ) != null);
+    try std.testing.expect(std.mem.find(
+        u8,
+        text,
+        "Exact commands, aliases, and `/skill:name`",
+    ) != null);
+    try std.testing.expect(std.mem.find(u8, text, "Prefixes never resolve to `/new`.") != null);
+    try std.testing.expect(std.mem.find(
+        u8,
+        text,
+        "Unknown and ambiguous prefixes keep the unknown-command refusal.",
+    ) != null);
+    try std.testing.expect(std.mem.find(
+        u8,
+        text,
+        "Prefix matching includes only commands available during a turn.",
+    ) != null);
 }

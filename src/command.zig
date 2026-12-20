@@ -17,7 +17,7 @@ pub fn skillName(command_name: []const u8) ?[]const u8 {
     return if (skill.len == 0) null else skill;
 }
 
-pub fn lookup(command_name: []const u8) ?reference.Command {
+fn exactLookup(command_name: []const u8) ?reference.Command {
     for (std.enums.values(reference.Command)) |command| {
         const alias = reference.commands.get(command).alias;
         if (alias.len > 0 and std.mem.eql(u8, alias[1..], command_name)) return command;
@@ -25,18 +25,86 @@ pub fn lookup(command_name: []const u8) ?reference.Command {
     return std.meta.stringToEnum(reference.Command, command_name);
 }
 
+fn availableDuringTurn(command: reference.Command) bool {
+    return command == .help or reference.commands.get(command).during_turn;
+}
+
+fn lookupMode(command_name: []const u8, during_turn: bool) ?reference.Command {
+    if (exactLookup(command_name)) |command| return command;
+    if (command_name.len == 0) return null;
+    var found: ?reference.Command = null;
+    for (std.enums.values(reference.Command)) |candidate| {
+        if (candidate == .new) continue;
+        if (during_turn and !availableDuringTurn(candidate)) continue;
+        if (!std.mem.startsWith(u8, @tagName(candidate), command_name)) continue;
+        if (found != null) return null;
+        found = candidate;
+    }
+    return found;
+}
+
+pub fn lookup(command_name: []const u8) ?reference.Command {
+    return lookupMode(command_name, false);
+}
+
+pub fn lookupDuringTurn(command_name: []const u8) ?reference.Command {
+    return lookupMode(command_name, true);
+}
+
+pub fn isExact(command_name: []const u8) bool {
+    return exactLookup(command_name) != null;
+}
+
 pub fn tail(line: []const u8, command_name: []const u8) []const u8 {
     std.debug.assert(std.mem.startsWith(u8, line[1..], command_name));
     return std.mem.trim(u8, line[1 + command_name.len ..], application.reference.blank_bytes);
 }
 
-pub fn check(
+fn unknownCommand(
+    gpa: std.mem.Allocator,
+    command_name: []const u8,
+) error{OutOfMemory}!ui.Message {
+    return ui.Message.print(
+        gpa,
+        .warning,
+        "Drinky does not recognize the command /{s}.",
+        .{command_name},
+    );
+}
+
+fn argumentRefusal(
+    gpa: std.mem.Allocator,
+    command_name: []const u8,
+) error{OutOfMemory}!ui.Message {
+    return ui.Message.print(
+        gpa,
+        .warning,
+        "The command /{s} takes no argument.",
+        .{command_name},
+    );
+}
+
+fn turnRefusal(
+    gpa: std.mem.Allocator,
+    command_name: []const u8,
+) error{OutOfMemory}!ui.Message {
+    return ui.Message.print(
+        gpa,
+        .warning,
+        "The command /{s} cannot run while a turn runs.",
+        .{command_name},
+    );
+}
+
+fn checkResolved(
     gpa: std.mem.Allocator,
     line: []const u8,
     skills: []const application.query.Skill,
+    command_name: []const u8,
+    during_turn: bool,
 ) error{OutOfMemory}!?ui.Message {
-    const command_name = name(line) orelse return null;
     if (skillName(command_name)) |skill| {
+        if (during_turn) return try turnRefusal(gpa, command_name);
         for (skills) |known| {
             if (std.mem.eql(u8, known.name, skill)) return null;
         }
@@ -47,20 +115,29 @@ pub fn check(
             .{skill},
         );
     }
-    if (lookup(command_name) == null) return try ui.Message.print(
+    const maybe_command = if (during_turn)
+        lookupDuringTurn(command_name)
+    else
+        lookup(command_name);
+    const resolved = maybe_command orelse return try unknownCommand(gpa, command_name);
+    if (tail(line, command_name).len > 0) return try argumentRefusal(gpa, command_name);
+    if (during_turn and resolved == .help) return try ui.Message.print(
         gpa,
-        .warning,
-        "Drinky does not recognize the command /{s}.",
-        .{command_name},
+        .information,
+        "Commands during a turn: " ++ comptime reference.turnCommands("") ++ ".",
+        .{},
     );
-    if (tail(line, command_name).len > 0)
-        return try ui.Message.print(
-            gpa,
-            .warning,
-            "The command /{s} takes no argument.",
-            .{command_name},
-        );
+    if (during_turn and !availableDuringTurn(resolved)) return try turnRefusal(gpa, command_name);
     return null;
+}
+
+pub fn check(
+    gpa: std.mem.Allocator,
+    line: []const u8,
+    skills: []const application.query.Skill,
+) error{OutOfMemory}!?ui.Message {
+    const command_name = name(line) orelse return null;
+    return checkResolved(gpa, line, skills, command_name, false);
 }
 
 pub fn checkDuringTurn(
@@ -69,23 +146,10 @@ pub fn checkDuringTurn(
     skills: []const application.query.Skill,
 ) error{OutOfMemory}!?ui.Message {
     const command_name = name(line) orelse return null;
-    if (try check(gpa, line, skills)) |refusal| return refusal;
-    if (skillName(command_name) == null) {
-        const command = lookup(command_name).?;
-        if (reference.commands.get(command).during_turn) return null;
-        if (command == .help) return try ui.Message.print(
-            gpa,
-            .information,
-            "Commands during a turn: " ++ comptime reference.turnCommands("") ++ ".",
-            .{},
-        );
+    if (isExact(command_name) or skillName(command_name) != null) {
+        if (try check(gpa, line, skills)) |refusal| return refusal;
     }
-    return try ui.Message.print(
-        gpa,
-        .warning,
-        "The command /{s} cannot run while a turn runs.",
-        .{command_name},
-    );
+    return checkResolved(gpa, line, skills, command_name, true);
 }
 
 test "check reports only what keeps a line unrunnable" {
@@ -158,5 +222,86 @@ test "a line resolves its command, its aliases, its skill, and its trimmed tail"
     try std.testing.expectEqualStrings(
         "Keep decisions.\nPreserve the checks.",
         tail(line, name(line).?),
+    );
+}
+
+test "prefix lookup preserves exact commands, aliases, and skill syntax" {
+    const cases = [_]struct { name: []const u8, command: reference.Command }{
+        .{ .name = "effort", .command = .effort },
+        .{ .name = "eff", .command = .effort },
+        .{ .name = "logo", .command = .logout },
+        .{ .name = "sk", .command = .skill },
+        .{ .name = "", .command = .help },
+        .{ .name = "skill:", .command = .skill },
+        .{ .name = "new", .command = .new },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.command, lookup(case.name).?);
+    try std.testing.expectEqualStrings("alpha", skillName("skill:alpha").?);
+    for ([_][]const u8{ "n", "ne", "s", "l", "r", "nope" }) |command_name|
+        try std.testing.expect(lookup(command_name) == null);
+}
+
+test "turn prefixes use availability and preserve exact refusals" {
+    const gpa = std.testing.allocator;
+    const skills = [_]application.query.Skill{.{ .name = "demo", .description = "Demo." }};
+    try std.testing.expect(try checkDuringTurn(gpa, "/r", &skills) == null);
+    try std.testing.expect(try checkDuringTurn(gpa, "/v", &skills) == null);
+    try expectMessage(
+        try checkDuringTurn(gpa, "/h", &skills),
+        .information,
+        "Commands during a turn: /raw, /verbose.",
+    );
+    for ([_][]const u8{ "/eff", "/n", "/ne", "/s" }) |line| {
+        const expected = try std.fmt.allocPrint(
+            gpa,
+            "Drinky does not recognize the command {s}.",
+            .{line},
+        );
+        defer gpa.free(expected);
+        try expectMessage(try checkDuringTurn(gpa, line, &skills), .warning, expected);
+    }
+    try expectMessage(
+        try checkDuringTurn(gpa, "/effort", &skills),
+        .warning,
+        "The command /effort cannot run while a turn runs.",
+    );
+    try expectMessage(
+        try checkDuringTurn(gpa, "/new", &skills),
+        .warning,
+        "The command /new cannot run while a turn runs.",
+    );
+    try expectMessage(
+        try checkDuringTurn(gpa, "/effort high", &skills),
+        .warning,
+        "The command /effort takes no argument.",
+    );
+    try expectMessage(
+        try checkDuringTurn(gpa, "/skill:demo", &skills),
+        .warning,
+        "The command /skill:demo cannot run while a turn runs.",
+    );
+    try expectMessage(
+        try checkDuringTurn(gpa, "/skill:nope", &skills),
+        .warning,
+        "Drinky does not recognize the skill nope.",
+    );
+}
+
+test "prefix arguments keep the existing validation" {
+    const gpa = std.testing.allocator;
+    try expectMessage(
+        try check(gpa, "/eff high", no_skills),
+        .warning,
+        "The command /eff takes no argument.",
+    );
+    try expectMessage(
+        try check(gpa, "/s high", no_skills),
+        .warning,
+        "Drinky does not recognize the command /s.",
+    );
+    try expectMessage(
+        try checkDuringTurn(gpa, "/r high", no_skills),
+        .warning,
+        "The command /r takes no argument.",
     );
 }
