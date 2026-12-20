@@ -18,7 +18,7 @@ authority. Never create checkpoints, clean the tree or write to a remote.
 
 ## Choose the workers
 
-The session model and effort form the supervisor pair. Read them at the start of the task:
+The session model and effort form the supervisor pair. Read them once per turn before delegation:
 
 ```sh
 printf 'DRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' "$DRINKY_MODEL" "$DRINKY_EFFORT"
@@ -39,7 +39,9 @@ choice is unclear. Keep the selection in the conversation, not in a file.
 **Unattended:** Start each task with the session pair. Apply explicit worker choices only to that
 task. Never ask or change the interactive selection.
 
-Pass `model` and `effort` on every subagent call. Stop incomplete if a required value or model is
+Before each call, compare the selected pair with the current session pair. If they match, omit
+`model` and `effort`. Drinky supplies both. Otherwise, copy both values exactly from the confirmed
+selection. Never reconstruct a model name. Stop incomplete if a required value or model is
 unavailable. Never substitute another pair.
 
 Use the worker pair for all roles unless a responsibility below needs the supervisor pair. Keep one
@@ -56,17 +58,36 @@ approval for each additional one.
 
 ## Establish scope
 
-Separate requirements from assumptions. Privately check what requires each result and what supports
-the full input sequence. A reproduction proves the effect, not that a source supplies those inputs.
-Protect contracts and user work without a production report. Never pursue speculative extensions.
+Read the decision brief or plan the user names. Resolve relative plan paths from the project root. A
+plan records decisions. It does not grant permission to edit. Implementation needs a clear request,
+not a plan file.
 
-Reuse approved diagnoses across turns while evidence holds. Never search history automatically. For
-investigation only, delegate one bounded inquiry within permission. Verify decisive evidence
+Before each assignment, verification or correction, check the relevant decision again. Which user
+choice or binding rule requires this result? What simpler option still meets the goal? If a proposal
+adds a new responsibility, explain its cost before the user decides. An agent's recommendation or
+test does not create a requirement.
+
+Separate requirements from assumptions. Check the basis for each result and the full input sequence.
+A reproduction proves the effect, not that a source supplies those inputs. Protect contracts and
+user work without a production report. Never pursue speculative extensions.
+
+Reuse approved diagnoses across turns while evidence holds. Never search retained sessions
+automatically. Limit authorized searches to the evidence the decision needs.
+
+For investigation only, delegate one bounded inquiry within permission. Verify decisive evidence
 yourself. Report and stop without edits or implementation reviews.
 
-Challenge unresolved material choices and recurring premises. For a premise challenge, give one
-fresh `isolated_subagent` only the approved goal, constraints and evidence. Ask which requirement
-still fails. Can simplification, removal or safe refusal meet the goal? What justifies further work?
+Challenge unresolved material choices and recurring premises. Give one fresh `isolated_subagent`
+only this brief. Exclude all reviewer opinions, verdicts and proposed repairs from every field.
+
+```text
+Original goal: <what the user needs>
+Requirements: <only explicit user decisions and binding constraints>
+Observed behavior: <what the user does and what the system does next>
+Which added responsibility, if any, explains the recurring failures?
+Can we narrow it, remove it, reuse existing behavior or refuse safely and still meet the goal?
+What needs user approval? Do not adjudicate individual findings.
+```
 
 Reserve material decisions for the user. Ask one question per decision with alternatives, costs and
 a recommendation. In unattended mode, stop incomplete on ambiguity or missing authority.
@@ -78,7 +99,9 @@ reuse unchanged evidence and previously loaded rules. Share brief results and pr
 paths, not logs or whole files. Exclude secrets, raw sessions and unrelated data.
 
 Keep a short handoff in context, not in a new file. Include the goal, authority, verified inputs,
-decisions, open blockers and next action as applicable.
+decisions, open blockers and next action as applicable. At each phase change, refresh it from the
+relevant decisions, not the last agent report. If the basis is unclear, reread only the relevant
+instructions and decision sources.
 
 Use `readonly_subagent` for files without shell access and `isolated_subagent` for supplied facts
 without tools. Default to serial calls on local, constrained or unknown capacity. Parallelize only
@@ -86,9 +109,11 @@ necessary independent work when that saves time. Limit both tools to four concur
 Run each `subagent` alone, even for shell commands and checks. Never nest calls or divide work by
 file alone.
 
-Assign each check to one owner. The host can execute small mechanical operations itself instead of
-delegating them. Run bounded commands directly for status, counts, private snapshots, diffs, checks
-and final comparisons. Read narrow ranges only for named decisions, discrepancies or blockers.
+Assign each check once per candidate. Require commands, results and evidence paths for that exact
+snapshot. Extract relevant diagnostics instead of loading full logs. The host can run bounded
+commands directly for status, counts, private snapshots, diffs, checks and final comparisons. Leave
+the full review to the verifier. Inspect narrow ranges only for a named decision, discrepancy or
+blocker.
 
 Before edits, record the revision, status and scoped index entries. Snapshot the exact baseline in
 scope, including staged, unstaged and untracked work. Stop if separation is unsafe. Run required
@@ -99,10 +124,12 @@ fields.
 
 ```text
 Scope: <absolute root, write limits, permitted commands, owner symbols and read anchors>
-Baseline: <exact snapshot path, existing edits, failures and relevant decisions>
-Task: <goal, initial state, supported input sequence, expected result and next action>
+Baseline: <exact snapshot path, existing edits and failures>
+Task: <goal, initial state, supported input sequence and next action>
+Required behavior: <each result with a reference to the user decision, binding rule or contract>
+Suggestions: <optional remedies, tests or implementation preferences>
 Preserve: <neighboring behavior and existing work>
-Checks: <test paths, names and commands>
+Checks: <assigned test paths, names and commands>
 Trace relevant calls from the anchors. Read narrow ranges, then follow necessary dependencies.
 For bugs, write the narrow regression test first. Confirm it fails for the bug.
 Fix the owning logic. Run the same test again and confirm it passes.
@@ -123,16 +150,18 @@ Choose one path in either mode:
 - **Exception:** Use two reviewers instead if the user requests blind review or a concrete shared
   premise needs it. Start with a fresh contract `subagent` using the worker pair.
 
-Give the first verifier this assignment. Withhold implementation history and prior verdicts. Use the
-same verdicts for every review.
+Give the first verifier this assignment. Withhold suggested tests, proposed remedies, implementation
+history and prior verdicts. Use the same verdicts for every review.
 
 ```text
-Contract: <requirements, rules and evidence for supported inputs>
-Baseline: <revision, snapshot path and check results>
+Task: <goal and evidence for supported inputs>
+Required behavior: <each result with a reference to the user decision, binding rule or contract>
+Baseline: <revision and paths to the snapshot and check results>
 Candidate: <paths to snapshot, complete diff, new files and check evidence>
-Before opening the diff, derive a concrete acceptance case and an adverse or follow-on case.
+Derive your own concrete acceptance case and adverse case before you read the diff or check results.
 Inspect the entire scoped diff and new files. Trace relevant calls and neighboring behavior.
-Compare both versions with expectations at each step. Include failure and cancellation where relevant.
+Compare both versions with expectations at each step.
+Include follow-on actions, failure and cancellation where relevant.
 Prove each case independently with a narrow probe or a verified exact test run.
 Run only missing checks in an isolated scratch copy. Never edit the checkout or change Git state.
 Report one verdict with findings, evidence and limits:
@@ -181,6 +210,9 @@ verification of the behavior and interactions that each correction affects. Incl
 cancellation where relevant. Only material changes invalidate prior approvals. For a material
 change, require a full replacement review instead of focused verification. Stop incomplete if you
 lack approval or capacity for the replacement. Never repeat a review for a favorable verdict.
+
+If blockers remain at the correction limit, stop incomplete. Name the decision or evidence each
+blocker needs. Do not ask for a third round on the same outcome.
 
 ## Finish
 

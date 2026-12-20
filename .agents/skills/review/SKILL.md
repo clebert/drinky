@@ -11,16 +11,18 @@ Never start automatically. Assess other work directly.
 
 ## Choose the reviewer
 
-Use the model and effort the user specifies or confirms. Reuse both unless the user changes them. If
-either is missing, run:
+Use the model and effort the user specifies or confirms. Reuse both unless the user changes them.
+Read the current session pair once per turn before delegation:
 
 ```sh
 printf 'DRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' "$DRINKY_MODEL" "$DRINKY_EFFORT"
 ```
 
 Ask once for missing values only. Offer the actual defaults. Request explicit choices for empty
-variables. Wait for confirmation or alternatives. Show `drinky models` only on request. Pass `model`
-and `effort` to every subagent call.
+variables. Wait for confirmation or alternatives. Show `drinky models` only on request.
+
+If the confirmed pair matches the current session pair, omit `model` and `effort` on subagent calls.
+Otherwise, copy both values exactly from the selection.
 
 ## Isolate the diff
 
@@ -62,16 +64,18 @@ work, new defects, safeguards or required checks.
 ## Check the strategy
 
 Only if round two for the same approved outcome warrants more fixes, call `isolated_subagent` once
-before recommending them. Omit implementation history, solutions and your assessment.
+before recommending them. Omit implementation history, verdicts, remedies and your assessment.
 
 ```text
 Use only this brief. Use no tools or secrets. Change no files or Git state. Implement nothing.
 Goal: <original goal>
 Requirements: <explicit requirements>
 Constraints: <relevant constraints>
-Observations: <failures the reviewers observed>
-Open questions: <assumptions>
-What is the simplest way to meet the goal? What must the user decide before further edits?
+Observations: <conditions and actual consequences>
+Assess the design instead of proposing a fix for each example.
+Which added responsibility, if any, explains the recurring failures?
+Can the design remove or narrow it, reuse existing behavior or refuse safely and still meet the goal?
+What is the simplest option? What must the user decide before further edits?
 ```
 
 ## Report and act
