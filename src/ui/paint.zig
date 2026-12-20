@@ -10,7 +10,6 @@ const role = @import("role.zig");
 const testing = @import("testing.zig");
 
 pub const frame_ms = 16;
-pub const command_marker = "$ ";
 
 const segment_length: usize = 6;
 const segment_growth_delay_ticks: u64 = 31;
@@ -48,15 +47,12 @@ pub const NoticeStyle = struct {
 
 pub const separator = " \u{00B7} ";
 
-pub const continuation_marker = "↪ ";
-
 const Row = struct { end: usize, next: usize };
 
 const Overwide = enum { keep, drop };
 
 const BoxRow = struct {
     content: []const u8,
-    marker: []const u8 = "",
     role: role.Name = .text,
 };
 
@@ -150,66 +146,60 @@ pub const Metadata = struct {
 const BoxLines = struct {
     lines: std.mem.SplitIterator(u8, .scalar),
     offset: usize = 0,
-    input: ?Box.Input,
 
     const Line = struct {
         text: []const u8,
         offset: usize,
-        lead: ?[]const u8,
     };
 
     fn init(body: *const Box) BoxLines {
-        return .{
-            .lines = std.mem.splitScalar(u8, body.text, '\n'),
-            .input = body.input,
-        };
+        return .{ .lines = std.mem.splitScalar(u8, body.text, '\n') };
     }
 
     fn next(self: *BoxLines) ?Line {
         const source = self.lines.next() orelse return null;
         const offset = self.offset;
         self.offset += source.len + 1;
-        return .{ .text = lineText(source), .offset = offset, .lead = self.lead(offset) };
-    }
-
-    fn lead(self: *const BoxLines, offset: usize) ?[]const u8 {
-        const input = self.input orelse return null;
-        if (offset < input.start or offset > input.end) return null;
-        if (offset > input.start) return input_indent;
-        return switch (input.kind) {
-            .command => command_marker,
-            .prompt => input_indent,
-        };
+        return .{ .text = lineText(source), .offset = offset };
     }
 };
 
-const input_indent = "  ";
-
 const BoxWrap = struct {
     iterator: terminal.width.Wrapper,
-    lead: []const u8,
-    marker: []const u8,
 
-    const Shown = struct { marker: []const u8, text: []const u8 };
+    const Shown = struct { text: []const u8 };
 
     fn init(line: *const BoxLines.Line, room: usize) BoxWrap {
-        const lead = terminal.width.truncate(line.lead orelse "", room -| 1);
-        const lead_columns = terminal.width.ofText(lead);
-        return .{
-            .iterator = terminal.width.wrapper(line.text, room - lead_columns),
-            .lead = lead,
-            .marker = terminal.width.truncate(continuation_marker, lead_columns),
-        };
+        return .{ .iterator = terminal.width.wrapper(line.text, room) };
     }
 
     fn next(self: *BoxWrap) ?Shown {
         const span = self.iterator.nextSpan() orelse return null;
-        return .{
-            .marker = if (span.start == 0) self.lead else self.marker,
-            .text = terminal.width.rowText(self.iterator.text[span.start..span.end]),
-        };
+        return .{ .text = terminal.width.rowText(self.iterator.text[span.start..span.end]) };
     }
 };
+
+fn inputContains(body: *const Box, offset: usize) bool {
+    const input = body.input.?;
+    if (offset < input.start or offset > input.end) return false;
+    if (offset < input.end) return true;
+    return input.start == input.end or body.text[input.end - 1] == '\n';
+}
+
+fn inputLastOffset(body: *const Box) usize {
+    const input = body.input.?;
+    const text = body.text[input.start..input.end];
+    if (text.len == 0 or text[text.len - 1] == '\n') return input.end;
+    const newline = std.mem.lastIndexOfScalar(u8, text, '\n') orelse return input.start;
+    return input.start + newline + 1;
+}
+
+fn inputFence(kind: Box.Input.Kind) []const u8 {
+    return switch (kind) {
+        .command => "```bash",
+        .prompt => "```text",
+    };
+}
 
 pub const Activity = struct {
     tick: u64,
@@ -378,10 +368,19 @@ pub fn packRow(line: []const u8, room: usize, overwide: Overwide) Row {
 
 pub fn boxRows(body: *const Box, columns: usize) usize {
     var count: usize = if (body.padded) 2 else 0;
+    const has_input = body.input != null;
+    const last_input = if (has_input) inputLastOffset(body) else 0;
     var lines = BoxLines.init(body);
     while (lines.next()) |line| {
         if (line.offset == 0 and body.metadata != null) {
             count += 1;
+            continue;
+        }
+        if (has_input and inputContains(body, line.offset)) {
+            if (line.offset == body.input.?.start) count += 1;
+            const raw: Raw = .{ .text = line.text, .role = .code };
+            count += raw.rows(columns);
+            if (line.offset == last_input) count += 1;
             continue;
         }
         var wrap = BoxWrap.init(&line, columns);
@@ -592,6 +591,8 @@ pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void
     if (body.padded) try boxEdge(placement, &line, name);
     const plain = body.metadata != null;
     const base_role: role.Name = if (plain) .muted else name;
+    const has_input = body.input != null;
+    const last_input = if (has_input) inputLastOffset(body) else 0;
     var lines = BoxLines.init(body);
     while (lines.next()) |source| {
         if (source.offset == 0) {
@@ -600,12 +601,19 @@ pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void
                 continue;
             }
         }
+        if (has_input and inputContains(body, source.offset)) {
+            const input = body.input.?;
+            if (source.offset == input.start)
+                try inputFenceRow(placement, &line, inputFence(input.kind));
+            try inputRawRow(placement, &line, source.text);
+            if (source.offset == last_input) try inputFenceRow(placement, &line, "```");
+            continue;
+        }
         var wrap = BoxWrap.init(&source, placement.columns);
         while (wrap.next()) |shown| {
             try boxRow(placement, &line, &.{
                 .content = shown.text,
-                .marker = shown.marker,
-                .role = if (plain or source.lead != null) .muted else base_role,
+                .role = if (plain) .muted else base_role,
             });
         }
     }
@@ -626,10 +634,29 @@ fn boxRow(placement: *const Placement, line: *usize, row: *const BoxRow) !void {
     if (!placement.begin(line.*)) return;
     const sink = placement.sink;
     try role.apply(sink, row.role);
-    try sink.text(row.marker);
-    const room = placement.columns - terminal.width.ofText(row.marker);
-    try sink.text(terminal.width.truncate(row.content, room));
+    try sink.text(terminal.width.truncate(row.content, placement.columns));
     try sink.spaces(placement.columns -| sink.columns_written);
+    try attribute.apply(sink, .reset);
+    placement.end(line.*);
+}
+
+fn inputRawRow(placement: *const Placement, line: *usize, text: []const u8) !void {
+    const raw: Raw = .{ .text = text, .role = .code };
+    const count = raw.rows(placement.columns);
+    var native = placement.*;
+    native.base = line.*;
+    try raw.render(&native);
+    line.* += count;
+}
+
+fn inputFenceRow(placement: *const Placement, line: *usize, text: []const u8) !void {
+    defer line.* += 1;
+    if (!placement.begin(line.*)) return;
+    const sink = placement.sink;
+    const content = cut(text, placement.columns);
+    try role.apply(sink, .muted);
+    try sink.text(content.kept);
+    try content.writeEllipsis(sink);
     try attribute.apply(sink, .reset);
     placement.end(line.*);
 }
@@ -915,7 +942,44 @@ fn trackLength(maybe_progress_age_ticks: ?u64, columns: usize) usize {
     return length_base + @as(usize, @intCast(@min(growth_steps, growth_max)));
 }
 
-test "the command gutter narrows with the row and keeps one column for text" {
+fn expectToolRows(body: *const Box, columns: usize, expected: []const []const u8) !void {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    rig.init(gpa);
+    defer rig.deinit();
+    const placement = try rig.begin(&.{ .columns = columns, .rows = 100 });
+    try box(&placement, .text, body);
+    const painted = try rig.painted();
+    var emulator = try terminal.testing.Emulator.init(gpa, columns);
+    defer emulator.deinit();
+    emulator.resize(100);
+    try emulator.feed(painted);
+    try std.testing.expectEqual(expected.len + 1, emulator.document.items.len);
+    for (expected, 0..) |expected_row, index| {
+        const actual = try terminal.testing.plainText(
+            gpa,
+            emulator.document.items[index + 1].items,
+        );
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected_row, actual);
+    }
+    try std.testing.expectEqual(expected.len + 1, boxRows(body, columns));
+    try std.testing.expectEqual(expected.len + 1, placement.sink.composed());
+    try testing.expectHides(painted, &.{ "↪", "$ " });
+}
+
+test "tool input uses a fenced native block without a synthetic gutter" {
+    const identity = "Tool: bash (complete)";
+    const command = "abcdefghijkl";
+    const body: Box = .{
+        .text = identity ++ "\n" ++ command,
+        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
+        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
+    };
+    try expectToolRows(&body, 8, &.{ "```bash", "abcdefgh", "ijkl", "```" });
+}
+
+test "tool input keeps native rows and fences at narrow widths" {
     const identity = "Tool: bash (complete)";
     const command = "ab\ncd";
     const body: Box = .{
@@ -923,28 +987,12 @@ test "the command gutter narrows with the row and keeps one column for text" {
         .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
         .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
     };
-    const cases = [_]struct { columns: usize, rows: []const []const u8 }{
-        .{ .columns = 3, .rows = &.{ "$ a", "↪ b", "  c", "↪ d" } },
-        .{ .columns = 2, .rows = &.{ "$a", "↪b", " c", "↪d" } },
-        .{ .columns = 1, .rows = &.{ "a", "b", "c", "d" } },
-    };
-    for (cases) |case| {
-        var rig: testing.Rig = undefined;
-        rig.init(std.testing.allocator);
-        defer rig.deinit();
-        const placement = try rig.begin(&.{ .columns = case.columns, .rows = 100 });
-        try box(&placement, .text, &body);
-        var lines = std.mem.splitSequence(u8, try rig.plain(), "\r\n");
-        _ = lines.next().?;
-        for (case.rows) |expected| {
-            try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, lines.next().?, " "));
-        }
-        try std.testing.expect(lines.next() == null);
-        try std.testing.expectEqual(case.rows.len + 1, boxRows(&body, case.columns));
-    }
+    try expectToolRows(&body, 3, &.{ "``…", "ab", "cd", "```" });
+    try expectToolRows(&body, 2, &.{ "`…", "ab", "cd", "`…" });
+    try expectToolRows(&body, 1, &.{ "…", "a", "b", "c", "d", "…" });
 }
 
-test "a command row starts in the gutter, and a detail row starts at the edge" {
+test "command input keeps multiline source and following error rows" {
     const identity = "Tool: bash (complete)";
     const command = "git diff --check -- paint.zig\n  echo short";
     const body: Box = .{
@@ -952,29 +1000,18 @@ test "a command row starts in the gutter, and a detail row starts at the edge" {
         .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
         .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
     };
-    var rig: testing.Rig = undefined;
-    rig.init(std.testing.allocator);
-    defer rig.deinit();
-    const placement = try rig.begin(&.{ .columns = 20, .rows = 10 });
-    try box(&placement, .text, &body);
-    var lines = std.mem.splitSequence(u8, try rig.plain(), "\r\n");
-    _ = lines.next().?;
-    for ([_][]const u8{
-        "$ git diff --check",
-        "↪ -- paint.zig",
-        "    echo short",
-        "Error: Drinky could",
+    try expectToolRows(&body, 20, &.{
+        "```bash",
+        "git diff --check -- ",
+        "paint.zig",
+        "  echo short",
+        "```",
+        "Error: Drinky could ",
         "not run the command.",
-    }) |expected| {
-        try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, lines.next().?, " "));
-    }
-    try std.testing.expect(lines.next() == null);
-    try std.testing.expectEqual(@as(usize, 6), boxRows(&body, 20));
-    const muted = comptime role.sequence(.muted);
-    try testing.expectShows(try rig.painted(), &.{ muted ++ "$ git", muted ++ "↪ -- paint" });
+    });
 }
 
-test "a prompt row starts in the gutter without a marker and wraps with the command marker" {
+test "prompt input uses a text fence and native rows" {
     const identity = "Tool: subagent (complete)";
     const prompt = "Review the stop of the group.\nChange no files.";
     const body: Box = .{
@@ -986,23 +1023,51 @@ test "a prompt row starts in the gutter without a marker and wraps with the comm
             .kind = .prompt,
         },
     };
-    var rig: testing.Rig = undefined;
-    rig.init(std.testing.allocator);
-    defer rig.deinit();
-    const placement = try rig.begin(&.{ .columns = 20, .rows = 10 });
-    try box(&placement, .text, &body);
-    var lines = std.mem.splitSequence(u8, try rig.plain(), "\r\n");
-    _ = lines.next().?;
-    for ([_][]const u8{
-        "  Review the stop of",
-        "↪ the group.",
-        "  Change no files.",
-    }) |expected| {
-        try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, lines.next().?, " "));
-    }
-    try std.testing.expect(lines.next() == null);
-    const muted = comptime role.sequence(.muted);
-    try testing.expectShows(try rig.painted(), &.{ muted ++ "  Review", muted ++ "↪ the" });
+    try expectToolRows(&body, 20, &.{
+        "```text",
+        "Review the stop of t",
+        "he group.",
+        "Change no files.",
+        "```",
+    });
+}
+
+test "empty, tabbed, and Unicode tool input keep native rows" {
+    const identity = "Tool: bash (complete)";
+    const empty: Box = .{
+        .text = identity ++ "\n",
+        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
+        .input = .{ .start = identity.len + 1, .end = identity.len + 1 },
+    };
+    try expectToolRows(&empty, 20, &.{ "```bash", "", "```" });
+
+    const prompt_identity = "Tool: subagent (complete)";
+    const empty_prompt: Box = .{
+        .text = prompt_identity ++ "\n",
+        .metadata = .{ .identity = .{ .end = prompt_identity.len, .role = .success } },
+        .input = .{
+            .start = prompt_identity.len + 1,
+            .end = prompt_identity.len + 1,
+            .kind = .prompt,
+        },
+    };
+    try expectToolRows(&empty_prompt, 20, &.{ "```text", "", "```" });
+
+    const command = "a\tb\n你";
+    const unicode: Box = .{
+        .text = identity ++ "\n" ++ command,
+        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
+        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
+    };
+    try expectToolRows(&unicode, 20, &.{ "```bash", "a       b", "你", "```" });
+
+    const wide = "你x = 1;";
+    const narrow: Box = .{
+        .text = identity ++ "\n" ++ wide,
+        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
+        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + wide.len },
+    };
+    try expectToolRows(&narrow, 4, &.{ "```…", "你x ", "= 1;", "```" });
 }
 
 test "box rows preserve message whitespace, and padding adds a full-width role row on each side" {

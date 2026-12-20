@@ -39,6 +39,7 @@ const Counter = struct {
 
     fn source(_: *Counter, _: usize) void {}
     fn begin(_: *Counter) void {}
+    fn nativeRow(_: *Counter, _: bool) void {}
     fn span(_: *Counter, _: *const paint.Look, _: []const u8) !void {}
     fn end(self: *Counter) void {
         self.count += 1;
@@ -56,6 +57,7 @@ const SourceAtRow = struct {
     }
 
     fn begin(_: *SourceAtRow) void {}
+    fn nativeRow(_: *SourceAtRow, _: bool) void {}
     fn span(_: *SourceAtRow, _: *const paint.Look, _: []const u8) !void {}
     fn end(self: *SourceAtRow) void {
         if (self.row <= self.target) self.result = self.source_offset;
@@ -73,6 +75,7 @@ const RowAtSource = struct {
     }
 
     fn begin(_: *RowAtSource) void {}
+    fn nativeRow(_: *RowAtSource, _: bool) void {}
     fn span(_: *RowAtSource, _: *const paint.Look, _: []const u8) !void {}
     fn end(self: *RowAtSource) void {
         self.row += 1;
@@ -89,6 +92,10 @@ const Painter = struct {
 
     fn begin(self: *Painter) void {
         self.hidden = !self.placement.begin(self.line);
+    }
+
+    fn nativeRow(self: *Painter, continued: bool) void {
+        if (!self.hidden) self.placement.sink.nativeRow(continued);
     }
 
     fn span(self: *Painter, look: *const paint.Look, bytes: []const u8) !void {
@@ -305,10 +312,7 @@ const Prefix = struct {
     indent: []const u8 = "",
     marker: []const u8 = "",
     look: paint.Look = .{},
-    continuation: []const u8 = "",
 };
-
-const code_prefix: Prefix = .{ .marker = "  ", .continuation = paint.continuation_marker };
 
 const PlainRow = struct {
     columns: usize,
@@ -437,11 +441,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
                     .bytes = block.line,
                 });
             },
-            .fence_line => {
-                var flow = Flow(Emitter).init(emitter, columns, &code_prefix);
-                try flow.write(&code_look, block.line);
-                try flow.finish();
-            },
+            .fence_line => try nativeRows(Emitter, emitter, &code_look, block.line, columns),
             .blank => {
                 emitter.begin();
                 emitter.end();
@@ -591,10 +591,6 @@ fn Flow(comptime Emitter: type) type {
         fn init(emitter: *Emitter, columns: usize, prefix: *const Prefix) @This() {
             var shown = prefix.*;
             shown.marker = terminal.width.truncate(prefix.marker, prefixRoom(columns));
-            shown.continuation = terminal.width.truncate(
-                prefix.continuation,
-                terminal.width.ofText(shown.marker),
-            );
             const left = prefixRoom(columns) -| terminal.width.ofText(shown.marker);
             shown.indent = terminal.width.truncate(prefix.indent, left);
             return .{
@@ -615,9 +611,7 @@ fn Flow(comptime Emitter: type) type {
                         continue;
                     }
                     const cut = terminal.width.truncate(rest, room);
-                    const fits = cut.len > 0 and terminal.width.ofText(cut) <= room;
-                    const keeps_indentation = fits and self.prefix.continuation.len > 0;
-                    if (self.row.used > 0 and !keeps_indentation) {
+                    if (self.row.used > 0) {
                         self.row.reset();
                         continue;
                     }
@@ -665,9 +659,6 @@ fn Flow(comptime Emitter: type) type {
 
         fn nextLead(self: *const @This()) Lead {
             if (self.first) return .{ .marker = self.prefix.marker, .look = self.prefix.look };
-            if (self.prefix.continuation.len > 0) {
-                return .{ .marker = self.prefix.continuation, .look = muted_look };
-            }
             return .{ .marker = blank(terminal.width.ofText(self.prefix.marker)), .look = .{} };
         }
 
@@ -685,6 +676,22 @@ fn prefixRoom(columns: usize) usize {
 
 fn prefixColumns(prefix: *const Prefix) usize {
     return terminal.width.ofText(prefix.indent) + terminal.width.ofText(prefix.marker);
+}
+
+fn nativeRows(
+    comptime Emitter: type,
+    emitter: *Emitter,
+    look: *const paint.Look,
+    text: []const u8,
+    columns: usize,
+) !void {
+    var iterator = terminal.width.NativeRows.init(text, columns);
+    while (iterator.next()) |row| {
+        emitter.begin();
+        emitter.nativeRow(row.continued);
+        try emitter.span(look, row.text);
+        emitter.end();
+    }
 }
 
 fn plainRow(comptime Emitter: type, emitter: *Emitter, row: *const PlainRow) !void {
@@ -737,9 +744,10 @@ test "markdown renders exactly the rows it counts" {
     }) |text| {
         for ([_]usize{ 72, 40, 16, 10, 9, 3, 2, 1 }) |columns| {
             for ([_]?role.Name{ null, .muted }) |tint| {
-                const bytes = try painted(gpa, text, columns, tint, 0);
-                defer gpa.free(bytes);
-                try std.testing.expectEqual(rows(text, columns), testing.paintedRows(bytes));
+                try std.testing.expectEqual(
+                    rows(text, columns),
+                    try composedRowCount(gpa, text, columns, tint),
+                );
             }
         }
     }
@@ -880,6 +888,30 @@ fn frameBody(bytes: []const u8) []const u8 {
     return bytes[terminal.escape.sync_set.len .. bytes.len - terminal.escape.sync_reset.len];
 }
 
+fn emulated(gpa: std.mem.Allocator, bytes: []const u8, columns: usize) !terminal.testing.Emulator {
+    var emulator = try terminal.testing.Emulator.init(gpa, columns);
+    errdefer emulator.deinit();
+    emulator.resize(2000);
+    try emulator.feed(bytes);
+    return emulator;
+}
+
+fn expectPaintedRows(
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    columns: usize,
+    expected: []const []const u8,
+) !void {
+    var emulator = try emulated(gpa, bytes, columns);
+    defer emulator.deinit();
+    try std.testing.expectEqual(expected.len, emulator.document.items.len);
+    for (expected, emulator.document.items) |expected_row, actual_row| {
+        const actual = try terminal.testing.plainText(gpa, actual_row.items);
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected_row, actual);
+    }
+}
+
 fn expectPlainRows(
     gpa: std.mem.Allocator,
     text: []const u8,
@@ -888,11 +920,27 @@ fn expectPlainRows(
 ) !void {
     const bytes = try painted(gpa, text, columns, null, 0);
     defer gpa.free(bytes);
-    const body = try terminal.testing.plainText(gpa, frameBody(bytes));
-    defer gpa.free(body);
-    var actual = std.mem.splitSequence(u8, body, "\r\n");
-    for (expected) |row| try std.testing.expectEqualStrings(row, actual.next() orelse "");
-    try std.testing.expect(actual.next() == null);
+    try expectPaintedRows(gpa, bytes, columns, expected);
+}
+
+fn paintedRowCount(gpa: std.mem.Allocator, bytes: []const u8, columns: usize) !usize {
+    var emulator = try emulated(gpa, bytes, columns);
+    defer emulator.deinit();
+    return emulator.document.items.len;
+}
+
+fn composedRowCount(
+    gpa: std.mem.Allocator,
+    text: []const u8,
+    columns: usize,
+    tint: ?role.Name,
+) !usize {
+    var rig: testing.Rig = undefined;
+    rig.init(gpa);
+    defer rig.deinit();
+    const placement = try rig.begin(&.{ .columns = columns, .rows = 2000 });
+    try render(&placement, tint, text);
+    return placement.sink.composed();
 }
 
 test "markdown windows emit exactly their bounded row slice" {
@@ -901,6 +949,9 @@ test "markdown windows emit exactly their bounded row slice" {
         const total = rows(sample, columns);
         const full = try painted(gpa, sample, columns, null, 0);
         defer gpa.free(full);
+        var full_rows = try emulated(gpa, full, columns);
+        defer full_rows.deinit();
+        try std.testing.expectEqual(total, full_rows.document.items.len);
         for ([_]usize{ 0, 1, @divFloor(total, 2) }) |skip| {
             if (skip >= total) continue;
             for ([_]usize{ 1, 3 }) |rows_max| {
@@ -911,15 +962,22 @@ test "markdown windows emit exactly their bounded row slice" {
                 });
                 defer gpa.free(bytes);
                 const expected_count = @min(rows_max, total - skip);
-                try std.testing.expectEqual(expected_count, testing.paintedRows(bytes));
-
-                var expected = std.mem.splitSequence(u8, frameBody(full), "\r\n");
-                for (0..skip) |_| _ = expected.next().?;
-                var actual = std.mem.splitSequence(u8, frameBody(bytes), "\r\n");
-                for (0..expected_count) |_| {
-                    try std.testing.expectEqualStrings(expected.next().?, actual.next().?);
+                var actual_rows = try emulated(gpa, bytes, columns);
+                defer actual_rows.deinit();
+                try std.testing.expectEqual(expected_count, actual_rows.document.items.len);
+                for (0..expected_count) |index| {
+                    const expected_row = try terminal.testing.plainText(
+                        gpa,
+                        full_rows.document.items[skip + index].items,
+                    );
+                    defer gpa.free(expected_row);
+                    const actual_row = try terminal.testing.plainText(
+                        gpa,
+                        actual_rows.document.items[index].items,
+                    );
+                    defer gpa.free(actual_row);
+                    try std.testing.expectEqualStrings(expected_row, actual_row);
                 }
-                try std.testing.expect(actual.next() == null);
             }
         }
     }
@@ -988,9 +1046,7 @@ test "markdown paints each element in its own role" {
     try std.testing.expect(std.mem.findScalar(u8, bytes, '#') == null);
     try testing.expectShows(bytes, &.{heading ++ "Heading three"});
     try testing.expectShows(bytes, &.{heading ++ "\x1b[1mtwo"});
-    try testing.expectShows(bytes, &.{code});
-    try testing.expectShows(bytes, &.{"  " ++ code});
-    try testing.expectShows(bytes, &.{"const answer = 42;"});
+    try testing.expectShows(bytes, &.{code ++ "const answer = 42;"});
     try testing.expectShows(bytes, &.{muted ++ "```zig"});
     try testing.expectShows(bytes, &.{accent ++ "- "});
     try testing.expectShows(bytes, &.{muted ++ "\x1b[3ma quoted"});
@@ -1170,7 +1226,22 @@ test "a cell wraps at a look boundary when the column fills" {
     });
 }
 
-test "a code line wraps between words, cuts an overlong word, and marks each continuation row" {
+test "fenced code uses native rows without a continuation gutter" {
+    const gpa = std.testing.allocator;
+    const text = "```sh\nabcdefghijkl\n```";
+    try expectPlainRows(gpa, text, 8, &.{
+        "```sh",
+        "abcdefgh",
+        "ijkl",
+        "```",
+    });
+    try std.testing.expectEqual(rows(text, 8), try composedRowCount(gpa, text, 8, null));
+    const bytes = try painted(gpa, text, 8, null, 0);
+    defer gpa.free(bytes);
+    try testing.expectHides(bytes, &.{"↪"});
+}
+
+test "a code line uses native rows without continuation marks" {
     const gpa = std.testing.allocator;
     const text =
         \\```sh
@@ -1180,47 +1251,50 @@ test "a code line wraps between words, cuts an overlong word, and marks each con
     ;
     try expectPlainRows(gpa, text, 24, &.{
         "```sh",
-        "  fm respond",
-        "↪ --instructions \"Write",
-        "↪ at most six bullet",
-        "↪ points.\"",
-        "      return",
-        "↪ a_very_long_identifier",
-        "↪ _name;",
+        "fm respond --instruction",
+        "s \"Write at most six bul",
+        "let points.\"",
+        "    return a_very_long_i",
+        "dentifier_name;",
         "```",
     });
 
     const bytes = try painted(gpa, text, 24, null, 0);
     defer gpa.free(bytes);
-    try testing.expectShows(bytes, &.{comptime role.sequence(.muted) ++ "↪ "});
+    try testing.expectHides(bytes, &.{"↪"});
 }
 
-test "the first row of an indented code line holds code and no continuation mark" {
+test "indented code lines retain their source whitespace" {
     const gpa = std.testing.allocator;
     try expectPlainRows(gpa, "```\n    a_very_long_identifier_name;\n```", 24, &.{
         "```",
-        "      a_very_long_identi",
-        "↪ fier_name;",
+        "    a_very_long_identifi",
+        "er_name;",
         "```",
     });
     try expectPlainRows(gpa, "```\n            xyz abc\n```", 8, &.{
         "```",
-        "  xyz",
-        "↪ abc",
+        "        ",
+        "    xyz ",
+        "abc",
+        "```",
+    });
+    try expectPlainRows(gpa, "```\na\tb\n你\n```", 20, &.{
+        "```",
+        "a       b",
+        "你",
         "```",
     });
 }
 
-test "a narrow code block marks a fence cut, shrinks its code marks, and keeps a wide glyph whole" {
+test "a narrow code block cuts fences and keeps native Unicode rows" {
     const gpa = std.testing.allocator;
-    try expectPlainRows(gpa, "```zig\na\n```", 3, &.{ "``…", "  a", "```" });
-    try expectPlainRows(gpa, "```\nab c\n```", 2, &.{ "`…", " a", "↪b", "↪c", "`…" });
+    try expectPlainRows(gpa, "```zig\na\n```", 3, &.{ "``…", "a", "```" });
+    try expectPlainRows(gpa, "```\nab c\n```", 2, &.{ "`…", "ab", " c", "`…" });
     try expectPlainRows(gpa, "```zig\n你x = 1;\n```", 4, &.{
         "```…",
-        "  你",
-        "↪ x",
-        "↪ =",
-        "↪ 1;",
+        "你x ",
+        "= 1;",
         "```",
     });
 }
@@ -1393,7 +1467,7 @@ test "a row never ends on the blank it breaks at" {
     try expectPlainRows(gpa, "- ", 20, &.{"-"});
     try expectPlainRows(gpa, "-   ", 20, &.{"-"});
     try expectPlainRows(gpa, "  - deep\n  - ", 20, &.{ "    - deep", "    -" });
-    try expectPlainRows(gpa, "```\n\ncode\n\n```", 20, &.{ "```", "", "  code", "", "```" });
+    try expectPlainRows(gpa, "```\n\ncode\n\n```", 20, &.{ "```", "", "code", "", "```" });
 }
 
 test "a word that crosses a look boundary breaks at the boundary" {
@@ -1406,7 +1480,7 @@ test "a styled wide glyph wraps rather than degrading" {
     const bytes = try painted(gpa, "abc**你**", 4, null, 0);
     defer gpa.free(bytes);
 
-    try std.testing.expectEqual(@as(usize, 2), testing.paintedRows(bytes));
+    try std.testing.expectEqual(@as(usize, 2), try paintedRowCount(gpa, bytes, 4));
     try testing.expectShows(bytes, &.{"你"});
     try testing.expectHides(bytes, &.{"�"});
 }
@@ -1666,7 +1740,7 @@ test "a wrapped link closes on each of its rows" {
     defer gpa.free(bytes);
 
     const opens = std.mem.count(u8, bytes, "\x1b]8;;https://example.com/a\x1b\\");
-    try std.testing.expectEqual(testing.paintedRows(bytes), opens);
+    try std.testing.expectEqual(try paintedRowCount(gpa, bytes, 10), opens);
     try std.testing.expectEqual(opens, std.mem.count(u8, bytes, terminal.escape.link_reset));
 }
 
@@ -1711,7 +1785,7 @@ test "a heading with no body paints an empty row" {
 
     const bytes = try painted(gpa, "######", 20, null, 0);
     defer gpa.free(bytes);
-    try std.testing.expectEqual(@as(usize, 1), testing.paintedRows(bytes));
+    try std.testing.expectEqual(@as(usize, 1), try paintedRowCount(gpa, bytes, 20));
     try std.testing.expect(std.mem.findScalar(u8, bytes, '#') == null);
 }
 
@@ -1745,7 +1819,10 @@ test "a line of unmatched brackets renders the rows it counts" {
 
     const bytes = try painted(gpa, text.items, 80, null, 0);
     defer gpa.free(bytes);
-    try std.testing.expectEqual(rows(text.items, 80), testing.paintedRows(bytes));
+    try std.testing.expectEqual(
+        rows(text.items, 80),
+        try composedRowCount(gpa, text.items, 80, null),
+    );
     try testing.expectShows(bytes, &.{"[[["});
 }
 
@@ -1815,10 +1892,7 @@ test "markdown holds row parity over arbitrary marker soup" {
             rig.view.forget();
             const placement = try rig.begin(&.{ .columns = columns, .rows = 2000 });
             try render(&placement, null, text.items);
-            try std.testing.expectEqual(
-                rows(text.items, columns),
-                testing.paintedRows(try rig.painted()),
-            );
+            try std.testing.expectEqual(rows(text.items, columns), placement.sink.composed());
         }
     }
 }
@@ -1830,6 +1904,6 @@ test "a clipped markdown block shows its bottom rows" {
     const bytes = try painted(gpa, sample, columns, null, total - 4);
     defer gpa.free(bytes);
 
-    try std.testing.expectEqual(@as(usize, 4), testing.paintedRows(bytes));
+    try std.testing.expectEqual(@as(usize, 4), try paintedRowCount(gpa, bytes, columns));
     try testing.expectHides(bytes, &.{"Heading one"});
 }

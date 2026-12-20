@@ -749,19 +749,51 @@ fn rendered(gpa: std.mem.Allocator, block: *Block, columns: usize, skip: usize) 
     return gpa.dupe(u8, try rig.painted());
 }
 
-fn composedRows(gpa: std.mem.Allocator, block: *Block, columns: usize) !usize {
+fn composedRowsAt(
+    gpa: std.mem.Allocator,
+    block: *Block,
+    columns: usize,
+    skip: usize,
+) !usize {
     var rig: testing.Rig = undefined;
     rig.init(gpa);
     defer rig.deinit();
-    const placement = try rig.begin(&.{ .columns = columns, .rows = 100, .pages = 8 });
+    const placement = try rig.begin(&.{
+        .columns = columns,
+        .rows = 100,
+        .pages = 8,
+        .skip = skip,
+    });
     try block.render(gpa, &placement);
     return placement.sink.composed();
+}
+
+fn composedRows(gpa: std.mem.Allocator, block: *Block, columns: usize) !usize {
+    return composedRowsAt(gpa, block, columns, 0);
 }
 
 fn renderedRows(gpa: std.mem.Allocator, block: *Block, columns: usize, skip: usize) !usize {
     const painted = try rendered(gpa, block, columns, skip);
     defer gpa.free(painted);
     return testing.paintedRows(painted);
+}
+
+fn emulated(
+    gpa: std.mem.Allocator,
+    painted: []const u8,
+    columns: usize,
+) !terminal.testing.Emulator {
+    var emulator = try terminal.testing.Emulator.init(gpa, columns);
+    errdefer emulator.deinit();
+    emulator.resize(1000);
+    try emulator.feed(painted);
+    return emulator;
+}
+
+fn emulatedRows(gpa: std.mem.Allocator, painted: []const u8, columns: usize) !usize {
+    var emulator = try emulated(gpa, painted, columns);
+    defer emulator.deinit();
+    return emulator.document.items.len;
 }
 
 test "a streamed block drops the blank rows it ends on in the formatted and the raw view" {
@@ -850,7 +882,7 @@ test "user messages preserve blank lines and indentation in a padded purple box"
     }
 }
 
-test "command ranges keep the gutter and every detail through wrapping replay and clipping" {
+test "command ranges keep native input and every detail through replay and clipping" {
     const gpa = std.testing.allocator;
     const command = "git diff --check\n  你好👩‍💻 tail\n\nError: command text\nlast-line\n";
     const detail = "Error: Drinky could not run the command because of error AccessDenied.";
@@ -872,48 +904,55 @@ test "command ranges keep the gutter and every detail through wrapping replay an
         defer block.deinit(gpa);
         for ([_]usize{ 100, 40, 37, 36, 25, 24, 9, 1 }) |columns| {
             const expected_rows = block.rows(columns);
-            const command_rows = expected_rows - 1 - terminal.width.rows(detail, columns);
-            try std.testing.expect(command_rows >= std.mem.count(u8, command, "\n") + 1);
+            try std.testing.expectEqual(expected_rows, try composedRows(gpa, &block, columns));
             const painted = try rendered(gpa, &block, columns, 0);
             defer gpa.free(painted);
-            try std.testing.expectEqual(expected_rows, testing.paintedRows(painted));
-            var styled = std.mem.splitSequence(u8, painted, "\r\n");
-            _ = styled.next().?;
-            while (styled.next()) |row|
-                try testing.expectShows(row, &.{"\x1b[2;39m"});
             const plain = try terminal.testing.plainText(gpa, painted);
             defer gpa.free(plain);
-            var lines = std.mem.splitSequence(u8, plain, "\r\n");
-            const header = lines.next().?;
-            if (columns == 37) try testing.expectHides(header, &.{"File:"});
-            var restored_error: std.ArrayList(u8) = .empty;
-            defer restored_error.deinit(gpa);
-            var index: usize = 0;
-            while (lines.next()) |row| : (index += 1) {
-                try std.testing.expect(terminal.width.ofText(row) <= columns);
-                if (index < command_rows) continue;
-                for (row) |byte|
-                    if (byte != ' ') try restored_error.append(gpa, byte);
+            const header_end = std.mem.find(u8, plain, "\r\n") orelse plain.len;
+            if (columns == 37) try testing.expectHides(plain[0..header_end], &.{"File:"});
+            var compact: std.ArrayList(u8) = .empty;
+            defer compact.deinit(gpa);
+            for (plain) |byte| {
+                if (byte != ' ' and byte != '\r' and byte != '\n' and byte != '\t')
+                    try compact.append(gpa, byte);
             }
-            try std.testing.expectEqualStrings(
+            try std.testing.expect(std.mem.endsWith(
+                u8,
+                compact.items,
                 "Error:DrinkycouldnotrunthecommandbecauseoferrorAccessDenied.",
-                restored_error.items,
-            );
+            ));
+            try testing.expectHides(painted, &.{ "↪", "$ " });
             if (columns == 100) {
+                const muted = comptime role.sequence(.muted);
+                const code = comptime role.sequence(.code);
                 try testing.expectShows(painted, &.{
-                    "\x1b[2;39m$ git diff --check",
-                    "\x1b[2;39m    你好👩‍💻 tail",
-                    "\x1b[2;39m  Error: command text",
-                    "\x1b[2;39m  last-line",
+                    muted ++ "```bash",
+                    code ++ "git diff --check",
+                    code ++ "  你好👩‍💻 tail",
+                    muted ++ "```",
                     "\x1b[0m\r\n\x1b[2;39mError: Drinky",
                 });
+            }
+            if (columns == 100 or columns == 1) {
+                var emulator = try emulated(gpa, painted, columns);
+                defer emulator.deinit();
+                try std.testing.expectEqual(expected_rows, emulator.document.items.len);
+                for (emulator.document.items) |row| {
+                    const shown = try terminal.testing.plainText(gpa, row.items);
+                    defer gpa.free(shown);
+                    try std.testing.expect(terminal.width.ofText(shown) <= columns);
+                }
             }
             const replayed = try rendered(gpa, &block, columns, 0);
             defer gpa.free(replayed);
             try std.testing.expectEqualStrings(painted, replayed);
             const clipped = try rendered(gpa, &block, columns, 2);
             defer gpa.free(clipped);
-            try std.testing.expectEqual(expected_rows - 2, testing.paintedRows(clipped));
+            try std.testing.expectEqual(
+                expected_rows - 2,
+                try composedRowsAt(gpa, &block, columns, 2),
+            );
             var fresh = try Block.init(gpa, &source);
             defer fresh.deinit(gpa);
             const clipped_fresh = try rendered(gpa, &fresh, columns, 2);
@@ -1046,7 +1085,7 @@ test "a block replays its rows until its text or its width changes" {
     const columns = 24;
     const first = try rendered(gpa, &block, columns, 0);
     defer gpa.free(first);
-    try std.testing.expectEqual(testing.paintedRows(first), block.rows(columns));
+    try std.testing.expectEqual(try emulatedRows(gpa, first, columns), block.rows(columns));
 
     const replayed = try rendered(gpa, &block, columns, 0);
     defer gpa.free(replayed);
@@ -1055,13 +1094,13 @@ test "a block replays its rows until its text or its width changes" {
     const narrow = try rendered(gpa, &block, 16, 0);
     defer gpa.free(narrow);
     try std.testing.expect(!std.mem.eql(u8, first, narrow));
-    try std.testing.expectEqual(testing.paintedRows(narrow), block.rows(16));
+    try std.testing.expectEqual(try emulatedRows(gpa, narrow, 16), block.rows(16));
 
     try block.appendText(gpa, "\n\nEpilogue\n");
     const grown = try rendered(gpa, &block, 16, 0);
     defer gpa.free(grown);
     try testing.expectShows(grown, &.{"Epilogue"});
-    try std.testing.expectEqual(testing.paintedRows(grown), block.rows(16));
+    try std.testing.expectEqual(try emulatedRows(gpa, grown, 16), block.rows(16));
 }
 
 test "a replayed block drops the rows that the clip hides" {

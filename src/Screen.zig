@@ -1004,7 +1004,7 @@ test "tool metadata removes whole segments after a call" {
         "a very long path with a · separator.zig · Lines: 120");
 }
 
-test "a completed verbose command keeps its source lines in the gutter" {
+test "a completed verbose command keeps original source lines in a bash fence" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -1025,23 +1025,38 @@ test "a completed verbose command keeps its source lines in the gutter" {
     try rig.apply(&.{ .tool_result = .{ .call = call, .output = output } });
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
-    const painted = try rig.paintPlain(48);
-    defer gpa.free(painted);
-    var rows = std.mem.splitSequence(u8, painted, "\r\n");
-    while (rows.next()) |row| {
+
+    rig.out.clearRetainingCapacity();
+    try rig.screen.paint(.{ .columns = 48, .rows = 24 }, rig.time, &no_caption);
+    var emulator = try terminal.testing.Emulator.init(gpa, 48);
+    defer emulator.deinit();
+    emulator.resize(24);
+    try emulator.feed(rig.out.written());
+    var index: usize = 0;
+    while (index < emulator.document.items.len) : (index += 1) {
+        const row = try terminal.testing.plainText(gpa, emulator.document.items[index].items);
+        defer gpa.free(row);
         if (std.mem.startsWith(u8, row, "Tool: bash (complete)")) break;
     } else return error.TestUnexpectedResult;
     const expected = [_][]const u8{
-        "$ cat <<'EOF'",
-        "    first",
+        "```bash",
+        "cat <<'EOF'",
+        "  first",
         "",
-        "  a long command line that must wrap and keep",
-        "↪ its final-word",
-        "  EOF",
+        "a long command line that must wrap and keep its ",
+        "final-word",
+        "EOF",
+        "```",
     };
-    for (expected) |line| {
-        try std.testing.expectEqualStrings(line, std.mem.trimEnd(u8, rows.next().?, " "));
+    for (expected) |expected_row| {
+        index += 1;
+        try std.testing.expect(index < emulator.document.items.len);
+        const actual = try terminal.testing.plainText(gpa, emulator.document.items[index].items);
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected_row, actual);
     }
+    try std.testing.expect(std.mem.find(u8, rig.out.written(), "↪") == null);
+    try std.testing.expect(std.mem.find(u8, rig.out.written(), "{\"command\"") == null);
 }
 
 test "a running tool uses the final call name instead of the streamed name" {
@@ -1458,8 +1473,7 @@ test "a tool call taller than the window keeps the scrollback while it runs and 
     var command_rows: usize = 0;
     for (emulator.document.items) |row| {
         const text = std.mem.trimEnd(u8, row.items, " ");
-        command_rows += @intFromBool(std.mem.startsWith(u8, text, "$ echo ") or
-            std.mem.startsWith(u8, text, "  echo "));
+        command_rows += @intFromBool(std.mem.startsWith(u8, text, "echo "));
     }
     try std.testing.expectEqual(@as(usize, 40), command_rows);
 }
@@ -2238,7 +2252,8 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     const done = try rig.paintPlain(80);
     defer gpa.free(done);
     try std.testing.expect(std.mem.find(u8, done, "Work: ") == null);
-    try testing.expectContains(done, "\r\n$ zig build");
+    try testing.expectContains(done, "\r\n```bash\r\nzig build\r\n```");
+    try std.testing.expect(std.mem.find(u8, done, "{\"command\"") == null);
 
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
@@ -2361,6 +2376,7 @@ test "a short command stays hidden until its result appears in verbose mode" {
         try testing.expectContains(complete, "Work: complete");
         try std.testing.expect(std.mem.find(u8, complete, "Print the text") == null);
         try std.testing.expect(std.mem.find(u8, complete, "$ echo") == null);
+        try std.testing.expect(std.mem.find(u8, complete, "```bash") == null);
         try std.testing.expect(std.mem.find(u8, complete, "Error:") == null);
 
         rig.screen.setVerbose(!rig.screen.verbose);
@@ -2370,10 +2386,10 @@ test "a short command stays hidden until its result appears in verbose mode" {
         try testing.expectContains(full, sentence);
         try std.testing.expect(std.mem.find(u8, full, "…") == null);
         try testing.expectContains(rig.out.written(), "\x1b[31m\x1b[2mTool: bash (failed)");
-        try testing.expectContains(rig.out.written(), "\x1b[2;39m$ echo");
+        try testing.expectContains(rig.out.written(), "\x1b[32mecho");
         try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[7m") == null);
         if (std.mem.find(u8, case.arguments, "Error:") != null)
-            try testing.expectContains(rig.out.written(), "\x1b[2;39m  Error: command text");
+            try testing.expectContains(rig.out.written(), "\x1b[32mError: command text");
         try testing.expectContains(rig.out.written(), "\x1b[0m\r\n\x1b[2;39mError: Drinky");
 
         rig.screen.setVerbose(!rig.screen.verbose);
@@ -2381,6 +2397,92 @@ test "a short command stays hidden until its result appears in verbose mode" {
         defer gpa.free(restored);
         try testing.expectContains(restored, "Work: complete");
         try std.testing.expect(std.mem.find(u8, restored, "$ echo") == null);
+        try std.testing.expect(std.mem.find(u8, restored, "```bash") == null);
+
+        rig.screen.setVerbose(true);
+        rig.screen.toggleRaw();
+        const raw = try rig.paintPlain(1000);
+        defer gpa.free(raw);
+        try testing.expectContains(raw, call.arguments);
+        try std.testing.expect(std.mem.find(u8, raw, "```bash") == null);
+    }
+}
+
+test "every subagent variant shows its original prompt in a text fence" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "subagent", "readonly_subagent", "isolated_subagent" }) |name| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        try rig.start("prompt");
+        const call: core.Tool.Call = .{
+            .id = "subagent",
+            .name = name,
+            .arguments = "{\"prompt\":\"Review only these changes:\\nChange no files.\"}",
+        };
+        try rig.apply(&.{ .tool_call_started = name });
+        try rig.apply(&.{ .tool_started = call });
+        try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{} } });
+        try rig.apply(&.committed);
+        try rig.end(&.{ .stopped = .complete });
+        const painted = try rig.paintPlain(100);
+        defer gpa.free(painted);
+        const identity = try gpa.print("Tool: {s} (complete)", .{name});
+        defer gpa.free(identity);
+        try testing.expectContains(painted, identity);
+        try testing.expectContains(
+            painted,
+            "```text\r\nReview only these changes:\r\nChange no files.\r\n```",
+        );
+        try std.testing.expect(std.mem.find(u8, painted, "{\"prompt\"") == null);
+        try std.testing.expect(std.mem.find(u8, painted, "↪") == null);
+    }
+}
+
+test "failed and canceled bash results keep fenced input and error placement" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct {
+        condition: core.Tool.Condition,
+        state: []const u8,
+        expect_error: bool,
+    }{
+        .{ .condition = .failed, .state = "failed", .expect_error = true },
+        .{ .condition = .canceled, .state = "canceled", .expect_error = false },
+    };
+    for (cases) |case| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        try rig.start("prompt");
+        const call: core.Tool.Call = .{
+            .id = "bash",
+            .name = "bash",
+            .arguments = "{\"command\":\"printf first\\n  printf second\"}",
+        };
+        try rig.apply(&.{ .tool_call_started = call.name });
+        try rig.apply(&.{ .tool_started = call });
+        var output: core.Tool.Output = .{ .content = "failure or cancellation" };
+        output.conditions.insert(case.condition);
+        try rig.apply(&.{ .tool_result = .{ .call = call, .output = output } });
+        try rig.apply(&.committed);
+        try rig.end(&.{ .stopped = .complete });
+        const painted = try rig.paintPlain(100);
+        defer gpa.free(painted);
+        const identity = try gpa.print("Tool: bash ({s})", .{case.state});
+        defer gpa.free(identity);
+        try testing.expectContains(painted, identity);
+        try testing.expectContains(
+            painted,
+            "```bash\r\nprintf first\r\n  printf second\r\n```",
+        );
+        if (case.expect_error) {
+            try testing.expectContains(painted, "\r\nError: failure or cancellation");
+        } else {
+            try std.testing.expect(std.mem.find(u8, painted, "Error:") == null);
+            try std.testing.expect(std.mem.find(u8, painted, "failure or cancellation") == null);
+        }
+        try std.testing.expect(std.mem.find(u8, painted, "{\"command\"") == null);
+        try std.testing.expect(std.mem.find(u8, painted, "↪") == null);
     }
 }
 
