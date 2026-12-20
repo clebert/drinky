@@ -23,9 +23,9 @@ inconsistent.
 Apply these preferences only to choices that user decisions and project requirements leave open.
 They grant no permission.
 
-- **Investigate to decide.** Try a small experiment when useful. Stop optional investigation once
-  you can answer the question. Check further only to resolve a material uncertainty. Keep required
-  checks and safeguards.
+- **Investigate to decide.** Try a small experiment when useful. Follow concrete leads that could
+  change the answer or reveal a materially better solution. Stop optional investigation when no such
+  lead remains. Keep required checks and safeguards.
 - **Compare complete views.** Start a visual comparison with matched examples, not a list of
   components. Show before and after for each mode that affects the choice. Use the same realistic
   input. Include neighboring information and nested actions. Show what disappears or repeats at
