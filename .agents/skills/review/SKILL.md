@@ -79,6 +79,7 @@ Goal: <original goal>
 Requirements: <explicit requirements>
 Constraints: <relevant constraints>
 Observations: <conditions and actual consequences>
+Current design, if known: <verified responsibilities, handoffs and state lifetimes>
 Assess the design instead of proposing a fix for each example.
 Which added responsibility, if any, explains the recurring failures?
 Can the design remove or narrow it, reuse existing behavior or refuse safely and still meet the goal?

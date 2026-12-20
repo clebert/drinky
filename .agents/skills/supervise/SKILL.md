@@ -84,6 +84,7 @@ only this brief. Exclude all reviewer opinions, verdicts and proposed repairs fr
 Original goal: <what the user needs>
 Requirements: <only explicit user decisions and binding constraints>
 Observed behavior: <what the user does and what the system does next>
+Current design, if known: <verified responsibilities, handoffs and state lifetimes>
 Which added responsibility, if any, explains the recurring failures?
 Can we narrow it, remove it, reuse existing behavior or refuse safely and still meet the goal?
 What needs user approval? Do not adjudicate individual findings.
