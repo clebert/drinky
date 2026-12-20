@@ -396,7 +396,10 @@
                 ><span class="dim work-effort" hidden> · Effort: xhigh</span>
               </div>
               <div class="row task" hidden>
-                <span class="dim accent">Task: </span>Review the changes
+                <span class="dim accent">Task: </span>Review the changes<span
+                  class="dim task-time"
+                  hidden
+                ></span>
               </div>
               <div class="row command" hidden>
                 <span class="dim accent command-label">Bash: </span><span class="description"></span
@@ -497,6 +500,12 @@ zig build -Doptimize=safe
         return startedMs + phase.ms;
       }, 0);
 
+      let subagentStartMs = 0;
+      for (const phase of phases) {
+        if (phase.text === "Work: subagent starts") break;
+        subagentStartMs += phase.ms;
+      }
+
       const contextWindow = 872000;
       const subagentContextWindow = 872000;
       const quotaWait = "4h";
@@ -527,6 +536,7 @@ zig build -Doptimize=safe
 
       const activity = document.querySelector(".activity");
       const task = document.querySelector(".task");
+      const taskTime = document.querySelector(".task-time");
       const command = document.querySelector(".command");
       const commandLabel = document.querySelector(".command-label");
       const commandHint = document.querySelector(".command-hint");
@@ -652,7 +662,7 @@ zig build -Doptimize=safe
         edge.style.setProperty("--segment-length", `${covered * columnWidth}px`);
       }
 
-      function drawWork(phase, shownTime, subagentTokens, phaseMs, columns) {
+      function drawWork(phase, shownTime, subagentTokens, phaseMs, nowMs, columns) {
         const subagent = phase.text.startsWith("Work: subagent");
         const clock = shownTime ? ` · Total: ${shownTime}` : "";
         const label =
@@ -673,6 +683,11 @@ zig build -Doptimize=safe
           if (available) room -= length;
         }
         task.hidden = !subagent;
+        const taskClock = subagent
+          ? ` · Time: ${duration(Math.max(nowMs - subagentStartMs, 0))}`
+          : "";
+        if (taskTime.textContent !== taskClock) taskTime.textContent = taskClock;
+        taskTime.hidden = !subagent || task.textContent.trim().length > columns;
         command.hidden = !phase.description || phaseMs < 500;
         if (command.hidden) return;
         const age = ` · Time: ${duration(phaseMs)}`;
@@ -725,7 +740,7 @@ zig build -Doptimize=safe
         const width = topEdge.getBoundingClientRect().width;
         const columns = Math.max(1, Math.floor(width / glyphWidth));
         const state = statusAt(ms);
-        drawWork(phase, shownTime, state.subagentTokens, ms - startedMs, columns);
+        drawWork(phase, shownTime, state.subagentTokens, ms - startedMs, ms, columns);
         drawStatus(state, columns);
         const tick = still.matches ? 0 : Math.floor(ms / frameMs);
         const progressTick = Math.floor(Math.max(startedMs, state.lastReadingMs) / frameMs);

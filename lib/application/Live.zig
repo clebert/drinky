@@ -30,6 +30,7 @@ pub const Call = struct {
 
     pub const Finished = struct {
         started_ms: i64,
+        ended_ms: i64,
         status: enum { complete, partial, canceled, failed },
         agent: ?core.Tool.Agent = null,
     };
@@ -179,6 +180,7 @@ fn checkCopyAllocations(gpa: std.mem.Allocator) !void {
         } } },
         liveCall("readonly_subagent", .{ .finished = .{
             .started_ms = 3,
+            .ended_ms = 4,
             .status = .complete,
             .agent = .{ .model = "a/reviewer", .effort = .high },
         } }),

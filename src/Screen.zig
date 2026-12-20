@@ -150,6 +150,10 @@ pub const Turn = struct {
             if (call.task() != null) task_ms = @min(task_ms orelse started_ms, started_ms);
         }
         const active_ms = task_ms orelse running_ms;
+        const parallel_elapsed_ms = if (task_ms) |task_started_ms|
+            options.now_ms - task_started_ms
+        else
+            null;
         const start = if (options.verbose) active_ms orelse opened_ms else opened_ms;
         const elapsed_ms = options.now_ms - (start orelse return null);
         const names = try gpa.alloc([]const u8, self.calls.items.len);
@@ -160,6 +164,7 @@ pub const Turn = struct {
         };
         const summary: ui.Block.Work.Summary = .{
             .elapsed_ms = elapsed_ms,
+            .parallel_elapsed_ms = parallel_elapsed_ms,
             .columns = options.columns,
             .verbose = options.verbose,
             .state = ui.Block.Work.Summary.active(&live, names),
@@ -3299,7 +3304,7 @@ test "a turn segment grows without an update and an update returns it to its bas
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 }
 
-test "parallel tasks keep their slots and one clock until the final result" {
+test "parallel tasks share running time and freeze completion times" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3337,61 +3342,127 @@ test "parallel tasks keep their slots and one clock until the final result" {
     try expectSummary(initial, "Work: 4 subagents · Time: 18s");
     try expectSummary(initial, "Task 2: Review the tests");
     try expectSummary(initial, "Task 4: Check for races");
-    try rig.apply(&.{ .tool_result = .{ .call = calls[1], .output = .{ .content = "Done." } } });
+    rig.screen.setVerbose(false);
+    const compact_initial = try rig.paintPlain(120);
+    defer gpa.free(compact_initial);
+    try expectSummary(compact_initial, "Work: 4 subagents · Total: 1m 49s · Time: 18s");
+    try expectSummary(
+        compact_initial,
+        "Task 2: Review the tests · Phase: thinking · Context: 60% · " ++
+            "Model: b/analyst · Effort: low",
+    );
+    try expectSummary(
+        compact_initial,
+        "Task 4: Check for races · Phase: thinking · Context: 90% · " ++
+            "Model: a/reviewer · Effort: high",
+    );
+    rig.screen.setVerbose(true);
+    try rig.apply(&.{ .tool_result = .{ .call = calls[0], .output = .{ .content = "Done." } } });
     rig.time.awake_ms = 113_000;
     const reviewer = " · Model: a/reviewer · Effort: high";
     const analyst = " · Model: b/analyst · Effort: low";
     for ([_]bool{ false, true }) |verbose| {
         rig.screen.setVerbose(verbose);
-        const verbose_head = "Work: 4 subagents · Time: 22s";
-        const head = if (verbose) verbose_head else "Work: 4 subagents · Total: 1m 53s";
+        const head = if (verbose)
+            "Work: 4 subagents · Time: 22s"
+        else
+            "Work: 4 subagents · Total: 1m 53s · Time: 22s";
         const desktop = try rig.paintPlain(120);
         defer gpa.free(desktop);
         try expectSummary(desktop, head);
-        try expectSummary(desktop, "Task 1: Check the retry delay · Phase: thinking · " ++
-            "Context: 45%" ++ reviewer);
-        try expectSummary(desktop, "Task 2: Review the tests (complete) · " ++
-            "Context: 60%" ++ analyst);
-        try expectSummary(desktop, "Task 3: Inspect errors · Phase: waiting · " ++
-            "Context: 75%" ++ reviewer);
-        try expectSummary(desktop, "Task 4: Check for races · Phase: thinking · " ++
-            "Context: 90%" ++ reviewer);
+        try expectSummary(
+            desktop,
+            "Task 1: Check the retry delay (complete) · Time: 18s · " ++
+                "Context: 45%" ++ reviewer,
+        );
+        try expectSummary(
+            desktop,
+            "Task 2: Review the tests · Phase: thinking · " ++
+                "Context: 60%" ++ analyst,
+        );
+        try expectSummary(
+            desktop,
+            "Task 3: Inspect errors · Phase: waiting · " ++
+                "Context: 75%" ++ reviewer,
+        );
+        try expectSummary(
+            desktop,
+            "Task 4: Check for races · Phase: thinking · " ++
+                "Context: 90%" ++ reviewer,
+        );
         try testing.expectContains(rig.out.written(), "Context: \x1b[33m\x1b[2m75%");
         try testing.expectContains(rig.out.written(), "Context: \x1b[31m\x1b[2m90%");
         const medium = try rig.paintPlain(74);
         defer gpa.free(medium);
-        try expectSummary(medium, "Task 1: Check the retry delay · Phase: thinking · Context: 45%");
-        try expectSummary(medium, "Task 2: Review the tests (complete) · Context: 60% · " ++
-            "Model: b/analyst");
+        try expectSummary(
+            medium,
+            "Task 1: Check the retry delay (complete) · Time: 18s · " ++
+                "Context: 45%",
+        );
+        try expectSummary(
+            medium,
+            "Task 2: Review the tests · Phase: thinking · " ++
+                "Context: 60%",
+        );
         const phone = try rig.paintPlain(40);
         defer gpa.free(phone);
-        try expectSummary(phone, head);
-        try expectSummary(phone, "Task 1: Check the retry delay");
-        try expectSummary(phone, "Task 2: Review the tests (complete)");
+        const phone_head = if (verbose)
+            "Work: 4 subagents · Time: 22s"
+        else
+            "Work: 4 subagents · Total: 1m 53s";
+        try expectSummary(phone, phone_head);
+        try expectSummary(phone, "Task 1: Check the retry delay (complete)");
+        try expectSummary(phone, "Task 2: Review the tests");
         try expectSummary(phone, "Task 3: Inspect errors · Phase: waiting");
         try expectSummary(phone, "Task 4: Check for races");
         const narrow = try rig.paintPlain(32);
         defer gpa.free(narrow);
-        try expectSummary(narrow, "Task 2: Review the t… (complete)");
+        try expectSummary(narrow, "Task 1: Check the re… (complete)");
     }
     var failed: core.Tool.Output = .{};
     failed.conditions.insert(.failed);
-    try rig.apply(&.{ .tool_result = .{ .call = calls[0], .output = failed } });
+    try rig.apply(&.{ .tool_result = .{ .call = calls[1], .output = failed } });
     try rig.apply(&.{ .tool_result = .{
         .call = calls[2],
         .output = .{ .content = "Some findings.", .conditions = .initOne(.incomplete) },
     } });
     rig.time.awake_ms = 116_000;
-    const one = try rig.paintPlain(120);
-    defer gpa.free(one);
-    try expectSummary(one, "Work: 4 subagents · Time: 25s");
-    try expectSummary(one, "Task 1: Check the retry delay (failed) · Context: 45%" ++ reviewer);
-    try expectSummary(one, "Task 3: Inspect errors (partial) · Context: 75%" ++ reviewer);
-    try expectSummary(one, "Task 4: Check for races · Phase: thinking · Context: 90%" ++ reviewer);
-    try expectSummary(one, "Tool: readonly_subagent (complete) · Context: 60%" ++ analyst);
-    try expectSummary(one, "Tool: readonly_subagent (failed) · Context: 45%" ++ reviewer);
-    try expectSummary(one, "Tool: readonly_subagent (partial) · Context: 75%" ++ reviewer);
-    try testing.expectContains(one, "Full prompt.");
+    for ([_]bool{ false, true }) |verbose| {
+        rig.screen.setVerbose(verbose);
+        const one = try rig.paintPlain(120);
+        defer gpa.free(one);
+        const head = if (verbose)
+            "Work: 4 subagents · Time: 25s"
+        else
+            "Work: 4 subagents · Total: 1m 56s · Time: 25s";
+        try expectSummary(one, head);
+        try expectSummary(
+            one,
+            "Task 1: Check the retry delay (complete) · Time: 18s · " ++
+                "Context: 45%" ++ reviewer,
+        );
+        try expectSummary(
+            one,
+            "Task 2: Review the tests (failed) · Time: 19s · " ++
+                "Context: 60%" ++ analyst,
+        );
+        try expectSummary(
+            one,
+            "Task 3: Inspect errors (partial) · Time: 16s · " ++
+                "Context: 75%" ++ reviewer,
+        );
+        try expectSummary(
+            one,
+            "Task 4: Check for races · Phase: thinking · " ++
+                "Context: 90%" ++ reviewer,
+        );
+        if (verbose) {
+            try expectSummary(one, "Tool: readonly_subagent (complete) · Context: 45%" ++ reviewer);
+            try expectSummary(one, "Tool: readonly_subagent (failed) · Context: 60%" ++ analyst);
+            try expectSummary(one, "Tool: readonly_subagent (partial) · Context: 75%" ++ reviewer);
+            try testing.expectContains(one, "Full prompt.");
+        }
+    }
     try rig.apply(&.{ .tool_result = .{
         .call = calls[3],
         .output = .{ .conditions = .initOne(.canceled) },
@@ -3411,6 +3482,51 @@ fn reviewCall(id: []const u8, comptime task: []const u8) core.Tool.Call {
         .name = "readonly_subagent",
         .arguments = "{\"prompt\":\"Full prompt.\",\"description\":\"" ++ task ++ "\"}",
     };
+}
+
+test "a canceled parallel task freezes its duration while a peer runs" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    try rig.start("Compare cancellation.");
+    try rig.apply(&.reasoning_started);
+    rig.time.awake_ms = 10_000;
+    const calls = [_]core.Tool.Call{
+        reviewCall("a", "Check retries"),
+        reviewCall("b", "Review tests"),
+    };
+    for (calls) |call| try rig.apply(&.{ .tool_call_started = call.name });
+    rig.time.awake_ms = 12_000;
+    try rig.apply(&.{ .tool_started = calls[0] });
+    rig.time.awake_ms = 15_000;
+    try rig.apply(&.{ .tool_started = calls[1] });
+    rig.time.awake_ms = 20_000;
+    try rig.apply(&.{ .tool_result = .{ .call = calls[0], .output = .{
+        .conditions = .initOne(.canceled),
+    } } });
+    rig.time.awake_ms = 30_000;
+    for ([_]bool{ false, true }) |verbose| {
+        rig.screen.setVerbose(verbose);
+        const frozen = try rig.paintPlain(120);
+        defer gpa.free(frozen);
+        const head = if (verbose)
+            "Work: 2 subagents · Time: 18s"
+        else
+            "Work: 2 subagents · Total: 30s · Time: 18s";
+        try expectSummary(frozen, head);
+        try expectSummary(frozen, "Task 1: Check retries (canceled) · Time: 8s");
+        try expectSummary(frozen, "Task 2: Review tests · Phase: starting");
+    }
+    try rig.apply(&.{ .tool_result = .{ .call = calls[1], .output = .{ .content = "Done." } } });
+    for ([_]bool{ false, true }) |verbose| {
+        rig.screen.setVerbose(verbose);
+        const done = try rig.paintPlain(120);
+        defer gpa.free(done);
+        try std.testing.expect(std.mem.find(u8, done, "Task 1:") == null);
+        try std.testing.expect(std.mem.find(u8, done, "Task 2:") == null);
+        try std.testing.expect(std.mem.find(u8, done, "Work: 2 subagents") == null);
+    }
 }
 
 test "a subagent keeps its task and clock when its own Bash command becomes stoppable" {
@@ -3462,16 +3578,23 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
     rig.time.awake_ms = 70_000;
     const hint = ui.paint.separator ++ reference.stop_command_hint;
     for ([_]bool{ true, false }) |verbose| {
-        rig.screen.setVerbose(verbose);
-        const mobile = try rig.paintPlain(40);
-        defer gpa.free(mobile);
-        try expectSummary(mobile, if (verbose)
-            "Work: subagent runs bash · Time: 32s"
-        else
-            "Work: subagent runs bash · Total: 1m 10s");
-        try expectSummary(mobile, "Task: Fix the retry delay");
-        try expectSummary(mobile, "Bash: Run retry tests" ++ hint);
+        for ([_]bool{ false, true }) |raw| {
+            rig.screen.setVerbose(verbose);
+            if (rig.screen.raw != raw) rig.screen.toggleRaw();
+            const mobile = try rig.paintPlain(40);
+            defer gpa.free(mobile);
+            try expectSummary(mobile, if (verbose)
+                "Work: subagent runs bash · Time: 32s"
+            else
+                "Work: subagent runs bash · Total: 1m 10s");
+            try expectSummary(mobile, if (verbose)
+                "Task: Fix the retry delay"
+            else
+                "Task: Fix the retry delay · Time: 32s");
+            try expectSummary(mobile, "Bash: Run retry tests" ++ hint);
+        }
     }
+    if (rig.screen.raw) rig.screen.toggleRaw();
     const desktop = try rig.paintPlain(120);
     defer gpa.free(desktop);
     try expectSummary(desktop, "Work: subagent runs bash · Total: 1m 10s · " ++
@@ -3488,7 +3611,7 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
     try expectSummary(small, "Work: subagent writes · Total: 1m 10s");
     const reply = try rig.paintPlain(120);
     defer gpa.free(reply);
-    try expectSummary(reply, "Task: Fix the retry delay");
+    try expectSummary(reply, "Task: Fix the retry delay · Time: 32s");
     try std.testing.expect(std.mem.find(u8, reply, "Bash: ") == null);
 }
 

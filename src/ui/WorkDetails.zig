@@ -76,15 +76,26 @@ pub fn write(
         };
         switch (call.phase) {
             .pending => unreachable,
-            .running => |*running| if (options.parallel) {
-                const report = if (running.progress) |*progress| switch (progress.*) {
-                    .subagent => |*subagent| subagent,
-                    .bash => unreachable,
-                } else null;
-                const phase = if (report) |shown| @tagName(shown.phase) else "starting";
-                try writer.print(paint.separator ++ "Phase: {s}", .{phase});
-                line.fields.append(.{ .end = writer.buffered().len });
-                if (report) |shown| try agent.write(writer, &line.fields, &shown.agent);
+            .running => |*running| {
+                if (!options.verbose and !options.parallel) {
+                    var time_buffer: [24]u8 = undefined;
+                    const time = format.durationSeconds(
+                        &time_buffer,
+                        options.now_ms - running.started_ms,
+                    );
+                    try writer.print(paint.separator ++ "Time: {s}", .{time});
+                    line.fields.append(.{ .end = writer.buffered().len });
+                }
+                if (options.parallel) {
+                    const report = if (running.progress) |*progress| switch (progress.*) {
+                        .subagent => |*subagent| subagent,
+                        .bash => unreachable,
+                    } else null;
+                    const phase = if (report) |shown| @tagName(shown.phase) else "starting";
+                    try writer.print(paint.separator ++ "Phase: {s}", .{phase});
+                    line.fields.append(.{ .end = writer.buffered().len });
+                    if (report) |shown| try agent.write(writer, &line.fields, &shown.agent);
+                }
             },
             .finished => |*finished| {
                 try writer.print(" ({t})", .{finished.status});
@@ -94,6 +105,15 @@ pub fn write(
                     .failed => .@"error",
                 };
                 line.required_end = writer.buffered().len;
+                if (options.parallel) {
+                    var time_buffer: [24]u8 = undefined;
+                    const time = format.durationSeconds(
+                        &time_buffer,
+                        finished.ended_ms - finished.started_ms,
+                    );
+                    try writer.print(paint.separator ++ "Time: {s}", .{time});
+                    line.fields.append(.{ .end = writer.buffered().len });
+                }
                 if (finished.agent) |*shown| try agent.write(writer, &line.fields, shown);
             },
         }
@@ -265,6 +285,31 @@ fn writeCommandLabel(
     try attribute.apply(sink, .reset);
 }
 
+test "a single running task row shows time only in compact mode" {
+    const call: application.Live.Call = .{
+        .name = "readonly_subagent",
+        .argument_bytes = 0,
+        .opened_ms = 0,
+        .phase = .{ .running = .{ .started_ms = 1_000 } },
+        .purpose = .{ .task = "Review the change" },
+    };
+    for ([_]bool{ false, true }) |verbose| {
+        var buffer: [256]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        var details: WorkDetails = .{};
+        try details.write(&writer, &.{ .calls = &.{call} }, .{
+            .parallel = false,
+            .verbose = verbose,
+            .now_ms = 73_000,
+        });
+        const expected = if (verbose)
+            "\nTask: Review the change"
+        else
+            "\nTask: Review the change · Time: 1m 12s";
+        try std.testing.expectEqualStrings(expected, writer.buffered());
+    }
+}
+
 test "extra live tasks cannot overrun the detail rows" {
     const task: application.Live.Call = .{
         .name = "readonly_subagent",
@@ -293,22 +338,22 @@ test "a narrow task row keeps its state color and the context that fits" {
         color: []const u8,
     }{
         .{
-            .finished = .{ .started_ms = 0, .status = .complete },
+            .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .complete },
             .suffix = " (complete)",
             .color = role.sequence(.success),
         },
         .{
-            .finished = .{ .started_ms = 0, .status = .partial },
+            .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .partial },
             .suffix = " (partial)",
             .color = role.sequence(.warning),
         },
         .{
-            .finished = .{ .started_ms = 0, .status = .canceled },
+            .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .canceled },
             .suffix = " (canceled)",
             .color = role.sequence(.warning),
         },
         .{
-            .finished = .{ .started_ms = 0, .status = .failed },
+            .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .failed },
             .suffix = " (failed)",
             .color = role.sequence(.@"error"),
         },
@@ -333,13 +378,13 @@ test "a narrow task row keeps its state color and the context that fits" {
         try details.write(&writer, &.{ .calls = &.{call} }, .{
             .parallel = true,
             .verbose = false,
-            .now_ms = 1,
+            .now_ms = 2_000,
         });
         details.text = writer.buffered();
         var rig: testing.Rig = undefined;
         rig.init(std.testing.allocator);
         defer rig.deinit();
-        const placement = try rig.begin(&.{ .columns = 40, .rows = 4 });
+        const placement = try rig.begin(&.{ .columns = 60, .rows = 4 });
         _ = try details.render(&placement);
         const painted = try rig.painted();
         const expected = try std.testing.allocator.print("{s}\x1b[2m{s}", .{
@@ -349,6 +394,7 @@ test "a narrow task row keeps its state color and the context that fits" {
         defer std.testing.allocator.free(expected);
         try testing.expectShows(painted, &.{expected});
         const plain = try rig.plain();
+        try testing.expectShows(plain, &.{" · Time: 1s"});
         try testing.expectShows(plain, &.{" · Context: 90%"});
         try testing.expectHides(plain, &.{"Model:"});
     }

@@ -200,6 +200,7 @@ fn settleCall(
         if (peer.phase != .running or !peer.isTask()) continue;
         call.phase = .{ .awaiting_peers = .{
             .started_ms = previous.running.started_ms,
+            .ended_ms = now_ms,
             .agent = call.agent(),
             .status = if (result.output.conditions.contains(.canceled))
                 .canceled

@@ -37,6 +37,7 @@ pub const Work = struct {
 
     pub const Summary = struct {
         elapsed_ms: i64,
+        parallel_elapsed_ms: ?i64 = null,
         columns: usize = std.math.maxInt(usize),
         verbose: bool = false,
         state: State,
@@ -110,6 +111,16 @@ pub const Work = struct {
             layout.* = .{ .identity_end = writer.buffered().len };
             try writer.print("{s}{s}: {s}", .{ paint.separator, label, time });
             layout.fields.append(.{ .end = writer.buffered().len });
+            if (!self.verbose and self.state == .parallel) {
+                if (self.parallel_elapsed_ms) |shared_elapsed_ms| {
+                    const shared_time = format.durationSeconds(
+                        &time_buffer,
+                        shared_elapsed_ms,
+                    );
+                    try writer.print("{s}Time: {s}", .{ paint.separator, shared_time });
+                    layout.fields.append(.{ .end = writer.buffered().len });
+                }
+            }
             switch (self.state) {
                 .open => |*open| switch (open.actor) {
                     .agent => {},

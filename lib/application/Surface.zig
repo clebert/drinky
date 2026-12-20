@@ -285,7 +285,11 @@ fn hashLive(state: *const Live) u64 {
         switch (call.phase) {
             .pending => {},
             .finished => |*finished| {
-                std.hash.autoHash(&hasher, .{ finished.started_ms, finished.status });
+                std.hash.autoHash(&hasher, .{
+                    finished.started_ms,
+                    finished.ended_ms,
+                    finished.status,
+                });
                 if (finished.agent) |*agent| hashAgent(&hasher, agent);
             },
             .running => |running| {
