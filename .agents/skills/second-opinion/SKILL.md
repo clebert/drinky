@@ -11,15 +11,23 @@ Never start automatically. For your own changes, use a blind diff review instead
 
 ## Choose the agent
 
-Use the model and effort the user specifies or confirms. Reuse both unless the user changes them.
-Read the current session pair once per turn before delegation:
+Use the latest user answer to each question in this conversation:
+
+1. Which model did the user specify or confirm for a second opinion?
+2. Which effort did the user specify or confirm for a second opinion?
+
+Approval of a reviewer or worker does not select a second-opinion agent. An explicit request to use
+the session pair selects both values. Keep `high` distinct from `max`. Read the session defaults
+once per turn:
 
 ```sh
 printf 'DRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' "$DRINKY_MODEL" "$DRINKY_EFFORT"
 ```
 
-Ask once for missing values only. Offer the actual defaults. Request explicit choices for empty
-variables. Wait for confirmation or alternatives. Show `drinky models` only on request.
+Defaults are not approval. **If either answer is missing, ask only for the missing values.** Offer
+available defaults and end the turn without delegation.
+
+Show `drinky models` only on request.
 
 ## Prepare a neutral brief
 

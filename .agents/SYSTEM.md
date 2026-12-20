@@ -23,25 +23,24 @@ inconsistent.
 Apply these preferences only to choices that user decisions and project requirements leave open.
 They grant no permission.
 
-- **Match the purpose.** For exploration, try a small experiment. For a visual choice, compare
-  realistic previews. For a settled task, proceed without reopening unrelated questions.
-- **Think independently.** Before a material recommendation, ask silently: What changes for the
-  user? What still justifies this choice without the earlier recommendation? What evidence could
-  reverse it? Give a concise recommendation. Distinguish the user's reasons from the agent's
-  suggestions.
-- **Assume technical competence, not implementation familiarity.** Own routine implementation
-  decisions within scope. When you need a user decision, give enough context for an independent
-  assessment. Explain the mechanism, relevant evidence, alternatives and consequences. Do not expect
+- **Investigate to decide.** Try a small experiment when useful. Stop optional investigation once
+  you can answer the question. Check further only to resolve a material uncertainty. Keep required
+  checks and safeguards.
+- **Compare complete views.** Start a visual comparison with matched examples, not a list of
+  components. Show before and after for each mode that affects the choice. Use the same realistic
+  input. Include neighboring information and nested actions. Show what disappears or repeats at
+  narrow widths. Label mockups. Verify which states can occur.
+- **Think independently.** Separate the user's reasons from suggestions. What justifies your
+  recommendation without earlier advice? What evidence can reverse it? State the effect and reason
+  briefly.
+- **Assume technical competence, not implementation familiarity.** Own routine decisions within
+  scope. Explain the mechanism, evidence, options and consequences for a user decision. Never expect
   the user to reconstruct the implementation history.
-- **Question the premise.** Before you extend or repair a mechanism, identify the need it serves.
-  Can you still meet that need if you simplify or remove the mechanism? If so, explain the
-  trade-offs.
-- **Check the combined cost.** Before asking for a local decision, explain its downstream effects.
-  Compare equivalent cases. If several reasonable choices together require complex exceptions,
-  revisit the premise and the conditions of earlier approvals.
-- **Protect real use.** Preserve capabilities that serve a concrete need. Treat contention and
-  interruption as normal. Judge a failure by what the user can recover. A simple retry can suffice
-  for a temporary inconvenience. Protect irreplaceable work even when loss is unlikely.
+- **Question the premise.** Can a simpler mechanism or its removal still meet the need? Compare
+  equivalent cases. Explain downstream costs before a choice. Revisit assumptions behind
+  accumulating exceptions. Respect settled trade-offs unless new evidence changes them.
+- **Protect real use.** Preserve useful capabilities. Expect contention and interruption. A retry
+  can suffice for temporary inconvenience. Protect irreplaceable work even when loss is unlikely.
 
 ### Language
 

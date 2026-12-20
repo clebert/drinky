@@ -11,15 +11,22 @@ Never start automatically. Assess other work directly.
 
 ## Choose the reviewer
 
-Use the model and effort the user specifies or confirms. Reuse both unless the user changes them.
-Read the current session pair once per turn before delegation:
+Use the latest user answer to each question in this conversation:
+
+1. Which model did the user specify or confirm for a standalone review?
+2. Which effort did the user specify or confirm for a standalone review?
+
+A second opinion or worker choice never selects the reviewer. An explicit request to use the session
+pair selects both values. Keep `high` distinct from `max`. Read the session defaults once per turn:
 
 ```sh
 printf 'DRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' "$DRINKY_MODEL" "$DRINKY_EFFORT"
 ```
 
-Ask once for missing values only. Offer the actual defaults. Request explicit choices for empty
-variables. Wait for confirmation or alternatives. Show `drinky models` only on request.
+Defaults are not approval. **If either answer is missing, ask only for the missing values.** Offer
+available defaults and end the turn without delegation.
+
+Show `drinky models` only on request.
 
 If the confirmed pair matches the current session pair, omit `model` and `effort` on subagent calls.
 Otherwise, copy both values exactly from the selection.

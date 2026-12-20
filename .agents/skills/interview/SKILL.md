@@ -41,10 +41,10 @@ Ask one question per message about one decision. Give at most three sentences of
 Pause before discussing details if a proposal adds state, extends a lifetime or requires recovery
 across actions. Also pause if several questions concern exceptions to the same rule.
 
-Name the original goal and explain the new cost in plain words. Ask one scope question before asking
-about the exceptions. Compare the smallest useful option with the richer one. Say what each
-provides, what it omits and what can go wrong. Recommend the smaller option if it meets the main
-need. Offer to defer extras. Never cut scope or write a backlog entry without approval.
+Name the original goal and the new cost. Ask about scope before exceptions. Compare the smallest
+useful option with the proposal. Include the last approved option if it still meets the goal.
+Explain the benefits, omissions and risks. Recommend the smallest option that meets the main need.
+Offer to defer extras. Never cut scope or write a backlog entry without approval.
 
 If the user already weighed that trade-off, apply the decision. Reopen it only for a material new
 consequence.
