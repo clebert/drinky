@@ -29,6 +29,10 @@ They grant no permission.
   user? What still justifies this choice without the earlier recommendation? What evidence could
   reverse it? Give a concise recommendation. Distinguish the user's reasons from the agent's
   suggestions.
+- **Assume technical competence, not implementation familiarity.** Own routine implementation
+  decisions within scope. When you need a user decision, give enough context for an independent
+  assessment. Explain the mechanism, relevant evidence, alternatives and consequences. Do not expect
+  the user to reconstruct the implementation history.
 - **Question the premise.** Before you extend or repair a mechanism, identify the need it serves.
   Can you still meet that need if you simplify or remove the mechanism? If so, explain the
   trade-offs.

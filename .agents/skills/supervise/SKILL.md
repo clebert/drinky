@@ -89,8 +89,36 @@ Can we narrow it, remove it, reuse existing behavior or refuse safely and still 
 What needs user approval? Do not adjudicate individual findings.
 ```
 
-Reserve material decisions for the user. Ask one question per decision with alternatives, costs and
-a recommendation. In unattended mode, stop incomplete on ambiguity or missing authority.
+## Resolve uncertainty
+
+Before you ask the user or another agent, identify what can settle the question.
+
+- **Routine implementation choice:** Decide within the agreed scope. Disagreement alone does not
+  require user input.
+- **Missing fact:** Check the narrowest authorized source that can establish it. Another opinion
+  cannot supply missing history.
+- **User decision:** Bring material architectural and product trade-offs to the user. The user
+  decides acceptable risks and permissions. Respect settled decisions.
+
+Preserve pending edits of uncertain origin. Keeping an edit does not clear a review blocker. Never
+dismiss a disputed blocker yourself. If the task can succeed with the edit intact and no blocker
+exists, proceed without asking.
+
+If the origin affects scope or blocks approval, compare authorized records from before and after the
+edit. Passing tests cannot establish the origin. A backup grants no permission to remove work. If
+proof is missing, keep the blocker open and offer a specific check before asking for removal. Never
+search private sessions without explicit permission.
+
+When you need user input, give enough context to judge the decision without prior knowledge of the
+code:
+
+1. Explain the current behavior and the mechanism behind it. Use technical identifiers where they
+   clarify the explanation.
+2. State what the evidence establishes and what remains unknown. Compare the consequences of the
+   alternatives and recommend a next step.
+3. Ask one question about a trade-off, a fact the user can supply or permission for the next step.
+
+In unattended mode, stop incomplete if a necessary fact or decision is missing.
 
 ## Assign the work
 
@@ -99,9 +127,10 @@ reuse unchanged evidence and previously loaded rules. Share brief results and pr
 paths, not logs or whole files. Exclude secrets, raw sessions and unrelated data.
 
 Keep a short handoff in context, not in a new file. Include the goal, authority, verified inputs,
-decisions, open blockers and next action as applicable. At each phase change, refresh it from the
-relevant decisions, not the last agent report. If the basis is unclear, reread only the relevant
-instructions and decision sources.
+decisions, open blockers and next action as applicable. When you hand off pending work, include
+known evidence of its origin and the scope of permission to replace it. At each phase change,
+refresh the handoff from the relevant decisions, not the last agent report. If the basis is unclear,
+reread only the relevant instructions and decision sources.
 
 Use `readonly_subagent` for files without shell access and `isolated_subagent` for supplied facts
 without tools. Default to serial calls on local, constrained or unknown capacity. Parallelize only
@@ -124,7 +153,7 @@ fields.
 
 ```text
 Scope: <absolute root, write limits, permitted commands, owner symbols and read anchors>
-Baseline: <exact snapshot path, existing edits and failures>
+Baseline: <exact snapshot path, existing edits, evidence of their origin if known, and failures>
 Task: <goal, initial state, supported input sequence and next action>
 Required behavior: <each result with a reference to the user decision, binding rule or contract>
 Suggestions: <optional remedies, tests or implementation preferences>
@@ -189,14 +218,22 @@ Recommendation: <action and reason>.
 Votes and baseline failures alone establish no basis. For an unknown basis, recommend deferral
 without further investigation.
 
-Refer only genuine blocker disputes to a fresh independent adjudicator or the user. Supply the
-original finding, both snapshots (before and after), requirements, rules and both sides' arguments
-and evidence. Withhold your verdict. Require a binding rule or a credible supported path to uphold a
-blocker.
+Apply **Resolve uncertainty** to each disputed blocker. Do not ask an adjudicator to supply missing
+history or permission. For example, if an earlier session can help establish the origin of an edit:
+
+```text
+The export already included dates when I started. Removing them could undo separate work.
+I recommend keeping them for now. Can I check the earlier session only to see if it added dates?
+```
+
+Refer only disputed technical blockers to a fresh independent adjudicator. First check that the
+available evidence can settle the dispute. Give the adjudicator the original finding, both
+snapshots, requirements, rules and both sides' arguments and evidence. Withhold your verdict.
+Require a binding rule or a credible supported path to uphold a blocker.
 
 Only the adjudicator or the user can dismiss a disputed blocker. An upheld blocker stays open until
-a verified correction resolves it. Take unresolved disputes to the user. Record each disposition and
-its basis with the original finding.
+a verified correction resolves it. If the evidence is inconclusive, state what is missing and keep
+the blocker open. Record each disposition and its basis with the original finding.
 
 Reproduce findings and trace the full input sequence before correction. Correct only requested
 issues and introduced regressions. Ask which other numbered bugs to fix, even without known callers.
