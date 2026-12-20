@@ -33,7 +33,7 @@ for file in $(grep -rl 'checkAllAllocationFailures(' src lib scripts --include='
     fi
 done
 
-npx --yes prettier@3 --check --log-level warn '**/*.md' 'www/*.html'
+npx --yes prettier@3 --check --log-level warn '**/*.md' 'www/**/*.{html,css,js}'
 
 summary=$(zig build test -Doptimize=safe --summary all 2>&1) || {
     printf '%s\n' "$summary"

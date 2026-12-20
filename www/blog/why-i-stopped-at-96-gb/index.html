@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="author" content="Clemens Akens" />
+    <meta
+      name="description"
+      content="For the price of the Mac Studio I just ordered, I could pay for five years of a $100 monthly AI subscription. I’m planning to keep a subscription anyway."
+    />
+    <meta property="og:type" content="article" />
+    <meta property="og:title" content="Why I stopped at 96 GB" />
+    <meta
+      property="og:description"
+      content="For the price of the Mac Studio I just ordered, I could pay for five years of a $100 monthly AI subscription. I’m planning to keep a subscription anyway."
+    />
+    <meta property="og:url" content="https://drinky.dev/blog/why-i-stopped-at-96-gb/" />
+    <meta property="article:published_time" content="2026-12-20" />
+    <link rel="canonical" href="https://drinky.dev/blog/why-i-stopped-at-96-gb/" />
+    <title>Why I stopped at 96 GB · Drinky</title>
+    <link rel="stylesheet" href="../../site.css" />
+    <link rel="stylesheet" href="../blog.css" />
+    <script src="../../grain.js" defer></script>
+  </head>
+  <body>
+    <div class="grain" aria-hidden="true"></div>
+    <main>
+      <nav aria-label="Breadcrumb">
+        <a href="../../">Drinky</a>
+        <span aria-hidden="true">/</span>
+        <a href="../">Blog</a>
+      </nav>
+      <article>
+        <header>
+          <h1>Why I stopped at 96 GB</h1>
+          <p class="byline">Clemens Akens · <time datetime="2026-12-20">December 20, 2026</time></p>
+        </header>
+        <p>
+          For the price of the Mac Studio I just ordered, I could pay for five years of a $100
+          monthly AI subscription.
+        </p>
+        <p>I’m planning to keep a subscription anyway.</p>
+        <p>
+          I developed much of <a href="../../">Drinky</a>, my terminal coding agent, with Claude
+          Opus 5.5. It’s still my favorite model. One agent wrote the code and another
+          <a href="https://github.com/clebert/drinky/blob/main/.agents/skills/review/SKILL.md"
+            >reviewed</a
+          >
+          it. That worked remarkably well.
+        </p>
+        <p>
+          Then GPT-6.3 Astra came out. It’s ridiculously intelligent. It’s also very good at coming
+          up with elaborate solutions to problems I don’t have.
+        </p>
+        <p>
+          I spent three days trying to fix an OAuth refresh bug. At one point, the change spanned 52
+          files. Every review uncovered legitimate problems. Every proposed fix sounded reasonable.
+        </p>
+        <p>I kept saying yes.</p>
+        <p>
+          Eventually, I gave another model my job. I asked GPT-6.2 Sol to supervise Astra without
+          writing any code itself.
+        </p>
+        <p>
+          Twenty-seven files into a fresh attempt, Sol stopped. If the credentials were no longer
+          usable, why automatically switch accounts and clean up saved models? Why not just
+          <a href="https://github.com/clebert/drinky/commit/dfb4855"
+            >ask the user to sign in again</a
+          >?
+        </p>
+        <p>
+          I used to ask myself: What’s the biggest model I can run locally? With a supervisor, how
+          small could I go?
+        </p>
+        <p>When Mistral released Nano, I promoted Astra to supervisor.</p>
+        <p>
+          I wanted to know what I could delegate to Nano and how much the instructions mattered.
+        </p>
+        <p>
+          Astra ended up running 219 Nano agents through Mistral’s API. Most got smaller
+          assignments, from evaluating design decisions to figuring out when to ask for my approval.
+        </p>
+        <p>
+          Seven got to write code. Astra varied the instructions but gave them the same starting
+          code and the same task: reimplement
+          <a href="https://github.com/clebert/drinky/commit/216172e">timers for parallel tasks</a>
+          in Drinky.
+        </p>
+        <p>All seven reported passing their own checks. Five passed Astra’s.</p>
+        <p>
+          I’d pretty much written Mistral off. Now I was checking whether Nano would fit on my Mac.
+        </p>
+        <p>
+          I don’t want to squeeze a bigger model into memory with heavy quantization. Nano’s
+          <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview"
+            >original weights</a
+          >
+          take up about 63&nbsp;GB. I can justify 96&nbsp;GB for a hobby.
+        </p>
+        <p>I could make a perfectly reasonable case for 256&nbsp;GB. And for 512.</p>
+        <p>I’d been here before.</p>
+        <p>
+          My Mac hasn’t arrived yet. I’m hoping Nano can do most of the coding locally, in private
+          and without quotas. With any luck, a $20 subscription will cover the supervision and
+          trickier reviews.
+        </p>
+        <p>I don’t need a local Opus. I need a local model that Opus can put to work.</p>
+      </article>
+      <footer><a href="../">← All posts</a></footer>
+    </main>
+  </body>
+</html>

@@ -182,13 +182,16 @@ description or a tool schema. Generate each list from the table or the enum that
 reference only when a change alters one of these facts. In this repository, the running binary can
 be older than the working tree. Check each `describe_drinky` fact against the code.
 
-`www/index.html` is the website of `drinky.dev`. Prettier formats it too. Its demo terminal copies
-the key hints, the transcript blocks, the work row, the input frame with its animation, and the
-status line. The demo terminal copies their wording, roles, width reductions, and timings. When a
-change alters one of them, update the demo terminal too.
+`www/` contains the website of `drinky.dev`. Prettier formats its HTML, CSS and JavaScript. The demo
+terminal in `www/index.html` copies the key hints, the transcript blocks, the work row, the input
+frame with its animation, and the status line. The demo terminal copies their wording, roles, width
+reductions, and timings. When a change alters one of them, update the demo terminal too.
 
-The Writing rules of the user instructions also apply to each user-facing text in the code. The
-rules below add to the Writing rules:
+The Writing rules of the user instructions also apply to each user-facing text in the code. Blog
+posts and their previews in `www/blog/` follow the voice of the author instead. They can include
+bylines, first-person prose and contractions.
+
+The rules below add to the Writing rules:
 
 - Use the type names as the nouns for their concepts.
 - Use a colon between a key and its value.

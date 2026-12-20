@@ -1,0 +1,104 @@
+:root {
+  --bg: #111418;
+  --fg: #eceff1;
+  --muted: #a0a6ad;
+  --terminal: #0d1117;
+  --terminal-chrome: #161b22;
+  --terminal-border: #30363d;
+  --text: #e6edf3;
+  --cursor: #2f81f7;
+  --accent: #39c5cf;
+  --user: #bc8cff;
+  --success: #3fb950;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+html {
+  height: 100%;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  position: relative;
+  isolation: isolate;
+  min-height: 100%;
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font:
+    16px/1.5 -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    "Noto Sans",
+    Helvetica,
+    Arial,
+    sans-serif,
+    "Apple Color Emoji",
+    "Segoe UI Emoji";
+}
+
+body::before,
+body::after {
+  position: fixed;
+  inset: 0;
+  content: "";
+  pointer-events: none;
+}
+
+body::before {
+  z-index: 0;
+  background: linear-gradient(120deg, #171b20, #0e1115);
+}
+
+body::after {
+  z-index: 2;
+  background: radial-gradient(ellipse at center, transparent 40%, #0006);
+}
+
+.grain {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: 0.32;
+  mix-blend-mode: overlay;
+  background-repeat: repeat;
+  background-size: 256px 256px;
+}
+
+main {
+  position: relative;
+  z-index: 3;
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+h1 {
+  margin: 0;
+  font-size: clamp(2rem, 7vw, 3rem);
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+a {
+  color: var(--user);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.25em;
+}
+
+a:hover,
+a:focus-visible {
+  color: var(--accent);
+}
+
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.75rem;
+  color: var(--muted);
+}
