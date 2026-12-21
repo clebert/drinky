@@ -810,12 +810,19 @@ fn editKey(self: *App, event: *const terminal.Input.Key) !bool {
         .home => editor.moveHome(),
         .end => editor.moveEnd(),
         .shift_enter => try editor.insert("\n"),
+        .tab => {
+            const current = self.mode();
+            if (current != .prompt and current != .turn) return false;
+            const line = editor.visible();
+            if (editor.caret != line.len) return false;
+            const suffix = command.completionSuffix(line, current == .turn) orelse return false;
+            try editor.insert(suffix);
+        },
         .ctrl => |letter| switch (letter) {
             'j' => try editor.insert("\n"),
             else => return false,
         },
         .enter,
-        .tab,
         .escape,
         .page_up,
         .page_down,
@@ -2623,16 +2630,18 @@ test "a canceled retry offers no removal, and a new turn and /new drop the offer
     try rig.waitFor(&.{ .{ .absent = "fourth" }, .{ .absent = removal_caption_row } });
 }
 
+const demo_skill = [2][]const u8{
+    ".agents/skills/demo/SKILL.md",
+    "---\nname: demo\ndescription: Demo.\n---\nBody.\n",
+};
+
 test "Ctrl+N returns the command line of a canceled skill turn" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     const replies = [_]providers.testing.FakeTransport.Reply{.{ .stall = &stall }};
     var rig: Rig = undefined;
     try rig.init(&.{
         .keys = &.{.{ "openai", "sk-openai" }},
-        .files = &.{.{
-            ".agents/skills/demo/SKILL.md",
-            "---\nname: demo\ndescription: Demo.\n---\nBody.\n",
-        }},
+        .files = &.{demo_skill},
         .replies = &replies,
         .model = "gpt-5.6-sol",
     });
@@ -2780,6 +2789,38 @@ test "a signed-out submit and a submit without a model are refused with a notice
 
 const effort_picker = "Effort · ↑/↓";
 
+test "Tab completes only a unique command prefix at the end of the draft and keeps it editable" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "key" }},
+        .files = &.{demo_skill},
+    });
+    defer rig.deinit();
+    const cases = [_]struct { keys: []const u8, draft: []const u8 }{
+        .{ .keys = "/ef\t", .draft = "/effort" },
+        .{ .keys = "/sk\t:demo", .draft = "/skill:demo" },
+        .{ .keys = "/ne\t", .draft = "/new" },
+        .{ .keys = "/\t", .draft = "/" },
+        .{ .keys = "/s\t", .draft = "/s" },
+        .{ .keys = "/r\t", .draft = "/r" },
+        .{ .keys = "/nope\t", .draft = "/nope" },
+        .{ .keys = "/effort\t", .draft = "/effort" },
+        .{ .keys = "/skill:\t", .draft = "/skill:" },
+        .{ .keys = "/skill:de\t", .draft = "/skill:de" },
+        .{ .keys = "/ef high\t", .draft = "/ef high" },
+        .{ .keys = "text /ef\t", .draft = "text /ef" },
+        .{ .keys = " /n\t", .draft = " /n" },
+        .{ .keys = "draft\n/n\t", .draft = "draft\n/n" },
+        .{ .keys = "/ef\x1b[D\t!", .draft = "/e!f" },
+    };
+    for (cases) |case| {
+        _ = try rig.app.applyBatch(&.{try rig.app.keyEvent(case.keys)});
+        try std.testing.expectEqualStrings(case.draft, rig.app.screen.editor.visible());
+        _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("\x03")});
+    }
+}
+
 test "prefixes use the existing command paths" {
     var rig: Rig = undefined;
     try rig.init(&.{
@@ -2798,6 +2839,11 @@ test "prefixes use the existing command paths" {
         .{ .status = refusal_offer ++ " · Drinky does not recognize the command /n." },
         .{ .editor = "/n" },
         .{ .absent = "Command · ↑/↓" },
+    });
+    try rig.keys("e\r");
+    try rig.waitFor(&.{
+        .{ .status = refusal_offer ++ " · Drinky does not recognize the command /ne." },
+        .{ .editor = "/ne" },
     });
 }
 
@@ -3342,7 +3388,7 @@ test "a command that its state refuses keeps its line" {
     }
 }
 
-test "/new clears the conversation, and the next request starts fresh" {
+test "Tab completes /n and only Enter clears the conversation for the next request" {
     var rig: Rig = undefined;
     try rig.init(&.{
         .keys = &.{.{ "openai", "sk-openai" }},
@@ -3360,7 +3406,13 @@ test "/new clears the conversation, and the next request starts fresh" {
         .{ .status = "(12/400k)" },
     });
 
-    try rig.keys("/new\r");
+    try rig.keys("/n\t");
+    try rig.waitFor(&.{
+        .{ .editor = "/new" },
+        .{ .rows = &.{ "first", "done" } },
+        .{ .activity = false },
+    });
+    try rig.keys("\r");
     try rig.waitFor(&.{
         .{ .absent = "first" },
         .{ .absent = "done" },
@@ -3485,7 +3537,11 @@ test "during-turn prefixes reuse command draft handling" {
     try rig.keys("hello\r");
     try hold.reached.wait(std.testing.io);
 
-    try rig.keys("/r\r");
+    try rig.keys("/n\te\t");
+    try rig.waitFor(&.{ .{ .editor = "/ne" }, .{ .activity = true } });
+    try rig.keys("\x03/r\t");
+    try rig.waitFor(&.{ .{ .editor = "/raw" }, .{ .activity = true } });
+    try rig.keys("\x03/r\r");
     try rig.waitFor(&.{
         .{ .status = "Raw scrollback is on." },
         .{ .editor = "" },
@@ -4267,7 +4323,9 @@ test "the key step keeps the draft aside and returns it when the step ends" {
     try rig.waitFor(&.{.{ .text = "Sign in · ↑/↓" }});
     try rig.keys(core.text.repeat("\x1b[B", accounts.testing.xai) ++ "\r");
     try rig.waitFor(&.{ .{ .text = xai_key_caption }, .{ .editor = "" } });
-    try rig.keys("xai\x1b");
+    try rig.keys("/ef\t");
+    try rig.waitFor(&.{.{ .editor = "/ef" }});
+    try rig.keys("\x1b");
     try rig.waitFor(&.{ .{ .absent = xai_key_caption }, .{ .editor = "draft" } });
 }
 

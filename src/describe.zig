@@ -29,9 +29,12 @@ const head =
 
 const commands_tail = std.fmt.comptimePrint(
     \\
-    \\A nonempty unique prefix resolves to its command. Exact commands, aliases, and `/skill:name`
-    \\keep their behavior. Prefixes never resolve to `{[new]s}`.
-    \\Unknown and ambiguous prefixes keep the unknown-command refusal.
+    \\Tab completes a unique command prefix. It adds no space and does not run the command.
+    \\The draft must contain only `/` and a nonempty prefix. The caret must be at the end.
+    \\Tab can complete `{[new]s}`, but Enter requires the full name.
+    \\
+    \\Enter accepts a unique prefix for other commands. Exact commands, aliases, and `/skill:name`
+    \\take precedence. Drinky refuses unknown and ambiguous prefixes as unknown commands.
     \\
     \\A command refuses text after its name unless its row names trailing text. These commands
     \\also work while a turn runs: {[turn]s}. During a turn, the line `/` or `{[help]s}` lists the
@@ -310,18 +313,22 @@ fn checkReference(gpa: std.mem.Allocator) !void {
     try std.testing.expect(std.mem.find(
         u8,
         text,
-        "A nonempty unique prefix resolves to its command.",
+        "Tab completes a unique command prefix. It adds no space and does not run the command.",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
         text,
         "Exact commands, aliases, and `/skill:name`",
     ) != null);
-    try std.testing.expect(std.mem.find(u8, text, "Prefixes never resolve to `/new`.") != null);
     try std.testing.expect(std.mem.find(
         u8,
         text,
-        "Unknown and ambiguous prefixes keep the unknown-command refusal.",
+        "Tab can complete `/new`, but Enter requires the full name.",
+    ) != null);
+    try std.testing.expect(std.mem.find(
+        u8,
+        text,
+        "Drinky refuses unknown and ambiguous prefixes as unknown commands.",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,

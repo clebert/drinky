@@ -29,12 +29,20 @@ fn availableDuringTurn(command: reference.Command) bool {
     return command == .help or reference.commands.get(command).during_turn;
 }
 
-fn lookupMode(command_name: []const u8, during_turn: bool) ?reference.Command {
-    if (exactLookup(command_name)) |command| return command;
+fn lookupMode(
+    command_name: []const u8,
+    during_turn: bool,
+    action: enum { submit, complete },
+) ?reference.Command {
+    const submit = switch (action) {
+        .submit => true,
+        .complete => false,
+    };
+    if (exactLookup(command_name)) |command| return if (submit) command else null;
     if (command_name.len == 0) return null;
     var found: ?reference.Command = null;
     for (std.enums.values(reference.Command)) |candidate| {
-        if (candidate == .new) continue;
+        if (submit and candidate == .new) continue;
         if (during_turn and !availableDuringTurn(candidate)) continue;
         if (!std.mem.startsWith(u8, @tagName(candidate), command_name)) continue;
         if (found != null) return null;
@@ -44,11 +52,18 @@ fn lookupMode(command_name: []const u8, during_turn: bool) ?reference.Command {
 }
 
 pub fn lookup(command_name: []const u8) ?reference.Command {
-    return lookupMode(command_name, false);
+    return lookupMode(command_name, false, .submit);
 }
 
 pub fn lookupDuringTurn(command_name: []const u8) ?reference.Command {
-    return lookupMode(command_name, true);
+    return lookupMode(command_name, true, .submit);
+}
+
+pub fn completionSuffix(line: []const u8, during_turn: bool) ?[]const u8 {
+    const prefix = name(line) orelse return null;
+    if (line.len != 1 + prefix.len) return null;
+    const command = lookupMode(prefix, during_turn, .complete) orelse return null;
+    return @tagName(command)[prefix.len..];
 }
 
 pub fn isExact(command_name: []const u8) bool {
