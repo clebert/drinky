@@ -48,13 +48,23 @@ and failures through the second review, without the proposed fixes. It raised th
 one round earlier. The replay shows that the evidence was available, not that an agent will reliably
 use it.
 
-The [review skill](../.agents/skills/review/SKILL.md) preserves the blind review. If the second
-round warrants another fix, a fresh agent assesses the strategy once for that outcome. The round
-number gives the implementer a trigger that does not depend on recognizing its own mistake.
+The [implementation skill](../.agents/skills/implement/SKILL.md) makes the edits directly. The
+[supervision skill](../.agents/skills/supervise/SKILL.md) delegates them. Both use the same
+[verification rules](../.agents/skills/implement/verification.md). The
+[review skill](../.agents/skills/review/SKILL.md) gets a blind review.
+
+All three workflows apply the same repair rule. If the change is worth merging without the repair,
+the agent reports the finding instead in three cases. The repair needs a new mechanism, requires a
+substantial rewrite comparable to the original change, or is otherwise disproportionate. The agent
+withdraws a repair that causes a new bug.
+
+The rule replaces an independent strategy assessment before each further correction. That assessment
+ran six times during trials of `--draft` and `--account`. It never recommended an end to the
+repairs.
 
 ## Open questions for future cases
 
-Does the assessment expose a consequential assumption before the next repair? Does it come too late
-or only confirm obvious fixes? Judge by timing and value, not diff size or review count.
+Does the rule stop a repair that the user considers unnecessary? Does it withdraw a repair that the
+user wants to keep? Judge by timing and value, not diff size or review count.
 
 New cases belong here when they clarify earlier evidence, useful help, or a revised conclusion.

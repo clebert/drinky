@@ -16,31 +16,34 @@ of changes that you implemented, use `review`. Change no files.
 
 ## Prepare the comparison
 
+Use the model and effort the user named or accepted for each role in this conversation. If a role is
+open, ask once with the session values from `env | grep DRINKY_`:
+
+> **Designer:** `<account/model>` at `<effort>`
+>
+> Answer `yes`, or name another model.
+
+Take an open value from the session. Resolve short names with `drinky models`. Prefer the newest
+version and the account of the session. Ask if the account is unclear. Never substitute another
+model. State the choice in one line and start. Ask nothing else before the report.
+
+Pass the role's chosen `model` and `effort` to every agent call, including repairs, withdrawals and
+rechecks.
+
+Use one choice for all three agents unless the user names several. If no original proposal exists,
+offer to draft one in the same question. Add each decision that blocks the comparison.
+
 1. Write a short neutral brief. State the problem without a solution. Separate the goals of the
-   user, requirements, constraints, facts, preferences, and assumptions. Check the sources. Ask only
-   about decisions that block the comparison. Define the criteria from the requirements and the
-   trade-offs that matter to the user.
+   user, requirements, constraints, facts, preferences, and assumptions. Check the sources. Define
+   the criteria from the requirements and the trade-offs that matter to the user.
 2. Identify the original proposal and its rationale outside the brief. Note any missing rationale.
-   If no proposal exists, offer to draft one. If the user declines, stop unless the user agrees to
-   compare only the independent designs. State that limit in the comparison.
-3. Use one model and effort for all three agents unless the user specifies values for individual
-   agents. Read the session defaults for unspecified values:
-
-   ```sh
-   printf 'DRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' "$DRINKY_MODEL" "$DRINKY_EFFORT"
-   ```
-
-4. Always show the brief, criteria, model, effort, and any overrides to the user before exploration.
-   Do not ask again for explicit choices. For unspecified values, offer the session defaults in one
-   yes-no question and wait for the answer. For example:
-   `Use model <account/model> with effort <effort> for all three agents?` If a variable is empty,
-   ask for that value without a default. Show the output of `drinky models` only on request.
-5. Draft an original proposal and its rationale only if the user accepted the offer to create one.
-   Label it as your proposal.
+   Draft a proposal only if the user accepted the offer. Label it as your proposal. Without a
+   proposal, compare only the independent designs and state that limit.
+3. Show the brief and the criteria. Continue without waiting.
 
 ## Get independent designs
 
-Make three adjacent calls in one parallel batch. Pass the agreed `model` and `effort` to each call.
+Make three adjacent calls in one parallel batch.
 
 - **Transfer** (`isolated_subagent`): Adapt a mechanism from a similar problem in another field.
   Explain where the analogy fails.

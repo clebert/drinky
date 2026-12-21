@@ -3,7 +3,7 @@ name: audit
 description:
   Use this skill when the user requests an audit of current behavior. Offer an audit when a concrete
   concern warrants independent exploration, such as repeated defects across subsystem boundaries.
-  Get approval for the investigation plan before you start any agent.
+  Start it only on request or after the user accepts the offer.
 metadata:
   drinky-run: hidden
 ---
@@ -15,31 +15,36 @@ Explore the current implementation, not a diff. A defect can predate all recent 
 
 ## Plan
 
-1. Take the scope from the request. Without a scope, use the repository and the conversation to
-   propose a focused scope. Explain why you recommend it.
-2. Read the relevant project instructions, documents, and code. Choose two to four responsibilities
+Use the model and effort the user named or accepted for each role in this conversation. If a role is
+open, ask once with the session values from `env | grep DRINKY_`:
+
+> **Investigator:** `<account/model>` at `<effort>`
+>
+> Answer `yes`, or name another model.
+
+Take an open value from the session. Resolve short names with `drinky models`. Prefer the newest
+version and the account of the session. Ask if the account is unclear. Never substitute another
+model. State the choice in one line and start. Ask nothing else before the report.
+
+Pass the role's chosen `model` and `effort` to every agent call, including repairs, withdrawals and
+rechecks.
+
+Use one choice for all investigators unless the user names several. Without a scope in the request,
+propose a focused one in the same question. Explain why you recommend it.
+
+1. Read the relevant project instructions, documents, and code. Choose two to four responsibilities
    within the scope. Give each investigator a distinct subject. For a small scope, divide the work
    by behavior instead of files.
-3. Assign one additional investigator to explain how those responsibilities interact. Prepare all
+2. Assign one additional investigator to explain how those responsibilities interact. Prepare all
    assignments before you receive any reports.
-4. Use the same model and effort for all investigators unless the user specifies otherwise. Read the
-   session defaults for unspecified values:
-
-   ```sh
-   printf 'DRINKY_MODEL=%s\nDRINKY_EFFORT=%s\n' "$DRINKY_MODEL" "$DRINKY_EFFORT"
-   ```
-
-5. Present the scope, each assignment, the model, and the effort together. Ask for approval of the
-   complete plan once. If a default is missing, ask for that value in the same question. Wait for
-   approval even when the user specified the scope.
+3. Show the scope and each assignment. Continue without waiting.
 
 ## Explore
 
-Use `readonly_subagent` for every investigation. Pass the approved `model` and `effort` to each
-call. Start the two to four individual investigations in one parallel batch. After all calls end,
-start the independent investigation of the interactions.
+Use `readonly_subagent` for every investigation. Start the two to four individual investigations in
+one parallel batch. After all calls end, start the independent investigation of the interactions.
 
-Give each agent this prompt with the approved scope, its assignment, and relevant entry points:
+Give each agent this prompt with the scope, its assignment, and relevant entry points:
 
 ```text
 Explore <assignment> within <scope>. Start at <entry points>.
@@ -78,6 +83,6 @@ the audit. Describe a defect as reproduced only if an execution demonstrated it.
 - **Recommendations:** Recommend a fix or deferral for each defect. Give the reason and the
   narrowest regression test that can demonstrate the defect.
 
-If you found no defects in the areas you examined, say so and stop. Otherwise, ask which defects to
-fix. Wait for approval before any change. End the audit and use the normal implementation workflow
-for the approved fixes. Do not start a review or another audit automatically.
+If you found no defects in the areas you examined, say so and stop. Otherwise, suggest
+`/skill:implement <selected fixes>` for the defects the user wants to fix. End the audit without
+edits. Do not start a review or another audit automatically.

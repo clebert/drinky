@@ -40,8 +40,22 @@ applied to the incident.
 
 ## Replay only on request
 
-Run a replay only if the user explicitly requests it and it can change the recommendation. Confirm
-the model and effort with the user. Pass both to a fresh `isolated_subagent`.
+Run a replay only if the user explicitly requests it and it can change the recommendation. Use a
+fresh `isolated_subagent`.
+
+Use the model and effort the user named or accepted for each role in this conversation. If a role is
+open, ask once with the session values from `env | grep DRINKY_`:
+
+> **Replay:** `<account/model>` at `<effort>`
+>
+> Answer `yes`, or name another model.
+
+Take an open value from the session. Resolve short names with `drinky models`. Prefer the newest
+version and the account of the session. Ask if the account is unclear. Never substitute another
+model. State the choice in one line and start. Ask nothing else before the report.
+
+Pass the role's chosen `model` and `effort` to every agent call, including repairs, withdrawals and
+rechecks.
 
 Give the agent only a brief that you redact locally. Include only evidence the agent had at the
 decision point. Omit session paths, later events and hints about the answer. Instruct the agent to
