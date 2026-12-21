@@ -1,9 +1,10 @@
 const std = @import("std");
 const application = @import("application");
 
-const usage = "Use drinky, drinky --resume path, drinky models, or drinky run " ++
-    "--model account/model --effort level " ++ mode_flags ++ ".";
+const usage = "Use drinky, drinky --resume path, drinky --draft text, drinky models, " ++
+    "or drinky run --model account/model --effort level " ++ mode_flags ++ ".";
 pub const resume_flag = "--resume";
+pub const draft_flag = "--draft";
 pub const mode_flags = blk: {
     var flags: []const u8 = "";
     for (std.enums.values(application.RunMode)) |mode| {
@@ -21,8 +22,10 @@ pub const Parsed = union(enum) {
     refused: Refusal,
 };
 
-pub const Terminal = struct {
-    resume_path: ?[]const u8 = null,
+pub const Terminal = union(enum) {
+    default,
+    @"resume": []const u8,
+    draft: []const u8,
 };
 
 pub const Run = struct {
@@ -34,6 +37,7 @@ pub const Run = struct {
 pub const Refusal = union(enum) {
     unknown_argument: []const u8,
     value_missing: []const u8,
+    draft_not_utf8,
     conflicting_modes,
     model_missing,
     effort_missing,
@@ -54,6 +58,9 @@ pub const Refusal = union(enum) {
                 });
             },
             .value_missing => |flag| try writer.print("Add a value after the flag {s}.\n", .{flag}),
+            .draft_not_utf8 => try writer.writeAll(
+                "Drinky cannot use the draft because it is not valid UTF-8.\n",
+            ),
             .conflicting_modes => try writer.writeAll(
                 "Use --readonly or --isolated, not both.\n",
             ),
@@ -78,14 +85,21 @@ pub const Refusal = union(enum) {
 };
 
 pub fn parse(arguments: []const [:0]const u8) Parsed {
-    if (arguments.len == 0) return .{ .terminal = .{} };
+    if (arguments.len == 0) return .{ .terminal = .default };
     const name = arguments[0];
     const rest = arguments[1..];
     if (std.mem.eql(u8, name, resume_flag)) {
         if (rest.len == 0 or rest[0].len == 0)
             return .{ .refused = .{ .value_missing = resume_flag } };
         if (rest.len > 1) return .{ .refused = .{ .unknown_argument = rest[1] } };
-        return .{ .terminal = .{ .resume_path = rest[0] } };
+        return .{ .terminal = .{ .@"resume" = rest[0] } };
+    }
+    if (std.mem.eql(u8, name, draft_flag)) {
+        if (rest.len == 0 or rest[0].len == 0)
+            return .{ .refused = .{ .value_missing = draft_flag } };
+        if (rest.len > 1) return .{ .refused = .{ .unknown_argument = rest[1] } };
+        if (!std.unicode.utf8ValidateSlice(rest[0])) return .{ .refused = .draft_not_utf8 };
+        return .{ .terminal = .{ .draft = rest[0] } };
     }
     if (std.mem.eql(u8, name, "models")) {
         if (rest.len > 0) return .{ .refused = .{ .unknown_argument = rest[0] } };
@@ -129,13 +143,29 @@ fn parseRun(arguments: []const [:0]const u8) Parsed {
     return .{ .run = .{ .model = model, .effort = effort, .mode = mode } };
 }
 
-test "the arguments select the terminal, a resume, the models, or a run" {
+test "the arguments select a terminal start, the models, or a run" {
     const Case = struct { arguments: []const [:0]const u8, expected: Parsed };
     const cases = [_]Case{
-        .{ .arguments = &.{}, .expected = .{ .terminal = .{} } },
+        .{ .arguments = &.{}, .expected = .{ .terminal = .default } },
         .{
             .arguments = &.{ "--resume", "/home/user/.drinky/sessions/a.json" },
-            .expected = .{ .terminal = .{ .resume_path = "/home/user/.drinky/sessions/a.json" } },
+            .expected = .{ .terminal = .{
+                .@"resume" = "/home/user/.drinky/sessions/a.json",
+            } },
+        },
+        .{
+            .arguments = &.{ "--draft", "Improve Markdown rendering in the terminal." },
+            .expected = .{ .terminal = .{
+                .draft = "Improve Markdown rendering in the terminal.",
+            } },
+        },
+        .{
+            .arguments = &.{ "--draft", "  --resume\nλ  " },
+            .expected = .{ .terminal = .{ .draft = "  --resume\nλ  " } },
+        },
+        .{
+            .arguments = &.{ "--draft", "--resume" },
+            .expected = .{ .terminal = .{ .draft = "--resume" } },
         },
         .{
             .arguments = &.{"--resume"},
@@ -148,6 +178,34 @@ test "the arguments select the terminal, a resume, the models, or a run" {
         .{
             .arguments = &.{ "--resume", "a.json", "b.json" },
             .expected = .{ .refused = .{ .unknown_argument = "b.json" } },
+        },
+        .{
+            .arguments = &.{"--draft"},
+            .expected = .{ .refused = .{ .value_missing = "--draft" } },
+        },
+        .{
+            .arguments = &.{ "--draft", "" },
+            .expected = .{ .refused = .{ .value_missing = "--draft" } },
+        },
+        .{
+            .arguments = &.{ "--draft", "one", "two" },
+            .expected = .{ .refused = .{ .unknown_argument = "two" } },
+        },
+        .{
+            .arguments = &.{ "--draft", "\xff" },
+            .expected = .{ .refused = .draft_not_utf8 },
+        },
+        .{
+            .arguments = &.{ "--resume", "a.json", "--draft", "text" },
+            .expected = .{ .refused = .{ .unknown_argument = "--draft" } },
+        },
+        .{
+            .arguments = &.{ "models", "--draft", "text" },
+            .expected = .{ .refused = .{ .unknown_argument = "--draft" } },
+        },
+        .{
+            .arguments = &.{ "run", "--draft", "text" },
+            .expected = .{ .refused = .{ .unknown_argument = "--draft" } },
         },
         .{ .arguments = &.{"models"}, .expected = .models },
         .{

@@ -124,6 +124,7 @@ const Options = struct {
     browser: ?application.Browser = null,
     loopback: ?application.Loopback = null,
     saving: application.Saving = .unresumable,
+    draft: ?[]const u8 = null,
     resume_owner: ?ResumeOwner = null,
     executable: ?[]const u8 = null,
     executable_error: ?ExecutableError = null,
@@ -350,6 +351,12 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
         defer gpa.free(text);
         try self.screen.addStartupFailure(text);
     };
+    if (options.draft) |draft| {
+        self.screen.setDraft(draft) catch |err| switch (err) {
+            error.OutOfMemory, error.Overflow => return error.OutOfMemory,
+            error.PasteAtomSplit => unreachable,
+        };
+    }
     _ = self.controller.submit(&.snapshot);
     try self.settle();
 }
@@ -373,10 +380,10 @@ pub fn deinit(self: *App) void {
 pub fn run(self: *App) !void {
     defer self.stopTasks();
     defer self.prepareTerminalExit();
+    try self.keepInterface(.at_once);
     try self.refresh();
     try self.reportProgramStatus();
     try self.reportResume();
-    try self.keepInterface(.at_once);
     self.frame_grid = .reset(self.nowNs());
 
     self.input_future = try self.io.concurrent(readInput, .{self});
@@ -1989,6 +1996,7 @@ const Rig = struct {
         window: terminal.View.Size = .{ .columns = 160, .rows = 40 },
         herdr: ?Herdr.Endpoint = null,
         saving: application.Saving = .unresumable,
+        draft: ?[]const u8 = null,
         resume_owner: ?ResumeOwner = null,
     };
 
@@ -2045,6 +2053,7 @@ const Rig = struct {
             .browser = self.browser.browser(),
             .loopback = self.loopback.loopback(),
             .saving = options.saving,
+            .draft = options.draft,
             .resume_owner = options.resume_owner,
         });
         errdefer self.app.deinit();
@@ -5341,6 +5350,75 @@ test "a closed input keeps the session, its draft, and raw scrollback for a resu
     const path = try reportedArgument(gpa, reports.items[0], 2);
     defer gpa.free(path);
     try std.testing.expect(std.mem.endsWith(u8, path, sub_path));
+}
+
+test "a startup draft stays editable and sends only after Enter" {
+    const draft = "  Improve /help\nλ  ";
+    const submitted = "Improve /help\nλ  !";
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .draft = draft,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+    });
+    defer rig.deinit();
+
+    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.expectSees(&.{.{ .editor = "  Improve /help\nλ" }});
+    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
+
+    try rig.keysUntilIdle("!");
+    try rig.expectSees(&.{.{ .editor = draft ++ "!" }});
+    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
+
+    try rig.keys("\r");
+    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false } });
+    rig.device.close();
+    try rig.finish();
+    try std.testing.expectEqual(@as(usize, 1), rig.transport.requests.items.len);
+    try std.testing.expectEqualStrings(submitted, rig.app.controller.listTurns()[0].prompt);
+}
+
+test "a startup draft save failure reaches the idle display" {
+    const draft = "Improve Markdown rendering in the terminal.";
+    const notice = "Drinky could not save the session";
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .draft = draft,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .config = application.testing.config_resume,
+        .saving = .resumable,
+        .resume_owner = test_owner,
+    });
+    defer rig.deinit();
+    const path = try gpa.dupe(u8, rig.app.controller.resumeFile().?);
+    defer gpa.free(path);
+    try std.testing.expectEqualStrings(draft, rig.app.screen.editor.visible());
+    try std.testing.expectEqual(@as(usize, 0), rig.app.controller.listTurns().len);
+
+    rig.clock.vtable.dirRename = application.testing.refuseRename;
+    rig.run_future = try rig.clock.io().concurrent(Rig.runThenStop, .{&rig});
+    try rig.device.waitFrame(0);
+    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.expectSees(&.{
+        .{ .editor = draft },
+        .{ .text = notice },
+        .{ .activity = false },
+    });
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(std.testing.io, path, .{}),
+    );
+
+    rig.device.close();
+    try rig.finish();
+    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
+    try std.testing.expectEqual(@as(usize, 0), rig.app.controller.listTurns().len);
+    try std.testing.expectEqualStrings(draft, rig.app.screen.editor.visible());
+    try std.testing.expectEqualStrings(path, rig.app.controller.sessionFile().?);
 }
 
 test "a resumed draft keeps its leading spaces and trailing line break" {

@@ -172,6 +172,8 @@ const command_line_section = std.fmt.comptimePrint(
     \\- `drinky` starts Drinky in the terminal.
     \\- `drinky {[resume_flag]s} <file>` resumes a session file, also while `{[resume_key]s}` is off
     \\  or the terminal sets no `{[token]s}`.
+    \\- `drinky {[draft_flag]s} <text>` starts Drinky in the terminal with an unsent draft.
+    \\  Drinky keeps the text editable and sends or interprets it only after submission.
     \\- `drinky models` lists the `account/model` values of each signed-in account with a saved
     \\  model list. The user fetches a list with `{[model_command]s}`.
     \\- `drinky run --model <account/model> --effort <level> {[mode_flags]s}` answers one prompt
@@ -206,6 +208,7 @@ const command_line_section = std.fmt.comptimePrint(
     \\
 , .{
     .resume_flag = command_line.resume_flag,
+    .draft_flag = command_line.draft_flag,
     .resume_key = application.support.config.keyPath("session.resume"),
     .token = program_resume.token_variable,
     .model_command = reference.line(.model),

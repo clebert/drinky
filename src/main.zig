@@ -18,7 +18,7 @@ var stop_pipe: ?std.Io.File = null;
 const TerminalStart = struct {
     directories: application.Directories,
     environment: *const std.process.Environ.Map,
-    resume_path: ?[]const u8,
+    start: command_line.Terminal,
 };
 
 pub const panic = std.debug.FullPanic(restoreAndPanic);
@@ -51,7 +51,7 @@ fn run(init: *const std.process.Init) !void {
         .terminal => |*options| return runTerminal(init, &.{
             .directories = directories,
             .environment = &environment,
-            .resume_path = options.resume_path,
+            .start = options.*,
         }),
         .models, .run, .refused => {},
     }
@@ -115,9 +115,10 @@ fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void
         if (maybe_executable) |path| .{ .token = token, .executable = path } else null
     else
         null;
-    const saving: application.Saving = if (start.resume_path) |path|
-        .{ .@"resume" = path }
-    else if (maybe_owner != null) .resumable else .unresumable;
+    const saving: application.Saving = switch (start.start) {
+        .default, .draft => if (maybe_owner != null) .resumable else .unresumable,
+        .@"resume" => |path| .{ .@"resume" = path },
+    };
     var tty: terminal.Tty = undefined;
     try tty.init(io);
     defer tty.deinit();
@@ -130,6 +131,10 @@ fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void
         .environ = .{ .block = block },
         .herdr = Herdr.fromEnviron(init.environ_map),
         .saving = saving,
+        .draft = switch (start.start) {
+            .draft => |draft| draft,
+            .default, .@"resume" => null,
+        },
         .resume_owner = maybe_owner,
         .executable = maybe_executable,
         .executable_error = maybe_executable_error,
