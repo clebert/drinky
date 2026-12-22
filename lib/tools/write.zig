@@ -40,6 +40,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     defer parsed.deinit();
     const path = parsed.value.path;
     const content = parsed.value.content;
+    if (try context.changeRefusal(path)) |refused| return refused;
 
     const io = context.host.io;
     fs.writeFile(gpa, io, &context.deadline, &.{

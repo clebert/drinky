@@ -18,6 +18,7 @@ record_id: ?u64 = null,
 cache: Cache = .{},
 mode: Mode = .{ .verbose = true },
 work: ?Work = null,
+resets_work_clock: bool = false,
 
 pub const Mode = struct { verbose: bool, raw: bool = false };
 

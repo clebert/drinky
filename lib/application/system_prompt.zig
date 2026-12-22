@@ -292,16 +292,16 @@ fn writeRequiredSkills(
     try writer.writeAll("A rule below pairs a path pattern with a skill file.\n");
     if (options.commands == null) {
         try writer.writeAll(
-            "Drinky sends you the whole skill file after you first read a file that matches " ++
-                "the pattern.\nFollow that skill file for every file of that pattern.\n\n",
+            "Drinky sends you the whole skill file after you first read a matching file.\n" ++
+                "Follow that skill file for every matching file.\n\n",
         );
     } else try writer.writeAll(
-        "Drinky sends you the whole skill file after a read, write, or edit call first " ++
-            "names a file that the pattern matches.\n" ++
-            "Follow that skill file for every file of that pattern.\n" ++
-            "Read it yourself before you change such a file with bash.\n" ++
-            "Drinky refuses the write tool and the edit tool for a file of that pattern until " ++
-            "the whole skill file is in this conversation.\n\n",
+        "Drinky sends you the whole skill file after you first read a matching file, and " ++
+            "after it refuses a write or edit of one.\n" ++
+            "Drinky refuses the write and edit tools for a matching file until the whole " ++
+            "skill file is in this conversation.\n" ++
+            "Follow that skill file for every matching file.\n" ++
+            "Read it yourself before you change such a file with bash.\n\n",
     );
     try writer.writeAll("<required_skills>\n");
     for (options.required_skills) |rule| {
@@ -643,12 +643,26 @@ test "the required skills section names every rule and stays out without one" {
     const skills_index = std.mem.find(u8, prompt, "## Skills").?;
     const required_index = std.mem.find(u8, prompt, "## Required skills").?;
     try std.testing.expect(skills_index < required_index);
+    options.commands = null;
+    const read_only = try compose(gpa, &options);
+    defer gpa.free(read_only);
+    for ([_][]const u8{ prompt, read_only }) |instructions| try testing.expectContains(
+        instructions,
+        "Drinky sends you the whole skill file after you first read a matching file",
+    );
+    for ([_][]const u8{
+        "after it refuses a write or edit of one.",
+        "Drinky refuses the write and edit tools for a matching file until the whole skill file " ++
+            "is in this conversation.",
+        "Read it yourself before you change such a file with bash.",
+    }) |text| {
+        try testing.expectContains(prompt, text);
+        try std.testing.expect(std.mem.find(u8, read_only, text) == null);
+    }
     try std.testing.expect(std.mem.find(
         u8,
         prompt,
-        "Drinky refuses the write tool and the edit tool for a file of that pattern until " ++
-            "the whole skill file is in this conversation.\n\n" ++
-            "<required_skills>\n" ++
+        "<required_skills>\n" ++
             "  <required_skill pattern=\"**/*.zig\" skill=\"zig-style\" " ++
             "path=\"/work/.agents/skills/zig-style/SKILL.md\" />\n" ++
             "  <required_skill pattern=\"src/&lt;b&gt;/*.ts\" skill=\"ts-style\" " ++

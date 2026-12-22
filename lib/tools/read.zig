@@ -129,6 +129,8 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     }
 
     var result: core.Tool.Output = .{ .content = try out.toOwnedSlice() };
+    errdefer result.deinit(gpa);
+    try context.queueSkill(path);
     result.measures.put(.lines, shown);
     result.measures.put(.line_first, start + 1);
     result.measures.put(.lines_total, total);

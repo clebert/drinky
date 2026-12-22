@@ -725,7 +725,7 @@ const StreamRig = struct {
         self.rig = .init();
         errdefer self.rig.deinit();
         try self.rig.add(&.{ .model = text });
-        self.rig.transcript.present(.{ .verbose = true, .raw = options.raw });
+        _ = self.rig.transcript.present(.{ .verbose = true, .raw = options.raw });
         self.screen.init(gpa);
         errdefer self.screen.deinit();
         self.emulator = try .init(gpa, self.size.columns);
@@ -836,7 +836,7 @@ test "hidden thinking keeps the work row aligned after a full repaint" {
     defer rig.deinit();
     try rig.add(&.{ .model = "Intro" });
     try rig.add(&.{ .thinking = "hidden" });
-    rig.transcript.present(.{ .verbose = false });
+    _ = rig.transcript.present(.{ .verbose = false });
     var track: Track = .{};
     var scene = rig.turn(&.{ .window_pages = 1, .work = .{ .box = work_box, .track = &track } });
     const size: terminal.View.Size = .{ .columns = 40, .rows = 6 };

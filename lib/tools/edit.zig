@@ -61,6 +61,9 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     const path = parsed.value.path;
     const old = parsed.value.old_text;
     const new = parsed.value.new_text;
+    if (old.len != 0) {
+        if (try context.changeRefusal(path)) |refused| return refused;
+    }
 
     const io = context.host.io;
     const deadline = &context.deadline;

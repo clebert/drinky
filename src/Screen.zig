@@ -93,7 +93,7 @@ pub const Turn = struct {
     const WorkOptions = struct {
         now_ms: i64,
         columns: usize,
-        open: ?Transcript.Run,
+        open: Transcript.Run,
         verbose: bool,
     };
 
@@ -132,13 +132,11 @@ pub const Turn = struct {
     }
 
     fn workBox(self: *Turn, gpa: std.mem.Allocator, options: *const WorkOptions) !?ui.paint.Box {
-        var opened_ms: ?i64 = if (options.open) |run| run.started_ms else null;
-        if (options.verbose) opened_ms = null;
-        var counts: ui.Block.Work.Counts = if (options.open) |run| run.counts else .{};
+        var run = options.open;
         var running_ms: ?i64 = null;
         var task_ms: ?i64 = null;
         for (self.calls.items) |*call| {
-            opened_ms = @min(opened_ms orelse call.opened_ms, call.opened_ms);
+            run.include(call.opened_ms);
             const started_ms = switch (call.phase) {
                 .pending => continue,
                 .running => |*running| if (running.progress) |*progress| switch (progress.*) {
@@ -149,7 +147,7 @@ pub const Turn = struct {
             };
             running_ms = @min(running_ms orelse started_ms, started_ms);
             if (call.phase == .running)
-                counts.add(application.support.startsSubagent(call.name));
+                run.counts.add(application.support.startsSubagent(call.name));
             if (call.task() != null) task_ms = @min(task_ms orelse started_ms, started_ms);
         }
         const active_ms = task_ms orelse running_ms;
@@ -157,8 +155,9 @@ pub const Turn = struct {
             options.now_ms - task_started_ms
         else
             null;
+        const opened_ms = run.started_ms orelse return null;
         const start = if (options.verbose) active_ms orelse opened_ms else opened_ms;
-        const elapsed_ms = options.now_ms - (start orelse return null);
+        const elapsed_ms = options.now_ms - start;
         const names = try gpa.alloc([]const u8, self.calls.items.len);
         defer gpa.free(names);
         const live: application.Live = .{
@@ -168,7 +167,7 @@ pub const Turn = struct {
         const summary: ui.Block.Work.Summary = .{
             .elapsed_ms = elapsed_ms,
             .parallel_elapsed_ms = parallel_elapsed_ms,
-            .counts = counts,
+            .counts = run.counts,
             .columns = options.columns,
             .verbose = options.verbose,
             .state = ui.Block.Work.Summary.active(&live, names),
@@ -340,6 +339,11 @@ fn blockFrom(self: *Screen, record: *const application.Record) !ui.Block {
         .authorization => |*authorization| try authorizationBlock(self.gpa, authorization),
     };
     block.record_id = record.id;
+    block.resets_work_clock = switch (record.content) {
+        .user, .user_note => true,
+        .event => |*event| event.* == .conversation_resent,
+        .model, .thinking, .tool_result, .authorization => false,
+    };
     if (record.work) |work| block.work = .{
         .started_ms = work.started_ms,
         .end = if (work.end) |end| .{ .time_ms = end.time_ms, .status = end.status } else null,
@@ -665,7 +669,7 @@ pub fn paint(
         .prompt, .turn, .picking => {},
     }
 
-    self.transcript.present(.{ .verbose = self.verbose, .raw = self.raw });
+    const open = self.transcript.present(.{ .verbose = self.verbose, .raw = self.raw });
     if (self.notice != null and self.notice_shown_ms == null) self.notice_shown_ms = time.boot_ms;
     const status = self.statusInfo(time.boot_ms);
 
@@ -683,7 +687,7 @@ pub fn paint(
             const work = try turn.work(self.gpa, &.{
                 .now_ms = time.awake_ms,
                 .columns = size.columns,
-                .open = self.transcript.openWork(),
+                .open = open,
                 .verbose = self.verbose,
             });
             const extra = layout.extraRows(work, caption.*, size.columns);
@@ -2150,6 +2154,103 @@ test "agent text, a notice, and a skill note end a work run, and a commit or bla
         defer std.testing.allocator.free(painted);
         try std.testing.expectEqual(case.runs, std.mem.count(u8, painted, "Work: "));
     }
+}
+
+test "live work excludes time before text or a model notice closed the previous row" {
+    const boundaries = [_]core.Session.Event{
+        .{ .text = "I will check." },
+        .{ .model_served = .{ .requested = "a", .served = "b" } },
+    };
+    for (&boundaries) |*boundary| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        const call = try splitWork(&rig, boundary, .pending);
+        const running = try rig.paintPlain(80);
+        defer std.testing.allocator.free(running);
+        try expectSummary(running, "Work: complete · Total: 5s · Tool calls: 0");
+        try expectSummary(running, "Work: agent runs read · Total: 1s · Tool calls: 1");
+
+        rig.time.awake_ms = 8_000;
+        try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{} } });
+        try rig.apply(&.committed);
+        const waiting = try rig.paintPlain(80);
+        defer std.testing.allocator.free(waiting);
+        try expectSummary(waiting, "Work: agent waits for the model · Total: 3s · Tool calls: 1");
+    }
+}
+
+test "finished work excludes time already counted for a pending or running call" {
+    for ([_]SplitPhase{ .pending, .running }) |phase| {
+        var rig: Rig = undefined;
+        rig.init();
+        defer rig.deinit();
+        const call = try splitWork(&rig, &.{ .text = "I will check." }, phase);
+        if (phase == .running) {
+            const running = try rig.paintPlain(80);
+            defer std.testing.allocator.free(running);
+            try expectSummary(running, "Work: agent runs read · Total: 1s · Tool calls: 1");
+            rig.screen.setVerbose(true);
+            const verbose = try rig.paintPlain(80);
+            defer std.testing.allocator.free(verbose);
+            try expectSummary(verbose, "Work: agent runs read · Time: 4s");
+            rig.screen.setVerbose(false);
+        }
+        rig.time.awake_ms = 8_000;
+        try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{} } });
+        try rig.apply(&.committed);
+        rig.time.awake_ms = 10_000;
+        try rig.end(&.{ .stopped = .complete });
+        const complete = try rig.paintPlain(80);
+        defer std.testing.allocator.free(complete);
+        try expectSummary(complete, "Work: complete · Total: 5s · Tool calls: 0");
+        try expectSummary(complete, "Work: complete · Total: 5s · Tool calls: 1");
+    }
+}
+
+const SplitPhase = enum { pending, running };
+
+fn splitWork(rig: *Rig, boundary: *const core.Session.Event, phase: SplitPhase) !core.Tool.Call {
+    rig.screen.setVerbose(false);
+    try rig.start("prompt");
+    try rig.apply(&.reasoning_started);
+    rig.time.awake_ms = 1_000;
+    const call: core.Tool.Call = .{
+        .id = "1",
+        .name = "read",
+        .arguments = "{\"path\":\"a.zig\"}",
+    };
+    try rig.apply(&.{ .tool_call_started = call.name });
+    if (phase == .running) {
+        rig.time.awake_ms = 2_000;
+        try rig.apply(&.{ .tool_started = call });
+    }
+    rig.time.awake_ms = 5_000;
+    try rig.apply(boundary);
+    rig.time.awake_ms = 6_000;
+    if (phase == .pending) try rig.apply(&.{ .tool_started = call });
+    return call;
+}
+
+test "a resent conversation does not carry a work timer across a clock restart" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.screen.setVerbose(false);
+    try rig.start("prompt");
+    try rig.apply(&.reasoning_started);
+    rig.time.awake_ms = 9_000;
+    try rig.apply(&.{ .tail_discarded = 1 });
+    try rig.end(&.{ .failed = .{ .reason = .empty_reply } });
+
+    rig.time.awake_ms = 1_000;
+    rig.reduction.surface.beginTurn();
+    try rig.apply(&.{ .retry_started = .resent });
+    try rig.apply(&.reasoning_started);
+    rig.time.awake_ms = 3_000;
+    const running = try rig.paintPlain(80);
+    defer std.testing.allocator.free(running);
+    try expectSummary(running, "Work: agent thinks · Total: 2s · Tool calls: 0");
 }
 
 test "a discard removes every part of a text run that a model notice split" {

@@ -3,6 +3,7 @@ const std = @import("std");
 const core = @import("core");
 
 const Sandbox = @import("Sandbox.zig");
+const SkillGuard = @import("SkillGuard.zig");
 
 const Context = @This();
 
@@ -11,6 +12,8 @@ host: Host,
 sink: core.Runner.Sink,
 variables: []const core.Runner.Variable = &.{},
 deadline: core.timeout.Deadline = .unbounded,
+skill_guard: ?*SkillGuard = null,
+history: []const core.Conversation.Item = &.{},
 
 pub const Error = error{ Canceled, OutOfMemory, WriteFailed, InvalidArguments };
 
@@ -40,6 +43,26 @@ const Search = struct {
     entries_max: usize = 1_000_000,
     bytes_read_max: usize = 256 << 20,
 };
+
+pub fn changeRefusal(self: *const Context, path: []const u8) core.Runner.Error!?core.Tool.Output {
+    const guard = self.skill_guard orelse return null;
+    return guard.refusal(&self.skillCheck(path));
+}
+
+pub fn queueSkill(self: *const Context, path: []const u8) core.Runner.Error!void {
+    const guard = self.skill_guard orelse return;
+    try guard.queue(&self.skillCheck(path));
+}
+
+fn skillCheck(self: *const Context, path: []const u8) SkillGuard.CheckOptions {
+    return .{
+        .gpa = self.gpa,
+        .io = self.host.io,
+        .deadline = self.deadline,
+        .path = path,
+        .history = self.history,
+    };
+}
 
 pub fn sessionVariables(
     model_value: []const u8,

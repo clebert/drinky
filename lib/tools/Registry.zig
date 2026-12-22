@@ -193,35 +193,10 @@ fn run(
         .variables = variables,
         .sink = sink,
         .deadline = deadline,
-    };
-    const guard = self.skill_guard orelse return runEntry(&context, entry, call);
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const path = (try guardedPath(arena.allocator(), entry, call.arguments)) orelse
-        return runEntry(&context, entry, call);
-    const check: SkillGuard.CheckOptions = .{
-        .gpa = gpa,
-        .io = self.host.io,
-        .deadline = deadline,
-        .path = path,
+        .skill_guard = self.skill_guard,
         .history = items,
     };
-    if (entry.tool.execution.mutates()) {
-        if (try guard.refusal(&check)) |refused| return refused;
-        return runEntry(&context, entry, call);
-    }
-    const result = try runEntry(&context, entry, call);
-    errdefer result.deinit(gpa);
-    if (!result.hasFailure()) try guard.queue(&check);
-    return result;
-}
-
-fn runEntry(
-    context: *const Context,
-    entry: *const Entry,
-    call: *const core.Tool.Call,
-) core.Runner.Error!core.Tool.Output {
-    return entry.run(context, call.arguments) catch |err| switch (err) {
+    return entry.run(&context, call.arguments) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => |known| known,
         error.WriteFailed => error.OutOfMemory,
         error.InvalidArguments => output.failure(
@@ -304,17 +279,6 @@ fn entryNamed(available: []const Entry, name: []const u8) ?*const Entry {
         if (std.mem.eql(u8, name, entry.tool.name)) return entry;
     }
     return null;
-}
-
-fn guardedPath(
-    arena: std.mem.Allocator,
-    entry: *const Entry,
-    input_json: []const u8,
-) error{OutOfMemory}!?[]const u8 {
-    const subject = entry.subject orelse return null;
-    if (subject.kind != .path) return null;
-    const arguments = (try parseArguments(arena, input_json)) orelse return null;
-    return stringArgument(&arguments, subject.argument);
 }
 
 fn parseArguments(
@@ -589,6 +553,104 @@ test "a guarded change waits for its skill, which a round boundary delivers and 
     try testing.expectConditions(&forgotten, &.{.skill_required});
 }
 
+test "the skill guard accepts repeated unknown fields like the file tools" {
+    try expectGuardedCalls(.repeated_unknown);
+}
+
+test "the skill guard accepts byte array paths like the file tools" {
+    try expectGuardedCalls(.byte_array);
+}
+
+fn expectGuardedCalls(encoding: enum { repeated_unknown, byte_array }) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: testing.SkillFixture = try .init(gpa);
+    defer fixture.deinit(gpa);
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "old" });
+    var registry: Registry = .{ .host = .{ .io = io }, .skill_guard = &fixture.guard };
+    const tools = registry.runner();
+    const path = try std.Io.Dir.path.join(gpa, &.{ fixture.root, "a.zig" });
+    defer gpa.free(path);
+    const encoded = try std.json.Stringify.valueAlloc(gpa, path, .{
+        .emit_strings_as_arrays = encoding == .byte_array,
+    });
+    defer gpa.free(encoded);
+    const extra = if (encoding == .repeated_unknown) ",\"extra\":1,\"extra\":2" else "";
+    const cases = [_]struct { name: []const u8, fields: []const u8 }{
+        .{ .name = "write", .fields = ",\"content\":\"new\"" },
+        .{ .name = "edit", .fields = ",\"old_text\":\"old\",\"new_text\":\"new\"" },
+        .{ .name = "read", .fields = "" },
+    };
+    for (cases) |case| {
+        const arguments = try gpa.print("{{\"path\":{s}{s}{s}}}", .{ encoded, case.fields, extra });
+        defer gpa.free(arguments);
+        const call: core.Tool.Call = .{ .id = "1", .name = case.name, .arguments = arguments };
+        try std.testing.checkAllAllocationFailures(
+            core.testing.no_resize_allocator,
+            expectGuardedCall,
+            .{ tools, &call },
+        );
+    }
+}
+
+fn expectGuardedCall(
+    gpa: std.mem.Allocator,
+    tools: core.Runner,
+    call: *const core.Tool.Call,
+) !void {
+    tools.reset();
+    const result = try tools.run(gpa, call, &.{}, &.{}, testing.discard_sink);
+    defer result.deinit(gpa);
+    if (std.mem.eql(u8, call.name, "read")) {
+        try std.testing.expectEqualStrings("old", result.content);
+    } else try testing.expectConditions(&result, &.{.skill_required});
+    const skill = (try tools.takeSkill(gpa, &.{})) orelse return error.TestExpectedSkill;
+    defer skill.deinit(gpa);
+    try std.testing.expectEqualStrings("zig-style", skill.name);
+}
+
+test "duplicate file arguments stay invalid without a skill or a transcript subject" {
+    const gpa = std.testing.allocator;
+    var fixture: testing.SkillFixture = try .init(gpa);
+    defer fixture.deinit(gpa);
+    var registry: Registry = .{ .host = .{ .io = std.testing.io }, .skill_guard = &fixture.guard };
+    const tools = registry.runner();
+    for ([_][]const u8{
+        \\{"path":"a.zig","path":"b.zig","content":"x"}
+        ,
+        \\{"path":"a.zig","content":"x","content":"y"}
+        ,
+    }) |arguments| {
+        const call: core.Tool.Call = .{ .id = "1", .name = "write", .arguments = arguments };
+        const result = try tools.run(gpa, &call, &.{}, &.{}, testing.discard_sink);
+        defer result.deinit(gpa);
+        try testing.expectConditions(&result, &.{.invalid_arguments});
+        try std.testing.expect((try tools.takeSkill(gpa, &.{})) == null);
+        const shown = try describe(gpa, &call);
+        defer shown.deinit(gpa);
+        try std.testing.expect(shown.subject == null);
+    }
+}
+
+test "an invalid edit with repeated unknown fields queues no skill" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: testing.SkillFixture = try .init(gpa);
+    defer fixture.deinit(gpa);
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "old" });
+    var registry: Registry = .{ .host = .{ .io = io }, .skill_guard = &fixture.guard };
+    const tools = registry.runner();
+    const arguments = try gpa.print(
+        \\{{"path":"{s}/a.zig","old_text":"","new_text":"x","extra":1,"extra":2}}
+    , .{fixture.root});
+    defer gpa.free(arguments);
+    const call: core.Tool.Call = .{ .id = "1", .name = "edit", .arguments = arguments };
+    const result = try tools.run(gpa, &call, &.{}, &.{}, testing.discard_sink);
+    defer result.deinit(gpa);
+    try testing.expectConditions(&result, &.{.invalid_arguments});
+    try std.testing.expect((try tools.takeSkill(gpa, &.{})) == null);
+}
+
 test "a guarded call holds one time limit across every skill file that it reads" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -735,6 +797,11 @@ test "commands and tasks carry their short purpose separately from the input" {
         },
         .{ .name = "bash", .input = "{\"command\":\"zig build test\"}", .expected = null },
         .{ .name = "bash", .input = "{\"description\":3}", .expected = null },
+        .{
+            .name = "bash",
+            .input = "{\"command\":\"ls\",\"command\":\"pwd\",\"description\":\"Check the path\"}",
+            .expected = null,
+        },
         .{ .name = "bash", .input = "{\"description\":\"Run", .expected = null },
         .{
             .name = "subagent",

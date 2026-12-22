@@ -17,9 +17,14 @@ const Projection = struct {
 const Change = struct { index: usize, same_block: bool };
 
 pub const Run = struct {
-    end: usize,
-    started_ms: i64,
+    previous_end_ms: ?i64 = null,
+    started_ms: ?i64 = null,
     counts: ui.Block.Work.Counts = .{},
+
+    pub fn include(self: *Run, opened_ms: i64) void {
+        const start = @max(opened_ms, self.previous_end_ms orelse opened_ms);
+        self.started_ms = @min(start, self.started_ms orelse start);
+    }
 };
 
 pub fn init(gpa: std.mem.Allocator) Transcript {
@@ -50,6 +55,7 @@ pub fn replace(self: *Transcript, index: usize, block: ui.Block) void {
     var replacement = block;
     if (previous.sameContent(&replacement)) {
         defer replacement.deinit(self.gpa);
+        previous.resets_work_clock = replacement.resets_work_clock;
         const work = replacement.work orelse {
             previous.work = null;
             return;
@@ -110,47 +116,35 @@ pub fn markProjected(self: *Transcript) void {
     self.projection = .{ .count = count, .stable = count };
 }
 
-pub fn present(self: *Transcript, mode: ui.Block.Mode) void {
-    for (self.block_list.items) |*block| block.present(mode);
-    if (mode.verbose) return;
+pub fn present(self: *Transcript, mode: ui.Block.Mode) Run {
     const items = self.block_list.items;
+    for (items) |*block| block.present(mode);
+    if (mode.verbose) return .{};
+    var run: Run = .{};
     var index: usize = 0;
     while (index < items.len) {
         if (items[index].work == null) {
+            if (items[index].resets_work_clock) run = .{};
             index += 1;
             continue;
         }
-        const run = runAt(items, index);
-        for (items[index + 1 .. run.end]) |*block| block.presentWork(null);
-        if (items[run.end - 1].work.?.end) |closed| {
-            items[index].presentWork(&.{
-                .elapsed_ms = closed.time_ms - run.started_ms,
+        const first = index;
+        while (index < items.len and items[index].work != null) : (index += 1) {
+            const block = &items[index];
+            run.include(block.work.?.started_ms);
+            if (block.content == .tool_result) run.counts.add(block.content.tool_result.subagent);
+            if (index != first) block.presentWork(null);
+        }
+        if (items[index - 1].work.?.end) |closed| {
+            items[first].presentWork(&.{
+                .elapsed_ms = closed.time_ms - run.started_ms.?,
                 .counts = run.counts,
                 .state = .{ .closed = closed.status },
             });
+            run = .{ .previous_end_ms = closed.time_ms };
         } else {
-            items[index].presentWork(null);
-        }
-        index = run.end;
-    }
-}
-
-pub fn openWork(self: *const Transcript) ?Run {
-    const items = self.block_list.items;
-    var start = items.len;
-    while (start > 0 and items[start - 1].work != null) start -= 1;
-    if (start == items.len or items[items.len - 1].work.?.end != null) return null;
-    return runAt(items, start);
-}
-
-fn runAt(items: []const ui.Block, start: usize) Run {
-    var run: Run = .{ .end = start, .started_ms = items[start].work.?.started_ms };
-    while (run.end < items.len and items[run.end].work != null) : (run.end += 1) {
-        const block = &items[run.end];
-        run.started_ms = @min(run.started_ms, block.work.?.started_ms);
-        switch (block.content) {
-            .tool_result => |*result| run.counts.add(result.subagent),
-            .intro, .user, .user_note, .thinking, .model, .event => {},
+            items[first].presentWork(null);
+            if (index < items.len) run = .{};
         }
     }
     return run;
