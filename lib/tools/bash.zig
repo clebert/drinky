@@ -47,7 +47,7 @@ pub const spec: core.Tool = .{
             .type = .string,
             .required = true,
             .description = "The purpose of the command in at most 8 words. Drinky shows it " ++
-                "to the user while the command runs.",
+                "to the user.",
         },
         .{
             .name = "timeout_seconds",

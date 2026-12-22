@@ -395,6 +395,8 @@ fn skillBlock(self: *Screen, skill: *const application.SkillLoaded) !ui.Block {
 fn toolBlock(self: *Screen, result: *const application.Record.Result) !ui.Block {
     const subject = try tool_line.subject(self.gpa, &result.description, &self.display_roots);
     defer self.gpa.free(subject);
+    const purpose = try result.purpose(self.gpa);
+    defer if (purpose) |*value| value.deinit(self.gpa);
     const line = try tool_line.render(self.gpa, &.{
         .name = result.name,
         .subject = subject,
@@ -409,6 +411,7 @@ fn toolBlock(self: *Screen, result: *const application.Record.Result) !ui.Block 
         .call = .{ .name = result.name, .arguments = result.arguments },
         .metadata = line.metadata,
         .input = line.input,
+        .purpose = purpose,
         .started_ms = result.started_ms,
     } });
 }
@@ -1276,7 +1279,9 @@ fn checkToolAllocations(gpa: std.mem.Allocator) !void {
     const call: core.Tool.Call = .{
         .id = "bash",
         .name = "bash",
-        .arguments = "{\"command\":\"printf first\\n  printf a-long-final-word\"}",
+        .arguments =
+        \\{"command":"printf first\n  printf a-long-final-word","description":"Print words"}
+        ,
     };
     const events = [_]core.Session.Event{
         .{ .tool_call_started = "bash" },
@@ -2234,11 +2239,12 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     );
 
     rig.time.awake_ms = 1_000;
-    try rig.apply(&.{ .tool_started = .{
+    const call: core.Tool.Call = .{
         .id = "c1",
         .name = "bash",
         .arguments = "{\"command\":\"zig build\",\"description\":\"Build it\"}",
-    } });
+    };
+    try rig.apply(&.{ .tool_started = call });
     rig.time.awake_ms = 13_400;
     const running = try rig.paintPlain(80);
     defer gpa.free(running);
@@ -2249,10 +2255,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     output.measures.put(.duration_ms, 1500);
     output.measures.put(.exit_code, 0);
     output.measures.put(.lines, 1);
-    try rig.apply(&.{ .tool_result = .{
-        .call = .{ .id = "c1", .name = "bash", .arguments = "{\"command\":\"zig build\"}" },
-        .output = output,
-    } });
+    try rig.apply(&.{ .tool_result = .{ .call = call, .output = output } });
     try rig.expectKinds(&.{ .user, .thinking, .tool_result });
     const block = rig.blocks()[2].content.tool_result;
     try std.testing.expectEqualStrings(
@@ -2263,7 +2266,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     const done = try rig.paintPlain(80);
     defer gpa.free(done);
     try std.testing.expect(std.mem.find(u8, done, "Work: ") == null);
-    try testing.expectContains(done, "\r\n```bash\r\nzig build\r\n```");
+    try testing.expectContains(done, "\r\nBash: Build it\r\n```bash\r\nzig build\r\n```");
     try std.testing.expect(std.mem.find(u8, done, "{\"command\"") == null);
 
     try rig.apply(&.committed);
@@ -2395,6 +2398,7 @@ test "a short command stays hidden until its result appears in verbose mode" {
         defer gpa.free(full);
         try testing.expectContains(full, case.hidden);
         try testing.expectContains(full, sentence);
+        try expectSummary(full, "Bash: Print the text");
         try std.testing.expect(std.mem.find(u8, full, "…") == null);
         try testing.expectContains(rig.out.written(), "\x1b[31m\x1b[2mTool: bash (failed)");
         try testing.expectContains(rig.out.written(), "\x1b[32mecho");
@@ -2415,11 +2419,12 @@ test "a short command stays hidden until its result appears in verbose mode" {
         const raw = try rig.paintPlain(1000);
         defer gpa.free(raw);
         try testing.expectContains(raw, call.arguments);
+        try std.testing.expect(std.mem.find(u8, raw, "Bash: ") == null);
         try std.testing.expect(std.mem.find(u8, raw, "```bash") == null);
     }
 }
 
-test "every subagent variant shows its original prompt in a text fence" {
+test "every subagent variant shows its task above its original prompt in a text fence" {
     const gpa = std.testing.allocator;
     for ([_][]const u8{ "subagent", "readonly_subagent", "isolated_subagent" }) |name| {
         var rig: Rig = undefined;
@@ -2429,7 +2434,10 @@ test "every subagent variant shows its original prompt in a text fence" {
         const call: core.Tool.Call = .{
             .id = "subagent",
             .name = name,
-            .arguments = "{\"prompt\":\"Review only these changes:\\nChange no files.\"}",
+            .arguments =
+            \\{"prompt":"Review only these changes:\nChange no files.",
+            \\"description":"Review the changes"}
+            ,
         };
         try rig.apply(&.{ .tool_call_started = name });
         try rig.apply(&.{ .tool_started = call });
@@ -2443,7 +2451,8 @@ test "every subagent variant shows its original prompt in a text fence" {
         try testing.expectContains(painted, identity);
         try testing.expectContains(
             painted,
-            "```text\r\nReview only these changes:\r\nChange no files.\r\n```",
+            "\r\nTask: Review the changes\r\n```text\r\n" ++
+                "Review only these changes:\r\nChange no files.\r\n```",
         );
         try std.testing.expect(std.mem.find(u8, painted, "{\"prompt\"") == null);
         try std.testing.expect(std.mem.find(u8, painted, "↪") == null);
@@ -3189,6 +3198,52 @@ test "Bash gets a dedicated line at the stop threshold and drops the timeout fir
     defer gpa.free(done);
     try std.testing.expect(std.mem.find(u8, done, "Bash: ") == null);
     try std.testing.expect(rig.screen.shownCommandId() == null);
+}
+
+test "a running and a finished command cut their description the same way in their own roles" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    try rig.start("prompt");
+    const call: core.Tool.Call = .{
+        .id = "c1",
+        .name = "bash",
+        .arguments = "{\"command\":\"git diff\",\"description\":\"Show the changes\"}",
+    };
+    try rig.apply(&.{ .tool_call_started = call.name });
+    try rig.apply(&.{ .tool_started = call });
+    try rig.apply(&.{ .tool_progress = .{ .call_id = call.id, .progress = .{ .bash = .{
+        .timing = .{ .command_id = 1, .started_ms = 0, .deadline_ms = 120_000 },
+        .output_bytes = 0,
+    } } } });
+    rig.time.awake_ms = 5_000;
+    const cases = [_]struct { columns: usize, label: []const u8, text: []const u8 = "" }{
+        .{ .columns = 18, .label = "Bash: ", .text = "Show the ch…" },
+        .{ .columns = 8, .label = "Bash: ", .text = "S…" },
+        .{ .columns = 7, .label = "Bash" },
+        .{ .columns = 4, .label = "Bash" },
+        .{ .columns = 3, .label = "Ba…" },
+    };
+    for ([_]bool{ true, false }) |running| {
+        if (!running) try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{} } });
+        const muted = "\x1b[2;39m";
+        for (cases) |case| {
+            const painted = try rig.paintPlain(case.columns);
+            defer gpa.free(painted);
+            const row = try gpa.print("{s}{s}", .{ case.label, case.text });
+            defer gpa.free(row);
+            try expectSummary(painted, row);
+            const colored = try gpa.print("{s}\x1b[2m{s}\x1b[0m{s}{s}", .{
+                if (running) "\x1b[36m" else muted,
+                case.label,
+                if (running or case.text.len == 0) "" else muted,
+                case.text,
+            });
+            defer gpa.free(colored);
+            try testing.expectContains(rig.out.written(), colored);
+        }
+    }
 }
 
 test "a visible Bash row permits a stop even when the hint does not fit" {

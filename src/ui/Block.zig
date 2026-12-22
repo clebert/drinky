@@ -243,6 +243,7 @@ const ToolResult = struct {
     raw: Raw,
     metadata: paint.Metadata,
     input: ?paint.Box.Input,
+    purpose: ?application.ToolPurpose,
     subagent: bool,
 
     const Raw = struct { text: []const u8, marks: []const paint.Mark };
@@ -252,6 +253,7 @@ const ToolResult = struct {
         call: Call,
         metadata: paint.Metadata,
         input: ?paint.Box.Input = null,
+        purpose: ?application.ToolPurpose = null,
         started_ms: i64 = 0,
 
         const Call = struct { name: []const u8, arguments: []const u8 };
@@ -353,11 +355,14 @@ pub fn init(gpa: std.mem.Allocator, source: *const Source) !Block {
                     gpa.free(raw.text);
                     gpa.free(raw.marks);
                 }
+                const purpose = if (result.purpose) |*value| try copyPurpose(gpa, value) else null;
+                errdefer if (purpose) |*value| value.deinit(gpa);
                 break :tool_result .{ .tool_result = .{
                     .text = try copy(gpa, result.text),
                     .raw = raw,
                     .metadata = metadata,
                     .input = result.input,
+                    .purpose = purpose,
                     .subagent = application.support.startsSubagent(result.call.name),
                 } };
             },
@@ -388,6 +393,28 @@ fn copyMetadata(gpa: std.mem.Allocator, metadata: *const paint.Metadata) !paint.
     };
 }
 
+fn copyPurpose(
+    gpa: std.mem.Allocator,
+    purpose: *const application.ToolPurpose,
+) error{OutOfMemory}!application.ToolPurpose {
+    var line: std.Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    switch (purpose.*) {
+        inline else => |text, tag| {
+            format.writeSingleLine(&line.writer, text) catch return error.OutOfMemory;
+            return @unionInit(application.ToolPurpose, @tagName(tag), try line.toOwnedSlice());
+        },
+    }
+}
+
+fn shownPurpose(maybe_purpose: *const ?application.ToolPurpose) ?paint.Box.Purpose {
+    const shown: paint.Box.Purpose = switch (maybe_purpose.* orelse return null) {
+        .command => |text| .{ .label = paint.command_label, .text = text },
+        .task => |text| .{ .label = paint.task_label, .text = text },
+    };
+    return if (shown.text.len == 0) null else shown;
+}
+
 pub fn deinit(self: *Block, gpa: std.mem.Allocator) void {
     switch (self.content) {
         .intro, .user, .thinking, .model => |*text| text.deinit(gpa),
@@ -397,6 +424,7 @@ pub fn deinit(self: *Block, gpa: std.mem.Allocator) void {
             gpa.free(result.raw.text);
             gpa.free(result.raw.marks);
             gpa.free(result.metadata.fields);
+            if (result.purpose) |*purpose| purpose.deinit(gpa);
         },
     }
     self.cache.deinit(gpa);
@@ -503,6 +531,7 @@ fn look(self: *const Block) Look {
             .body = .{
                 .text = result.text.items,
                 .metadata = result.metadata,
+                .purpose = shownPurpose(&result.purpose),
                 .input = result.input,
             },
         } },
@@ -596,6 +625,7 @@ test "each block variant renders exactly the rows it counts" {
                 .start = bash_head.len + 1,
                 .end = bash_head.len + 1 + bash_command.len,
             },
+            .purpose = .{ .command = "List the files of the project" },
         } },
         .{ .tool_result = .{
             .text = "Tool: describe_drinky",
@@ -636,7 +666,7 @@ test "a raw block renders the rows it counts" {
     }
 }
 
-test "a raw tool block keeps its whole status line, its call, and its error, but no input" {
+test "a raw tool block keeps its status line, call, and error, but no description or input row" {
     const gpa = std.testing.allocator;
     var block = try Block.init(gpa, &failed_command.source);
     defer block.deinit(gpa);
@@ -696,8 +726,58 @@ const failed_command = struct {
             },
         },
         .input = .{ .start = head.len + 1, .end = head.len + 1 + command.len },
+        .purpose = .{ .command = "List the files" },
     } };
 };
+
+test "a finished call mutes its description and cuts it to one row below the tool row" {
+    const gpa = std.testing.allocator;
+    const identity = "Tool: bash (complete)";
+    const command: application.ToolPurpose = .{ .command = " Show\n\tthe changes " };
+    const cases = [_]struct {
+        purpose: application.ToolPurpose = command,
+        columns: usize,
+        expected: []const u8,
+    }{
+        .{ .columns = 22, .expected = "Bash: Show the changes" },
+        .{ .columns = 21, .expected = "Bash: Show the chang…" },
+        .{ .columns = 8, .expected = "Bash: S…" },
+        .{ .columns = 7, .expected = "Bash" },
+        .{ .columns = 4, .expected = "Bash" },
+        .{ .columns = 3, .expected = "Ba…" },
+        .{ .columns = 1, .expected = "…" },
+        .{ .purpose = .{ .task = "Review" }, .columns = 21, .expected = "Task: Review" },
+        .{ .purpose = .{ .command = " \n" }, .columns = 21, .expected = "" },
+    };
+    for (&cases) |*case| {
+        var block = try Block.init(gpa, &.{ .tool_result = .{
+            .text = identity,
+            .call = .{ .name = "bash", .arguments = "{}" },
+            .metadata = .{ .identity = .{ .end = identity.len } },
+            .purpose = case.purpose,
+        } });
+        defer block.deinit(gpa);
+        const painted = try rendered(gpa, &block, case.columns, 0);
+        defer gpa.free(painted);
+        const plain = try terminal.testing.plainText(gpa, painted);
+        defer gpa.free(plain);
+        const row_end = std.mem.find(u8, plain, "\r\n") orelse plain.len;
+        try std.testing.expectEqualStrings(
+            case.expected,
+            std.mem.trimStart(u8, plain[row_end..], "\r\n"),
+        );
+        const rows_expected: usize = if (case.expected.len == 0) 1 else 2;
+        try std.testing.expectEqual(rows_expected, block.rows(case.columns));
+        if (case.columns < 21 or case.expected.len == 0) continue;
+        const muted = comptime role.sequence(.muted);
+        const label = try gpa.print(muted ++ "\x1b[2m{s}\x1b[0m" ++ muted ++ "{s}\x1b[0m", .{
+            case.expected[0.."Bash: ".len],
+            case.expected["Bash: ".len..],
+        });
+        defer gpa.free(label);
+        try testing.expectShows(painted, &.{label});
+    }
+}
 
 test "a render cache returns every allocation failure and releases each partial allocation" {
     try std.testing.checkAllAllocationFailures(

@@ -273,7 +273,15 @@ pub fn purpose(
     gpa: std.mem.Allocator,
     call: *const core.Tool.Call,
 ) error{OutOfMemory}!?Purpose {
-    const entry = self.offeredEntry(call.name) orelse return null;
+    if (self.offeredEntry(call.name) == null) return null;
+    return purposeOf(gpa, &.{ .name = call.name, .arguments = call.arguments });
+}
+
+pub fn purposeOf(
+    gpa: std.mem.Allocator,
+    request: *const struct { name: []const u8, arguments: []const u8 },
+) error{OutOfMemory}!?Purpose {
+    const entry = entryNamed(&entries, request.name) orelse return null;
     const subject = entry.subject orelse return null;
     const kind: std.meta.Tag(Purpose) = switch (subject.kind) {
         .command => .command,
@@ -282,7 +290,7 @@ pub fn purpose(
     };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const arguments = (try parseArguments(arena.allocator(), call.arguments)) orelse return null;
+    const arguments = (try parseArguments(arena.allocator(), request.arguments)) orelse return null;
     const text = stringArgument(&arguments, "description") orelse return null;
     const owned = try gpa.dupe(u8, text);
     return switch (kind) {

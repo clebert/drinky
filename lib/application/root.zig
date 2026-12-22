@@ -39,6 +39,7 @@ pub const Outcome = core.Session.Outcome;
 pub const ToolOutput = core.Tool.Output;
 pub const ToolCondition = core.Tool.Condition;
 pub const ToolDescription = tools.Registry.Description;
+pub const ToolPurpose = tools.Registry.Purpose;
 pub const Directories = accounts.json_store.Directories;
 pub const ServerName = accounts.Servers.Name;
 pub const Transport = providers.Transport;

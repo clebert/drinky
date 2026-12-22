@@ -89,7 +89,7 @@ pub const spec: core.Tool = .{
             .type = .string,
             .required = true,
             .description = "Describe the task in at most 8 words. Drinky shows this description " ++
-                "to the user while the subagent runs.",
+                "to the user.",
         },
         .{
             .name = "model",

@@ -49,6 +49,13 @@ pub const Result = struct {
     started_ms: i64,
     agent: ?core.Tool.Agent = null,
     arguments: []const u8,
+
+    pub fn purpose(
+        self: *const Result,
+        gpa: std.mem.Allocator,
+    ) error{OutOfMemory}!?tools.Registry.Purpose {
+        return tools.Registry.purposeOf(gpa, &.{ .name = self.name, .arguments = self.arguments });
+    }
 };
 
 pub const Authorization = struct {

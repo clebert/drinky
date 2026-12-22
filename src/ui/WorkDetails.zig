@@ -24,6 +24,7 @@ const Line = union(enum) {
     const Task = struct {
         start: usize,
         label_end: usize,
+        description_start: usize,
         value_end: usize,
         required_end: usize,
         fields: paint.Metadata.Fields = .{},
@@ -60,17 +61,18 @@ pub fn write(
     for (live.calls) |*call| {
         const task = call.task() orelse continue;
         const start = writer.buffered().len;
-        try writer.writeByte('\n');
-        if (options.parallel) {
-            try writer.print("Task {d}: ", .{self.count + 1});
-        } else try writer.writeAll("Task: ");
+        try writer.writeAll("\n" ++ paint.task_label);
+        if (options.parallel) try writer.print(" {d}", .{self.count + 1});
         const label_end = writer.buffered().len;
+        try writer.writeAll(paint.purpose_lead);
+        const description_start = writer.buffered().len;
         try format.writeSingleLine(writer, task);
-        if (writer.buffered().len == label_end) try writer.writeAll("Subagent");
+        if (writer.buffered().len == description_start) try writer.writeAll("Subagent");
         const value_end = writer.buffered().len;
         var line: Line.Task = .{
             .start = start + 1,
             .label_end = label_end,
+            .description_start = description_start,
             .value_end = value_end,
             .required_end = value_end,
         };
@@ -124,9 +126,9 @@ pub fn write(
     const timing = command.timing orelse return;
     if (options.now_ms - timing.started_ms < reference.command_stop_delay_ms) return;
     const start = writer.buffered().len;
-    try writer.writeAll("\nBash");
+    try writer.writeAll("\n" ++ paint.command_label);
     const label_end = writer.buffered().len;
-    try writer.writeAll(": ");
+    try writer.writeAll(paint.purpose_lead);
     const description_start = writer.buffered().len;
     try format.writeSingleLine(writer, command.description);
     if (writer.buffered().len == description_start) try writer.writeAll("bash");
@@ -182,23 +184,16 @@ fn renderTask(
 ) !void {
     const sink = placement.sink;
     const columns = placement.columns;
+    const shown: paint.Box.Purpose = .{
+        .label = text[line.start..line.label_end],
+        .text = text[line.description_start..line.value_end],
+    };
     const required = text[line.value_end..line.required_end];
     const room = columns -| terminal.width.ofText(required);
-    const label = paint.cut(text[line.start..line.label_end], columns);
-    try role.apply(sink, if (line.result != null) .muted else .activity);
-    try attribute.apply(sink, .dim);
-    try sink.text(label.kept);
-    try label.writeEllipsis(sink);
-    try attribute.apply(sink, .reset);
-    const limit = if (room > sink.columns_written) room else columns;
-    if (line.result != null) try role.apply(sink, .muted);
-    if (limit > sink.columns_written) {
-        const body = text[line.label_end..line.value_end];
-        const value = paint.cut(body, limit - sink.columns_written);
-        try sink.text(value.kept);
-        try value.writeEllipsis(sink);
-    }
-    try attribute.apply(sink, .reset);
+    try paint.purpose(sink, &shown, &.{
+        .columns = if (room > shown.leadColumns()) room else columns,
+        .running = line.result == null,
+    });
     if (line.result) |result| {
         try role.apply(sink, result);
         try attribute.apply(sink, .dim);
@@ -222,65 +217,32 @@ fn renderCommand(
 ) !void {
     const sink = placement.sink;
     const columns = placement.columns;
+    const shown: paint.Box.Purpose = .{
+        .label = text[line.start..line.label_end],
+        .text = text[line.description_start..line.value_end],
+    };
     const hint = text[line.timeout_end..line.end];
-    const hint_columns = terminal.width.ofText(hint);
-    const description = text[line.description_start..line.value_end];
     const full_metadata = text[line.value_end..line.timeout_end];
     const time_metadata = text[line.value_end..line.time_end];
-    const full_label = text[line.start..line.description_start];
-    const compact_label = text[line.start..line.label_end];
-    const full_label_columns = terminal.width.ofText(full_label);
-    const compact_label_columns = terminal.width.ofText(compact_label);
-    const hint_shown = columns >= compact_label_columns + hint_columns;
-    const hint_columns_shown = if (hint_shown) hint_columns else 0;
-    var metadata: []const u8 = "";
-    var body_room: usize = 0;
-    if (columns >= full_label_columns + hint_columns_shown) {
-        const room = columns - full_label_columns - hint_columns_shown;
-        body_room = room;
-        if (columns > narrow_columns_max and
-            terminal.width.ofText(description) + terminal.width.ofText(full_metadata) <= room)
-        {
-            metadata = full_metadata;
-            body_room = room - terminal.width.ofText(full_metadata);
-        } else if (terminal.width.ofText(description) +
-            terminal.width.ofText(time_metadata) <= room)
-        {
-            metadata = time_metadata;
-            body_room = room - terminal.width.ofText(time_metadata);
-        }
-    }
-    const shown = paint.cut(description, body_room);
-    const show_description = body_room > 0 and (shown.kept.len != 0 or !shown.shortened);
-    if (!show_description) {
-        try writeCommandLabel(sink, compact_label, columns);
-        if (hint_shown) {
-            try role.apply(sink, .muted);
-            try sink.text(hint);
-            try attribute.apply(sink, .reset);
-        }
-        return;
-    }
-    try writeCommandLabel(sink, full_label, columns);
-    try sink.text(shown.kept);
-    try shown.writeEllipsis(sink);
-    try attribute.apply(sink, .reset);
+    const label_columns = terminal.width.ofText(shown.label);
+    const hint_columns = terminal.width.ofText(hint);
+    const hint_shown = columns >= label_columns + hint_columns;
+    const room = if (hint_shown) columns - hint_columns else columns;
+    const purpose_columns = shown.leadColumns() + terminal.width.ofText(shown.text);
+    const metadata = if (columns > narrow_columns_max and
+        purpose_columns + terminal.width.ofText(full_metadata) <= room)
+        full_metadata
+    else if (purpose_columns + terminal.width.ofText(time_metadata) <= room)
+        time_metadata
+    else
+        "";
+    try paint.purpose(sink, &shown, &.{
+        .columns = room - terminal.width.ofText(metadata),
+        .running = true,
+    });
     try role.apply(sink, .muted);
-    try sink.text(metadata);
+    if (sink.columns_written > label_columns) try sink.text(metadata);
     if (hint_shown) try sink.text(hint);
-    try attribute.apply(sink, .reset);
-}
-
-fn writeCommandLabel(
-    sink: *terminal.View.Sink,
-    label: []const u8,
-    columns: usize,
-) !void {
-    const shown = paint.cut(label, columns);
-    try role.apply(sink, .activity);
-    try attribute.apply(sink, .dim);
-    try sink.text(shown.kept);
-    try shown.writeEllipsis(sink);
     try attribute.apply(sink, .reset);
 }
 
@@ -328,6 +290,59 @@ test "extra live tasks cannot overrun the detail rows" {
     });
     try std.testing.expectEqual(application.Live.subagents_max, details.count);
     try std.testing.expectEqual(details.count, std.mem.count(u8, writer.buffered(), "Task "));
+}
+
+fn expectDetail(call: *const application.Live.Call, columns: usize, expected: []const u8) !void {
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    var details: WorkDetails = .{};
+    try details.write(&writer, &.{ .calls = &.{call.*} }, .{
+        .parallel = call.phase == .finished,
+        .verbose = false,
+        .now_ms = 5_000,
+    });
+    details.text = writer.buffered();
+    var rig: testing.Rig = undefined;
+    rig.init(std.testing.allocator);
+    defer rig.deinit();
+    const placement = try rig.begin(&.{ .columns = columns, .rows = 4 });
+    _ = try details.render(&placement);
+    try std.testing.expectEqualStrings(expected, std.mem.trim(u8, try rig.plain(), "\r\n"));
+}
+
+test "a finished task keeps its state and drops a description without room for a letter" {
+    const cases = [_]struct { columns: usize, expected: []const u8 }{
+        .{ .columns = 24, .expected = "Task 1: Check (complete)" },
+        .{ .columns = 21, .expected = "Task 1: C… (complete)" },
+        .{ .columns = 20, .expected = "Task 1 (complete)" },
+        .{ .columns = 19, .expected = "Task 1: Check" },
+        .{ .columns = 9, .expected = "Task 1" },
+    };
+    for (cases) |case| try expectDetail(&.{
+        .name = "readonly_subagent",
+        .argument_bytes = 0,
+        .opened_ms = 0,
+        .phase = .{ .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .complete } },
+        .purpose = .{ .task = "Check" },
+    }, case.columns, case.expected);
+}
+
+test "a combining mark at the start of a description takes no room from its command row" {
+    const hint = paint.separator ++ reference.stop_command_hint;
+    const cases = [_]struct { columns: usize, expected: []const u8 }{
+        .{ .columns = 37, .expected = "Bash: \u{093E}Test · Time: 5s" ++ hint },
+        .{ .columns = 36, .expected = "Bash: \u{093E}Test" ++ hint },
+    };
+    for (cases) |case| try expectDetail(&.{
+        .name = "bash",
+        .argument_bytes = 0,
+        .opened_ms = 0,
+        .phase = .{ .running = .{ .started_ms = 0, .progress = .{ .bash = .{
+            .timing = .{ .command_id = 1, .started_ms = 0, .deadline_ms = 120_000 },
+            .output_bytes = 0,
+        } } } },
+        .purpose = .{ .command = "\u{093E}Test" },
+    }, case.columns, case.expected);
 }
 
 test "a narrow task row keeps its state color and the context that fits" {

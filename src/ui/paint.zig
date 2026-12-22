@@ -46,6 +46,9 @@ pub const NoticeStyle = struct {
 };
 
 pub const separator = " \u{00B7} ";
+pub const command_label = "Bash";
+pub const task_label = "Task";
+pub const purpose_lead = ": ";
 
 const Row = struct { end: usize, next: usize };
 
@@ -98,9 +101,19 @@ pub const Box = struct {
     text: []const u8,
     padded: bool = false,
     metadata: ?Metadata = null,
+    purpose: ?Purpose = null,
     input: ?Input = null,
 
     pub const Range = struct { start: usize, end: usize };
+
+    pub const Purpose = struct {
+        label: []const u8,
+        text: []const u8,
+
+        pub fn leadColumns(self: *const Purpose) usize {
+            return terminal.width.ofText(self.label) + purpose_lead.len;
+        }
+    };
 
     pub const Input = struct {
         start: usize,
@@ -373,7 +386,7 @@ pub fn boxRows(body: *const Box, columns: usize) usize {
     var lines = BoxLines.init(body);
     while (lines.next()) |line| {
         if (line.offset == 0 and body.metadata != null) {
-            count += 1;
+            count += if (body.purpose == null) 1 else 2;
             continue;
         }
         if (has_input and inputContains(body, line.offset)) {
@@ -429,6 +442,27 @@ pub fn metadataFields(
         const accented: Cut = .{ .kept = text[accent.start..field.end], .shortened = false };
         try dimCut(sink, &accented, accent.role);
     }
+}
+
+pub fn purpose(sink: *terminal.View.Sink, body: *const Box.Purpose, options: *const struct {
+    columns: usize,
+    running: bool,
+}) !void {
+    const label = cut(body.label, options.columns);
+    const room = options.columns -| body.leadColumns();
+    const text = cut(body.text, room);
+    const text_shown = room > 0 and (text.kept.len != 0 or !text.shortened);
+    try role.apply(sink, if (options.running) .activity else .muted);
+    try attribute.apply(sink, .dim);
+    try sink.text(label.kept);
+    try label.writeEllipsis(sink);
+    if (text_shown) try sink.text(purpose_lead);
+    try attribute.apply(sink, .reset);
+    if (!text_shown) return;
+    if (!options.running) try role.apply(sink, .muted);
+    try sink.text(text.kept);
+    try text.writeEllipsis(sink);
+    try attribute.apply(sink, .reset);
 }
 
 fn dimCut(sink: *terminal.View.Sink, shown: *const Cut, maybe_name: ?role.Name) !void {
@@ -598,6 +632,7 @@ pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void
         if (source.offset == 0) {
             if (body.metadata) |*metadata| {
                 try metadataRow(placement, &line, metadata, source.text);
+                if (body.purpose) |*shown| try purposeRow(placement, &line, shown);
                 continue;
             }
         }
@@ -685,6 +720,13 @@ fn metadataRow(
     });
     try sink.spaces(placement.columns -| sink.columns_written);
     try attribute.apply(sink, .reset);
+    placement.end(line.*);
+}
+
+fn purposeRow(placement: *const Placement, line: *usize, body: *const Box.Purpose) !void {
+    defer line.* += 1;
+    if (!placement.begin(line.*)) return;
+    try purpose(placement.sink, body, &.{ .columns = placement.columns, .running = false });
     placement.end(line.*);
 }
 
