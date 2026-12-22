@@ -34,6 +34,8 @@ Remove completed items.
 
 - Offer to restore the Git work tree on rewind or removal of a canceled turn. Preserve the index and
   list the affected files before confirmation.
+- Explore replacing the terminal UI with a custom [Rex](https://www.superlogical.com/rex/docs) block
+  using the Block SDK. Keep Drinky a single Zig binary with no third-party dependencies.
 
 ## Waiting
 
