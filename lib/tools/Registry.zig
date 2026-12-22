@@ -248,6 +248,12 @@ fn reset(ptr: *anyopaque) void {
     if (self.skill_guard) |guard| guard.forget(self.host.io);
 }
 
+pub fn startsSubagent(name: []const u8) bool {
+    return for (std.enums.values(subagent.Mode)) |mode| {
+        if (std.mem.eql(u8, name, mode.toolName())) break true;
+    } else false;
+}
+
 pub fn describe(
     gpa: std.mem.Allocator,
     call: *const core.Tool.Call,

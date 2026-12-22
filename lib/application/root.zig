@@ -54,6 +54,7 @@ pub const reference = @import("reference.zig");
 pub const support = struct {
     pub const effort_levels = core.Provider.effort_levels;
     pub const read_only_tool_names = tools.Registry.read_only_names;
+    pub const startsSubagent = tools.Registry.startsSubagent;
     pub const repeat = core.text.repeat;
     pub const pluralSuffix = core.text.pluralSuffix;
     pub const timeout = core.timeout.run;

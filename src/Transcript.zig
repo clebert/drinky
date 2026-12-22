@@ -19,6 +19,7 @@ const Change = struct { index: usize, same_block: bool };
 pub const Run = struct {
     end: usize,
     started_ms: i64,
+    counts: ui.Block.Work.Counts = .{},
 };
 
 pub fn init(gpa: std.mem.Allocator) Transcript {
@@ -122,16 +123,10 @@ pub fn present(self: *Transcript, mode: ui.Block.Mode) void {
         const run = runAt(items, index);
         for (items[index + 1 .. run.end]) |*block| block.presentWork(null);
         if (items[run.end - 1].work.?.end) |closed| {
-            var tool_call_count: usize = 0;
-            for (items[index..run.end]) |*block| {
-                tool_call_count += @intFromBool(block.content == .tool_result);
-            }
             items[index].presentWork(&.{
                 .elapsed_ms = closed.time_ms - run.started_ms,
-                .state = .{ .closed = .{
-                    .status = closed.status,
-                    .tool_call_count = tool_call_count,
-                } },
+                .counts = run.counts,
+                .state = .{ .closed = closed.status },
             });
         } else {
             items[index].presentWork(null);
@@ -151,7 +146,12 @@ pub fn openWork(self: *const Transcript) ?Run {
 fn runAt(items: []const ui.Block, start: usize) Run {
     var run: Run = .{ .end = start, .started_ms = items[start].work.?.started_ms };
     while (run.end < items.len and items[run.end].work != null) : (run.end += 1) {
-        run.started_ms = @min(run.started_ms, items[run.end].work.?.started_ms);
+        const block = &items[run.end];
+        run.started_ms = @min(run.started_ms, block.work.?.started_ms);
+        switch (block.content) {
+            .tool_result => |*result| run.counts.add(result.subagent),
+            .intro, .user, .user_note, .thinking, .model, .event => {},
+        }
     }
     return run;
 }

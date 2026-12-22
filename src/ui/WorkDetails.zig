@@ -77,7 +77,15 @@ pub fn write(
         switch (call.phase) {
             .pending => unreachable,
             .running => |*running| {
-                if (!options.verbose and !options.parallel) {
+                const report = if (running.progress) |*progress| switch (progress.*) {
+                    .subagent => |*subagent| subagent,
+                    .bash => unreachable,
+                } else null;
+                if (options.parallel) {
+                    const phase = if (report) |shown| @tagName(shown.phase) else "starting";
+                    try writer.print(paint.separator ++ "Phase: {s}", .{phase});
+                    line.fields.append(.{ .end = writer.buffered().len });
+                } else if (!options.verbose) {
                     var time_buffer: [24]u8 = undefined;
                     const time = format.durationSeconds(
                         &time_buffer,
@@ -86,16 +94,7 @@ pub fn write(
                     try writer.print(paint.separator ++ "Time: {s}", .{time});
                     line.fields.append(.{ .end = writer.buffered().len });
                 }
-                if (options.parallel) {
-                    const report = if (running.progress) |*progress| switch (progress.*) {
-                        .subagent => |*subagent| subagent,
-                        .bash => unreachable,
-                    } else null;
-                    const phase = if (report) |shown| @tagName(shown.phase) else "starting";
-                    try writer.print(paint.separator ++ "Phase: {s}", .{phase});
-                    line.fields.append(.{ .end = writer.buffered().len });
-                    if (report) |shown| try agent.write(writer, &line.fields, &shown.agent);
-                }
+                if (report) |shown| try agent.write(writer, &line.fields, &shown.agent);
             },
             .finished => |*finished| {
                 try writer.print(" ({t})", .{finished.status});

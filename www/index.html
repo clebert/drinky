@@ -340,17 +340,17 @@
             <p class="user">Ask GPT‑6.3 Astra to review the changes.</p>
             <div class="work">
               <div class="row">
-                <span class="dim accent activity"></span
-                ><span class="dim time" hidden> · Total: <span class="elapsed"></span></span
-                ><span class="dim work-context" hidden></span
-                ><span class="dim work-model" hidden> · Model: openai-codex/gpt-6.3-astra</span
-                ><span class="dim work-effort" hidden> · Effort: xhigh</span>
+                <span class="dim accent activity"></span><span class="dim time" hidden></span
+                ><span class="dim work-calls" hidden></span
+                ><span class="dim work-subagents" hidden></span>
               </div>
               <div class="row task" hidden>
-                <span class="dim accent">Task: </span>Review the changes<span
-                  class="dim task-time"
-                  hidden
-                ></span>
+                <span class="dim accent">Task: </span
+                ><span class="task-text">Review the changes</span
+                ><span class="dim task-time" hidden></span
+                ><span class="dim task-context" hidden></span
+                ><span class="dim task-model" hidden> · Model: openai-codex/gpt-6.3-astra</span
+                ><span class="dim task-effort" hidden> · Effort: xhigh</span>
               </div>
               <div class="row command" hidden>
                 <span class="dim accent command-label">Bash: </span><span class="description"></span
@@ -402,7 +402,7 @@ zig build -Doptimize=safe
           ms: 2000,
           readings: [{ contextTokens: 36000, cache: 97 }],
         },
-        { text: "Work: subagent starts", ms: 1000, quiet: true },
+        { text: "Work: subagent starts", ms: 1000, quiet: true, subagents: 1 },
         { text: "Work: subagent waits for the model", ms: 1500, quiet: true },
         { text: "Work: subagent thinks", ms: 3000 },
         {
@@ -437,7 +437,7 @@ zig build -Doptimize=safe
           ms: 500,
           readings: [{ contextTokens: 41000, cache: 88 }],
         },
-        { text: "Work: agent runs read", ms: 400, quiet: true },
+        { text: "Work: agent runs read", ms: 400, quiet: true, toolCalls: 1 },
         { text: "Work: agent waits for the model", ms: 1200, quiet: true },
         { text: "Work: agent thinks", ms: 5000 },
       ];
@@ -486,18 +486,21 @@ zig build -Doptimize=safe
 
       const activity = document.querySelector(".activity");
       const task = document.querySelector(".task");
+      const taskText = document.querySelector(".task-text");
       const taskTime = document.querySelector(".task-time");
+      const taskContext = document.querySelector(".task-context");
+      const taskModel = document.querySelector(".task-model");
+      const taskEffort = document.querySelector(".task-effort");
+      const taskParts = [taskTime, taskContext, taskModel, taskEffort];
       const command = document.querySelector(".command");
       const commandLabel = document.querySelector(".command-label");
       const commandHint = document.querySelector(".command-hint");
       const timing = document.querySelector(".timing");
       const description = document.querySelector(".description");
-      const elapsed = document.querySelector(".elapsed");
       const time = document.querySelector(".time");
-      const workContext = document.querySelector(".work-context");
-      const workModel = document.querySelector(".work-model");
-      const workEffort = document.querySelector(".work-effort");
-      const workParts = [time, workContext, workModel, workEffort];
+      const workCalls = document.querySelector(".work-calls");
+      const workSubagents = document.querySelector(".work-subagents");
+      const workParts = [time, workCalls, workSubagents];
       const topEdge = document.querySelector(".top");
       const bottomEdge = document.querySelector(".bottom");
       const probe = document.createElement("span");
@@ -514,7 +517,13 @@ zig build -Doptimize=safe
           startedMs += phases[index].ms;
           index += 1;
         }
-        return { phase: phases[index], startedMs };
+        const started = phases.slice(0, index + 1);
+        return {
+          phase: phases[index],
+          startedMs,
+          toolCalls: started.reduce((sum, phase) => sum + (phase.toolCalls ?? 0), 0),
+          subagents: started.reduce((sum, phase) => sum + (phase.subagents ?? 0), 0),
+        };
       }
 
       function statusAt(ms) {
@@ -612,7 +621,22 @@ zig build -Doptimize=safe
         edge.style.setProperty("--segment-length", `${covered * columnWidth}px`);
       }
 
-      function drawWork(phase, shownTime, subagentTokens, phaseMs, nowMs, columns) {
+      function setText(element, text) {
+        if (element.textContent !== text) element.textContent = text;
+      }
+
+      function fitParts(parts, columns) {
+        let room = columns;
+        for (const part of parts) {
+          const length = part.textContent.length;
+          part.hidden = length === 0 || length > room;
+          room -= length;
+        }
+      }
+
+      function drawWork(current, shownTime, subagentTokens, nowMs, columns) {
+        const { phase, toolCalls, subagents } = current;
+        const phaseMs = nowMs - current.startedMs;
         const subagent = phase.text.startsWith("Work: subagent");
         const clock = shownTime ? ` · Total: ${shownTime}` : "";
         const label =
@@ -620,24 +644,18 @@ zig build -Doptimize=safe
             ? phase.text.replace(/ (waits|writes|retries) .+$/, " $1")
             : phase.text;
         const text = cut(label, columns);
-        if (activity.textContent !== text) activity.textContent = text;
-        if (elapsed.textContent !== shownTime) elapsed.textContent = shownTime;
-        const percent = Math.round((subagentTokens / subagentContextWindow) * 100);
-        const context = subagentTokens === undefined ? "" : ` · Context: ${percent}%`;
-        if (workContext.textContent !== context) workContext.textContent = context;
-        let room = columns - text.length;
-        for (const part of workParts) {
-          const length = part.textContent.length;
-          const available = part === time ? shownTime !== "" : subagent && length > 0;
-          part.hidden = !available || length > room;
-          if (available) room -= length;
-        }
+        setText(activity, text);
+        setText(time, clock);
+        setText(workCalls, shownTime ? ` · Tool calls: ${toolCalls}` : "");
+        setText(workSubagents, subagents > 0 ? ` · Subagents: ${subagents}` : "");
+        fitParts(workParts, columns - text.length);
         task.hidden = !subagent;
-        const taskClock = subagent
-          ? ` · Time: ${duration(Math.max(nowMs - subagentStartMs, 0))}`
-          : "";
-        if (taskTime.textContent !== taskClock) taskTime.textContent = taskClock;
-        taskTime.hidden = !subagent || task.textContent.trim().length > columns;
+        if (subagent) {
+          const percent = Math.round((subagentTokens / subagentContextWindow) * 100);
+          setText(taskTime, ` · Time: ${duration(nowMs - subagentStartMs)}`);
+          setText(taskContext, subagentTokens === undefined ? "" : ` · Context: ${percent}%`);
+          fitParts(taskParts, columns - "Task: ".length - taskText.textContent.length);
+        }
         command.hidden = !phase.description || phaseMs < 500;
         if (command.hidden) return;
         const age = ` · Time: ${duration(phaseMs)}`;
@@ -684,13 +702,14 @@ zig build -Doptimize=safe
 
       function frame() {
         const ms = (performance.now() - startMs) % loopMs;
-        const { phase, startedMs } = phaseAt(ms);
+        const current = phaseAt(ms);
+        const { phase, startedMs } = current;
         const shownTime = ms < workStartMs ? "" : duration(ms - workStartMs);
         const glyphWidth = probe.getBoundingClientRect().width / 10;
         const width = topEdge.getBoundingClientRect().width;
         const columns = Math.max(1, Math.floor(width / glyphWidth));
         const state = statusAt(ms);
-        drawWork(phase, shownTime, state.subagentTokens, ms - startedMs, ms, columns);
+        drawWork(current, shownTime, state.subagentTokens, ms, columns);
         drawStatus(state, columns);
         const tick = still.matches ? 0 : Math.floor(ms / frameMs);
         const progressTick = Math.floor(Math.max(startedMs, state.lastReadingMs) / frameMs);
