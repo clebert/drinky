@@ -80,13 +80,22 @@ three rounds of repairs, recommend no more. Count the rounds across all reviews 
 
 ## Report and wait
 
-Report the model, effort, verified baseline, findings, limits and recommendation. Missing coverage
-leaves the review incomplete. Deferral of a finding does not. A complete review does not certify the
-implementation.
+Report the model, effort, verified baseline, findings and limits. Missing coverage leaves the review
+incomplete. Deferral of a finding does not. A complete review does not certify the implementation.
 
-Ask for a decision only when necessary. Explain the trade-off and recommend an option. Wait for
-explicit approval of specific edits. Approval covers the recheck and withdrawal of a failed repair.
-It never extends to other findings.
+End each review and recheck report with one recommendation. Group the findings by action and use
+their numbers. If the user must decide, explain the trade-off first and include the prompt in this
+example:
+
+> **Recommendation:** Fix #1 and #3, defer #2, skip #4.
+>
+> Reply `yes` to accept the recommendation, or specify exceptions.
+
+If no decision is necessary, end with the recommendation alone.
+
+Wait for explicit approval before you edit. A `yes` accepts the recommendation and authorizes only
+the listed repairs. Approval covers verification, the recheck and withdrawal of a failed repair. It
+never extends to other findings.
 
 ## Verify approved repairs
 
