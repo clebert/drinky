@@ -21,10 +21,9 @@ const discovery =
     \\
     \\Drinky discovers project instructions and skills at startup and at each clear of the
     \\conversation. An isolated run skips this discovery. Drinky watches no directory.
-    \\A new file, a changed skill name, and a changed skill description
-    \\all wait for the next clear or start. An instruction file goes into the system prompt
-    \\then, so an edit to one waits too. Drinky loads the body of a skill on demand, so an edit
-    \\inside a `SKILL.md` body reaches the conversation that runs now.
+    \\Drinky reads new files and changes to instruction files or skill front matter at the
+    \\next clear or start. Drinky loads the body of a skill on demand, so an edit inside a
+    \\`SKILL.md` body reaches the conversation that runs now.
     \\
     \\- Instructions: each exact-case `AGENTS.md` file from the Git root down to the working
     \\  directory, in that order. Outside a repository Drinky reads that one directory.
@@ -34,10 +33,12 @@ const discovery =
     \\  directory symbolic link.
     \\- The front matter of a `SKILL.md` file carries a `name` and a `description`. Drinky
     \\  advertises both, and it loads the instructions on demand.
+    \\- `user-invocable` defaults to `true`. It does not affect the skill list in the system
+    \\  prompt or the rules for required skills.
     \\- `disable-model-invocation: true` in the front matter keeps a skill out of the skill list
     \\  in the system prompt. An explicit skill invocation can still load it.
     \\- A `drinky-run: hidden` entry in the `metadata` map of the front matter keeps a skill out
-    \\  of the skill list in the system prompt of a run. A session still lists it.
+    \\  of the skill list in the system prompt of a run. This entry has no effect in a session.
     \\- Drinky reads `metadata` only as a block map, with one indented `key: value` line for each
     \\  entry. Drinky ignores a value on the `metadata:` line itself and reports it.
     \\

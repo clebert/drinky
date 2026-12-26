@@ -74,7 +74,7 @@ reads a built-in reference and can change the config file for you.
 | --------------------- | -------------------------------------------------------------- |
 | `/login`, `/logout`   | Sign in, switch the account, or remove its credentials.        |
 | `/model`, `/effort`   | Select the model and the reasoning effort.                     |
-| `/skill`              | Load a skill and give it a task.                               |
+| `/skill`              | [Pick a skill](docs/skills.md) or use `/skill:name` directly.  |
 | `/rewind`             | Return to an earlier prompt. Tool changes stay.                |
 | `/verbose`            | Show or hide each tool call and the thinking text.             |
 | `/raw`                | Show the source text, so a copy keeps its line breaks.         |

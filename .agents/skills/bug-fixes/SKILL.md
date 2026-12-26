@@ -1,6 +1,7 @@
 ---
 name: bug-fixes
 description: Load before you fix a bug, including a regression found during review.
+user-invocable: false
 ---
 
 # Bug fixes

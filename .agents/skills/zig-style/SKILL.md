@@ -4,6 +4,7 @@ description:
   Zig code-style conventions for this environment. The rules cover names, modules, types, control
   flow, ownership, errors, and concurrency. Load before you write, edit, or review Zig so the code
   follows the shared conventions.
+user-invocable: false
 ---
 
 # Zig code style

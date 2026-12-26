@@ -346,6 +346,7 @@ pub fn show(
             std.mem.sort(usize, order, skills, skillBefore);
             for (order) |index| {
                 const skill = &skills[index];
+                if (!skill.user_invocable) continue;
                 const name = try self.gpa.print(
                     "{s}{s}",
                     .{ "/" ++ reference.skill_prefix, skill.name },
@@ -895,6 +896,32 @@ test "the skill rows sort by name and hold the first sentence of each descriptio
         try std.testing.expectEqualStrings(case.summary, option.extra.?);
         try std.testing.expectEqualStrings(case.name, flow.target(row).skill);
     }
+}
+
+test "the skill picker follows user-invocable independently of model and run visibility" {
+    var rig: application.testing.Rig = undefined;
+    try rig.init(&.{ .files = &.{
+        .{
+            ".agents/skills/automatic/SKILL.md",
+            "---\nname: automatic\ndescription: Automatic.\nuser-invocable: false\n---\n",
+        },
+        .{
+            ".agents/skills/manual/SKILL.md",
+            "---\nname: manual\ndescription: Manual.\ndisable-model-invocation: true\n---\n",
+        },
+        .{
+            ".agents/skills/review/SKILL.md",
+            "---\nname: review\ndescription: Review.\nuser-invocable: true\n" ++
+                "metadata:\n  drinky-run: hidden\n---\n",
+        },
+    } });
+    defer rig.deinit();
+    var flow: Flow = .init(std.testing.allocator);
+    defer flow.deinit();
+    const shown = try flow.show(rig.controller, &try currentChoice(&rig), .skill);
+    try expectRows(&shown, "Skill", &.{ "/skill:manual", "/skill:review" });
+    try std.testing.expectEqualStrings("manual", flow.target(0).skill);
+    try std.testing.expectEqualStrings("review", flow.target(1).skill);
 }
 
 test "the prompt rows show each typed line on one row and carry the consequence of a rewind" {

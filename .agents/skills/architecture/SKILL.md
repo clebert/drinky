@@ -5,6 +5,7 @@ description:
   reports, and the design checks of a plan. Load before you plan, change, or review module
   ownership, public contracts, actors, concurrency, timeouts, frontend behavior or text, or subagent
   reports.
+user-invocable: false
 ---
 
 # Architecture contracts

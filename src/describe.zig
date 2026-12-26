@@ -52,9 +52,14 @@ const commands_tail = std.fmt.comptimePrint(
     \\`{[session]s}` records the path of the session file in the transcript, not in the model
     \\conversation. Drinky can reserve the path before it saves the file.
     \\
+    \\The `{[skill]s}` picker omits skills with `user-invocable: false` in the front matter of
+    \\`SKILL.md`. `/skill:name` still loads them, and `{[sources]s}` still lists them.
+    \\
 , .{
     .turn = reference.turnCommands("`"),
     .session = reference.line(.session),
+    .skill = reference.line(.skill),
+    .sources = reference.line(.sources),
     .raw = reference.line(.raw),
     .verbose = reference.line(.verbose),
     .help = reference.line(.help),

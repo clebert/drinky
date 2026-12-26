@@ -54,6 +54,7 @@ pub const Turn = struct {
 pub const Skill = struct {
     name: []const u8,
     description: []const u8,
+    user_invocable: bool = true,
 };
 
 pub const Documents = struct {

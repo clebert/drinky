@@ -3,6 +3,7 @@ const std = @import("std");
 const Parsed = struct {
     name: ?[]const u8,
     description: ?[]u8,
+    user_invocable: bool,
     model_invocation_disabled: bool,
     run_hidden: bool,
     metadata_inline: bool,
@@ -55,6 +56,7 @@ pub fn parse(
 
     var name: ?[]const u8 = null;
     var description_seen = false;
+    var user_invocable = true;
     var model_invocation_disabled = false;
     var run_hidden = false;
     var metadata_inline = false;
@@ -80,6 +82,8 @@ pub fn parse(
             description_seen = true;
             collectDescription(&lines, value, &description.writer) catch
                 return error.OutOfMemory;
+        } else if (std.mem.eql(u8, key, "user-invocable")) {
+            user_invocable = !std.ascii.eqlIgnoreCase(scalarValue(value), "false");
         } else if (std.mem.eql(u8, key, "disable-model-invocation")) {
             model_invocation_disabled = std.ascii.eqlIgnoreCase(scalarValue(value), "true");
         } else if (std.mem.eql(u8, key, "metadata")) {
@@ -94,6 +98,7 @@ pub fn parse(
     return .{
         .name = name,
         .description = if (description_seen) try description.toOwnedSlice() else null,
+        .user_invocable = user_invocable,
         .model_invocation_disabled = model_invocation_disabled,
         .run_hidden = run_hidden,
         .metadata_inline = metadata_inline,
@@ -451,6 +456,7 @@ test "handles inline comments and quoted escapes" {
     var parsed = try parse(std.testing.allocator, "--- # frontmatter\n" ++
         "name: quoted\n" ++
         "description: \"Use # tags and \\\"quotes\\\".\" # metadata comment\n" ++
+        "user-invocable: 'False' # omit from the picker\n" ++
         "disable-model-invocation: true # explicit only\n" ++
         "--- # end\n" ++
         "body\n");
@@ -458,6 +464,7 @@ test "handles inline comments and quoted escapes" {
 
     try std.testing.expectEqualStrings("quoted", parsed.name.?);
     try std.testing.expectEqualStrings("Use # tags and \"quotes\".", parsed.description.?);
+    try std.testing.expect(!parsed.user_invocable);
     try std.testing.expect(parsed.model_invocation_disabled);
 }
 

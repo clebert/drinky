@@ -1296,9 +1296,16 @@ fn runCommand(self: *App, value: reference.Command, origin: Origin) !void {
         .model => try self.openCheckedStep(.model, origin),
         .rewind => try self.openCheckedStep(.rewind, origin),
         .skill => {
-            if (self.controller.listSkills().len > 0) return self.openCommandStep(.skill, origin);
+            const skills = self.controller.listSkills();
+            for (skills) |*skill| {
+                if (skill.user_invocable) return self.openCommandStep(.skill, origin);
+            }
             self.closeFlow();
-            try self.reportNotice(.warning, "Drinky found no skill.", .{});
+            const message = if (skills.len == 0)
+                "Drinky found no skill."
+            else
+                "No skill appears in the picker. Use /skill:name instead.";
+            try self.reportNotice(.warning, "{s}", .{message});
         },
         .new => {
             self.closeFlow();
@@ -2651,6 +2658,42 @@ const demo_skill = [2][]const u8{
     ".agents/skills/demo/SKILL.md",
     "---\nname: demo\ndescription: Demo.\n---\nBody.\n",
 };
+
+test "a skill hidden from the picker stays in sources, required rules and explicit invocations" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .config =
+        \\{"required_skills":[{"glob":"**/*.zig","skill":"demo"}]}
+        ,
+        .files = &.{.{
+            ".agents/skills/demo/SKILL.md",
+            "---\nname: demo\ndescription: Demo.\nuser-invocable: false\n---\nDemo instructions.\n",
+        }},
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+    });
+    defer rig.deinit();
+
+    try rig.keys("/sources\r");
+    try rig.waitFor(&.{.{ .rows = &.{ "demo · Scope:", "**/*.zig · Skill: demo · File:" } }});
+    try rig.keys("\x04");
+    try rig.waitFor(&.{.{ .alternate_screen = false }});
+
+    try rig.keys("/skill\r");
+    try rig.waitFor(&.{
+        .{ .status = "No skill appears in the picker. Use /skill:name instead." },
+        .{ .editor = "/skill" },
+    });
+    try rig.keys(":demo apply it\r");
+    try rig.waitFor(&.{
+        .{ .rows = &.{ "Skill: demo", "apply it", "done" } },
+        .{ .activity = false },
+    });
+    try expectRequested(&rig, "<name>demo</name>");
+    try expectRequested(&rig, "<required_skill pattern=");
+    try expectRequested(&rig, "Demo instructions.\\n\\napply it");
+}
 
 test "Ctrl+N returns the command line of a canceled skill turn" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };

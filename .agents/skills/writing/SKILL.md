@@ -1,6 +1,7 @@
 ---
 name: writing
 description: Load before you write or edit English documents or code comments.
+user-invocable: false
 ---
 
 # Writing

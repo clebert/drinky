@@ -830,7 +830,7 @@ const truncated_stream = frame(
     \\{"type":"response.incomplete","response":{"status":"incomplete"}}
 );
 
-test "a run leaves a skill out of its system prompt when the metadata hides it from a run" {
+test "a run respects drinky-run and ignores user-invocable in its system prompt" {
     const io = std.testing.io;
     var rig: Rig = undefined;
     try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
@@ -838,7 +838,8 @@ test "a run leaves a skill out of its system prompt when the metadata hides it f
     try rig.tmp.dir.createDirPath(io, ".agents/skills/listed");
     try rig.tmp.dir.writeFile(io, .{
         .sub_path = ".agents/skills/listed/SKILL.md",
-        .data = "---\nname: listed\ndescription: the listed skill\n---\nbody\n",
+        .data = "---\nname: listed\ndescription: the listed skill\n" ++
+            "user-invocable: false\n---\nbody\n",
     });
     try rig.tmp.dir.createDirPath(io, ".agents/skills/review");
     try rig.tmp.dir.writeFile(io, .{

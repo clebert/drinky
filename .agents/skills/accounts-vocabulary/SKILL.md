@@ -3,6 +3,7 @@ name: accounts-vocabulary
 description:
   Account and model terms for code and documents. Load before you change or review accounts, models,
   credentials, public metadata, provider terminology, or vendor terminology.
+user-invocable: false
 ---
 
 # Account and model vocabulary

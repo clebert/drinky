@@ -988,6 +988,7 @@ fn skillFacts(self: *Controller) error{OutOfMemory}![]const query.Skill {
     for (items) |*skill| self.skill_facts.appendAssumeCapacity(.{
         .name = skill.name,
         .description = skill.description,
+        .user_invocable = skill.user_invocable,
     });
     return self.skill_facts.items;
 }
