@@ -1859,7 +1859,7 @@ test "raw scrollback preserves source lines, shows the tool state, and keeps the
     defer rig.deinit();
     try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
     try rig.keys(prompt ++ "\r");
-    const summary = "Work: complete · Total: 0s · Tool calls: 1";
+    const summary = "Work: complete · Total: 0s · Tools: 1";
     try rig.waitFor(&.{ .{ .text = "final item" }, .{ .line = summary }, .{ .activity = false } });
 
     try rig.keysUntilIdle("/raw\r");

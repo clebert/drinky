@@ -116,7 +116,7 @@ pub const Work = struct {
                 }
             }
             const counts = &self.counts;
-            try writer.print("{s}Tool calls: {d}", .{ paint.separator, counts.tool_calls });
+            try writer.print("{s}Tools: {d}", .{ paint.separator, counts.tool_calls });
             layout.fields.append(.{ .end = writer.buffered().len });
             if (counts.subagents == 0) return;
             try writer.print("{s}Subagents: {d}", .{ paint.separator, counts.subagents });
@@ -1388,13 +1388,13 @@ test "a work summary reduces to one row and takes the color of its state" {
         .counts = .{ .tool_calls = 1, .subagents = 2 },
         .state = .{ .closed = .complete },
     });
-    const full = "Work: complete · Total: 3s · Tool calls: 1 · Subagents: 2";
+    const full = "Work: complete · Total: 3s · Tools: 1 · Subagents: 2";
     const cases = [_]struct { columns: usize, expected: []const u8 }{
         .{ .columns = 80, .expected = full },
-        .{ .columns = 57, .expected = full },
-        .{ .columns = 56, .expected = "Work: complete · Total: 3s · Tool calls: 1" },
-        .{ .columns = 42, .expected = "Work: complete · Total: 3s · Tool calls: 1" },
-        .{ .columns = 41, .expected = "Work: complete · Total: 3s" },
+        .{ .columns = 52, .expected = full },
+        .{ .columns = 51, .expected = "Work: complete · Total: 3s · Tools: 1" },
+        .{ .columns = 37, .expected = "Work: complete · Total: 3s · Tools: 1" },
+        .{ .columns = 36, .expected = "Work: complete · Total: 3s" },
         .{ .columns = 26, .expected = "Work: complete · Total: 3s" },
         .{ .columns = 25, .expected = "Work: complete" },
         .{ .columns = 14, .expected = "Work: complete" },
@@ -1427,14 +1427,14 @@ test "a work summary reduces to one row and takes the color of its state" {
     const plain = try terminal.testing.plainText(gpa, running);
     defer gpa.free(plain);
     try std.testing.expectEqualStrings(
-        "Work: agent waits for the model · Total: 0s · Tool calls: 0",
+        "Work: agent waits for the model · Total: 0s · Tools: 0",
         std.mem.trimEnd(u8, plain, " "),
     );
     try testing.expectShows(running, &.{"\x1b[36m\x1b[2mWork: agent waits for the model"});
 }
 
 test "the header names the phase and leaves the command description to its own line" {
-    const fields = " · Total: 0s · Tool calls: 0 · Subagents: 1";
+    const fields = " · Total: 0s · Tools: 0 · Subagents: 1";
     const cases = [_]struct { phase: application.ToolProgress.Phase, expected: []const u8 }{
         .{ .phase = .starting, .expected = "Work: subagent starts" ++ fields },
         .{ .phase = .waiting, .expected = "Work: subagent waits for the model" ++ fields },

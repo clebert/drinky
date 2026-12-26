@@ -254,7 +254,7 @@
         }
       }
 
-      @container (width < 47ch) {
+      @container (width < 42ch) {
         .tool-calls {
           display: none;
         }
@@ -325,7 +325,7 @@
             <p class="row">
               <span class="dim success">Work: complete</span
               ><span class="dim completed-time"> · Total: 1m 48s</span
-              ><span class="dim tool-calls"> · Tool calls: 15</span>
+              ><span class="dim tool-calls"> · Tools: 15</span>
             </p>
             <p>
               I added the <code>--version</code> flag to <code>src/main.zig</code>. It prints the
@@ -646,7 +646,7 @@ zig build -Doptimize=safe
         const text = cut(label, columns);
         setText(activity, text);
         setText(time, clock);
-        setText(workCalls, shownTime ? ` · Tool calls: ${toolCalls}` : "");
+        setText(workCalls, shownTime ? ` · Tools: ${toolCalls}` : "");
         setText(workSubagents, subagents > 0 ? ` · Subagents: ${subagents}` : "");
         fitParts(workParts, columns - text.length);
         task.hidden = !subagent;
