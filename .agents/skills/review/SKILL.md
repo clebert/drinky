@@ -84,18 +84,23 @@ Report the model, effort, verified baseline, findings and limits. Missing covera
 incomplete. Deferral of a finding does not. A complete review does not certify the implementation.
 
 End each review and recheck report with one recommendation. Group the findings by action and use
-their numbers. If the user must decide, explain the trade-off first and include the prompt in this
+their numbers. Even if there are no findings, say whether you recommend another full review and
+briefly explain why. Recommend another full review only after significant repairs or other
+substantial changes.
+
+If the user must decide, explain the trade-off first. For repairs, include the prompt in this
 example:
 
-> **Recommendation:** Fix #1 and #3, defer #2, skip #4.
+> **Recommendation:** Fix #1 and #3, defer #2, skip #4. No further full review is necessary. The
+> recheck covers both repairs.
 >
-> Reply `yes` to accept the recommendation, or specify exceptions.
+> Reply `yes` to approve the listed repairs, or specify exceptions.
 
 If no decision is necessary, end with the recommendation alone.
 
-Wait for explicit approval before you edit. A `yes` accepts the recommendation and authorizes only
-the listed repairs. Approval covers verification, the recheck and withdrawal of a failed repair. It
-never extends to other findings.
+Wait for explicit approval before you edit. Approval covers only the listed repairs, verification,
+the recheck and withdrawal of a failed repair. It never extends to other findings. Get separate
+approval before another full review.
 
 ## Verify approved repairs
 
