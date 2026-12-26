@@ -34,6 +34,9 @@ pub const spec: core.Tool = .{
         "The output states a non-zero exit code. A command that times out or writes too much " ++
         "output still returns the tail of its output. Give an optional timeout in seconds. " ++
         "A command runs without a terminal, so an interactive prompt fails. " ++
+        "To leave a program running in the background, redirect stdout and stderr: " ++
+        "`server >log 2>&1 &`. Put setup commands such as `cd app || exit 1` on earlier " ++
+        "lines in the same call. If an `&&` chain ends in `&`, the call can time out. " ++
         "Drinky has no web tool, so a network request also runs through this tool.",
     .parameters = &.{
         .{
