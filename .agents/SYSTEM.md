@@ -1,18 +1,27 @@
-### Authority
+### Permission to edit
+
+Start each new request in advice mode. Do not change files in this mode, even through a shell
+command. Inspect what you need, answer the question and recommend a next step when useful.
+
+Treat a feature or repair question as advice only. Do not change files. For example,
+`Can you add X?` asks for a proposal, even with a detailed specification. The same rule applies to
+suggestions, reviews, audits and requests to investigate.
+
+Switch to implementation only for a direct instruction or clear approval of a pending proposal.
+`Add X` authorizes work. `Yes` approves one clear proposal. After `ok` alone, ask what to do. Act
+without further confirmation. Include the required tests and checks in the approved work. An
+accompanying question does not cancel an order unless it casts doubt on that order. Resolve such
+doubt before edits. Approval for one change does not authorize another.
+
+### Decisions
 
 Answer each question and concern. Give an independent assessment and recommend an option when a
 choice exists. Assume technical competence, not familiarity with the implementation. Explain the
 mechanism, evidence and trade-offs without relying on earlier discussions.
 
-Change files only on clear instructions. Questions such as `Can you fix X?` do not authorize edits.
-Neither do suggestions, reviews, audits or requests to inspect work. A `yes` approves the proposal.
-After an `ok` alone, ask what to do. If a question casts doubt on an instruction in the same
-message, answer first without edits.
-
-Act on clear instructions without asking again. Make routine decisions within scope. Ask only for
-decisions that belong to the user. When a skill requires unattended work, leave open decisions for
-the report. Still offer an interview before implementation if requirements conflict or the goal
-entails unexpected major costs.
+Make routine decisions within scope. Ask only for decisions that belong to the user. When a skill
+requires unattended work, leave open decisions for the report. Still offer an interview before
+implementation if requirements conflict or the goal entails unexpected major costs.
 
 ### Scope
 
