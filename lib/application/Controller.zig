@@ -85,7 +85,18 @@ const Kept = struct {
 };
 
 const Scope = union(enum) { session, conversation, replacement: Replacement };
-const Replacement = union(enum) { clear, rewind: usize };
+const Replacement = union(enum) { clear, rewind: *const Rewind };
+const Rewind = union(enum) {
+    turn: usize,
+    joined: Turns.Join,
+
+    fn sessionTarget(self: *const Rewind) core.Session.Rewind {
+        return switch (self.*) {
+            .turn => |index| .{ .turn = index },
+            .joined => .last_joined,
+        };
+    }
+};
 
 pub const Handle = opaque {
     pub fn create(gpa: std.mem.Allocator, io: std.Io, options: *const Options) !*Handle {
@@ -108,7 +119,7 @@ pub const Handle = opaque {
             .keep_interface,
             .end_session,
             .new_conversation,
-            .remove_canceled_turn,
+            .remove_last_prompt,
             .rewind,
             => {},
             .send_message,
@@ -254,7 +265,7 @@ pub const Command = union(enum) {
     select_model: ModelChoice,
     set_effort: core.Provider.Effort,
     retry,
-    remove_canceled_turn: u64,
+    remove_last_prompt: u64,
     rewind: u64,
     cancel: u64,
     stop_command: Stop,
@@ -279,7 +290,6 @@ pub const Response = struct {
     refusal: ?Refusal = null,
     operation: ?u64 = null,
     recovered: ?[]const u8 = null,
-    joined: []const []const u8 = &.{},
 
     pub fn accepted(self: *const Response) bool {
         return self.refusal == null;
@@ -380,6 +390,7 @@ const Work = union(enum) {
     const Turn = struct {
         id: u64,
         waiting: usize = 0,
+        last_join: ?Turns.Join = null,
         records_saved: usize,
         unsaved: ?[]const u8 = null,
     };
@@ -419,7 +430,7 @@ const Work = union(enum) {
 
 const Offer = union(enum) {
     retry: []u8,
-    removal,
+    removal: ?Turns.Join,
 
     fn deinit(self: *const Offer, gpa: std.mem.Allocator) void {
         switch (self.*) {
@@ -1368,42 +1379,48 @@ fn retry(self: *Controller) !void {
     try self.runTurn(&.{ .text = request, .start = start, .prompt = null });
 }
 
-fn removeCanceledTurn(self: *Controller, id: u64) !void {
+fn removeLastPrompt(self: *Controller, id: u64) !void {
     if (self.refuseBusy()) return;
     const offer = self.offer orelse return self.refuse(.stale);
     const last = self.turns.all().len - 1;
     if (offer != .removal or self.turns.all()[last].id != id) return self.refuse(.stale);
-    try self.rewind(last, .removal);
+    const target: Rewind = if (offer.removal) |point| .{ .joined = point } else .{ .turn = last };
+    try self.rewind(&target, false);
 }
 
 fn rewindTo(self: *Controller, id: u64) !void {
     if (self.refuseBusy()) return;
     const index = self.turns.find(id) orelse return self.refuse(.unknown_target);
     if (self.turns.all()[index].prompt == null) return self.refuse(.unknown_target);
-    try self.rewind(index, .selection);
+    try self.rewind(&.{ .turn = index }, self.harness.loaded.config.session_retain);
     try self.sync();
 }
 
-fn rewind(self: *Controller, turn: usize, source: enum { selection, removal }) !void {
-    const selected = &self.turns.all()[turn];
-    const joined = if (source == .removal) selected.joined.items else &.{};
-    const prefix = try self.returned.addManyAt(self.gpa, 0, 1 + joined.len);
-    errdefer self.returned.replaceRangeAssumeCapacity(0, prefix.len, &.{});
-    prefix[0] = selected.prompt.?;
-    @memcpy(prefix[1..], joined);
-    const moved = try self.saveReplacement(
-        .{ .rewind = turn },
-        source == .selection and self.harness.loaded.config.session_retain,
-    );
-    try self.sendDurable(&.{ .rewind = turn });
-    self.surface.rewind(self.turns.all()[turn..]);
-    self.response.recovered = self.turns.takePrompt(turn);
-    if (source == .removal) {
-        var taken = self.turns.takeJoined(turn);
-        taken.deinit(self.gpa);
-        self.response.joined = prefix[1..];
-    }
-    self.turns.truncate(turn);
+fn rewind(self: *Controller, target: *const Rewind, retain: bool) !void {
+    const turns = self.turns.all();
+    const text = switch (target.*) {
+        .turn => |index| turns[index].prompt.?,
+        .joined => turns[turns.len - 1].joined.getLast(),
+    };
+    try self.returned.insert(self.gpa, 0, text);
+    errdefer _ = self.returned.orderedRemove(0);
+    const moved = try self.saveReplacement(.{ .rewind = target }, retain);
+    try self.sendDurable(&.{ .rewind = target.sessionTarget() });
+    self.response.recovered = switch (target.*) {
+        .turn => |index| taken: {
+            self.surface.rewind(turns[index..]);
+            const prompt = self.turns.takePrompt(index);
+            self.turns.truncate(index);
+            break :taken prompt;
+        },
+        .joined => |point| taken: {
+            self.surface.transcript.remove(.{
+                .start = point.record,
+                .end = turns[turns.len - 1].range.end,
+            });
+            break :taken self.turns.takeJoined(point);
+        },
+    };
     self.dropOffer();
     if (moved) self.emit(&.session_moved);
 }
@@ -1465,7 +1482,10 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
         .setup_dropped => unreachable,
         .tool_started => |*call| {
             const offered = self.harness.tool_registry.offered();
-            if (core.Tool.executionOf(offered, call.name).mutates()) self.turns.markMutated();
+            if (core.Tool.executionOf(offered, call.name).mutates()) {
+                self.turns.markMutated();
+                if (self.activeTurn().last_join) |*point| point.mutated_after = true;
+            }
         },
         .checkpoint => |revision| {
             self.revision_seen = revision;
@@ -1476,7 +1496,13 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
             }
         },
         .message_joined => |text| {
-            self.activeTurn().waiting -= 1;
+            const turn = self.activeTurn();
+            turn.waiting -= 1;
+            const turns = self.turns.all();
+            turn.last_join = .{
+                .record = self.surface.transcript.entries().len,
+                .mutated_before = turns[turns.len - 1].mutated,
+            };
             try self.turns.join(text);
         },
         .model_served => |*served| {
@@ -1511,13 +1537,13 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
 fn applyTurnEnd(self: *Controller, event: *const core.Session.Event) !void {
     const returned = try self.takeWaiting();
     std.debug.assert(returned.len == self.activeTurn().waiting);
-    const unsaved = self.activeTurn().unsaved;
+    const turn = self.activeTurn().*;
     self.work = .idle;
     if (self.notice != null) self.clearNotice();
     const outcome = try self.surface.apply(event, self.surfaceTime()) orelse unreachable;
-    try self.endTurn(&outcome);
+    try self.endTurn(&outcome, turn.last_join);
     self.persist_pending = true;
-    if (unsaved) |cause| if (self.session_file) |*file| try self.recordEvent(&.{
+    if (turn.unsaved) |cause| if (self.session_file) |*file| try self.recordEvent(&.{
         .session_unsaved = .{ .path = file.path, .cause = cause },
     });
     if (returned.len > 0) self.emit(&.{ .messages_returned = returned });
@@ -1548,7 +1574,7 @@ fn changed(self: *Controller) void {
     self.revision +%= 1;
 }
 
-fn endTurn(self: *Controller, outcome: *const core.Session.Outcome) !void {
+fn endTurn(self: *Controller, outcome: *const core.Session.Outcome, last_join: ?Turns.Join) !void {
     self.turns.end(self.surface.transcript.entries().len);
     self.dropOffer();
     try self.refreshBranch();
@@ -1557,7 +1583,7 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome) !void {
     switch (outcome.*) {
         .stopped, .exhausted => {},
         .canceled => if (turns[turns.len - 1].prompt != null) {
-            self.offer = .removal;
+            self.offer = .{ .removal = last_join };
         },
         .failed => |*failure| {
             try self.offerRetry(failure);
@@ -1945,12 +1971,12 @@ fn currentOffer(self: *const Controller) State.Offer {
     const offer = self.offer orelse return .none;
     return switch (offer) {
         .retry => .retry,
-        .removal => removal: {
+        .removal => |join| removal: {
             const turns = self.turns.all();
-            const last = turns[turns.len - 1];
+            const last = &turns[turns.len - 1];
             break :removal .{ .removal = .{
                 .turn = last.id,
-                .mutated = last.mutated,
+                .mutated = if (join) |point| point.mutated_after else last.mutated,
             } };
         },
     };
@@ -1996,7 +2022,7 @@ fn execute(self: *Controller, value: *const Command) !void {
             .select_model,
             .set_effort,
             .retry,
-            .remove_canceled_turn,
+            .remove_last_prompt,
             .rewind,
             .stop_command,
             .dismiss_offer,
@@ -2028,7 +2054,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .select_model,
         .set_effort,
         .retry,
-        .remove_canceled_turn,
+        .remove_last_prompt,
         .rewind,
         .cancel,
         .stop_command,
@@ -2054,7 +2080,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .select_model => |*choice| try self.selectModel(choice),
         .set_effort => |level| try self.setEffort(level),
         .retry => try self.retry(),
-        .remove_canceled_turn => |id| try self.removeCanceledTurn(id),
+        .remove_last_prompt => |id| try self.removeLastPrompt(id),
         .rewind => |id| try self.rewindTo(id),
         .cancel => |id| try self.cancelWork(id),
         .stop_command => |stop| self.stopCommand(stop),
@@ -2132,7 +2158,10 @@ fn saveReplacement(self: *Controller, replacement: Replacement, retain: bool) !b
     }
     const turns = switch (replacement) {
         .clear => 0,
-        .rewind => |turn| turn,
+        .rewind => |target| switch (target.*) {
+            .turn => |index| index,
+            .joined => self.turns.all().len,
+        },
     };
     const bytes = if (self.holdsWork(turns))
         try self.settledSession(.{ .replacement = replacement }) orelse unreachable
@@ -2293,7 +2322,7 @@ fn restoreSession(
     self: *Controller,
     content: *const SessionFile.Content,
 ) core.Session.RestoreError!void {
-    try validateSession(content);
+    const last_join = try validateSession(content);
     try self.session.restore(&content.durable);
     for (content.records) |*saved| try self.surface.transcript.restore(saved);
     var id_max: u64 = 0;
@@ -2307,7 +2336,7 @@ fn restoreSession(
     if (content.offer) |offer| {
         const restored: Offer = switch (offer) {
             .retry => |text| .{ .retry = try self.gpa.dupe(u8, text) },
-            .removal => .removal,
+            .removal => .{ .removal = last_join },
         };
         self.offer = restored;
     }
@@ -2322,7 +2351,7 @@ fn restoreSession(
     if (!last.ended) try self.closeInterruptedTurn(content);
 }
 
-fn validateSession(content: *const SessionFile.Content) error{InvalidSession}!void {
+fn validateSession(content: *const SessionFile.Content) error{InvalidSession}!?Turns.Join {
     if (content.server) |server| {
         const id = content.account orelse return error.InvalidSession;
         if (accounts.Account.index(id) != accounts.Account.server_row or
@@ -2342,13 +2371,18 @@ fn validateSession(content: *const SessionFile.Content) error{InvalidSession}!vo
             return error.InvalidSession;
         position = range.end;
     }
-    const offer = content.offer orelse return;
+    const offer = content.offer orelse return null;
     switch (offer) {
         .retry => if (content.durable.items.len + content.durable.pending.len == 0)
             return error.InvalidSession,
-        .removal => if (turns.len == 0 or turns[turns.len - 1].prompt == null)
-            return error.InvalidSession,
+        .removal => {
+            if (turns.len == 0) return error.InvalidSession;
+            const last = &turns[turns.len - 1];
+            if (!last.ended or last.prompt == null) return error.InvalidSession;
+            return last.lastJoin(content.records, &content.durable);
+        },
     }
+    return null;
 }
 
 fn promptsTurn(prompts: []const core.Session.Prompt, turn: usize) bool {
@@ -2439,9 +2473,14 @@ fn settledSession(self: *Controller, scope: Scope) error{OutOfMemory}!?[]u8 {
     defer self.session.unlockDurable();
     const settled = locked.handled == self.commands_sent and locked.revision == self.revision_seen;
     if (!settled and (scope == .session or self.work != .idle)) return null;
-    const turns = self.turns.all().len;
-    if (scope == .conversation and locked.durable.turn_count > turns)
-        locked.durable = locked.durable.beforeTurn(turns);
+    if (scope == .conversation and locked.handled != self.commands_sent) {
+        const turns = self.turns.all().len;
+        const pending: core.Session.Rewind = if (locked.durable.turn_count > turns)
+            .{ .turn = turns }
+        else
+            .last_joined;
+        locked.durable = locked.durable.before(pending);
+    }
     const context_tokens = if (settled) self.surface.statistics.context_tokens else null;
     return try self.encodeSession(&locked.durable, scope, context_tokens);
 }
@@ -2538,19 +2577,28 @@ fn encodeSession(
                 content.context_tokens = 0;
                 return SessionFile.encode(gpa, &content);
             },
-            .rewind => |turn| {
-                content.durable = durable.beforeTurn(turn);
-                for (0..turns.len - turn) |offset| {
-                    const range = turns[turns.len - 1 - offset].range;
-                    records.replaceRangeAssumeCapacity(range.start, range.end - range.start, &.{});
+            .rewind => |target| {
+                content.durable = durable.before(target.sessionTarget());
+                switch (target.*) {
+                    .turn => |turn| {
+                        for (0..turns.len - turn) |offset| {
+                            const range = turns[turns.len - 1 - offset].range;
+                            removeSaved(&records, range);
+                        }
+                        content.turns = turns[0..turn];
+                    },
+                    .joined => |point| removeSaved(&records, turns[turns.len - 1].trim(point)),
                 }
                 content.records = records.items;
-                content.turns = turns[0..turn];
-                content.context_tokens = if (turn == 0) 0 else null;
+                content.context_tokens = if (content.turns.len == 0) 0 else null;
             },
         }
     }
     return SessionFile.encode(gpa, &content);
+}
+
+fn removeSaved(records: *std.ArrayList(Transcript.Saved), range: Transcript.Range) void {
+    records.replaceRangeAssumeCapacity(range.start, range.end - range.start, &.{});
 }
 
 test "controllers own frontend text and compose it with shared instructions and reference facts" {
@@ -2850,7 +2898,7 @@ test "state-dependent refusals name their reason and change nothing" {
     } }), .unknown_target);
     try expectRefusal(rig.send(&.{ .rewind = 1 }), .unknown_target);
     try expectRefusal(rig.send(&.retry), .stale);
-    try expectRefusal(rig.send(&.{ .remove_canceled_turn = 1 }), .stale);
+    try expectRefusal(rig.send(&.{ .remove_last_prompt = 1 }), .stale);
     try expectRefusal(rig.send(&.{ .cancel = 1 }), .stale);
     try expectRefusal(
         rig.send(&.{ .sign_out = .{ .account = accounts.testing.anthropic } }),
@@ -4023,7 +4071,7 @@ test "a restart keeps returned messages until the client saves its draft" {
     defer canceled.deinit(gpa);
     const expected = [_][]const u8{ "Task.", "Second.", "First." };
     try std.testing.expectEqualDeep(expected[1..], canceled.returned);
-    try std.testing.expect(rig.send(&.{ .remove_canceled_turn = id }).accepted());
+    try std.testing.expect(rig.send(&.{ .remove_last_prompt = id }).accepted());
     try rig.restart(.{ .@"resume" = path });
     const recovered = try rig.snapshot();
     defer recovered.deinit(gpa);
@@ -4402,8 +4450,8 @@ test "a notice dismissal keeps the removal offer, and a removal recovers the lin
     defer dismissed.deinit(std.testing.allocator);
     try std.testing.expect(dismissed.state.notice == null);
     try std.testing.expectEqual(offer, dismissed.state.offer.removal);
-    try expectRefusal(rig.send(&.{ .remove_canceled_turn = offer.turn + 1 }), .stale);
-    const removed = rig.send(&.{ .remove_canceled_turn = offer.turn });
+    try expectRefusal(rig.send(&.{ .remove_last_prompt = offer.turn + 1 }), .stale);
+    const removed = rig.send(&.{ .remove_last_prompt = offer.turn });
     try std.testing.expect(removed.accepted());
     try std.testing.expectEqualStrings("Task.", removed.recovered.?);
     const empty = try rig.snapshot();
@@ -4412,7 +4460,7 @@ test "a notice dismissal keeps the removal offer, and a removal recovers the lin
     try std.testing.expect(empty.state.offer == .none);
 }
 
-test "a removal recovers the line and each joined message, and a rewind recovers the line alone" {
+test "removal keeps earlier messages and calls, and a turn rewind still returns the first line" {
     var holds: [2]providers.testing.FakeTransport.Hold = @splat(.{ .io = std.testing.io });
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
@@ -4420,7 +4468,9 @@ test "a removal recovers the line and each joined message, and a rewind recovers
         .{ .body = testing.write_call_stream, .hold = &holds[0] },
         .{ .body = providers.testing.reply_stream },
         .{ .body = testing.write_call_stream, .hold = &holds[1] },
+        .{ .body = testing.describe_call_stream },
         .{ .stall = &stall },
+        .{ .body = providers.testing.reply_stream },
     } });
     defer rig.deinit();
     defer for (&holds) |*hold| hold.released.set(std.testing.io);
@@ -4431,22 +4481,103 @@ test "a removal recovers the line and each joined message, and a rewind recovers
     try rig.expectTurn(.stopped);
     const second = rig.send(&.{ .send_message = "Second." }).operation.?;
     try holds[1].reached.wait(std.testing.io);
-    try std.testing.expect(sendWaiting(&rig, second, "More.").accepted());
+    try std.testing.expect(sendWaiting(&rig, second, "Keep me.").accepted());
+    try std.testing.expect(sendWaiting(&rig, second, "Edit me.").accepted());
     holds[1].released.set(std.testing.io);
     try stall.reached.wait(std.testing.io);
     _ = rig.send(&.{ .cancel = second });
     try rig.expectTurn(.canceled);
-
-    const removed = rig.send(&.{ .remove_canceled_turn = second });
-    try std.testing.expectEqualStrings("Second.", removed.recovered.?);
-    try std.testing.expectEqual(@as(usize, 1), removed.joined.len);
-    try std.testing.expectEqualStrings("More.", removed.joined[0]);
+    try std.testing.expect(stall.canceled);
+    const canceled = try rig.snapshot();
+    defer canceled.deinit(std.testing.allocator);
+    const removed = rig.send(&.{ .remove_last_prompt = second });
+    try std.testing.expectEqualStrings("Edit me.", removed.recovered.?);
+    try std.testing.expect(!canceled.state.offer.removal.mutated);
     const kept = try rig.snapshot();
     defer kept.deinit(std.testing.allocator);
-    try testing.expectUsers(kept.records, &.{ "First.", "Also." });
+    try testing.expectUsers(kept.records, &.{ "First.", "Also.", "Second.", "Keep me." });
+    try std.testing.expect(kept.state.offer == .none);
+    try std.testing.expect(testing.eventOf(kept.records, .turn_canceled) == null);
+    const turns = rig.controller.listTurns();
+    try std.testing.expectEqual(second, turns[1].id);
+    try std.testing.expect(turns[1].drops_mutating_turn);
+
+    _ = rig.send(&.{ .send_message = "Edited." });
+    try rig.expectTurn(.stopped);
+    const request = rig.transport.requests.items[5];
+    try testing.expectContains(request, "Keep me.");
+    try testing.expectContains(request, "Edited.");
+    try std.testing.expect(std.mem.find(u8, request, "Edit me.") == null);
+    try std.testing.expectEqual(2, std.mem.count(u8, request, "\"type\":\"function_call_output\""));
     const rewound = rig.send(&.{ .rewind = first });
     try std.testing.expectEqualStrings("First.", rewound.recovered.?);
-    try std.testing.expectEqual(@as(usize, 0), rewound.joined.len);
+    try std.testing.expectEqual(0, rig.controller.listTurns().len);
+}
+
+test "a resumed removal keeps the earlier work and returns one message only after a safe save" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var vtable = io.vtable.*;
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var stall: providers.testing.FakeTransport.Stall = .{ .io = io };
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .io = .{ .userdata = io.userdata, .vtable = &vtable },
+        .config = testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{
+            .{ .body = testing.write_call_stream, .hold = &hold },
+            .{ .stall = &stall },
+            .{ .body = providers.testing.reply_stream },
+        },
+    });
+    defer rig.deinit();
+    defer hold.released.set(io);
+    const path = try gpa.dupe(u8, rig.controller.resumeFile().?);
+    defer gpa.free(path);
+    const id = rig.send(&.{ .send_message = "Start here." }).operation.?;
+    try hold.reached.wait(io);
+    try std.testing.expect(sendWaiting(&rig, id, "Adjust this.").accepted());
+    rig.skip();
+    hold.released.set(io);
+    const joined = try rig.state(.turn);
+    defer joined.deinit(gpa);
+    try std.testing.expectEqual(0, joined.work.turn.waiting);
+    try stall.reached.wait(io);
+    try std.testing.expect(rig.send(&.{ .cancel = id }).accepted());
+    try rig.expectTurn(.canceled);
+    try std.testing.expect(stall.canceled);
+    _ = rig.send(&.{ .keep_interface = .{ .draft = "Draft", .verbose = false, .raw = false } });
+    vtable.dirRename = testing.refuseOverwrite;
+    const failed = rig.send(&.{ .remove_last_prompt = id });
+    try std.testing.expect(!failed.accepted());
+    try std.testing.expect(failed.recovered == null);
+    const unchanged = try rig.snapshot();
+    defer unchanged.deinit(gpa);
+    try testing.expectUsers(unchanged.records, &.{ "Start here.", "Adjust this." });
+    try std.testing.expectEqual(0, unchanged.returned.len);
+    try std.testing.expectEqual(id, unchanged.state.offer.removal.turn);
+
+    try rig.restart(.{ .@"resume" = path });
+    const offered = try rig.snapshot();
+    defer offered.deinit(gpa);
+    try std.testing.expect(!offered.state.offer.removal.mutated);
+    const removed = rig.send(&.{ .remove_last_prompt = id });
+    try std.testing.expectEqualStrings("Adjust this.", removed.recovered.?);
+    try rig.restart(.{ .@"resume" = path });
+    try std.testing.expect(rig.controller.listTurns()[0].drops_mutating_turn);
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try testing.expectUsers(resumed.records, &.{"Start here."});
+    try std.testing.expect(resumed.state.offer == .none);
+    try std.testing.expectEqualStrings("Draft", resumed.draft);
+    try std.testing.expectEqualDeep(&[_][]const u8{"Adjust this."}, resumed.returned);
+    _ = rig.send(&.{ .send_message = "Replacement." });
+    try rig.expectTurn(.stopped);
+    const request = rig.transport.requests.items[2];
+    try testing.expectContains(request, "Start here.");
+    try testing.expectContains(request, "\"type\":\"function_call_output\"");
+    try std.testing.expect(std.mem.find(u8, request, "Adjust this.") == null);
 }
 
 test "turn facts mark mutating work, and a rewind applies at once through a stable id" {
@@ -4508,7 +4639,7 @@ test "a removed skill turn recovers the exact submitted line" {
     const turn = rig.controller.listTurns()[0].id;
     try std.testing.expectEqualStrings(
         line,
-        rig.send(&.{ .remove_canceled_turn = turn }).recovered.?,
+        rig.send(&.{ .remove_last_prompt = turn }).recovered.?,
     );
     try testing.expectContains(rig.transport.requests.items[0], "apply\\tit");
 }
@@ -6060,12 +6191,65 @@ test "a clear immediately after a removal retains only the turns before the canc
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
 
-    try std.testing.expect(rig.send(&.{ .remove_canceled_turn = id }).accepted());
+    try std.testing.expect(rig.send(&.{ .remove_last_prompt = id }).accepted());
     try std.testing.expect(rig.send(&.new_conversation).accepted());
     try rig.restart(.{ .@"resume" = path });
     const saved = try rig.snapshot();
     defer saved.deinit(gpa);
     try testing.expectUsers(saved.records, &.{"Keep this."});
+}
+
+test "a clear or quit retains earlier work while removal of the last joined message is pending" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (&[_]Command{ .new_conversation, .end_session }) |*finish| {
+        var release: std.Io.Event = .unset;
+        var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+        var stall: providers.testing.FakeTransport.Stall = .{ .io = io };
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{
+            .config = testing.config_retain,
+            .turn_end_release = &release,
+            .replies = &.{
+                .{ .body = testing.describe_call_stream, .hold = &hold },
+                .{ .stall = &stall },
+                .{ .body = providers.testing.reply_stream },
+            },
+        });
+        defer rig.deinit();
+        defer release.set(io);
+        defer hold.released.set(io);
+        const id = rig.send(&.{ .send_message = "Start here." }).operation.?;
+        try hold.reached.wait(io);
+        try std.testing.expect(sendWaiting(&rig, id, "Keep this.").accepted());
+        try std.testing.expect(sendWaiting(&rig, id, "Remove this.").accepted());
+        hold.released.set(io);
+        try stall.reached.wait(io);
+        try std.testing.expect(rig.send(&.{ .cancel = id }).accepted());
+        try rig.expectTurn(.canceled);
+        try std.testing.expect(stall.canceled);
+        const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+        defer gpa.free(path);
+
+        const removed = rig.send(&.{ .remove_last_prompt = id });
+        try std.testing.expectEqualStrings("Remove this.", removed.recovered.?);
+        try std.testing.expect(rig.send(finish).accepted());
+        release.set(io);
+
+        try rig.restart(.{ .@"resume" = path });
+        const saved = try rig.snapshot();
+        defer saved.deinit(gpa);
+        try testing.expectUsers(saved.records, &.{ "Start here.", "Keep this." });
+        try std.testing.expectEqual(0, saved.returned.len);
+        try std.testing.expect(saved.state.offer == .none);
+        _ = rig.send(&.{ .send_message = "Continue." });
+        try rig.expectTurn(.stopped);
+        const request = rig.transport.requests.items[2];
+        try testing.expectContains(request, "Start here.");
+        try testing.expectContains(request, "\"type\":\"function_call_output\"");
+        try testing.expectContains(request, "Keep this.");
+        try std.testing.expect(std.mem.find(u8, request, "Remove this.") == null);
+    }
 }
 
 test "a failed deletion or archive refuses quit and keeps the session available for retry" {
@@ -6527,9 +6711,8 @@ test "a start without a resume deletes a session file older than the configured 
     }
 }
 
-test "a resume refuses a prompted turn without a prompt in the model conversation" {
-    const gpa = std.testing.allocator;
-    const content: SessionFile.Content = .{
+test "a resume refuses a missing turn prompt or a missing removal target" {
+    var content: SessionFile.Content = .{
         .awake_ms = 0,
         .durable = .{
             .items = &.{.{ .message = .{ .role = .user, .text = "Fix it." } }},
@@ -6557,7 +6740,25 @@ test "a resume refuses a prompted turn without a prompt in the model conversatio
         .verbose = false,
         .raw = false,
     };
-    const bytes = try SessionFile.encode(gpa, &content);
+    try expectInvalidSession(&content);
+    content.durable.prompts = &.{.{ .item = 0, .turn = 0 }};
+    content.offer = .removal;
+    var turn = content.turns[0];
+    turn.joined = &.{"More."};
+    turn.range.end = 1;
+    content.turns = &.{turn};
+    content.records = &.{.{
+        .id = 1,
+        .source = .{ .user = "Fix it." },
+        .survives_discard = false,
+        .work = null,
+    }};
+    try expectInvalidSession(&content);
+}
+
+fn expectInvalidSession(content: *const SessionFile.Content) !void {
+    const gpa = std.testing.allocator;
+    const bytes = try SessionFile.encode(gpa, content);
     defer gpa.free(bytes);
     const sub_path = ".drinky/sessions/0123456789abcdef.json";
     var rig: testing.Rig = undefined;

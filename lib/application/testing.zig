@@ -192,6 +192,7 @@ pub const Rig = struct {
     taken: usize,
     mail: std.Io.Queue(Controller.Mail),
     mail_buffer: [256]Controller.Mail = undefined,
+    turn_end_release: ?*std.Io.Event,
     created: Controller.Options = undefined,
 
     const sink_vtable: Controller.Sink.VTable = .{ .emit = emit };
@@ -217,6 +218,7 @@ pub const Rig = struct {
         files: []const [2][]const u8 = &.{},
         working_directory: ?[]const u8 = null,
         saving: @FieldType(Controller.Options, "saving") = .unresumable,
+        turn_end_release: ?*std.Io.Event = null,
     };
 
     pub fn init(self: *Rig, options: *const Options) !void {
@@ -271,6 +273,7 @@ pub const Rig = struct {
         self.browser = .{};
         self.loopback = .{ .io = io };
         self.mail = .init(&self.mail_buffer);
+        self.turn_end_release = options.turn_end_release;
         errdefer self.closeMail();
         const working_directory = if (options.working_directory) |sub_path|
             try self.tree.path(sub_path)
@@ -326,7 +329,11 @@ pub const Rig = struct {
     }
     fn post(ptr: *anyopaque, mail: Controller.Mail) void {
         const self: *Rig = @ptrCast(@alignCast(ptr));
-        self.mail.putOneUncancelable(std.testing.io, mail) catch mail.deinit(self.allocator);
+        const ended = mail == .session and mail.session == .turn_ended;
+        self.mail.putOneUncancelable(std.testing.io, mail) catch return mail.deinit(self.allocator);
+        if (ended) {
+            if (self.turn_end_release) |event| event.waitUncancelable(std.testing.io);
+        }
     }
     pub fn send(self: *Rig, command: *const Controller.Command) Controller.Response {
         return self.controller.submit(command);

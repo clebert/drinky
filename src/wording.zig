@@ -126,7 +126,7 @@ fn prerequisite(
         .fetch_models,
         .select_model,
         .set_effort,
-        .remove_canceled_turn,
+        .remove_last_prompt,
         .rewind,
         .cancel,
         .stop_command,

@@ -42,6 +42,8 @@ pub const Prompt = struct {
     turn: ?usize,
 };
 
+pub const Rewind = union(enum) { turn: usize, last_joined };
+
 pub const Waiting = struct {
     mutex: std.Io.Mutex,
     texts: std.ArrayList([]const u8),
@@ -179,15 +181,22 @@ pub const Durable = struct {
         return item.*;
     }
 
-    pub fn beforeTurn(self: *const Durable, turn: usize) Durable {
-        const kept = for (self.prompts, 0..) |entry, index| {
-            if (entry.turn == turn) break index;
-        } else unreachable;
+    pub fn before(self: *const Durable, target: Rewind) Durable {
+        const kept, const turns = switch (target) {
+            .turn => |turn| for (self.prompts, 0..) |entry, index| {
+                if (entry.turn == turn) break .{ index, turn };
+            } else unreachable,
+            .last_joined => joined: {
+                const index = self.prompts.len - 1;
+                std.debug.assert(self.prompts[index].turn == null);
+                break :joined .{ index, self.turn_count };
+            },
+        };
         return .{
             .items = self.items[0..self.prompts[kept].item],
             .cache_key = self.cache_key,
             .prompts = self.prompts[0..kept],
-            .turn_count = turn,
+            .turn_count = turns,
             .measured = null,
         };
     }
@@ -244,7 +253,7 @@ pub const Command = union(enum) {
     cancel,
     configure: Setup,
     clear,
-    rewind: usize,
+    rewind: Rewind,
 
     fn dupe(self: *const Command, gpa: std.mem.Allocator) error{OutOfMemory}!Command {
         return switch (self.*) {
@@ -600,7 +609,7 @@ fn handle(self: *Session, command: Command) void {
         .cancel => self.mailbox.cancel(self.io),
         .configure => |setup| self.configure(setup),
         .clear => self.requestClear(),
-        .rewind => |turn| self.rewind(turn),
+        .rewind => |target| self.rewind(target),
     }
 }
 
@@ -709,12 +718,12 @@ fn clear(self: *Session) void {
     self.emit(&.{ .checkpoint = revision });
 }
 
-fn rewind(self: *Session, turn: usize) void {
+fn rewind(self: *Session, target: Rewind) void {
     std.debug.assert(!self.mailbox.busy());
     const revision = revision: {
         const locked = self.lockDurable();
         defer self.unlockDurable();
-        const kept = locked.durable.beforeTurn(turn);
+        const kept = locked.durable.before(target);
         self.conversation.truncate(self.gpa, kept.items.len);
         self.prompts.shrinkRetainingCapacity(kept.prompts.len);
         self.turn_count = kept.turn_count;
@@ -1893,7 +1902,7 @@ test "a rewind of the last turn drops its items, its measurement, and the skill 
     , try harness.until("text:I read "));
     try harness.session.send(&.cancel);
     _ = try harness.until("turn_ended:canceled");
-    try harness.session.send(&.{ .rewind = 1 });
+    try harness.session.send(&.{ .rewind = .{ .turn = 1 } });
     try harness.expect("context:none");
     try std.testing.expectEqual(@as(u32, 1), harness.runner.resets);
     _ = try harness.turn("c");
@@ -1908,7 +1917,7 @@ test "a rewind of the last turn drops its items, its measurement, and the skill 
     _ = try harness.until("text:I write ");
     try harness.session.send(&.cancel);
     _ = try harness.until("turn_ended:canceled");
-    try harness.session.send(&.{ .rewind = 0 });
+    try harness.session.send(&.{ .rewind = .{ .turn = 0 } });
     try harness.expect("context:0");
     try std.testing.expectEqual(@as(u32, 3), harness.runner.resets);
     _ = try harness.turn("e");
@@ -1936,7 +1945,7 @@ test "a rewind drops the chosen turn and every later turn, and keeps the cache k
     _ = try harness.turn("a");
     _ = try harness.turn("b");
     _ = try harness.turn("c");
-    try harness.session.send(&.{ .rewind = 1 });
+    try harness.session.send(&.{ .rewind = .{ .turn = 1 } });
     try harness.expect("context:none");
     try std.testing.expectEqual(@as(u32, 1), harness.runner.resets);
     _ = try harness.turn("d");
@@ -1945,7 +1954,7 @@ test "a rewind drops the chosen turn and every later turn, and keeps the cache k
         harness.provider.requests.items[4],
     );
 
-    try harness.session.send(&.{ .rewind = 1 });
+    try harness.session.send(&.{ .rewind = .{ .turn = 1 } });
     try harness.expect("context:none");
     _ = try harness.turn("e");
     try std.testing.expectEqualStrings(
@@ -1953,7 +1962,7 @@ test "a rewind drops the chosen turn and every later turn, and keeps the cache k
         harness.provider.requests.items[5],
     );
 
-    try harness.session.send(&.{ .rewind = 0 });
+    try harness.session.send(&.{ .rewind = .{ .turn = 0 } });
     try harness.expect("context:0");
     _ = try harness.turn("f");
     try std.testing.expectEqualStrings("model-a|user:f", harness.provider.requests.items[6]);
@@ -2100,7 +2109,7 @@ test "a rewind drops the messages that joined the dropped turns and keeps the ot
     _ = try harness.turn("a");
     try harness.session.putWaiting("b2");
     _ = try harness.turn("b");
-    try harness.session.send(&.{ .rewind = 1 });
+    try harness.session.send(&.{ .rewind = .{ .turn = 1 } });
     try harness.expect("context:none");
     _ = try harness.turn("c");
     try std.testing.expectEqualStrings(
@@ -2108,6 +2117,33 @@ test "a rewind drops the messages that joined the dropped turns and keeps the ot
             "assistant:one|user:c",
         harness.provider.requests.items[4],
     );
+}
+
+test "rewinding the last joined message keeps the earlier prompts and completed calls" {
+    var harness: testing.Harness = undefined;
+    try harness.init(std.testing.allocator, std.testing.io, &.{});
+    defer harness.deinit();
+    harness.provider.load(&.{
+        .{ .done = &.{ fixture.toolCall(fixture.call), fixture.stop_complete } },
+        .{ .open = &.{.{ .text = "partial" }} },
+        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+    });
+    try harness.session.putWaiting("keep");
+    try harness.session.putWaiting("replace");
+    try harness.prompt("task");
+    _ = try harness.until("text:partial");
+    try harness.session.send(&.cancel);
+    _ = try harness.until("turn_ended:canceled");
+    try std.testing.expectEqual(1, harness.provider.canceled);
+    try harness.session.send(&.{ .rewind = .last_joined });
+    try harness.expect("context:none");
+    _ = try harness.turn("edited");
+    try std.testing.expectEqualStrings(
+        "model-a|user:task|call:c1:read:{\"path\":\"a.txt\"}|result:c1:done|user:keep|user:edited",
+        harness.provider.requests.items[2],
+    );
+    try harness.session.send(&.{ .rewind = .{ .turn = 1 } });
+    try harness.expect("context:none");
 }
 
 test "every request carries the cache key of its conversation, and a clear takes a new one" {
@@ -2324,7 +2360,7 @@ test "a restored session shows its measure, sends its items and tail, and rewind
     );
     try std.testing.expectEqualStrings(restored.cache_key, harness.provider.keys.items[0]);
 
-    try harness.session.send(&.{ .rewind = 0 });
+    try harness.session.send(&.{ .rewind = .{ .turn = 0 } });
     try harness.expect("context:0");
     const locked = harness.session.lockDurable();
     defer harness.session.unlockDurable();

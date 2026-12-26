@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const core = @import("core");
+const tools = @import("tools");
 
 const Transcript = @import("Transcript.zig");
 
@@ -29,6 +30,12 @@ pub const Turn = struct {
     }
 };
 
+pub const Join = struct {
+    record: usize,
+    mutated_before: bool,
+    mutated_after: bool = false,
+};
+
 pub const Saved = struct {
     id: u64,
     range: Transcript.Range,
@@ -36,6 +43,52 @@ pub const Saved = struct {
     mutated: bool,
     joined: []const []const u8,
     ended: bool,
+
+    pub fn lastJoin(
+        self: *const Saved,
+        records: []const Transcript.Saved,
+        durable: *const core.Session.Durable,
+    ) error{InvalidSession}!?Join {
+        if (self.joined.len == 0) return null;
+        const text = self.joined[self.joined.len - 1];
+        const prompt = durable.prompts[durable.prompts.len - 1];
+        if (prompt.turn != null or prompt.item >= durable.items.len) return error.InvalidSession;
+        const item = &durable.items[prompt.item];
+        if (item.* != .message or item.message.role != .user or
+            !std.mem.eql(u8, item.message.text, text)) return error.InvalidSession;
+
+        var index = self.range.end;
+        while (index > self.range.start) {
+            index -= 1;
+            const source = &records[index].source;
+            if (source.* != .user) continue;
+            if (!std.mem.eql(u8, source.user, text)) return error.InvalidSession;
+            return .{
+                .record = index,
+                .mutated_before = self.mutated and mutates(records[self.range.start..index]),
+                .mutated_after = self.mutated and mutates(records[index + 1 .. self.range.end]),
+            };
+        }
+        return error.InvalidSession;
+    }
+
+    fn mutates(records: []const Transcript.Saved) bool {
+        for (records) |*record| {
+            if (record.source != .tool_result) continue;
+            const execution = tools.Registry.execution(record.source.tool_result.name) orelse
+                .mutating;
+            if (execution.mutates()) return true;
+        }
+        return false;
+    }
+
+    pub fn trim(self: *Saved, point: Join) Transcript.Range {
+        const removed: Transcript.Range = .{ .start = point.record, .end = self.range.end };
+        self.range.end = point.record;
+        self.mutated = point.mutated_before;
+        self.joined = self.joined[0 .. self.joined.len - 1];
+        return removed;
+    }
 };
 
 pub fn init(gpa: std.mem.Allocator) Turns {
@@ -105,10 +158,11 @@ pub fn takePrompt(self: *Turns, index: usize) ?[]const u8 {
     return turn.prompt;
 }
 
-pub fn takeJoined(self: *Turns, index: usize) std.ArrayList([]const u8) {
-    const turn = &self.list.items[index];
-    defer turn.joined = .empty;
-    return turn.joined;
+pub fn takeJoined(self: *Turns, point: Join) []const u8 {
+    const turn = self.last();
+    turn.range.end = point.record;
+    turn.mutated = point.mutated_before;
+    return turn.joined.pop().?;
 }
 
 fn releaseJoined(gpa: std.mem.Allocator, joined: *std.ArrayList([]const u8)) void {
@@ -143,8 +197,8 @@ fn checkJoinAllocations(gpa: std.mem.Allocator) error{OutOfMemory}!void {
     defer turns.deinit();
     try turns.begin(&.{ .id = 1, .start = 0, .prompt = "First." });
     try turns.join("Also.");
-    var taken = turns.takeJoined(0);
-    releaseJoined(gpa, &taken);
+    turns.end(2);
+    gpa.free(turns.takeJoined(.{ .record = 1, .mutated_before = false, .mutated_after = false }));
     try turns.begin(&.{ .id = 2, .start = 0, .prompt = "Second." });
     try turns.join("More.");
 }

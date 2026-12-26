@@ -34,7 +34,7 @@ const retry_caption: ui.Caption = .{
 };
 const removal_caption: ui.Caption = .{
     .title = "Canceled turn",
-    .controls = "Ctrl+N: Remove and edit · Esc: Keep turn",
+    .controls = "Ctrl+N: Edit last prompt · Esc: Keep turn",
     .rows_max = Screen.editor_caption_rows_max,
 };
 const edit_hint = "Ctrl+N: Edit";
@@ -1540,8 +1540,7 @@ fn takeOffer(self: *App) !void {
             if (warns and !self.armed(.{ .removal = removal.turn }))
                 return self.confirmTurn(.{ .removal = removal.turn });
             self.confirmation = null;
-            const response = try self.send(&.{ .remove_canceled_turn = removal.turn });
-            try self.returnDraft(response.joined);
+            const response = try self.send(&.{ .remove_last_prompt = removal.turn });
             if (response.recovered) |text| try self.prependDraft(text);
         },
     }
@@ -1940,7 +1939,7 @@ const sign_in_titles = blk: {
     break :blk titles;
 };
 
-const removal_warning = "Press Ctrl+N again to remove the canceled turn. Tool changes stay.";
+const removal_warning = "Press Ctrl+N again to remove the last prompt. Tool changes stay.";
 const rewind_warning = "Press Enter again to rewind. Tool changes stay.";
 
 const Rig = struct {
@@ -2537,11 +2536,12 @@ test "Ctrl+N removes a canceled turn, keeps the later events, and returns its li
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rig.lastRequest(), "fix it"));
 }
 
-test "Ctrl+N warns before it removes a mutating canceled turn, and returns each joined message" {
+test "after Esc, Ctrl+N returns only the last joined message before the waiting text and draft" {
     var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     const replies = [_]providers.testing.FakeTransport.Reply{
-        .{ .body = application.testing.write_call_stream, .hold = &hold },
+        .{ .body = application.testing.describe_call_stream, .hold = &hold },
+        .{ .body = application.testing.write_call_stream },
         .{ .stall = &stall },
     };
     var rig: Rig = undefined;
@@ -2557,17 +2557,24 @@ test "Ctrl+N warns before it removes a mutating canceled turn, and returns each 
     try hold.reached.wait(std.testing.io);
     try rig.keys("also\r");
     try rig.waitFor(&.{.{ .text = "Waiting message · " }});
+    try rig.keys("use blue\r");
+    try rig.waitFor(&.{.{ .text = "Waiting messages: 2" }});
     hold.released.set(std.testing.io);
     try stall.reached.wait(std.testing.io);
-    try rig.waitFor(&.{ .{ .rows = &.{ "fix it", "also" } }, .{ .absent = "Waiting message" } });
+    try rig.waitFor(&.{
+        .{ .rows = &.{ "fix it", "also", "use blue" } },
+        .{ .absent = "Waiting message" },
+    });
     try rig.keys("later\r");
     try rig.waitFor(&.{.{ .text = "Waiting message · " }});
-    try rig.keys("\x04");
+    try rig.keys("\x1b");
     try rig.waitFor(&.{
         .{ .text = removal_caption_row },
         .{ .activity = false },
         .{ .editor = "later" },
     });
+    try std.testing.expect(stall.canceled);
+    rig.clock.advance(reference.repeat_window_ms);
     try rig.keys("\x0e");
     try rig.waitFor(&.{.{ .status = removal_warning }});
     try rig.keys("\nx\x0e");
@@ -2580,7 +2587,8 @@ test "Ctrl+N warns before it removes a mutating canceled turn, and returns each 
     try rig.waitFor(&.{
         .{ .absent = canceled_turn_event },
         .{ .absent = removal_caption_row },
-        .{ .editor = "fix it\nalso\nlater\nx" },
+        .{ .rows = &.{ "fix it", "also" } },
+        .{ .editor = "use blue\nlater\nx" },
     });
 }
 

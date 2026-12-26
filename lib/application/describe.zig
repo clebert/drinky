@@ -223,7 +223,7 @@ const session_files = std.fmt.comptimePrint(
     \\- With `{[retain]s}`, Drinky omits the draft from the file of the original conversation.
     \\  A clear or a rewind starts a new file. After a rewind, the new file keeps the turns
     \\  before the chosen turn.
-    \\- A clear, a rewind, a turn removal, or a quit can require a session file change.
+    \\- A clear, a rewind, a prompt removal, or a quit can require a session file change.
     \\  If Drinky cannot save or delete the file, it refuses the action. The conversation and
     \\  the draft stay. Retry the action after storage recovers.
     \\- A `drinky run` saves no file.

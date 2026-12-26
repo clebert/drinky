@@ -182,7 +182,7 @@ pub fn render(placement: *const paint.Placement, info: *const Info) !void {
                 break :message notice.content;
             },
             .retry => "Press Ctrl+N again to try the turn again.",
-            .removal => "Press Ctrl+N again to remove the canceled turn. Tool changes stay.",
+            .removal => "Press Ctrl+N again to remove the last prompt. Tool changes stay.",
             .rewind => "Press Enter again to rewind. Tool changes stay.",
             .remove_key => "Press Enter again to remove the saved key.",
         } else notice.content;
@@ -864,7 +864,7 @@ test "semantic confirmations keep the terminal text, roles, and width reductions
         .{
             .kind = .removal,
             .content = "",
-            .expected = "Press Ctrl+N again to remove the canceled turn. Tool changes stay.",
+            .expected = "Press Ctrl+N again to remove the last prompt. Tool changes stay.",
         },
         .{
             .kind = .rewind,

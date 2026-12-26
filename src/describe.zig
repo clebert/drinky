@@ -80,8 +80,8 @@ const keys_tail =
     \\
     \\When a key press has another meaning, Drinky warns first, and a second press of the same key
     \\confirms. Examples are Ctrl+D with a draft at the prompt, Ctrl+D right after a Ctrl+D that
-    \\ended a step, Esc with a draft during a turn, the removal of a saved key, and the removal or
-    \\rewind of a turn that ran `write`, `edit`, or `bash`.
+    \\ended a step, Esc with a draft during a turn, and the removal of a saved key. Drinky also
+    \\warns before a rewind or a prompt removal drops a tool call that can change files.
     \\
     \\- During a sign-out, Esc and Ctrl+D stop only the remote revocation and keep the draft.
     \\  Ctrl+C stops the revocation when the editor is empty. Drinky still removes the local
@@ -94,9 +94,10 @@ const keys_tail =
     \\  to the editor at the end of the turn or at a cancel. Ctrl+N returns it at once.
     \\- After a failed turn, Ctrl+N sends the conversation again. When the conversation ends with
     \\  model text, the request also asks the model to continue from the committed work.
-    \\- After a canceled turn, Ctrl+N removes the turn from the conversation. Its line and each
-    \\  message that joined it return to the editor. Tool changes stay. A canceled retry offers no
-    \\  removal.
+    \\- After a canceled turn, Ctrl+N returns the last message that joined the turn to the editor.
+    \\  If no message joined, Ctrl+N returns the original prompt. Drinky removes that prompt or
+    \\  message and the rest of the turn from the conversation. Earlier work and tool changes stay.
+    \\  A canceled retry offers no removal.
     \\- Ctrl+K stops only the `bash` command that Drinky shows. If the command is not visible or
     \\  already ended, Ctrl+K does nothing. After a stop, the model receives the output so far
     \\  and a note of the stop. The turn continues.
