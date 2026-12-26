@@ -315,6 +315,43 @@ test "a tool call is pending while it streams and describes its command once it 
     }
 }
 
+test "a subagent reports an unlabeled command for stops but adds no description on cancel" {
+    var reduction: testing.Reduction = undefined;
+    reduction.init(std.testing.allocator, .{ .effort = .high });
+    defer reduction.deinit();
+    try reduction.start("Run the build.");
+    const call: core.Tool.Call = .{
+        .id = "build",
+        .name = "bash",
+        .arguments = "{\"command\":\"zig build\"}",
+    };
+    const time: Surface.Time = .{ .awake_ms = 1_000, .boot_ms = 1_000 };
+    _ = try reduction.apply(&.{ .tool_call_started = call.name }, time);
+    _ = try reduction.apply(&.{ .tool_started = call }, time);
+    const timing: core.Tool.Progress.Timing = .{
+        .command_id = 7,
+        .started_ms = time.awake_ms,
+        .deadline_ms = 121_000,
+    };
+    _ = try reduction.apply(&.{ .tool_progress = .{
+        .call_id = call.id,
+        .progress = .{ .bash = .{ .timing = timing, .output_bytes = 0 } },
+    } }, time);
+    const live = lastLive(&reduction).?;
+    var names: [1][]const u8 = undefined;
+    const report: core.Tool.Progress.Subagent = .{
+        .agent = .{ .model = "a/m", .effort = .high },
+        .phase = live.activity(&names).?,
+        .phase_started_ms = time.awake_ms,
+        .reports = 1,
+    };
+    try std.testing.expectEqual(timing, report.phase.running.command.?.timing.?);
+    var buffer: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try report.writeNote(&writer, 6_000);
+    try std.testing.expectEqualStrings("The subagent ran bash for 5.0s.", writer.buffered());
+}
+
 test "a progress report reaches the live call, and its agent reaches the result record" {
     var reduction: testing.Reduction = undefined;
     reduction.init(std.testing.allocator, .{ .effort = .high });
@@ -349,10 +386,11 @@ test "a progress report reaches the live call, and its agent reaches the result 
         } },
     } }, time);
     const live = lastLive(&reduction).?;
+    try std.testing.expectEqualStrings("subagent", live.calls[0].task() orelse return error.NoTask);
     const shown = live.calls[0].phase.running.progress.?.subagent;
     try std.testing.expectEqualStrings(
         "Build the project",
-        shown.phase.running.command.?.description,
+        shown.phase.running.command.?.description.?,
     );
 
     _ = try reduction.apply(&.{ .tool_result = .{

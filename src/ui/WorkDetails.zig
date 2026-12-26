@@ -130,7 +130,7 @@ pub fn write(
     const label_end = writer.buffered().len;
     try writer.writeAll(paint.purpose_lead);
     const description_start = writer.buffered().len;
-    try format.writeSingleLine(writer, command.description);
+    if (command.description) |description| try format.writeSingleLine(writer, description);
     if (writer.buffered().len == description_start) try writer.writeAll("bash");
     const value_end = writer.buffered().len;
     var buffer: [24]u8 = undefined;

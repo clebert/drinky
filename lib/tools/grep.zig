@@ -72,7 +72,10 @@ comptime {
 
 pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
     const gpa = context.gpa;
-    const parsed = try parse.input(Input, gpa, input_json);
+    const parsed = switch (try parse.input(Input, gpa, input_json)) {
+        .valid => |parsed| parsed,
+        .invalid => |*problem| return problem.failure(gpa, spec.name),
+    };
     defer parsed.deinit();
     if (parsed.value.pattern.len == 0)
         return output.failure(gpa, .invalid_arguments, "Enter a nonempty pattern.", .{});

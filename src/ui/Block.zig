@@ -67,15 +67,14 @@ pub const Work = struct {
             var count: usize = 0;
             var phase: application.ToolProgress.Phase = .starting;
             for (live.calls) |*call| {
-                if (call.task() != null) count += 1;
+                if (call.task() == null) continue;
+                count += 1;
                 const running = switch (call.phase) {
                     .pending, .finished => continue,
                     .running => |*running| running,
                 };
                 const progress = if (running.progress) |*progress| progress else continue;
-                if (progress.* != .subagent) continue;
-                if (call.purpose == null) count += 1;
-                phase = progress.subagent.phase;
+                if (progress.* == .subagent) phase = progress.subagent.phase;
             }
             if (count > 1) return .{ .parallel = count };
             if (count == 1) return .{ .open = .{ .actor = .subagent, .phase = phase } };

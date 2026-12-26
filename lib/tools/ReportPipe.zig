@@ -13,7 +13,7 @@ writer: ?std.Io.File,
 pub const environment = "DRINKY_REPORT_FD";
 pub const names_max = 4;
 
-const header = "drinky\x00\x08";
+const header = "drinky\x00\x09";
 const prefix_bytes = header.len + 1 + 2;
 const atomic_bytes_max = 512;
 const payload_bytes_max = atomic_bytes_max - prefix_bytes;
@@ -22,8 +22,8 @@ const name_bytes_max = 32;
 const description_bytes_max = 256;
 
 comptime {
-    const tools_bytes = 1 + 1 + names_max * (1 + name_bytes_max) + 1 + 2 + description_bytes_max +
-        1 + 8 + 8 + 8;
+    const tools_bytes = 1 + 1 + names_max * (1 + name_bytes_max) + 1 +
+        1 + 2 + description_bytes_max + 1 + 8 + 8 + 8;
     std.debug.assert(tools_bytes <= payload_bytes_max);
 }
 
@@ -204,10 +204,12 @@ pub const Decoder = struct {
     fn readTools(self: *Decoder, payload: *std.Io.Reader) !core.Tool.Progress.Phase {
         const names = try self.readNames(payload);
         if (!try readPresence(payload)) return .{ .running = .{ .names = names, .command = null } };
-        const length = try payload.takeInt(u16, .little);
-        if (length > description_bytes_max) return error.InvalidReport;
-        const description = try payload.take(length);
-        if (!std.unicode.utf8ValidateSlice(description)) return error.InvalidReport;
+        const description = if (try readOptional(u16, payload)) |length| description: {
+            if (length > description_bytes_max) return error.InvalidReport;
+            const text = try payload.take(length);
+            if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidReport;
+            break :description text;
+        } else null;
         const timing: ?core.Tool.Progress.Timing = if (try readPresence(payload)) timing: {
             const command_id = try payload.takeInt(u64, .little);
             const started_ms = try payload.takeInt(i64, .little);
@@ -292,13 +294,14 @@ fn writePhase(
     };
     try writeNames(payload, tools.names);
     const command = if (tools.command) |*command| command else return payload.writeByte(0);
-    const description = command.description;
-    const shown = core.text.validPrefix(
-        description[0..@min(description.len, description_bytes_max)],
-    );
     try payload.writeByte(1);
-    try payload.writeInt(u16, @intCast(shown.len), .little);
-    try payload.writeAll(shown);
+    if (command.description) |description| {
+        const shown = core.text.validPrefix(
+            description[0..@min(description.len, description_bytes_max)],
+        );
+        try writeOptional(u16, payload, @intCast(shown.len));
+        try payload.writeAll(shown);
+    } else try writeOptional(u16, payload, null);
     const timing = command.timing orelse return payload.writeByte(0);
     try payload.writeByte(1);
     try payload.writeInt(u64, timing.command_id, .little);
@@ -398,6 +401,10 @@ test "the report pipe carries phases, quotas, credits, and contexts in split rec
     try writer.send(&.{ .credits = .{ .total = 10, .used = 2.864085024 } });
     try writer.send(&.{ .context = .{ .tokens = 45_000, .window = 128_000 } });
     try writer.send(&.{ .context = .{ .tokens = null, .window = null } });
+    try writer.send(&.{ .phase = .{ .running = .{
+        .names = &.{"bash"},
+        .command = .{ .description = null, .timing = timing },
+    } } });
     pipe.closeWriter(io);
 
     var decoder: Decoder = .{};
@@ -423,13 +430,13 @@ test "the report pipe carries phases, quotas, credits, and contexts in split rec
                     try std.testing.expectEqualStrings(cut_name, tools.names[1]);
                     const command = tools.command.?;
                     const cut_description = long_description[0..description_bytes_max];
-                    try std.testing.expectEqualStrings(cut_description, command.description);
+                    try std.testing.expectEqualStrings(cut_description, command.description.?);
                     const expected: ?core.Tool.Progress.Timing = timing;
                     try std.testing.expectEqual(expected, command.timing);
                 },
                 2 => {
                     const command = report.phase.running.command.?;
-                    try std.testing.expectEqualStrings("Build the project", command.description);
+                    try std.testing.expectEqualStrings("Build the project", command.description.?);
                     try std.testing.expect(command.timing == null);
                 },
                 3 => {
@@ -457,13 +464,18 @@ test "the report pipe carries phases, quotas, credits, and contexts in split rec
                     core.Tool.Progress.Context{ .tokens = null, .window = null },
                     report.context,
                 ),
+                10 => {
+                    const command = report.phase.running.command.?;
+                    try std.testing.expect(command.description == null);
+                    try std.testing.expectEqual(timing, command.timing.?);
+                },
                 else => return error.TestUnexpectedResult,
             }
             seen += 1;
         }
     }
     try decoder.finish();
-    try std.testing.expectEqual(@as(usize, 10), seen);
+    try std.testing.expectEqual(@as(usize, 11), seen);
 }
 
 fn framed(buffer: *[atomic_bytes_max]u8, kind: Kind, payload: []const u8) []const u8 {
@@ -510,8 +522,8 @@ test "the report pipe rejects invalid descriptors, incompatible records, and inc
     try std.testing.expectError(error.InvalidReport, partial.finish());
     var malformed: Decoder = .{};
     try std.testing.expectError(error.InvalidReport, malformed.decode("malformed record"));
-    const version_six = "drinky\x00\x06" ++ [_]u8{ 2, 1, 0, 2 };
-    try std.testing.expectError(error.InvalidReport, malformed.decode(version_six));
+    const version_eight = "drinky\x00\x08" ++ [_]u8{ 2, 1, 0, 2 };
+    try std.testing.expectError(error.InvalidReport, malformed.decode(version_eight));
     var unknown: Decoder = .{};
     const unknown_phase = header ++ [_]u8{ @backingInt(Kind.phase), 1, 0, 9 };
     try std.testing.expectError(error.InvalidReport, unknown.decode(unknown_phase));

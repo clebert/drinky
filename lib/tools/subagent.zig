@@ -107,7 +107,7 @@ pub const spec: core.Tool = .{
 };
 
 const Input = struct {
-    description: parse.Description,
+    description: parse.Description = .{},
     prompt: []const u8,
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
@@ -159,7 +159,10 @@ fn start(
     mode: Mode,
 ) Context.Error!core.Tool.Output {
     const gpa = context.gpa;
-    const parsed = try parse.input(Input, gpa, input_json);
+    const parsed = switch (try parse.input(Input, gpa, input_json)) {
+        .valid => |parsed| parsed,
+        .invalid => |*problem| return problem.failure(gpa, mode.toolName()),
+    };
     defer parsed.deinit();
     const input = &parsed.value;
     const model = input.model orelse context.variable(Context.model_variable) orelse
@@ -713,7 +716,7 @@ fn writeFakeRun(tmp: *std.testing.TmpDir) ![:0]u8 {
     return tmp.dir.realPathFileAlloc(io, "drinky", std.testing.allocator);
 }
 
-test "the subagent starts the run with the session values and reports its phases" {
+test "a subagent without a description uses the session values and reports its phases" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -722,37 +725,43 @@ test "the subagent starts the run with the session values and reports its phases
     const executable = try writeFakeRun(&tmp);
     defer gpa.free(executable);
     const inherited = [_:null]?[*:0]const u8{ "PATH=/bin:/usr/bin", "DRINKY_BASH=1" };
-    var events: testing.Events = .{};
-    defer events.deinit();
     const variables = Context.sessionVariables("openai/gpt-5.6-sol", .max);
-    const context: Context = .{
-        .gpa = gpa,
-        .host = .{
-            .io = io,
-            .executable = executable,
-            .environ = .{ .block = .{ .slice = &inherited } },
-        },
-        .sink = events.sink(),
-        .variables = &variables,
-    };
-    const result = try run(&context,
-        \\{"description":"Review the change","prompt":"Review the change."}
-    );
-    defer result.deinit(gpa);
-    try std.testing.expectEqualStrings("All good.", result.content);
-    try testing.expectConditions(&result, &.{});
-    try expectFile(&tmp, "arguments", "run --model openai/gpt-5.6-sol --effort max\n");
-    try expectFile(&tmp, "prompt", "Review the change.");
-    try expectFile(&tmp, "marker", "unset");
-    const expected = [_]std.meta.Tag(core.Tool.Progress.Phase){ .starting, .writing, .thinking };
-    const recorded = events.recorded();
-    try std.testing.expectEqual(expected.len, recorded.len);
-    for (recorded, expected, 0..) |*event, phase, index| {
-        const subagent = &event.progress.subagent;
-        try std.testing.expectEqualStrings("openai/gpt-5.6-sol", subagent.agent.model);
-        try std.testing.expectEqual(core.Provider.Effort.max, subagent.agent.effort);
-        try std.testing.expectEqual(@as(u64, index), subagent.reports);
-        try std.testing.expectEqual(phase, std.meta.activeTag(subagent.phase));
+    const arguments = "run --model openai/gpt-5.6-sol --effort max";
+    const flags = .{ "", " --readonly", " --isolated" };
+    inline for (.{ run, runReadOnly, runIsolated }, flags) |tool, flag| {
+        var events: testing.Events = .{};
+        defer events.deinit();
+        const context: Context = .{
+            .gpa = gpa,
+            .host = .{
+                .io = io,
+                .executable = executable,
+                .environ = .{ .block = .{ .slice = &inherited } },
+            },
+            .sink = events.sink(),
+            .variables = &variables,
+        };
+        const result = try tool(&context,
+            \\{"prompt":"Review the change."}
+        );
+        defer result.deinit(gpa);
+        try std.testing.expectEqualStrings("All good.", result.content);
+        try testing.expectConditions(&result, &.{});
+        try expectFile(&tmp, "arguments", arguments ++ flag ++ "\n");
+        try expectFile(&tmp, "prompt", "Review the change.");
+        try expectFile(&tmp, "marker", "unset");
+        const expected = [_]std.meta.Tag(core.Tool.Progress.Phase){
+            .starting, .writing, .thinking,
+        };
+        const recorded = events.recorded();
+        try std.testing.expectEqual(expected.len, recorded.len);
+        for (recorded, expected, 0..) |*event, phase, index| {
+            const subagent = &event.progress.subagent;
+            try std.testing.expectEqualStrings("openai/gpt-5.6-sol", subagent.agent.model);
+            try std.testing.expectEqual(core.Provider.Effort.max, subagent.agent.effort);
+            try std.testing.expectEqual(@as(u64, index), subagent.reports);
+            try std.testing.expectEqual(phase, std.meta.activeTag(subagent.phase));
+        }
     }
 }
 

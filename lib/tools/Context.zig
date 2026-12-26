@@ -15,7 +15,7 @@ deadline: core.timeout.Deadline = .unbounded,
 skill_guard: ?*SkillGuard = null,
 history: []const core.Conversation.Item = &.{},
 
-pub const Error = error{ Canceled, OutOfMemory, WriteFailed, InvalidArguments };
+pub const Error = error{ Canceled, OutOfMemory, WriteFailed };
 
 pub const model_variable = "DRINKY_MODEL";
 pub const effort_variable = "DRINKY_EFFORT";

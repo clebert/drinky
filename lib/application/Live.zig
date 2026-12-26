@@ -74,16 +74,17 @@ pub const Call = struct {
     }
 
     fn command(self: *const Call) ?core.Tool.Progress.Command {
-        const purpose = self.purpose orelse return null;
-        if (purpose != .command or self.phase != .running) return null;
-        const progress = self.phase.running.progress;
-        return .{
-            .description = purpose.command,
-            .timing = if (progress) |value| switch (value) {
-                .bash => |bash| bash.timing,
-                .subagent => null,
-            } else null,
-        };
+        if (self.phase != .running) return null;
+        const description = if (self.purpose) |purpose| switch (purpose) {
+            .command => |text| text,
+            .task => return null,
+        } else null;
+        const timing = if (self.phase.running.progress) |*progress| switch (progress.*) {
+            .bash => |bash| bash.timing,
+            .subagent => return null,
+        } else null;
+        if (description == null and timing == null) return null;
+        return .{ .description = description, .timing = timing };
     }
 };
 
@@ -275,7 +276,7 @@ test "the running command of the agent or of its subagent carries the timing of 
     for ([_][]const Call{ &.{ read, bash }, &.{subagent} }) |calls| {
         const live: Live = .{ .calls = calls };
         const command = live.runningCommand().?;
-        try std.testing.expectEqualStrings("Build the project", command.description);
+        try std.testing.expectEqualStrings("Build the project", command.description.?);
         try std.testing.expectEqual(@as(?core.Tool.Progress.Timing, timing), command.timing);
     }
     var buffer: [4][]const u8 = undefined;

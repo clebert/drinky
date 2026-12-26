@@ -199,12 +199,6 @@ fn run(
     return entry.run(&context, call.arguments) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => |known| known,
         error.WriteFailed => error.OutOfMemory,
-        error.InvalidArguments => output.failure(
-            context.gpa,
-            .invalid_arguments,
-            "Drinky received invalid arguments for the {s} tool.",
-            .{call.name},
-        ),
     };
 }
 
@@ -235,12 +229,11 @@ pub fn describe(
 ) error{OutOfMemory}!Description {
     const entry = entryNamed(&entries, call.name) orelse return .{ .subject = null };
     const subject = entry.subject orelse return .{ .subject = null };
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const arguments = (try parseArguments(arena.allocator(), call.arguments)) orelse
-        return .{ .subject = null };
-    const text = stringArgument(&arguments, subject.argument) orelse return .{ .subject = null };
-    return .{ .subject = .{ .kind = subject.kind, .text = try gpa.dupe(u8, text) } };
+    const text = try stringArgument(gpa, &entry.tool, &.{
+        .arguments = call.arguments,
+        .name = subject.argument,
+    }) orelse return .{ .subject = null };
+    return .{ .subject = .{ .kind = subject.kind, .text = text } };
 }
 
 pub fn purpose(
@@ -263,11 +256,10 @@ pub fn purposeOf(
         .prompt => .task,
         .path, .pattern => return null,
     };
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const arguments = (try parseArguments(arena.allocator(), request.arguments)) orelse return null;
-    const text = stringArgument(&arguments, "description") orelse return null;
-    const owned = try gpa.dupe(u8, text);
+    const owned = try stringArgument(gpa, &entry.tool, &.{
+        .arguments = request.arguments,
+        .name = "description",
+    }) orelse return null;
     return switch (kind) {
         .command => .{ .command = owned },
         .task => .{ .task = owned },
@@ -281,30 +273,54 @@ fn entryNamed(available: []const Entry, name: []const u8) ?*const Entry {
     return null;
 }
 
-fn parseArguments(
-    arena: std.mem.Allocator,
-    input_json: []const u8,
-) error{OutOfMemory}!?std.json.ObjectMap {
-    const value = std.json.parseFromSliceLeaky(
-        std.json.Value,
-        arena,
-        input_json,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    return switch (value) {
-        .object => |object| object,
-        else => null,
-    };
+fn stringArgument(
+    gpa: std.mem.Allocator,
+    tool: *const core.Tool,
+    request: *const struct { arguments: []const u8, name: []const u8 },
+) error{OutOfMemory}!?[]const u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var scanner = std.json.Scanner.initCompleteInput(gpa, request.arguments);
+    defer scanner.deinit();
+    const text = scanArgument(arena.allocator(), &scanner, tool, request.name) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    return try gpa.dupe(u8, text orelse return null);
 }
 
-fn stringArgument(arguments: *const std.json.ObjectMap, name: []const u8) ?[]const u8 {
-    return switch (arguments.get(name) orelse return null) {
-        .string => |text| text,
-        else => null,
-    };
+fn scanArgument(
+    arena: std.mem.Allocator,
+    scanner: *std.json.Scanner,
+    tool: *const core.Tool,
+    name: []const u8,
+) !?[]const u8 {
+    if (try scanner.next() != .object_begin) return null;
+    const seen = try arena.alloc(bool, tool.parameters.len);
+    @memset(seen, false);
+    var result: ?[]const u8 = null;
+    while (try scanner.peekNextTokenType() != .object_end) {
+        const key = switch (try scanner.nextAllocMax(arena, .alloc_if_needed, scanner.input.len)) {
+            inline .string, .allocated_string => |text| text,
+            else => return null,
+        };
+        for (tool.parameters, 0..) |parameter, index| {
+            if (!std.mem.eql(u8, parameter.name, key)) continue;
+            if (seen[index]) return null;
+            seen[index] = true;
+            break;
+        }
+        if (std.mem.eql(u8, key, name)) {
+            result = switch (try scanner.nextAllocMax(arena, .alloc_if_needed, scanner.input.len)) {
+                inline .string, .allocated_string => |text| text,
+                else => return null,
+            };
+        } else try scanner.skipValue();
+    }
+    _ = try scanner.next();
+    if (try scanner.next() != .end_of_document) return null;
+    return result;
 }
 
 test "the registry limits restricted subagents to four and keeps mutating tools exclusive" {
@@ -389,13 +405,13 @@ test "Bash and the subagent tools reject a byte array as a description" {
         defer result.deinit(gpa);
         try testing.expectConditions(&result, &.{.invalid_arguments});
         try std.testing.expectEqualStrings(
-            "Drinky received invalid arguments for the " ++ name ++ " tool.",
+            "The " ++ name ++ " argument \"description\" must be a string.",
             result.content,
         );
     }
 }
 
-test "an unknown tool and invalid arguments come back as failed outputs" {
+test "an unknown tool comes back as a failed output" {
     const gpa = std.testing.allocator;
     var registry: Registry = .{ .host = .{ .io = std.testing.io } };
     const tools = registry.runner();
@@ -410,17 +426,117 @@ test "an unknown tool and invalid arguments come back as failed outputs" {
     defer unknown.deinit(gpa);
     try testing.expectConditions(&unknown, &.{.unknown_tool});
     try std.testing.expectEqualStrings("Drinky does not recognize the tool nope.", unknown.content);
+}
 
-    const invalid = try tools.run(
-        gpa,
-        &.{ .id = "2", .name = "read", .arguments = "{}" },
-        &.{},
-        &.{},
-        testing.discard_sink,
-    );
+test "an invalid call tells the model which argument to correct and why" {
+    const limit_max = std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)});
+    const cases = [_]struct { name: []const u8, arguments: []const u8, expected: []const u8 }{
+        .{
+            .name = "grep",
+            .arguments =
+            \\{"pattern": "tinker", "pattern": "tinker", "path": "."}
+            ,
+            .expected = "The grep call repeats the argument \"pattern\". Send it only once.",
+        },
+        .{
+            .name = "read",
+            .arguments = "{}",
+            .expected = "The read call is missing the required argument \"path\".",
+        },
+        .{
+            .name = "isolated_subagent",
+            .arguments = "{}",
+            .expected = "The isolated_subagent call is missing the required argument \"prompt\".",
+        },
+        .{
+            .name = "grep",
+            .arguments =
+            \\{"pattern":"x","ignore_case":"false"}
+            ,
+            .expected = "The grep argument \"ignore_case\" must be a boolean.",
+        },
+        .{
+            .name = "grep",
+            .arguments =
+            \\{"pattern":"x","limit":18446744073709551616}
+            ,
+            .expected = "The grep argument \"limit\" must be an integer from 1 to " ++
+                limit_max ++ ".",
+        },
+        .{
+            .name = "read",
+            .arguments =
+            \\{"path":"a.zig","limit":1.5}
+            ,
+            .expected = "The read argument \"limit\" must be a positive integer.",
+        },
+        .{
+            .name = "find",
+            .arguments =
+            \\{"pattern":"*","limit":false}
+            ,
+            .expected = "The find argument \"limit\" must be a positive integer.",
+        },
+        .{
+            .name = "bash",
+            .arguments = "{}",
+            .expected = "The bash call is missing the required argument \"command\".",
+        },
+        .{
+            .name = "bash",
+            .arguments = "{\"command\":false}",
+            .expected = "The bash argument \"command\" must be a string.",
+        },
+        .{
+            .name = "bash",
+            .arguments =
+            \\{"command":":","timeout_seconds":18446744073709551616}
+            ,
+            .expected = "The bash argument \"timeout_seconds\" must be an integer from 0 to " ++
+                "18446744073709551615.",
+        },
+        .{
+            .name = "bash",
+            .arguments =
+            \\{"command":":","description":"Test","descr\u0069ption":"Test"}
+            ,
+            .expected = "The bash call repeats the argument \"description\". Send it only once.",
+        },
+        .{
+            .name = "bash",
+            .arguments =
+            \\{"command":":","description":null}
+            ,
+            .expected = "The bash argument \"description\" must be a string.",
+        },
+        .{
+            .name = "write",
+            .arguments = "{\"path\":",
+            .expected = "The write arguments must form a valid JSON object.",
+        },
+    };
+    var registry: Registry = .{ .host = .{ .io = std.testing.io, .executable = "/drinky" } };
+    for (cases) |case| {
+        const call: core.Tool.Call = .{ .id = "1", .name = case.name, .arguments = case.arguments };
+        try std.testing.checkAllAllocationFailures(
+            core.testing.no_resize_allocator,
+            expectInvalidCall,
+            .{ registry.runner(), &call, case.expected },
+        );
+    }
+}
+
+fn expectInvalidCall(
+    gpa: std.mem.Allocator,
+    tools: core.Runner,
+    call: *const core.Tool.Call,
+    expected: []const u8,
+) !void {
+    const invalid = try tools.run(gpa, call, &.{}, &.{}, testing.discard_sink);
     defer invalid.deinit(gpa);
     try testing.expectConditions(&invalid, &.{.invalid_arguments});
     try testing.expectMeasures(&invalid, &.{});
+    try std.testing.expectEqualStrings(expected, invalid.content);
 }
 
 test "the runner hands a call to its tool with the state of the host" {
@@ -763,6 +879,25 @@ test describe {
             .input = "{\"command\":\"cat <<'EOF'\\n  one\\nEOF\"}",
             .expected = .{ .kind = .command, .text = "cat <<'EOF'\n  one\nEOF" },
         },
+        .{
+            .name = "bash",
+            .input = "{\"command\":\"zig build\",\"extra\":1,\"extra\":2}",
+            .expected = .{ .kind = .command, .text = "zig build" },
+        },
+        .{
+            .name = "readonly_subagent",
+            .input =
+            \\{"extra":1,"prompt":"Review.","extra":{"x":1,"x":2}}
+            ,
+            .expected = .{ .kind = .prompt, .text = "Review." },
+        },
+        .{
+            .name = "bash",
+            .input =
+            \\{"command":"ls","timeout_seconds":3,"timeout_\u0073econds":4}
+            ,
+            .expected = null,
+        },
         .{ .name = "describe_drinky", .input = "{}", .expected = null },
         .{ .name = "write", .input = "{\"path\":\"a.zig\",\"conte", .expected = null },
         .{ .name = "read", .input = "{\"offset\":3}", .expected = null },
@@ -780,7 +915,7 @@ test describe {
             try std.testing.expect(description.subject == null);
             continue;
         };
-        const subject = description.subject.?;
+        const subject = description.subject orelse return error.TestExpectedSubject;
         try std.testing.expectEqual(expected.kind, subject.kind);
         try std.testing.expectEqualStrings(expected.text, subject.text);
     }
@@ -796,6 +931,7 @@ test "commands and tasks carry their short purpose separately from the input" {
             .expected = "Run the tests",
         },
         .{ .name = "bash", .input = "{\"command\":\"zig build test\"}", .expected = null },
+        .{ .name = "subagent", .input = "{\"prompt\":\"Review.\"}", .expected = null },
         .{ .name = "bash", .input = "{\"description\":3}", .expected = null },
         .{
             .name = "bash",
@@ -805,7 +941,9 @@ test "commands and tasks carry their short purpose separately from the input" {
         .{ .name = "bash", .input = "{\"description\":\"Run", .expected = null },
         .{
             .name = "subagent",
-            .input = "{\"prompt\":\"Review.\",\"description\":\"Review the changes\"}",
+            .input =
+            \\{"prompt":"Review.","description":"Review the changes","extra":1,"extra":2}
+            ,
             .expected = "Review the changes",
         },
         .{

@@ -3347,7 +3347,7 @@ test "a running and a finished command cut their description the same way in the
     }
 }
 
-test "a visible Bash row permits a stop even when the hint does not fit" {
+test "a visible Bash row permits a stop even without a description or room for the hint" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -3357,7 +3357,7 @@ test "a visible Bash row permits a stop even when the hint does not fit" {
     const call: core.Tool.Call = .{
         .id = "c1",
         .name = "bash",
-        .arguments = "{\"command\":\"true\",\"description\":\"ls\"}",
+        .arguments = "{\"command\":\"zig build\",\"extra\":1,\"extra\":2}",
     };
     try rig.apply(&.{ .tool_call_started = call.name });
     rig.time.awake_ms = 16_000;
@@ -3374,10 +3374,10 @@ test "a visible Bash row permits a stop even when the hint does not fit" {
         try std.testing.expect(rig.screen.shownCommandId() == null);
     }
     const cases = [_]struct { columns: usize, row: []const u8 }{
-        .{ .columns = 41, .row = "Bash: ls · Timeout: 1s" ++ hint },
-        .{ .columns = 40, .row = "Bash: ls" ++ hint },
+        .{ .columns = 41, .row = "Bash: bash · Timeout: 1s" ++ hint },
+        .{ .columns = 40, .row = "Bash: bash" ++ hint },
         .{ .columns = 19, .row = "Bash" ++ hint },
-        .{ .columns = 18, .row = "Bash: ls" },
+        .{ .columns = 18, .row = "Bash: bash" },
     };
     for (cases) |case| {
         const painted = try rig.paintPlain(case.columns);
@@ -3387,6 +3387,10 @@ test "a visible Bash row permits a stop even when the hint does not fit" {
     }
     try rig.screen.paint(.{ .columns = 18, .rows = 1 }, rig.time, &no_caption);
     try std.testing.expect(rig.screen.shownCommandId() == null);
+    try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{} } });
+    const completed = try rig.paintPlain(80);
+    defer gpa.free(completed);
+    try testing.expectContains(completed, "zig build");
 }
 
 test "a Bash clock tick keeps scrollback when only the gap above work is outside the window" {
@@ -3756,7 +3760,7 @@ test "a rejected subagent call counts as a subagent whatever its arguments lack"
     const cases = [_]struct { name: []const u8, arguments: []const u8, counts: []const u8 }{
         .{
             .name = "subagent",
-            .arguments = "{\"prompt\":\"Review.\"}",
+            .arguments = "{}",
             .counts = " · Tool calls: 0 · Subagents: 1",
         },
         .{

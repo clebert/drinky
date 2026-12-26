@@ -56,7 +56,10 @@ const Edited = struct { data: []u8, matches: usize };
 
 pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
     const gpa = context.gpa;
-    const parsed = try parse.input(Input, gpa, input_json);
+    const parsed = switch (try parse.input(Input, gpa, input_json)) {
+        .valid => |parsed| parsed,
+        .invalid => |*problem| return problem.failure(gpa, spec.name),
+    };
     defer parsed.deinit();
     const path = parsed.value.path;
     const old = parsed.value.old_text;

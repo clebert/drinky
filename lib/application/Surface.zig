@@ -180,8 +180,17 @@ pub const Call = struct {
         self.progress = kept;
     }
 
+    fn livePurpose(self: *const Call) ?tools.Registry.Purpose {
+        if (self.purpose) |purpose| return purpose;
+        const progress = if (self.progress) |*progress| progress else return null;
+        return switch (progress.*) {
+            .bash => null,
+            .subagent => .{ .task = self.name },
+        };
+    }
+
     pub fn isTask(self: *const Call) bool {
-        const purpose = self.purpose orelse return false;
+        const purpose = self.livePurpose() orelse return false;
         return purpose == .task;
     }
 
@@ -256,7 +265,7 @@ pub fn live(self: *Surface) Live {
         self.live_calls.appendAssumeCapacity(.{
             .name = call.name,
             .argument_bytes = call.bytes,
-            .purpose = call.purpose,
+            .purpose = call.livePurpose(),
             .opened_ms = call.opened_ms,
             .phase = phase,
         });

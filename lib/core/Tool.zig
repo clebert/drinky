@@ -238,7 +238,7 @@ pub const Progress = union(enum) {
     };
 
     pub const Command = struct {
-        description: []const u8,
+        description: ?[]const u8,
         timing: ?Timing = null,
     };
 
@@ -276,9 +276,10 @@ pub const Progress = union(enum) {
                     try writer.writeAll("The subagent ran ");
                     try writeNames(writer, tools.names);
                     try writer.print(" for {s}.", .{time});
-                    if (tools.command) |*command| try writer.print(
+                    const command = tools.command orelse return;
+                    if (command.description) |description| try writer.print(
                         " The command had the description `{s}`.",
-                        .{command.description},
+                        .{description},
                     );
                 },
             }
@@ -324,7 +325,8 @@ pub const Progress = union(enum) {
             hashNames(hasher, tools.names);
             const command = if (tools.command) |*command| command else return;
             std.hash.autoHash(hasher, command.timing);
-            hasher.update(command.description);
+            std.hash.autoHash(hasher, command.description != null);
+            if (command.description) |description| hasher.update(description);
         }
 
         fn dupe(self: *const Phase, gpa: std.mem.Allocator) error{OutOfMemory}!Phase {
@@ -352,8 +354,9 @@ pub const Progress = union(enum) {
             if (!eqlNames(self.names, other.names)) return false;
             const command = self.command orelse return other.command == null;
             const other_command = other.command orelse return false;
-            return std.mem.eql(u8, command.description, other_command.description) and
-                std.meta.eql(command.timing, other_command.timing);
+            if (!std.meta.eql(command.timing, other_command.timing)) return false;
+            const description = command.description orelse return other_command.description == null;
+            return std.mem.eql(u8, description, other_command.description orelse return false);
         }
 
         fn dupe(self: *const Tools, gpa: std.mem.Allocator) error{OutOfMemory}!Tools {
@@ -361,14 +364,18 @@ pub const Progress = union(enum) {
             errdefer freeNames(gpa, names);
             const command = self.command orelse return .{ .names = names, .command = null };
             return .{ .names = names, .command = .{
-                .description = try gpa.dupe(u8, command.description),
+                .description = if (command.description) |description|
+                    try gpa.dupe(u8, description)
+                else
+                    null,
                 .timing = command.timing,
             } };
         }
 
         fn deinit(self: *const Tools, gpa: std.mem.Allocator) void {
             freeNames(gpa, self.names);
-            if (self.command) |*command| gpa.free(command.description);
+            const command = self.command orelse return;
+            if (command.description) |description| gpa.free(description);
         }
     };
 
@@ -544,6 +551,13 @@ fn checkProgressCopy(gpa: std.mem.Allocator) !void {
         .{ .running = .{
             .names = &.{ "bash", "read" },
             .command = .{ .description = "Build the project" },
+        } },
+        .{ .running = .{
+            .names = &.{"bash"},
+            .command = .{
+                .description = null,
+                .timing = .{ .command_id = 1, .started_ms = 1, .deadline_ms = 10 },
+            },
         } },
     };
     for (&phases) |*phase| {

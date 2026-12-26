@@ -67,7 +67,7 @@ pub const spec: core.Tool = .{
 
 const Input = struct {
     command: []const u8,
-    description: parse.Description,
+    description: parse.Description = .{},
     timeout_seconds: ?u64 = null,
 };
 
@@ -95,7 +95,10 @@ const Cut = struct {
 };
 
 pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.Tool.Output {
-    const parsed = try parse.input(Input, context.gpa, input_json);
+    const parsed = switch (try parse.input(Input, context.gpa, input_json)) {
+        .valid => |parsed| parsed,
+        .invalid => |*problem| return problem.failure(context.gpa, spec.name),
+    };
     defer parsed.deinit();
     const command = parsed.value.command;
     if (std.mem.findScalar(u8, command, 0) != null) {
@@ -489,7 +492,7 @@ fn tailStart(text: []const u8, limits: *const Context.Bash) usize {
     return start;
 }
 
-test "bash runs a command and returns its output" {
+test "bash runs a command without a description and returns its output" {
     const gpa = std.testing.allocator;
     const context: Context = .{
         .sink = testing.discard_sink,
@@ -497,7 +500,7 @@ test "bash runs a command and returns its output" {
         .host = .{ .io = std.testing.io },
     };
     const result = try run(&context,
-        \\{"description":"Run the test command","command":"echo hello"}
+        \\{"command":"echo hello"}
     );
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
@@ -904,15 +907,6 @@ test "bash reports empty successful output" {
     try std.testing.expectEqualStrings("(No output)", result.content);
     try testing.expectTimed(&result, &.{.{ .exit_code, 0 }});
     try testing.expectConditions(&result, &.{});
-}
-
-test "bash rejects invalid input" {
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = std.testing.allocator,
-        .host = .{ .io = std.testing.io },
-    };
-    try std.testing.expectError(error.InvalidArguments, run(&context, "{}"));
 }
 
 test "bash rejects a decoded zero byte before it runs the command or reports progress" {

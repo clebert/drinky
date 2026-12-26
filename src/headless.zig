@@ -698,7 +698,9 @@ const Reports = struct {
                             try self.tool_name.appendSlice(gpa, running.names[0]);
                             if (running.command) |command| {
                                 self.command_description.clearRetainingCapacity();
-                                try self.command_description.appendSlice(gpa, command.description);
+                                if (command.description) |description| {
+                                    try self.command_description.appendSlice(gpa, description);
+                                }
                                 self.timing = command.timing orelse self.timing;
                             }
                         },
