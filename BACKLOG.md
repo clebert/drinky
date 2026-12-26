@@ -32,6 +32,8 @@ Remove completed items.
 
 ## Ideas
 
+- Automatically retry a turn when the five-hour quota resets. Use the reset time that the provider
+  reports. Let users opt in to unattended retries across consecutive quota windows.
 - Offer to restore the Git work tree on rewind or removal of a canceled turn. Preserve the index and
   list the affected files before confirmation.
 - Explore replacing the terminal UI with a custom [Rex](https://www.superlogical.com/rex/docs) block
