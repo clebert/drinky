@@ -1,5 +1,6 @@
 const std = @import("std");
 const application = @import("application");
+const command_line = @import("command_line.zig");
 const format = @import("format.zig");
 const reference = @import("reference.zig");
 
@@ -170,12 +171,12 @@ fn fileReport(value: *const application.Record.Event) bool {
         .skill_report,
         .sandbox_report,
         .reports_omitted,
-        .session_file,
         .session_unread,
         .session_foreign,
         .session_locked,
         .session_unsaved,
         => true,
+        .session_file,
         .session_resumed,
         .no_account,
         .account_active,
@@ -506,7 +507,7 @@ fn writeEvent(
         ),
         .request_failed => |*failure| try writeFailure(writer, failure),
         .session_file => |maybe_path| if (maybe_path) |path|
-            try writer.print("Session file: {s}", .{path})
+            try writeSessionCommand(gpa, writer, path)
         else
             try writer.writeAll("This session has no file."),
         .session_resumed => try writer.writeAll("Drinky resumed the session."),
@@ -579,6 +580,35 @@ fn writeEvent(
             }},
         ),
     }
+}
+
+fn writeSessionCommand(
+    gpa: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    path: []const u8,
+) WriteError!void {
+    try writer.writeAll("Session: drinky " ++ command_line.resume_flag ++ " ");
+    for (path) |byte| switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '/', '.', '-', '_' => {},
+        else => break,
+    } else return writer.writeAll(path);
+
+    const shown = try application.support.display(gpa, path);
+    defer gpa.free(shown);
+    if (std.mem.eql(u8, path, shown)) {
+        try writer.writeByte('\'');
+        for (path) |byte| switch (byte) {
+            '\'' => try writer.writeAll("'\\''"),
+            else => try writer.writeByte(byte),
+        };
+    } else {
+        try writer.writeAll("$'");
+        for (path) |byte| switch (byte) {
+            '\'', '\\', 0...0x1f, 0x7f...0xff => try writer.print("\\x{x:0>2}", .{byte}),
+            else => try writer.writeByte(byte),
+        };
+    }
+    try writer.writeByte('\'');
 }
 
 fn writeSandboxReport(
@@ -1629,4 +1659,7 @@ fn checkEvent(gpa: std.mem.Allocator) !void {
     } } });
     defer message.deinit(gpa);
     try std.testing.expectEqual(ui.Message.Severity.warning, message.severity);
+    const session = try event(gpa, &.{ .session_file = "/tmp/a b.json" });
+    defer session.deinit(gpa);
+    try std.testing.expectEqual(ui.Message.Severity.information, session.severity);
 }

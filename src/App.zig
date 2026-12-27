@@ -5313,7 +5313,7 @@ fn releaseReports(gpa: std.mem.Allocator, reports: *std.ArrayList([]u8)) void {
     reports.deinit(gpa);
 }
 
-test "/session reports the complete path or the absence of a file in the transcript" {
+test "/session shows the resume command for the current file or reports no file" {
     for ([_]bool{ false, true }) |retain| {
         var rig: Rig = undefined;
         try rig.init(&.{
@@ -5325,7 +5325,7 @@ test "/session reports the complete path or the absence of a file in the transcr
         defer rig.deinit();
         const status = "Model: openai/gpt-5.6-sol";
         try rig.waitFor(&.{.{ .status = status }});
-        const label = if (retain) "ℹ Session file:" else "ℹ This session has no file.";
+        const label = if (retain) "ℹ Session: drinky --resume" else "ℹ This session has no file.";
         try rig.keys("/session\r");
         try rig.waitFor(&.{ .{ .text = label }, .{ .status = status }, .{ .editor = "" } });
         try rig.keys("/raw\r");
@@ -5335,14 +5335,14 @@ test "/session reports the complete path or the absence of a file in the transcr
         if (!retain) continue;
         const gpa = std.testing.allocator;
         const path = rig.app.controller.sessionFile().?;
-        const expected = try gpa.print("{s} {s}\r\n", .{ label, path });
-        defer gpa.free(expected);
         const bytes = try rig.device.outputBytes(gpa);
         defer gpa.free(bytes);
         const raw = bytes[std.mem.findLast(u8, bytes, terminal.escape.screen_reset).?..];
         const plain = try terminal.testing.plainText(gpa, raw);
         defer gpa.free(plain);
-        try testing.expectContains(plain, expected);
+        const line = plain[std.mem.find(u8, plain, label).?..];
+        const end = std.mem.findScalar(u8, line, '\r').?;
+        try testing.expectContains(line[0..end], path[rig.directory.len..]);
     }
 }
 

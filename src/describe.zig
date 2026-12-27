@@ -49,8 +49,8 @@ const commands_tail = std.fmt.comptimePrint(
     \\joined a turn goes with that turn. The line of the chosen turn returns to the editor. Tool
     \\changes stay.
     \\
-    \\`{[session]s}` records the path of the session file in the transcript, not in the model
-    \\conversation. Drinky can reserve the path before it saves the file.
+    \\`{[session]s}` records the resume command in the transcript, not in the model conversation.
+    \\Drinky can reserve the path of the session file before it saves the file.
     \\
     \\The `{[skill]s}` picker omits skills with `user-invocable: false` in the front matter of
     \\`SKILL.md`. `/skill:name` still loads them, and `{[sources]s}` still lists them.

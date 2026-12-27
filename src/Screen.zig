@@ -3114,22 +3114,24 @@ test "an account switch keeps every block and the scrollback" {
     try testing.expectContains(wider, "answer");
 }
 
-test "a copy of a session file event keeps every space in both scrollback modes" {
+test "the resume command keeps the path as one shell argument in both scrollback modes" {
     const gpa = std.testing.allocator;
-    const paths = [_][]const u8{
-        "/tmp/review my-session.json",
-        "/tmp/review  my-session.json",
-        "/tmp/a · b.json",
+    const cases = [_]struct { path: []const u8, argument: []const u8 }{
+        .{ .path = "/tmp/my-session.json", .argument = "/tmp/my-session.json" },
+        .{ .path = "/tmp/review  my-session.json", .argument = "'/tmp/review  my-session.json'" },
+        .{ .path = "/tmp/a · b.json", .argument = "'/tmp/a · b.json'" },
+        .{ .path = "/tmp/it's-$(id).json", .argument = "'/tmp/it'\\''s-$(id).json'" },
+        .{ .path = "/tmp/a\nb\\c.json", .argument = "$'/tmp/a\\x0ab\\x5cc.json'" },
     };
-    for (paths) |path| {
+    for (cases) |case| {
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
         try rig.screen.applyChange(&.{ .append_record = &.{
             .id = 7,
-            .content = .{ .event = .{ .session_file = path } },
+            .content = .{ .event = .{ .session_file = case.path } },
         } });
-        const expected = try gpa.print("ℹ Session file: {s}", .{path});
+        const expected = try gpa.print("ℹ Session: drinky --resume {s}\r\n", .{case.argument});
         defer gpa.free(expected);
         for ([_]bool{ false, true }) |raw| {
             if (raw != rig.screen.raw) rig.screen.toggleRaw();
