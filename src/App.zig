@@ -3159,32 +3159,29 @@ test "the Bash row offers a stop after a short delay, and Ctrl+K stops only the 
 }
 
 test "a queued Ctrl+K cannot stop a command first shown after the read" {
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const first = try std.mem.replaceOwned(
-        u8,
-        gpa,
-        sleep_call_stream,
-        "sleep 600",
-        "echo ready; kill -STOP $$",
-    );
-    defer gpa.free(first);
-    const script = try gpa.print("cd .zig-cache/tmp/{s} && mkfifo gate && echo ready && " ++
-        "read -r word <gate && echo $word", .{tmp.sub_path});
-    defer gpa.free(script);
-    const second = try std.mem.replaceOwned(u8, gpa, sleep_call_stream, "sleep 600", script);
-    defer gpa.free(second);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
     var rig: Rig = undefined;
     try rig.init(&.{
         .start = false,
         .keys = &.{.{ "openai", "sk-openai" }},
         .model = "gpt-5.6-sol",
-        .replies = &.{
-            .{ .body = first }, .{ .body = second }, .{ .body = providers.testing.reply_stream },
-        },
     });
     defer rig.deinit();
+    const first = try std.mem.replaceOwned(
+        u8,
+        allocator,
+        sleep_call_stream,
+        "sleep 600",
+        "echo ready; kill -STOP $$",
+    );
+    const script = try allocator.print("cd .zig-cache/tmp/{s} && mkfifo gate && echo ready && " ++
+        "read -r word <gate && echo $word", .{rig.tmp.sub_path});
+    const second = try std.mem.replaceOwned(u8, allocator, sleep_call_stream, "sleep 600", script);
+    rig.transport.replies = &.{
+        .{ .body = first }, .{ .body = second }, .{ .body = providers.testing.reply_stream },
+    };
     _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("check\r")});
     try waitBashOutput(&rig);
     try rig.app.refresh();
@@ -3202,7 +3199,7 @@ test "a queued Ctrl+K cannot stop a command first shown after the read" {
     const count = try rig.app.queue.get(io, &queued, 0);
     _ = try rig.app.applyBatch(queued[0..count]);
     try std.testing.expectEqualStrings("xy", rig.app.screen.editor.visible());
-    const gate = try tmp.dir.openFile(std.testing.io, "gate", .{ .mode = .read_write });
+    const gate = try rig.tmp.dir.openFile(std.testing.io, "gate", .{ .mode = .read_write });
     defer gate.close(std.testing.io);
     try gate.writeStreamingAll(std.testing.io, "completed\n");
     for (0..queue_capacity) |_| {
