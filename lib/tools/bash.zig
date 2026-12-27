@@ -37,6 +37,8 @@ pub const spec: core.Tool = .{
         "To leave a program running in the background, redirect stdout and stderr: " ++
         "`server >log 2>&1 &`. Put setup commands such as `cd app || exit 1` on earlier " ++
         "lines in the same call. If an `&&` chain ends in `&`, the call can time out. " ++
+        "A successful shell exit does not prove a background program started. " ++
+        "Verify startup before reporting success. " ++
         "Drinky has no web tool, so a network request also runs through this tool.",
     .parameters = &.{
         .{
