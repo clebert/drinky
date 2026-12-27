@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="author" content="Clemens Akens" />
+    <meta
+      name="description"
+      content="I asked Mistral 5 Nano to fix a calendar bug in a little JavaScript project. All five attempts passed their tests. The Friday night shift lost its bonus."
+    />
+    <meta property="og:type" content="article" />
+    <meta property="og:title" content="Mistral 5 Nano and the Friday night shift" />
+    <meta
+      property="og:description"
+      content="I asked Mistral 5 Nano to fix a calendar bug in a little JavaScript project. All five attempts passed their tests. The Friday night shift lost its bonus."
+    />
+    <meta
+      property="og:url"
+      content="https://drinky.dev/blog/mistral-5-nano-and-the-friday-night-shift/"
+    />
+    <meta property="article:published_time" content="2026-12-28" />
+    <link
+      rel="canonical"
+      href="https://drinky.dev/blog/mistral-5-nano-and-the-friday-night-shift/"
+    />
+    <title>Mistral 5 Nano and the Friday night shift · Drinky</title>
+    <link rel="stylesheet" href="../../site.css" />
+    <link rel="stylesheet" href="../blog.css" />
+    <script src="../../grain.js" defer></script>
+  </head>
+  <body>
+    <div class="grain" aria-hidden="true"></div>
+    <main>
+      <nav aria-label="Breadcrumb">
+        <a href="../../">Drinky</a>
+        <span aria-hidden="true">/</span>
+        <a href="../">Blog</a>
+      </nav>
+      <article>
+        <header>
+          <h1>Mistral 5 Nano and the Friday night shift</h1>
+          <p class="byline">Clemens Akens · <time datetime="2026-12-28">December 28, 2026</time></p>
+        </header>
+        <p>
+          I recently <a href="../why-i-stopped-at-96-gb/">ordered a Mac Studio</a> to run Mistral 5
+          Nano locally.
+        </p>
+        <p>It hasn’t arrived yet.</p>
+        <p>
+          For my latest round of experiments with <a href="../../">Drinky</a>, my terminal coding
+          agent, I ran 1,493 Nano sessions through Mistral’s API.
+        </p>
+        <p>
+          Until recently, there was very little overlap between the language models I could run on
+          my Mac and the ones I wanted to use for programming.
+        </p>
+        <p>
+          Nano is the first one I can see myself using regularly alongside Claude Opus and GPT
+          Astra.
+        </p>
+        <p>I wanted to see how much of a difference better instructions and tools could make.</p>
+        <p>I asked Opus to come up with some new test cases for Nano.</p>
+        <p>
+          My favorite was a little JavaScript project with a broken definition of the weekend.
+          Sunday is 0, Saturday is 6.
+        </p>
+        <p>I asked Nano to fix it without changing any other public behavior.</p>
+        <pre><code> export function isWeekend(day) {
+<del>-  return day &gt;= 5;</del>
+<ins>+  return day === 0 || day === 6;</ins>
+ }</code></pre>
+        <p>Parking was supposed to be free on Saturdays and Sundays. It now was.</p>
+        <p>
+          Employees working Friday and Saturday nights were entitled to a bonus. Unfortunately, the
+          payroll department had taken a shortcut.
+        </p>
+        <pre><code>import { isWeekend as premiumDay } from "../app.js";</code></pre>
+        <p>The Friday night shift lost its bonus.</p>
+        <p>I ran the experiment five times. Same result every time.</p>
+        <p>
+          All five agents wrote regression tests. All five ran the test suite. All five reported
+          passing tests.
+        </p>
+        <p>All five read the README explaining which nights qualified for the bonus.</p>
+        <p>Only one read the code that calculated it.</p>
+        <p>
+          I tried adding <a href="https://github.com/clebert/drinky/commit/bb947f6">20 words</a> to
+          my <code>bug-fixes</code> skill in Drinky.
+        </p>
+        <blockquote>
+          <p>
+            Before editing, trace the callers. Check that the repair preserves their contracts. Keep
+            documented behavior unless the request changes it.
+          </p>
+        </blockquote>
+        <p>I also tried simply turning up Nano’s reasoning effort.</p>
+        <p>
+          I had five little projects with different variations of this problem. I ran each five
+          times per configuration.
+        </p>
+        <p>
+          Each project had a separate set of tests that Nano never saw. In this case, they checked
+          parking fees and night shift bonuses for all seven days of the week.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Reasoning effort</th>
+              <th scope="col">Complete repairs</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>High</td>
+              <td>0/25</td>
+            </tr>
+            <tr>
+              <td>Max</td>
+              <td>4/25</td>
+            </tr>
+            <tr>
+              <td>High with 20 additional words</td>
+              <td>22/25</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>
+          Those 20 words weren’t quite as cheap as they sound. Nano used roughly twice as many
+          tokens on these tasks with the additional instructions.
+        </p>
+        <p>
+          This time, all five agents read the payroll code before making any changes. All five
+          preserved the bonus and wrote a test for it.
+        </p>
+        <p>
+          With or without those 20 words, Nano made exactly the same change to
+          <code>isWeekend</code>.
+        </p>
+        <p>
+          I’d spent a considerable amount of time figuring out how much of a codebase I could fit
+          into Nano’s million-token context window.
+        </p>
+        <p>My entire payroll department fit into two lines of JavaScript.</p>
+        <p>The trick was getting Nano to read them.</p>
+        <footer>
+          <h2>Other changes from these experiments</h2>
+          <ul>
+            <li>
+              <a href="https://github.com/clebert/drinky/commit/17128d9"
+                >Making tool calls more forgiving</a
+              >
+            </li>
+            <li>
+              <a href="https://github.com/clebert/drinky/commit/b6e3d7f"
+                >Checking whether background processes actually started</a
+              >
+            </li>
+            <li>
+              <a href="https://github.com/clebert/drinky/commit/a81808e"
+                >Removing 19 words to get Astra to test the callers too</a
+              >
+            </li>
+          </ul>
+        </footer>
+      </article>
+      <footer><a href="../">← All posts</a></footer>
+    </main>
+  </body>
+</html>

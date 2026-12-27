@@ -31,6 +31,54 @@ p {
   text-wrap: pretty;
 }
 
+code {
+  font: 0.875em/1.5 var(--mono);
+}
+
+pre {
+  padding: 1rem;
+  border: 1px solid var(--terminal-border);
+  border-radius: 0.5rem;
+  background: var(--terminal);
+  font: inherit;
+  white-space: pre-wrap;
+}
+
+pre del {
+  color: var(--deletion);
+  text-decoration: none;
+}
+
+pre ins {
+  color: var(--success);
+  text-decoration: none;
+}
+
+blockquote {
+  margin-inline: 0;
+  padding-left: 1rem;
+  border-left: 3px solid var(--user);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+th,
+td {
+  padding-block: 0.5rem;
+  border-bottom: 1px solid var(--terminal-border);
+}
+
+th:last-child,
+td:last-child {
+  padding-left: 1rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .byline {
   margin: 0.75rem 0 0;
   color: var(--muted);
