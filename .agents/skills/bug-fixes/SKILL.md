@@ -6,6 +6,9 @@ user-invocable: false
 
 # Bug fixes
 
+Before editing, trace the callers. Check that the repair preserves their contracts. Keep documented
+behavior unless the request changes it.
+
 Project instructions can limit which fixes need a regression test.
 
 1. Write the regression test before changing the implementation.
