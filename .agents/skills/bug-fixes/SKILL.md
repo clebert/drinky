@@ -6,8 +6,7 @@ user-invocable: false
 
 # Bug fixes
 
-Fix the logic that owns the error, not its caller. Test at the narrowest boundary that proves the
-fix. Project instructions can limit which fixes need a regression test.
+Project instructions can limit which fixes need a regression test.
 
 1. Write the regression test before changing the implementation.
 2. Run it and confirm that the bug causes the failure.
