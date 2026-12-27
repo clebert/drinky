@@ -29,7 +29,7 @@ pub const Work = union(enum) {
         };
     }
 };
-pub const Turn = struct { operation: u64, waiting: usize };
+pub const Turn = struct { operation: u64, waiting: usize, context_paused: bool = false };
 pub const SignOut = struct { operation: u64, account: usize };
 pub const SignIn = struct {
     operation: u64,

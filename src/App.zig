@@ -27,6 +27,11 @@ const fetch_cancel_notice = "You canceled the model fetch.";
 const login_callback_controls = "Enter: Replay callback URL · Esc: Cancel";
 const key_controls = "Enter: Save key · Esc: Cancel";
 const cancel_controls = "Esc: Cancel";
+const context_caption: ui.Caption = .{
+    .title = "Turn paused: context can overflow",
+    .controls = reference.context_controls,
+    .separate_controls = true,
+};
 const retry_caption: ui.Caption = .{
     .title = "Failed turn",
     .controls = "Ctrl+N: Try again · Esc: Dismiss",
@@ -75,7 +80,7 @@ screen: Screen,
 input: terminal.Input,
 input_context: InputContext = .{},
 input_mutex: std.Io.Mutex = .init,
-partial_command_id: ?u64 = null,
+partial_target: InputTarget = .none,
 work: application.State.Work = .idle,
 offer: application.State.Offer = .none,
 dirty: bool = false,
@@ -139,7 +144,8 @@ pub const ResumeOwner = struct {
 };
 const Batch = enum { idle, ticked, disconnected };
 
-const InputContext = struct { epoch: u64 = 0, command_id: ?u64 = null };
+const InputTarget = union(enum) { none, command: u64, pause: u64 };
+const InputContext = struct { epoch: u64 = 0, target: InputTarget = .none };
 
 const UiEvent = union(enum) {
     keys: struct { bytes: []u8, context: InputContext },
@@ -311,6 +317,7 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
     const frontend: application.Frontend = .{
         .instructions = describe.terminal_instructions,
         .reference = document,
+        .context_warning = wording.contextWarning,
     };
     self.controller = try application.Controller.create(gpa, io, &.{
         .directories = .{ .working_directory = options.working_directory, .home = options.home },
@@ -680,16 +687,14 @@ fn keyEvent(self: *const App, bytes: []const u8) error{OutOfMemory}!UiEvent {
 }
 
 fn handleKeys(self: *App, keys: *const @FieldType(UiEvent, "keys")) !void {
-    const command_id = keys.context.command_id;
-    var target = if (self.input.hasPending() and self.partial_command_id != command_id)
-        null
-    else
-        command_id;
+    const shown = keys.context.target;
+    var target: InputTarget = if (self.input.hasPending() and
+        !std.meta.eql(self.partial_target, shown)) .none else shown;
     try self.input.feed(keys.bytes);
     while (self.input.next()) |event| {
         const before = std.meta.activeTag(self.mode());
         try self.handleKey(&event, target);
-        target = command_id;
+        target = shown;
         if (self.quitting) return;
         try self.settle();
         if (before != std.meta.activeTag(self.mode()) and exitOf(&event) != null) {
@@ -697,7 +702,7 @@ fn handleKeys(self: *App, keys: *const @FieldType(UiEvent, "keys")) !void {
             break;
         }
     }
-    self.partial_command_id = target;
+    self.partial_target = target;
     self.escape = if (self.input.pendingEscape())
         .{ .deadline_ms = self.nowMs() + escape_wait_ms, .mode = self.mode() }
     else
@@ -740,7 +745,7 @@ fn flushEscape(self: *App) !void {
     if (!self.input.takeEscape()) return;
     if (!std.meta.eql(pending.mode, self.mode())) return;
     self.dirty = true;
-    try self.handleKey(&.escape, null);
+    try self.handleKey(&.escape, .none);
     try self.settle();
 }
 
@@ -884,10 +889,15 @@ fn refresh(self: *App) !void {
     const time = self.screenTime();
     try self.screen.paint(size, time, &self.caption());
     self.painted_boot_ms = time.boot_ms;
-    const shown = self.screen.shownCommandId();
-    if (shown != self.input_context.command_id) self.replaceInputContext(.{
+    const target: InputTarget = if (self.pausedTurn()) |operation|
+        .{ .pause = operation }
+    else if (self.screen.shownCommandId()) |id|
+        .{ .command = id }
+    else
+        .none;
+    if (!std.meta.eql(target, self.input_context.target)) self.replaceInputContext(.{
         .epoch = self.input_context.epoch,
-        .command_id = shown,
+        .target = target,
     });
 }
 
@@ -933,7 +943,12 @@ fn caption(self: *App) ?ui.Caption {
         .picker, .picker_fetch, .page => null,
     };
 }
+fn pausedTurn(self: *const App) ?u64 {
+    if (self.work != .turn or !self.work.turn.context_paused) return null;
+    return self.work.turn.operation;
+}
 fn turnCaption(self: *App) ?ui.Caption {
+    if (self.pausedTurn() != null) return context_caption;
     if (waitingOf(&self.work) == 0) return null;
     return .{
         .title = self.work_title[0..self.work_title_length],
@@ -1609,7 +1624,7 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
         .page => self.screen.closePage(),
     }
 }
-fn handleKey(self: *App, event: *const terminal.Input.Key, command_id: ?u64) !void {
+fn handleKey(self: *App, event: *const terminal.Input.Key, target: InputTarget) !void {
     if (exitOf(event) != .ctrl_c or self.mode() != .prompt) self.ctrl_c_ms_last = null;
     const wheel = event.* == .wheel_up or event.* == .wheel_down;
     if (wheel and self.mode() != .picker) return;
@@ -1632,8 +1647,15 @@ fn handleKey(self: *App, event: *const terminal.Input.Key, command_id: ?u64) !vo
                         .sign_in, .key => {},
                         .picker, .picker_fetch, .page, .sign_out => unreachable,
                     },
+                    'r', 't' => if (target == .pause and self.pausedTurn() == target.pause) {
+                        _ = try self.send(&.{ .resolve_context = .{
+                            .operation = target.pause,
+                            .decision = if (letter == 'r') .proceed else .handoff,
+                        } });
+                    },
                     'k' => switch (self.mode()) {
-                        .turn => |operation| if (command_id) |id| {
+                        .turn => |operation| if (target == .command) {
+                            const id = target.command;
                             if (self.screen.shownCommandId() != id) return;
                             _ = try self.send(&.{ .stop_command = .{
                                 .operation = operation,
@@ -2408,6 +2430,97 @@ const removal_caption_row = removal_caption.title ++ " · " ++ removal_caption.c
 const canceled_turn_event = "You canceled the turn.";
 const resent_event = "ℹ Drinky sent the conversation again.";
 const overloaded_event = "⚠ The provider is overloaded. Details: 500 Internal Server Error: down";
+
+test "Ctrl+R updates the context warning, runs calls and suppresses pauses for one turn" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai", "key" }},
+        .model = "gpt-5.6-sol",
+        .window = .{ .columns = 100, .rows = 35 },
+        .replies = &.{
+            .{ .body = application.testing.callStream("read", 352_000) },
+            .{ .body = application.testing.callStream("write", 384_000) },
+            .{ .body = application.testing.callStream("read", 395_000) },
+            .{ .body = providers.testing.replyStream("Finished.") },
+            .{ .body = application.testing.callStream("write", 390_000) },
+        },
+    });
+    defer rig.deinit();
+    try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
+    try rig.keys("Fix it.\r\x12");
+    const warning = "Approximately 48,000 tokens remain in the context window.";
+    const updated = "Approximately 16,000 tokens remain in the context window.";
+    try rig.waitFor(&.{
+        .{ .line = "→ " ++ warning },
+        .{ .line = "Turn paused: context can overflow" },
+        .{ .line = "Ctrl+R: Continue · Ctrl+T: Handoff · Esc: Cancel turn" },
+        .{ .activity = false },
+    });
+    try std.testing.expectEqual(2, rig.transport.requests.items.len);
+    try expectRequested(&rig, warning);
+    try rig.keys("\x12\x14");
+    try rig.waitFor(&.{
+        .{ .rows = &.{ warning, updated, "Finished." } },
+        .{ .activity = false },
+        .{ .absent = context_caption.title },
+    });
+    try std.testing.expectEqual(4, rig.transport.requests.items.len);
+    try testing.expectContains(rig.transport.requests.items[2], updated);
+    try std.testing.expectEqual(2, std.mem.count(u8, rig.lastRequest(), "Approximately"));
+    const result = "\"type\":\"function_call_output\"";
+    try std.testing.expectEqual(3, std.mem.count(u8, rig.lastRequest(), result));
+    try rig.keys("Next.\r");
+    try rig.waitFor(&.{.{ .line = context_caption.title }});
+    try rig.keys("\x1b");
+    try rig.waitFor(&.{
+        .{ .text = canceled_turn_event },
+        .{ .text = removal_caption_row },
+        .{ .absent = context_caption.title },
+    });
+    try std.testing.expectEqual(5, rig.transport.requests.items.len);
+}
+
+test "Ctrl+T displays the handoff and preserves the draft and ordinary follow-up" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai", "key" }},
+        .model = "gpt-5.6-sol",
+        .window = .{ .columns = 34, .rows = 30 },
+        .replies = &.{
+            .{ .body = application.testing.callStream("write", 390_000) },
+            .{ .body = providers.testing.replyStream("Next agent: check main.zig.") },
+            .{ .body = application.testing.write_call_stream },
+            .{ .body = providers.testing.reply_stream },
+        },
+    });
+    defer rig.deinit();
+    try rig.waitFor(&.{.{ .editor = "" }});
+    try rig.keys("Review main.\rFollow up.");
+    try rig.waitFor(&.{
+        .{ .rows = &.{ context_caption.title, "Ctrl+R: Continue", "Esc: Cancel turn" } },
+        .{ .text = "Ctrl+T: Handoff" },
+        .{ .editor = "Follow up." },
+    });
+    try rig.keys("\x14");
+    try rig.waitFor(&.{
+        .{ .text = "Next agent: check main.zig." },
+        .{ .absent = context_caption.title },
+        .{ .activity = false },
+        .{ .editor = "Follow up." },
+    });
+    try std.testing.expectEqual(2, rig.transport.requests.items.len);
+    try expectRequested(&rig, "Review main.");
+    try expectRequested(&rig, "original goal, user decisions, constraints, completed work");
+    try expectRequested(&rig, "relevant files, verification results, outstanding questions");
+    try expectRequested(&rig, "and next steps");
+    try std.testing.expect(std.mem.find(u8, rig.lastRequest(), "call_1") == null);
+    try rig.keys("\r");
+    try rig.waitFor(&.{ .{ .line = "done" }, .{ .activity = false } });
+    try std.testing.expectEqual(4, rig.transport.requests.items.len);
+    try expectRequested(&rig, "Next agent: check main.zig.");
+    try expectRequested(&rig, "Follow up.");
+    try expectRequested(&rig, "\"type\":\"function_call_output\"");
+}
 
 test "a failed turn ends at the prompt with its event, and the message stays" {
     var rig: Rig = undefined;

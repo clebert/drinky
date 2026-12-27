@@ -61,6 +61,8 @@ pub const Statistics = struct {
             .tool_result,
             .committed,
             .checkpoint,
+            .context_paused,
+            .context_note,
             .tail_discarded,
             .model_served,
             .attempt_failed,
@@ -81,8 +83,13 @@ pub const Turn = struct {
     served_buffer: [accounts.Model.name_bytes_max]u8 = undefined,
     served_length: usize = 0,
 
-    pub fn deinit(self: *Turn, gpa: std.mem.Allocator) void {
+    pub fn clearDiscardedThinking(self: *Turn, gpa: std.mem.Allocator) void {
         for (self.thinking_discarded.items) |*entry| entry.deinit(gpa);
+        self.thinking_discarded.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *Turn, gpa: std.mem.Allocator) void {
+        self.clearDiscardedThinking(gpa);
         self.thinking_discarded.deinit(gpa);
         self.releaseBlocks(gpa, 0);
         self.blocks.deinit(gpa);

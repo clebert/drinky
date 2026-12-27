@@ -33,6 +33,8 @@ pub const Options = struct {
     sink: Sink,
     runner: Runner,
     tools: []const Tool,
+    handoff_request: []const u8,
+    context_warning: *const fn (remaining: u64, buffer: *[80]u8) []const u8,
 };
 
 pub const Sink = actor.Sink(Event);
@@ -99,6 +101,8 @@ pub const Shared = struct {
     unfinished: std.ArrayList([]const u8),
     revision: u64,
     checkpoint: ?Checkpoint = null,
+    context_ready: std.Io.Event = .unset,
+    context_decision: ContextDecision = undefined,
 
     const Checkpoint = struct {
         ready: std.Io.Event = .unset,
@@ -216,6 +220,8 @@ pub const Setup = struct {
     model: []const u8,
     effort: ?Provider.Effort,
     tokens_max: ?u32,
+    context_window: ?u64 = null,
+    pause_on_pressure: bool = false,
     system: []const u8,
     variables: []const Runner.Variable,
     retry: Retry,
@@ -233,6 +239,8 @@ pub const Setup = struct {
             .model = model,
             .effort = self.effort,
             .tokens_max = self.tokens_max,
+            .context_window = self.context_window,
+            .pause_on_pressure = self.pause_on_pressure,
             .system = system,
             .variables = try Runner.Variable.dupeAll(gpa, self.variables),
             .retry = self.retry,
@@ -247,9 +255,29 @@ pub const Setup = struct {
     }
 };
 
+pub const ContextDecision = enum { proceed, handoff };
+
+pub const ContextNote = union(enum) {
+    warning: u64,
+    handoff,
+
+    pub fn jsonParse(
+        gpa: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) !ContextNote {
+        const Json = union(enum) { warning: u64, handoff, handover };
+        return switch (try std.json.innerParse(Json, gpa, source, options)) {
+            .warning => |remaining| .{ .warning = remaining },
+            .handoff, .handover => .handoff,
+        };
+    }
+};
+
 pub const Command = union(enum) {
     prompt: []const u8,
     retry: []const u8,
+    resolve_context: ContextDecision,
     cancel,
     configure: Setup,
     clear,
@@ -260,7 +288,7 @@ pub const Command = union(enum) {
             .prompt => |text| .{ .prompt = try gpa.dupe(u8, text) },
             .retry => |text| .{ .retry = try gpa.dupe(u8, text) },
             .configure => |*setup| .{ .configure = try setup.dupe(gpa) },
-            .cancel, .clear, .rewind => self.*,
+            .resolve_context, .cancel, .clear, .rewind => self.*,
         };
     }
 
@@ -268,7 +296,7 @@ pub const Command = union(enum) {
         switch (self.*) {
             .prompt, .retry => |text| gpa.free(text),
             .configure => |*setup| setup.deinit(gpa),
-            .cancel, .clear, .rewind => {},
+            .resolve_context, .cancel, .clear, .rewind => {},
         }
     }
 };
@@ -291,6 +319,8 @@ pub const Event = union(enum) {
     quota: Provider.Quota,
     credits: Provider.Credits,
     context: ?u64,
+    context_paused,
+    context_note: ContextNote,
     model_served: ModelServed,
     attempt_failed: Attempt,
     skill_loaded: SkillLoaded,
@@ -383,6 +413,8 @@ pub const Event = union(enum) {
             .quota,
             .credits,
             .context,
+            .context_paused,
+            .context_note,
             .retry_started,
             => self.*,
         };
@@ -425,6 +457,8 @@ pub const Event = union(enum) {
             .quota,
             .credits,
             .context,
+            .context_paused,
+            .context_note,
             .retry_started,
             => {},
         }
@@ -454,7 +488,7 @@ pub const Outcome = union(enum) {
 
 const Mail = union(enum) {
     command: Command,
-    ended: Turn.End,
+    ended: Outcome,
 
     pub fn deinit(self: *const Mail, gpa: std.mem.Allocator) void {
         switch (self.*) {
@@ -606,6 +640,10 @@ fn handle(self: *Session, command: Command) void {
     switch (command) {
         .prompt => |text| self.prompt(text),
         .retry => |text| self.retry(text),
+        .resolve_context => |decision| {
+            self.shared.context_decision = decision;
+            self.shared.context_ready.set(self.io);
+        },
         .cancel => self.mailbox.cancel(self.io),
         .configure => |setup| self.configure(setup),
         .clear => self.requestClear(),
@@ -656,6 +694,7 @@ fn startTurn(self: *Session) void {
         break :revision self.shared.advance();
     };
     self.emit(&.{ .checkpoint = revision });
+    self.shared.context_ready.reset();
     const turn: Turn = .{
         .gpa = self.gpa,
         .io = self.io,
@@ -665,7 +704,8 @@ fn startTurn(self: *Session) void {
         .waiting = &self.waiting,
         .shared = &self.shared,
         .setup = &self.setup.?,
-        .measured = null,
+        .context = .{ .tokens = self.contextShown(), .window = self.setup.?.context_window },
+        .measured = &self.measured,
     };
     self.mailbox.start(self.io, runTurn, .{turn}) catch
         self.emit(&.{ .turn_ended = .{ .failed = .{ .reason = .concurrency_unavailable } } });
@@ -741,20 +781,14 @@ fn forgetMeasured(self: *Session) void {
     self.measured = null;
 }
 
-fn end(self: *Session, ended: Turn.End) void {
+fn end(self: *Session, outcome: Outcome) void {
     self.mailbox.reap(self.io);
-    if (ended.measured) |measured| {
-        self.shared.lock(self.io);
-        defer self.shared.unlock(self.io);
-        if (self.measured) |*previous| previous.deinit(self.gpa);
-        self.measured = measured;
-    }
     if (self.clear_pending) {
         self.clear_pending = false;
         self.clear();
     }
-    self.emit(&.{ .turn_ended = ended.outcome });
-    ended.outcome.deinit(self.gpa);
+    self.emit(&.{ .turn_ended = outcome });
+    outcome.deinit(self.gpa);
 }
 
 fn contextShown(self: *const Session) ?u64 {
@@ -1970,6 +2004,49 @@ test "a rewind drops the chosen turn and every later turn, and keeps the cache k
     for (keys[1..]) |key| try std.testing.expectEqualStrings(keys[0], key);
 }
 
+test "a warning joins the next request once and a critical final reply needs no decision" {
+    var harness: testing.Harness = undefined;
+    try harness.init(std.testing.allocator, std.testing.io, &.{});
+    defer harness.deinit();
+    var setup = testing.Harness.setup(&harness.provider, "model-a");
+    setup.context_window = 80_000;
+    setup.pause_on_pressure = true;
+    try harness.session.send(&.{ .configure = setup });
+    try harness.expect("setup_dropped");
+    try harness.expect("context:0");
+    harness.provider.load(&.{
+        .{ .done = &.{ fixture.toolCall(fixture.call), fixture.stop_complete } },
+        .{ .done = &.{
+            fixture.toolCall(fixture.next_call),
+            .{ .usage = .{ .input = 40_000, .cache_read = 19_500, .output = 500 } },
+            fixture.stop_complete,
+        } },
+        .{ .done = &.{
+            fixture.toolCall(fixture.write_call),
+            .{ .usage = .{ .input = 69_000 } },
+            fixture.stop_complete,
+        } },
+        .{ .done = &.{
+            fixture.message("done"),
+            .{ .usage = .{ .input = 79_999 } },
+            fixture.stop_complete,
+        } },
+        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+    });
+    const log = try harness.turn("start");
+    try std.testing.expectEqual(1, std.mem.count(u8, log, "context_warning:20000"));
+    try std.testing.expect(std.mem.endsWith(u8, log, "turn_ended:complete"));
+    const requests = harness.provider.requests.items;
+    try std.testing.expectEqual(4, requests.len);
+    try std.testing.expect(std.mem.find(u8, requests[1], "Remaining:") == null);
+    const note = "|user:Remaining: 20000";
+    try std.testing.expect(std.mem.endsWith(u8, requests[2], "|result:c2:done" ++ note));
+    try std.testing.expectEqual(1, std.mem.count(u8, requests[3], "Remaining:"));
+    _ = try harness.turn("next");
+    const next = "|user:next|user:Remaining: 1";
+    try std.testing.expect(std.mem.endsWith(u8, harness.provider.requests.items[4], next));
+}
+
 test "the context gauge binds to the account, the model, and the effort of its request" {
     var harness: testing.Harness = undefined;
     try harness.init(std.testing.allocator, std.testing.io, &.{});
@@ -2380,6 +2457,8 @@ fn checkRestore(gpa: std.mem.Allocator) RestoreError!void {
         .sink = undefined,
         .runner = undefined,
         .tools = &.{},
+        .handoff_request = undefined,
+        .context_warning = undefined,
     });
     defer session.deinit();
     try session.restore(&.{
@@ -2429,6 +2508,8 @@ test "a saved prompt outside the saved items or an unanswered last item refuses 
         .sink = undefined,
         .runner = undefined,
         .tools = &.{},
+        .handoff_request = undefined,
+        .context_warning = undefined,
     });
     defer session.deinit();
     try std.testing.expectError(error.InvalidSession, session.restore(&.{

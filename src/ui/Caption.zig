@@ -12,6 +12,7 @@ const Caption = @This();
 title: []const u8,
 controls: []const u8,
 rows_max: usize = std.math.maxInt(usize),
+separate_controls: bool = false,
 
 const Layout = struct {
     rows: usize = 0,
@@ -66,7 +67,8 @@ fn layout(self: *const Caption, columns: usize) Layout {
     result.rows = 1;
     const gap = terminal.width.ofText(paint.separator);
     const room = columns -| terminal.width.ofText(self.title) -| gap;
-    const inline_controls = if (std.mem.findScalar(u8, self.title, '\n') == null)
+    const inline_controls = if (!self.separate_controls and
+        std.mem.findScalar(u8, self.title, '\n') == null)
         packedSpan(self.controls, room)
     else
         "";

@@ -47,6 +47,8 @@ pub const Content = struct {
 
 const format_without_agent_context: u64 = 4291891260485325583;
 const format_without_mistral: u64 = 12454414431020231092;
+const format_without_context_notes: u64 = 2863142956749780022;
+const format_before_handoff_rename: u64 = 15352198524711318779;
 const format: u64 = fingerprint: {
     @setEvalBranchQuota(200_000);
     var text: []const u8 = shape(Header) ++ shape(Content) ++ shape(core.Tool.Condition) ++
@@ -232,7 +234,12 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Load
     };
     defer header.deinit();
     switch (header.value.format) {
-        format, format_without_mistral, format_without_agent_context => {},
+        format,
+        format_before_handoff_rename,
+        format_without_context_notes,
+        format_without_mistral,
+        format_without_agent_context,
+        => {},
         else => return .foreign,
     }
     const body = bytes[@min(header_end + 1, bytes.len)..];
@@ -459,7 +466,7 @@ test "a session file keeps its content through a write and a load" {
     try std.testing.expectEqual(@as(std.posix.mode_t, file_mode), mode);
 }
 
-test "both earlier session formats keep the subagent model and effort and the server account" {
+test "earlier session formats keep the subagent model and effort and the server account" {
     const gpa = std.testing.allocator;
     const body =
         \\{"awake_ms":0,"durable":{"items":[],"cache_key":"key","prompts":[],
@@ -471,7 +478,8 @@ test "both earlier session formats keep the subagent model and effort and the se
         \\"turns":[],"account":null,"model":null,"effort":"high","context_tokens":null,
         \\"offer":null,"waiting":[],"draft":"","verbose":true,"raw":false}
     ;
-    for ([_]u64{ 4291891260485325583, 12454414431020231092 }) |version| {
+    const versions = [_]u64{ 4291891260485325583, 12454414431020231092, 2863142956749780022 };
+    for (versions) |version| {
         const bytes = try gpa.print("{{\"format\":{d},\"checksum\":{d}}}\n{s}", .{
             version, checksumOf(body), body,
         });
@@ -487,6 +495,32 @@ test "both earlier session formats keep the subagent model and effort and the se
         const account = records[1].source.event.account_active;
         try std.testing.expectEqualStrings("server", accounts.Account.table[account].id);
     }
+}
+
+test "a session saved with the previous name keeps its handoff note" {
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkPreviousHandoff,
+        .{},
+    );
+}
+
+fn checkPreviousHandoff(gpa: std.mem.Allocator) !void {
+    const body =
+        \\{"awake_ms":0,"durable":{"items":[],"cache_key":"key","prompts":[],
+        \\"turn_count":0,"measured":null},"records":[{"id":1,"survives_discard":false,
+        \\"work":null,"source":{"user_note":{"context":{"handover":{}}}}}],
+        \\"turns":[],"account":null,"model":null,"effort":"high","context_tokens":null,
+        \\"offer":null,"waiting":[],"draft":"","verbose":true,"raw":false}
+    ;
+    const bytes = try gpa.print("{{\"format\":15352198524711318779,\"checksum\":{d}}}\n{s}", .{
+        checksumOf(body), body,
+    });
+    defer gpa.free(bytes);
+    const loaded = try decode(gpa, bytes);
+    try std.testing.expectEqual(.content, std.meta.activeTag(loaded));
+    defer loaded.content.deinit();
+    try std.testing.expect(loaded.content.value.records[0].source.user_note.context == .handoff);
 }
 
 test "a claim never deletes a lock file that already exists" {

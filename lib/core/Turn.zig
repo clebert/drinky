@@ -27,17 +27,8 @@ prompts: *std.ArrayList(Session.Prompt),
 waiting: *Session.Waiting,
 shared: *Session.Shared,
 setup: *const Session.Setup,
-measured: ?Measured,
-
-pub const End = struct {
-    outcome: Session.Outcome,
-    measured: ?Measured,
-
-    pub fn deinit(self: *const End, gpa: std.mem.Allocator) void {
-        self.outcome.deinit(gpa);
-        if (self.measured) |*measured| measured.deinit(gpa);
-    }
-};
+context: Tool.Progress.Context,
+measured: *?Measured,
 
 pub const Measured = struct {
     tokens: u64,
@@ -410,20 +401,21 @@ fn closedCallContent(self: *const Turn, pending: *const Staging.Pending) error{O
     return content.toOwnedSlice();
 }
 
-pub fn run(self: *Turn) End {
-    const outcome = self.rounds();
-    return .{ .outcome = outcome, .measured = self.measured };
-}
-
 fn emit(self: *Turn, event: *const Session.Event) void {
     self.options.sink.emit(self.io, event);
 }
 
-fn rounds(self: *Turn) Session.Outcome {
+pub fn run(self: *Turn) Session.Outcome {
     var staging: Staging = .init(self.gpa);
     defer staging.deinit();
+    var warned = false;
+    var continued = false;
     var round: usize = 0;
     while (round < rounds_max) : (round += 1) {
+        if (!warned) if (self.context.pressure()) |pressure| {
+            self.contextNote(.{ .warning = pressure.remaining });
+            warned = true;
+        };
         const reason = switch (self.step(&staging)) {
             .reply => |reason| reason,
             .ended => |outcome| return outcome,
@@ -433,6 +425,24 @@ fn rounds(self: *Turn) Session.Outcome {
             self.commit(&staging) catch fatal.outOfMemory();
             return .exhausted;
         }
+        if (calls and !continued) if (self.criticalRemaining()) |remaining| {
+            self.emit(&.context_paused);
+            self.shared.context_ready.wait(self.io) catch {
+                self.commit(&staging) catch fatal.outOfMemory();
+                return .canceled;
+            };
+            switch (self.shared.context_decision) {
+                .proceed => {
+                    continued = true;
+                    warned = false;
+                },
+                .handoff => {
+                    self.commit(&staging) catch fatal.outOfMemory();
+                    if (!warned) self.contextNote(.{ .warning = remaining });
+                    return self.handoff(&staging);
+                },
+            }
+        };
         if (calls) self.publishPending(&staging);
         if (calls) self.answer(&staging) catch |err| {
             if (err == error.Canceled) self.answerCanceled(&staging);
@@ -454,6 +464,49 @@ fn rounds(self: *Turn) Session.Outcome {
         if (round + 1 < rounds_max) self.joinWaiting();
     }
     return .exhausted;
+}
+
+fn criticalRemaining(self: *const Turn) ?u64 {
+    if (!self.setup.pause_on_pressure) return null;
+    const pressure = self.context.pressure() orelse return null;
+    return if (pressure.critical) pressure.remaining else null;
+}
+
+fn contextNote(self: *Turn, note: Session.ContextNote) void {
+    var buffer: [80]u8 = undefined;
+    const message = switch (note) {
+        .warning => |remaining| self.options.context_warning(remaining, &buffer),
+        .handoff => self.options.handoff_request,
+    };
+    const text = self.gpa.dupe(u8, message) catch fatal.outOfMemory();
+    self.appendNote(text, &.{ .context_note = note });
+}
+
+fn appendNote(self: *Turn, text: []const u8, event: *const Session.Event) void {
+    const revision = revision: {
+        self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        self.conversation.append(self.gpa, .{
+            .message = .{ .role = .user, .text = text },
+        }) catch fatal.outOfMemory();
+        break :revision self.shared.advance();
+    };
+    self.emit(event);
+    self.emit(&.{ .checkpoint = revision });
+}
+
+fn handoff(self: *Turn, staging: *Staging) Session.Outcome {
+    self.contextNote(.handoff);
+    const outcome: Session.Outcome = switch (self.reply(staging)) {
+        .accepted => |reason| if (staging.hasCalls())
+            .{ .failed = .{ .reason = .unsupported_reply } }
+        else
+            .{ .stopped = reason },
+        .canceled => .canceled,
+        .failed => |*failure| .{ .failed = failure.dupe(self.gpa) catch fatal.outOfMemory() },
+    };
+    self.commit(staging) catch fatal.outOfMemory();
+    return outcome;
 }
 
 fn step(self: *Turn, staging: *Staging) Step {
@@ -601,13 +654,18 @@ fn showMessage(self: *Turn, staging: *Staging, text: []const u8) void {
 fn measure(self: *Turn, tokens: u64, setup: *const Session.Setup) void {
     const account = self.gpa.dupe(u8, setup.account) catch fatal.outOfMemory();
     const model = self.gpa.dupe(u8, setup.model) catch fatal.outOfMemory();
-    if (self.measured) |*measured| measured.deinit(self.gpa);
-    self.measured = .{
-        .tokens = tokens,
-        .account = account,
-        .model = model,
-        .effort = setup.effort,
-    };
+    {
+        self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        if (self.measured.*) |*previous| previous.deinit(self.gpa);
+        self.measured.* = .{
+            .tokens = tokens,
+            .account = account,
+            .model = model,
+            .effort = setup.effort,
+        };
+    }
+    self.context.tokens = tokens;
     self.emit(&.{ .context = tokens });
 }
 
@@ -756,19 +814,10 @@ fn loadSkills(self: *Turn) Runner.Error!bool {
             self.gpa.free(skill.name);
             self.gpa.free(skill.source);
         }
-        const revision = revision: {
-            self.shared.lock(self.io);
-            defer self.shared.unlock(self.io);
-            self.conversation.append(self.gpa, .{
-                .message = .{ .role = .user, .text = skill.text },
-            }) catch |err| {
-                self.gpa.free(skill.text);
-                return err;
-            };
-            break :revision self.shared.advance();
-        };
-        self.emit(&.{ .skill_loaded = .{ .name = skill.name, .source = skill.source } });
-        self.emit(&.{ .checkpoint = revision });
+        self.appendNote(skill.text, &.{ .skill_loaded = .{
+            .name = skill.name,
+            .source = skill.source,
+        } });
         loaded = true;
     }
     return loaded;

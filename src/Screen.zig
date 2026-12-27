@@ -84,6 +84,7 @@ pub const Widget = union(enum) {
 pub const Turn = struct {
     calls: std.ArrayList(application.Live.Call),
     thinking: bool,
+    context_paused: bool = false,
     work_line: std.ArrayList(u8),
     work_layout: ui.Block.Work.Layout,
     details: ui.WorkDetails = .{},
@@ -324,6 +325,14 @@ fn blockFrom(self: *Screen, record: *const application.Record) !ui.Block {
         .user_note => |*note| switch (note.*) {
             .skill => |*skill| try self.skillBlock(skill),
             .retry => try .init(self.gpa, &.{ .user_note = retry_note }),
+            .context => |context| context: {
+                var buffer: [80]u8 = undefined;
+                const text = switch (context) {
+                    .warning => |remaining| wording.contextWarning(remaining, &buffer),
+                    .handoff => "Drinky asked the model for a handoff to the next agent.",
+                };
+                break :context try .init(self.gpa, &.{ .user_note = text });
+            },
         },
         .model => |text| try .init(self.gpa, &.{ .model = text.items }),
         .thinking => |text| try .init(self.gpa, &.{ .thinking = text.items }),
@@ -486,6 +495,7 @@ pub fn applyState(self: *Screen, value: *const application.State) !void {
             self.leaveWidget();
             self.beginTurn();
         }
+        self.widget.turn.context_paused = value.work.turn.context_paused;
     } else if (self.widget == .turn) self.endTurn();
     if (value.notice_id != self.notice_id) {
         const notice = if (value.notice) |*event| try wording.event(self.gpa, event) else null;
@@ -684,7 +694,7 @@ pub fn paint(
             };
         },
         .turn => |*turn| turn: {
-            const work = try turn.work(self.gpa, &.{
+            const work = if (turn.context_paused) null else try turn.work(self.gpa, &.{
                 .now_ms = time.awake_ms,
                 .columns = size.columns,
                 .open = open,
@@ -698,7 +708,10 @@ pub fn paint(
             break :turn .{
                 .turn = .{
                     .work = work,
-                    .activity = self.animation.activity(&.{ .grows = true }),
+                    .activity = if (turn.context_paused)
+                        null
+                    else
+                        self.animation.activity(&.{ .grows = true }),
                     .caption = caption.*,
                     .editor = &self.editor,
                 },
@@ -792,7 +805,7 @@ pub fn advanceFrame(self: *Screen) bool {
 
 pub fn animating(self: *const Screen) bool {
     return switch (self.widget) {
-        .turn => true,
+        .turn => |*turn| !turn.context_paused,
         .picking => |*picker| picker.waiting(),
         .prompt, .page => false,
     };
@@ -3891,8 +3904,10 @@ test "the context gauge of a single task row takes the words and roles of the st
     const gpa = std.testing.allocator;
     const cases = [_]struct { tokens: u64, shown: []const u8, role: []const u8 }{
         .{ .tokens = 500_000, .shown = "50%", .role = "" },
-        .{ .tokens = 750_000, .shown = "75%", .role = "\x1b[33m" },
-        .{ .tokens = 900_000, .shown = "90%", .role = "\x1b[31m" },
+        .{ .tokens = 951_999, .shown = "95%", .role = "" },
+        .{ .tokens = 952_000, .shown = "95%", .role = "\x1b[33m" },
+        .{ .tokens = 983_999, .shown = "98%", .role = "\x1b[33m" },
+        .{ .tokens = 984_000, .shown = "98%", .role = "\x1b[31m" },
     };
     for (cases) |case| {
         var rig: Rig = undefined;

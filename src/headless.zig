@@ -290,6 +290,7 @@ pub fn run(
             .isolated => describe.isolated_instructions,
         },
         .reference = document,
+        .context_warning = wording.contextWarning,
     };
     const controller = try application.Controller.create(gpa, io, &.{
         .directories = options.directories,
@@ -600,10 +601,13 @@ test "a run reports each new quota and credit reading once for the subagent tool
     }
 }
 
-test "a run reports its context with the window of its model for the subagent tool" {
+test "a run reports context to its parent and sends the warning only to the model" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
-    try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
+    try rig.init(&.{ .replies = &.{
+        .{ .body = application.testing.callStream("read", 127_999) },
+        .{ .body = providers.testing.reply_stream },
+    } });
     defer rig.deinit();
     var catalog: accounts.testing.Rig = undefined;
     try catalog.init(gpa, std.testing.io, &.{ .home = rig.directory });
@@ -618,11 +622,16 @@ test "a run reports its context with the window of its model for the subagent to
 
     try std.testing.expect(try rig.ask(.high, "openai/windowed-child", "check"));
     try reports.collect();
-    try std.testing.expectEqualSlices(
-        application.ToolProgress.Context,
-        &.{.{ .tokens = 12, .window = 128_000 }},
-        reports.contexts.items,
+    try std.testing.expectEqualSlices(application.ToolProgress.Context, &.{
+        .{ .tokens = 127_999, .window = 128_000 },
+        .{ .tokens = 12, .window = 128_000 },
+    }, reports.contexts.items);
+    try testing.expectContains(
+        rig.transport.requests.items[1],
+        "Approximately 1 token remains in the context window.",
     );
+    try std.testing.expectEqualStrings("done\n", rig.stdout.written());
+    try std.testing.expectEqualStrings("", rig.stderr.written());
 }
 
 test "a run rejects an invalid report pipe before it sends a request" {

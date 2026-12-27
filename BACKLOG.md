@@ -16,9 +16,6 @@ Remove completed items.
   Define the fallback when the kernel lacks Landlock support.
 - Give the parent agent the findings and the list of files that a failed subagent changed. Keep
   session history off by default.
-- Notify the model when context runs low. Report the estimated remaining tokens without asking the
-  model to stop. See
-  [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/).
 - Analyze retained sessions for delays, failures, and repeated work by model. Rank recurring
   problems and link to example turns. See
   [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/).

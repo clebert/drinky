@@ -7,6 +7,7 @@ pub const information_age_ms_max = 5 * std.time.ms_per_s;
 pub const command_stop_delay_ms = 500;
 pub const sign_out_controls = "Esc: Stop remote revocation";
 pub const stop_command_hint = "Ctrl+K: Stop";
+pub const context_controls = "Ctrl+R: Continue · Ctrl+T: Handoff · Esc: Cancel turn";
 pub const key_hints = [_][]const u8{
     "Enter: Send",
     "Shift+Enter: New line",

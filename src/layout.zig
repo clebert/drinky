@@ -42,7 +42,7 @@ pub const Tail = union(enum) {
 
     const Turn = struct {
         work: ?Work,
-        activity: ui.paint.Activity,
+        activity: ?ui.paint.Activity,
         caption: ?ui.Caption,
         editor: *const ui.Editor,
     };

@@ -116,6 +116,7 @@ pub const Handle = opaque {
             .refresh_project,
             .dismiss_notice,
             .stop_command,
+            .resolve_context,
             .keep_interface,
             .end_session,
             .new_conversation,
@@ -269,6 +270,7 @@ pub const Command = union(enum) {
     rewind: u64,
     cancel: u64,
     stop_command: Stop,
+    resolve_context: Resolution,
     dismiss_offer,
     dismiss_notice: u64,
     refresh_project,
@@ -278,6 +280,7 @@ pub const Command = union(enum) {
     end_session,
 
     pub const Waiting = struct { operation: u64, text: []const u8 };
+    pub const Resolution = struct { operation: u64, decision: core.Session.ContextDecision };
     pub const Stop = struct { operation: u64, command_id: u64 };
     pub const Interface = struct { draft: []const u8, verbose: bool, raw: bool };
     pub const Skill = struct { name: []const u8, arguments: []const u8, line: []const u8 };
@@ -390,6 +393,7 @@ const Work = union(enum) {
     const Turn = struct {
         id: u64,
         waiting: usize = 0,
+        context: enum { normal, paused, handoff } = .normal,
         last_join: ?Turns.Join = null,
         records_saved: usize,
         unsaved: ?[]const u8 = null,
@@ -412,7 +416,11 @@ const Work = union(enum) {
     fn view(self: *const Work) State.Work {
         return switch (self.*) {
             .idle => .idle,
-            .turn => |turn| .{ .turn = .{ .operation = turn.id, .waiting = turn.waiting } },
+            .turn => |turn| .{ .turn = .{
+                .operation = turn.id,
+                .waiting = turn.waiting,
+                .context_paused = turn.context == .paused,
+            } },
             .sign_in => |sign_in| .{ .sign_in = .{
                 .operation = sign_in.id,
                 .account = sign_in.account,
@@ -1068,6 +1076,8 @@ fn configure(self: *Controller) !void {
         .model = model.name(),
         .effort = self.choice.fold(),
         .tokens_max = model.tokens_max,
+        .context_window = model.context_window,
+        .pause_on_pressure = self.startup == .session,
         .system = self.harness.loaded.system,
         .variables = &variables,
         .retry = self.harness.loaded.config.retry,
@@ -1158,6 +1168,16 @@ fn returnMessages(self: *Controller, id: u64) error{OutOfMemory}!void {
     const turn = self.targetTurn(id) orelse return self.refuse(.stale);
     if (turn.waiting == 0) return self.refuse(.stale);
     try self.returnWaiting(turn);
+}
+
+fn resolveContext(self: *Controller, resolution: Command.Resolution) !void {
+    const turn = self.targetTurn(resolution.operation) orelse return self.refuse(.stale);
+    if (turn.context != .paused) return self.refuse(.stale);
+    try self.session.send(&.{ .resolve_context = resolution.decision });
+    turn.context = switch (resolution.decision) {
+        .proceed => .normal,
+        .handoff => .handoff,
+    };
 }
 
 fn stopCommand(self: *Controller, stop: Command.Stop) void {
@@ -1466,6 +1486,7 @@ fn cancelWork(self: *Controller, id: u64) !void {
             const active = self.surface.activeTurn().?;
             if (active.canceled) return;
             active.canceled = true;
+            if (turn.context == .paused) turn.context = .normal;
             try self.session.send(&.cancel);
             try self.returnWaiting(turn);
         },
@@ -1512,6 +1533,9 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
                     self.account_registry.listsAlias(account, served)) return;
             }
         },
+        .context_paused => {
+            if (!self.surface.activeTurn().?.canceled) self.activeTurn().context = .paused;
+        },
         .turn_ended => return self.applyTurnEnd(event),
         .text_started,
         .text,
@@ -1527,6 +1551,7 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
         .quota,
         .credits,
         .context,
+        .context_note,
         .attempt_failed,
         .skill_loaded,
         .retry_started,
@@ -1542,7 +1567,7 @@ fn applyTurnEnd(self: *Controller, event: *const core.Session.Event) !void {
     self.work = .idle;
     if (self.notice != null) self.clearNotice();
     const outcome = try self.surface.apply(event, self.surfaceTime()) orelse unreachable;
-    try self.endTurn(&outcome, turn.last_join);
+    try self.endTurn(&outcome, &turn);
     self.persist_pending = true;
     if (turn.unsaved) |cause| if (self.session_file) |*file| try self.recordEvent(&.{
         .session_unsaved = .{ .path = file.path, .cause = cause },
@@ -1575,7 +1600,7 @@ fn changed(self: *Controller) void {
     self.revision +%= 1;
 }
 
-fn endTurn(self: *Controller, outcome: *const core.Session.Outcome, last_join: ?Turns.Join) !void {
+fn endTurn(self: *Controller, outcome: *const core.Session.Outcome, turn: *const Work.Turn) !void {
     self.turns.end(self.surface.transcript.entries().len);
     self.dropOffer();
     try self.refreshBranch();
@@ -1584,10 +1609,10 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome, last_join: ?
     switch (outcome.*) {
         .stopped, .exhausted => {},
         .canceled => if (turns[turns.len - 1].prompt != null) {
-            self.offer = .{ .removal = last_join };
+            self.offer = .{ .removal = turn.last_join };
         },
         .failed => |*failure| {
-            try self.offerRetry(failure);
+            if (turn.context != .handoff) try self.offerRetry(failure);
             if (failure.reason == .unauthorized) {
                 const account = self.choice.account orelse return;
                 const target: accounts.Registry.Target = .{
@@ -1598,10 +1623,12 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome, last_join: ?
                     .credential_reloaded = .{
                         .account = account,
                         .server = nameText(&target.server),
-                        .next = if (self.choice.model != null)
-                            .retry_turn
+                        .next = if (self.choice.model == null)
+                            .{ .step = self.stepOf(&target) }
+                        else if (turn.context == .handoff)
+                            .send_message
                         else
-                            .{ .step = self.stepOf(&target) },
+                            .retry_turn,
                     },
                 });
             }
@@ -2025,6 +2052,7 @@ fn execute(self: *Controller, value: *const Command) !void {
             .retry,
             .remove_last_prompt,
             .rewind,
+            .resolve_context,
             .stop_command,
             .dismiss_offer,
             .dismiss_notice,
@@ -2058,6 +2086,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .remove_last_prompt,
         .rewind,
         .cancel,
+        .resolve_context,
         .stop_command,
         .dismiss_offer,
         .report_session_file,
@@ -2084,6 +2113,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .remove_last_prompt => |id| try self.removeLastPrompt(id),
         .rewind => |id| try self.rewindTo(id),
         .cancel => |id| try self.cancelWork(id),
+        .resolve_context => |resolution| try self.resolveContext(resolution),
         .stop_command => |stop| self.stopCommand(stop),
         .report_session_file => {
             if (self.refuseBusy()) return;
@@ -2427,6 +2457,12 @@ fn closeInterruptedTurn(self: *Controller, content: *const SessionFile.Content) 
     transcript.closeWork(&.{ .time_ms = content.awake_ms, .status = .failed });
     self.turns.end(transcript.entries().len);
     self.dropOffer();
+    const interrupted = content.turns[content.turns.len - 1];
+    for (content.records[interrupted.range.start..]) |*record| {
+        if (record.source != .user_note) continue;
+        const note = record.source.user_note;
+        if (note == .context and note.context == .handoff) return;
+    }
     try self.offerRetry(&failure);
 }
 
@@ -2612,6 +2648,7 @@ test "controllers own frontend text and compose it with shared instructions and 
     try rig.init(&.{
         .frontend = .{
             .instructions = frontend_instructions,
+            .context_warning = core.testing.contextWarning,
             .reference = frontend_reference,
         },
         .replies = &.{
@@ -4272,6 +4309,202 @@ test "only an isolated run skips discovery and omits paths but keeps the date an
     }
 }
 
+test "a critical run sends one warning and continues to run tools without a pause" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .startup = .{ .run = .{
+            .model = "openai/gpt-5.6-sol",
+            .effort = .high,
+            .prompt = "Task.",
+        } },
+        .replies = &.{
+            .{ .body = testing.callStream("describe_drinky", 184_000) },
+            .{ .body = testing.callStream("write", 199_000) },
+            .{ .body = providers.testing.reply_stream },
+        },
+    });
+    defer rig.deinit();
+    const ended = try rig.turnEnd();
+    defer ended.outcome.deinit(std.testing.allocator);
+    defer std.testing.allocator.free(ended.answer);
+    try std.testing.expect(ended.outcome == .stopped);
+    try std.testing.expectEqualStrings("done", ended.answer);
+    try expectRequest(&rig, 1, "Remaining: 16000");
+    const last = rig.transport.requests.items[2];
+    try std.testing.expectEqual(1, std.mem.count(u8, last, "Remaining:"));
+    try std.testing.expectEqual(2, std.mem.count(u8, last, "\"type\":\"function_call_output\""));
+}
+
+fn awaitContextPause(rig: *testing.Rig) !u64 {
+    for (0..64) |_| {
+        const event = try rig.next();
+        defer event.deinit(std.testing.allocator);
+        if (event == .turn_ended) break;
+        if (event != .state or event.state.work != .turn) continue;
+        const turn = event.state.work.turn;
+        if (turn.context_paused) return turn.operation;
+    }
+    return error.TestExpectedContextPause;
+}
+
+test "a handoff discards both sets of calls even if the model requests more tools" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = testing.callStream("write", 184_000) },
+        .{ .body = testing.callStream("write", 199_999) },
+        .{ .body = providers.testing.reply_stream },
+    } });
+    defer rig.deinit();
+    const id = rig.send(&.{ .send_message = "Fix it." }).operation.?;
+    const handoff: Command = .{ .resolve_context = .{ .operation = id, .decision = .handoff } };
+    try expectRefusal(rig.send(&handoff), .stale);
+    try std.testing.expectEqual(id, try awaitContextPause(&rig));
+    const paused = try rig.snapshot();
+    defer paused.deinit(gpa);
+    try std.testing.expect(paused.state.work.turn.context_paused);
+    try expectRefusal(rig.send(&.{ .resolve_context = .{
+        .operation = id + 1,
+        .decision = .proceed,
+    } }), .stale);
+    try std.testing.expect(sendWaiting(&rig, id, "Keep this.").accepted());
+    try std.testing.expect(rig.send(&handoff).accepted());
+    try expectRefusal(rig.send(&handoff), .stale);
+    try rig.expectTurn(.failed);
+    const returned = try rig.eventOf(.messages_returned);
+    defer returned.deinit(gpa);
+    try std.testing.expectEqualStrings("Keep this.", returned.messages_returned[0]);
+    const failed = try rig.snapshot();
+    defer failed.deinit(gpa);
+    try std.testing.expect(failed.state.work == .idle and failed.state.offer == .none);
+    try std.testing.expectEqual(0, failed.live.calls.len);
+    try std.testing.expect(!rig.controller.listTurns()[0].drops_mutating_turn);
+    try std.testing.expectEqual(2, rig.transport.requests.items.len);
+    try expectRequest(&rig, 1, "self-contained handoff addressed to the next agent");
+    try expectRequest(&rig, 1, "\"name\":\"write\"");
+    try std.testing.expect(std.mem.find(u8, rig.transport.requests.items[1], "Keep this.") == null);
+    try std.testing.expect(rig.send(&.{ .send_message = "Follow up." }).accepted());
+    try rig.expectTurn(.stopped);
+    try expectRequest(&rig, 2, "Fix it.");
+    try expectRequest(&rig, 2, "Follow up.");
+    try std.testing.expect(std.mem.find(u8, rig.transport.requests.items[2], "call_1") == null);
+}
+
+test "a resume keeps context notes but a new turn still pauses and can be canceled" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{
+            .{ .body = testing.callStream("read", 190_000) },
+            .{ .body = providers.testing.replyStream("Next steps.") },
+            .{ .body = testing.callStream("write", 199_000) },
+        },
+    });
+    defer rig.deinit();
+    _ = rig.send(&.{ .send_message = "Review." });
+    const id = try awaitContextPause(&rig);
+    try std.testing.expect(rig.send(&.{ .resolve_context = .{
+        .operation = id,
+        .decision = .handoff,
+    } }).accepted());
+    try rig.expectTurn(.stopped);
+    const path = try gpa.dupe(u8, rig.controller.resumeFile().?);
+    defer gpa.free(path);
+    try rig.restart(.{ .@"resume" = path });
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.resumed and resumed.state.work == .idle);
+    try std.testing.expectEqual(10_000, resumed.records[1].content.user_note.context.warning);
+    try std.testing.expect(resumed.records[2].content.user_note.context == .handoff);
+    _ = rig.send(&.{ .send_message = "Go on." });
+    const next = try awaitContextPause(&rig);
+    try std.testing.expect(rig.send(&.{ .cancel = next }).accepted());
+    try expectRefusal(rig.send(&.{ .resolve_context = .{
+        .operation = next,
+        .decision = .proceed,
+    } }), .stale);
+    try rig.expectTurn(.canceled);
+    try expectRequest(&rig, 2, "Next steps.");
+    const canceled = try rig.snapshot();
+    defer canceled.deinit(gpa);
+    try std.testing.expect(!canceled.state.offer.removal.mutated);
+    try std.testing.expectEqual(3, rig.transport.requests.items.len);
+}
+
+test "a restart cannot replay an interrupted handoff as a turn with tools" {
+    const gpa = std.testing.allocator;
+    var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = testing.config_resume,
+        .saving = .resumable,
+        .replies = &.{
+            .{ .body = providers.testing.replyStream("First answer.") },
+            .{ .body = testing.callStream("write", 190_000) },
+            .{ .stall = &stall },
+            .{ .body = testing.callStream("write", 191_000) },
+            .{ .body = providers.testing.reply_stream },
+        },
+    });
+    defer rig.deinit();
+    _ = rig.send(&.{ .send_message = "Start." });
+    try rig.expectTurn(.stopped);
+    _ = rig.send(&.{ .send_message = "Review." });
+    const id = try awaitContextPause(&rig);
+    try std.testing.expect(rig.send(&.{ .resolve_context = .{
+        .operation = id,
+        .decision = .handoff,
+    } }).accepted());
+    try stall.reached.wait(std.testing.io);
+    const active = try rig.snapshot();
+    defer active.deinit(gpa);
+    try std.testing.expect(active.records[4].content.user_note.context == .handoff);
+    const path = try gpa.dupe(u8, rig.controller.resumeFile().?);
+    defer gpa.free(path);
+    try rig.restart(.{ .@"resume" = path });
+    try std.testing.expect(stall.canceled);
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.resumed and resumed.state.work == .idle);
+    try std.testing.expect(testing.eventOf(resumed.records, .request_failed) != null);
+    try std.testing.expect(resumed.state.offer == .none);
+    try expectRefusal(rig.send(&.retry), .stale);
+    try std.testing.expect(rig.send(&.{ .send_message = "Implement." }).accepted());
+    const next = try awaitContextPause(&rig);
+    const follow_up = rig.transport.requests.items[3];
+    const prompt = std.mem.find(u8, follow_up, "Implement.") orelse return error.MissingPrompt;
+    try testing.expectContains(follow_up[prompt..], "Remaining: 10000");
+    try std.testing.expect(rig.send(&.{ .resolve_context = .{
+        .operation = next,
+        .decision = .proceed,
+    } }).accepted());
+    try rig.expectTurn(.stopped);
+    try expectRequest(&rig, 4, "\"type\":\"function_call_output\"");
+}
+
+test "a failed handoff returns to the editor without a retry or a second pause" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = testing.callStream("describe_drinky", 190_000) },
+        .{ .status = .internal_server_error, .body = "down" },
+    } });
+    defer rig.deinit();
+    _ = rig.send(&.{ .send_message = "Task." });
+    const id = try awaitContextPause(&rig);
+    try std.testing.expect(rig.send(&.{ .resolve_context = .{
+        .operation = id,
+        .decision = .handoff,
+    } }).accepted());
+    try rig.expectTurn(.failed);
+    const ended = try rig.snapshot();
+    defer ended.deinit(std.testing.allocator);
+    try std.testing.expect(ended.state.work == .idle and ended.state.offer == .none);
+    try std.testing.expectEqual(2, rig.transport.requests.items.len);
+    try std.testing.expect(testing.eventOf(ended.records, .request_failed) != null);
+}
+
 test "a run accepts only a cancel and a snapshot" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
@@ -4865,6 +5098,7 @@ fn checkSessionInitialization(gpa: std.mem.Allocator, directory: []const u8) !vo
         .environment = &environment,
         .frontend = .{
             .instructions = "Use the client.",
+            .context_warning = core.testing.contextWarning,
             .reference = "## Client\n\nClient facts.",
         },
         .sink = listener.sink(),

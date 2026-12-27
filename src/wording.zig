@@ -21,6 +21,19 @@ const servers_key = application.support.config.keyPath("servers");
 const credential_reloaded = "Drinky reloaded the credential that another Drinky instance " ++
     "saved. ";
 
+pub fn contextWarning(remaining: u64, buffer: *[80]u8) []const u8 {
+    if (remaining < 1000) {
+        const phrase = if (remaining == 1) "token remains" else "tokens remain";
+        return std.mem.print(buffer, "Approximately {d} {s} in the context window.", .{
+            remaining, phrase,
+        }) catch unreachable;
+    }
+    const format_text = "Approximately {d},{d:0>3} tokens remain in the context window.";
+    return std.mem.print(buffer, format_text, .{
+        @divFloor(remaining, 1000), @mod(remaining, 1000),
+    }) catch unreachable;
+}
+
 pub fn event(
     gpa: std.mem.Allocator,
     value: *const application.Record.Event,
@@ -130,6 +143,7 @@ fn prerequisite(
         .rewind,
         .cancel,
         .stop_command,
+        .resolve_context,
         .dismiss_offer,
         .dismiss_notice,
         .refresh_project,
@@ -429,6 +443,7 @@ fn writeEvent(
             try writer.writeAll(credential_reloaded);
             switch (reload.next) {
                 .retry_turn => try writer.writeAll("Try the turn again."),
+                .send_message => try writer.writeAll("Send a new message."),
                 .step => |step| try writeStep(writer, &.{
                     .account = reload.account,
                     .server = reload.server,

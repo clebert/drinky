@@ -11,7 +11,7 @@ pub const context_label = "Context: ";
 const percent_warning: f64 = 75;
 const percent_error: f64 = 90;
 
-pub fn pressure(used_percent: f64) ?role.Name {
+pub fn quotaPressure(used_percent: f64) ?role.Name {
     if (used_percent >= percent_error) return .@"error";
     if (used_percent >= percent_warning) return .warning;
     return null;
@@ -41,8 +41,8 @@ pub fn writeContext(writer: *std.Io.Writer, options: *const struct {
         try writeTokens(writer, window);
         try writer.writeByte(')');
     }
-    const name = pressure(shown) orelse return null;
-    return .{ .start = start, .role = name };
+    const pressure = options.context.pressure() orelse return null;
+    return .{ .start = start, .role = if (pressure.critical) .@"error" else .warning };
 }
 
 fn writeTokens(writer: *std.Io.Writer, count: u64) std.Io.Writer.Error!void {

@@ -36,6 +36,7 @@ pub const Options = struct {
 pub const Frontend = struct {
     instructions: []const u8,
     reference: []const u8,
+    context_warning: @FieldType(core.Session.Options, "context_warning"),
 };
 
 pub const Loaded = struct {
@@ -71,7 +72,11 @@ pub fn init(self: *Harness, gpa: std.mem.Allocator, io: std.Io, options: *const 
     self.directories = options.directories;
     self.environ = options.environ;
     self.surface = options.surface;
-    self.frontend = .{ .instructions = instructions, .reference = frontend_reference };
+    self.frontend = .{
+        .instructions = instructions,
+        .reference = frontend_reference,
+        .context_warning = options.frontend.context_warning,
+    };
     self.executable = executable;
     self.skill_guard = .{ .working_directory = options.directories.working_directory };
     self.tool_registry = .{
@@ -113,6 +118,11 @@ pub fn session(
         .sink = sink,
         .runner = self.tool_registry.runner(),
         .tools = self.tool_registry.offered(),
+        .handoff_request = "Write a self-contained handoff addressed to the next agent. " ++
+            "Include the original goal, user decisions, constraints, completed work, " ++
+            "relevant files, verification results, outstanding questions and next steps. " ++
+            "Reply with the handoff only. Do not call tools.",
+        .context_warning = self.frontend.context_warning,
     });
 }
 

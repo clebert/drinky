@@ -12,20 +12,25 @@ const Surface = @import("Surface.zig");
 
 pub const frontend_default: @FieldType(Controller.Options, "frontend") = .{
     .instructions = "Use the client interface.",
+    .context_warning = core.testing.contextWarning,
     .reference = "## Client interface\n\nClient reference facts.",
 };
 
-pub const write_call_stream =
-    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
-    "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
-    "\"name\":\"write\",\"arguments\":\"{}\"}}\n\n" ++
-    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+pub const write_call_stream = callStream("write", null);
+pub const describe_call_stream = callStream("describe_drinky", null);
 
-pub const describe_call_stream =
-    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
-    "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
-    "\"name\":\"describe_drinky\",\"arguments\":\"{}\"}}\n\n" ++
-    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+pub fn callStream(comptime name: []const u8, comptime used: ?u64) []const u8 {
+    const usage = if (used) |tokens|
+        ",\"usage\":{\"input_tokens\":" ++ std.fmt.comptimePrint("{d}", .{tokens}) ++
+            ",\"output_tokens\":0}"
+    else
+        "";
+    return "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
+        "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
+        "\"name\":\"" ++ name ++ "\",\"arguments\":\"{}\"}}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"" ++
+        usage ++ "}}\n\n";
+}
 
 pub const expired_plan_store =
     "{\"openai-codex\":{\"access\":\"access-first\",\"refresh\":\"refresh-first\"," ++

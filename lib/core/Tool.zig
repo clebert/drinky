@@ -289,6 +289,20 @@ pub const Progress = union(enum) {
     pub const Context = struct {
         tokens: ?u64,
         window: ?u64,
+
+        pub const Pressure = struct { remaining: u64, critical: bool };
+
+        pub fn pressure(self: *const Context) ?Pressure {
+            const used = self.tokens orelse return null;
+            const window = self.window orelse return null;
+            if (window == 0) return null;
+            const remaining = window -| used;
+            if (remaining > @min(48_000, @divFloor(window, 4))) return null;
+            return .{
+                .remaining = remaining,
+                .critical = remaining <= @min(16_000, @divFloor(window, 8)),
+            };
+        }
     };
 
     pub const Phase = union(enum) {
@@ -455,6 +469,34 @@ pub fn executionOf(tools: []const Tool, name: []const u8) Execution {
         if (std.mem.eql(u8, tool.name, name)) return tool.execution;
     }
     return .read_only;
+}
+
+test "context pressure uses remaining tokens and the smaller limit at each boundary" {
+    for ([_]Progress.Context{
+        .{ .tokens = null, .window = 80_000 },
+        .{ .tokens = 80_000, .window = null },
+        .{ .tokens = 80_000, .window = 0 },
+        .{ .tokens = 60_000, .window = 80_001 },
+        .{ .tokens = 351_999, .window = 400_000 },
+    }) |context| try std.testing.expectEqual(null, context.pressure());
+
+    const cases = [_]struct { u64, u64, u64, bool }{
+        .{ 80_001, 60_001, 20_000, false },
+        .{ 80_001, 70_000, 10_001, false },
+        .{ 80_001, 70_001, 10_000, true },
+        .{ 160_000, 120_000, 40_000, false },
+        .{ 160_000, 144_000, 16_000, true },
+        .{ 400_000, 352_000, 48_000, false },
+        .{ 400_000, 383_999, 16_001, false },
+        .{ 400_000, 384_000, 16_000, true },
+        .{ 400_000, 410_000, 0, true },
+    };
+    for (cases) |case| {
+        const context: Progress.Context = .{ .window = case[0], .tokens = case[1] };
+        const pressure = context.pressure().?;
+        try std.testing.expectEqual(case[2], pressure.remaining);
+        try std.testing.expectEqual(case[3], pressure.critical);
+    }
 }
 
 test "an output fails on a failure condition and not on a note" {

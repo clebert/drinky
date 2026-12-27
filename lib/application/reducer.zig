@@ -65,7 +65,7 @@ pub fn apply(
             turn.releaseBlocks(self.gpa, 0);
         },
         .tail_discarded => |count| try discardTail(self, turn, count),
-        .checkpoint, .usage, .quota, .credits, .context => {},
+        .checkpoint, .usage, .quota, .credits, .context, .context_paused => {},
         .model_served => |served| try recordServed(self, turn, &served, time),
         .attempt_failed => |*attempt| {
             finishThinking(self);
@@ -81,10 +81,18 @@ pub fn apply(
             );
             self.transcript.closeWork(&.{ .time_ms = time.awake_ms, .status = status });
         },
-        .skill_loaded => |*loaded| {
+        .skill_loaded, .context_note => {
+            const note: Record.Note = if (event.* == .skill_loaded)
+                .{ .skill = event.skill_loaded }
+            else
+                .{ .context = event.context_note };
+            if (note == .context and note.context == .handoff) {
+                self.transcript.retained -= turn.thinking_discarded.items.len;
+                turn.clearDiscardedThinking(self.gpa);
+            }
             finishThinking(self);
             self.transcript.endMessage();
-            try self.transcript.append(&.{ .user_note = .{ .skill = loaded.* } }, .{});
+            try self.transcript.append(&.{ .user_note = note }, .{});
             self.transcript.closeWork(&.{ .time_ms = time.awake_ms, .status = .complete });
         },
         .message_joined => |text| {
@@ -502,6 +510,33 @@ test "the answer and one model substitution survive a discard of trailing thinki
     try std.testing.expectEqualDeep(Record.Event{
         .model_substituted = .{ .requested = "a", .served = "b" },
     }, entries[2].record.content.event);
+}
+
+test "a failed handoff does not restore thinking from the discarded tool request" {
+    var reduction: testing.Reduction = undefined;
+    reduction.init(std.testing.allocator, .{ .effort = .high });
+    defer reduction.deinit();
+    try reduction.start("prompt");
+    const events = [_]core.Session.Event{
+        .reasoning_started,
+        .{ .reasoning = "Plan the call." },
+        .{ .tool_call_started = "write" },
+        .context_paused,
+        .{ .tail_discarded = 2 },
+        .{ .context_note = .handoff },
+        .text_started,
+        .{ .text = "Partial handoff." },
+        .reasoning_started,
+        .{ .reasoning = "Next step." },
+        .{ .tail_discarded = 1 },
+        .committed,
+        .{ .turn_ended = .{ .failed = .{ .reason = .network } } },
+    };
+    for (&events) |*event| _ = try reduction.apply(event, .{ .awake_ms = 1, .boot_ms = 1 });
+    const entries = reduction.surface.transcript.entries();
+    try std.testing.expectEqual(5, entries.len);
+    try std.testing.expectEqualStrings("Partial handoff.", entries[2].record.content.model.items);
+    try std.testing.expectEqualStrings("Next step.", entries[3].record.content.thinking.items);
 }
 
 test "a turn reduction frees each partial allocation" {

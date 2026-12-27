@@ -374,7 +374,7 @@ fn writeQuotaWindow(
         try writeWait(&line.out, seconds);
         try line.out.writeByte(')');
     }
-    if (gauge.pressure(used)) |name| line.mark(value_start, name);
+    if (gauge.quotaPressure(used)) |name| line.mark(value_start, name);
 }
 
 fn waitSeconds(reset_seconds: ?u64, age_ms: i64) ?u64 {
@@ -661,7 +661,7 @@ test "the context gauge survives every width" {
 test "a gauge takes a color when it fills past its threshold" {
     const gpa = std.testing.allocator;
     var info = test_info;
-    info.context_tokens = 750_000;
+    info.context_tokens = 952_000;
     info.quota = .{ .windows = .{
         .primary = .{ .used_percent = 90, .window_minutes = 300 },
         .secondary = .{ .used_percent = 74, .window_minutes = 10080 },
@@ -674,7 +674,7 @@ test "a gauge takes a color when it fills past its threshold" {
     const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         comptime "Context: " ++ attribute.sequence(.reset) ++ role.sequence(.warning) ++
-            "75% (750k/1.0M)" ++ role.sequence(.muted),
+            "95% (952k/1.0M)" ++ role.sequence(.muted),
         comptime "5h: " ++ attribute.sequence(.reset) ++ role.sequence(.@"error") ++
             "90%" ++ role.sequence(.muted),
     });
@@ -685,10 +685,10 @@ test "a gauge takes a color when it fills past its threshold" {
     });
 }
 
-test "the color follows the share that the line prints" {
+test "context uses exact tokens and quota uses the rounded share" {
     const gpa = std.testing.allocator;
     var info = test_info;
-    info.context_tokens = 746_000;
+    info.context_tokens = 951_999;
     info.quota = .{ .windows = .{
         .primary = .{ .used_percent = 89.6, .window_minutes = 300 },
         .secondary = null,
@@ -700,7 +700,7 @@ test "the color follows the share that the line prints" {
 
     const painted = try rig.painted();
     try testing.expectShows(painted, &.{
-        comptime "Context: " ++ attribute.sequence(.reset) ++ role.sequence(.warning) ++ "75%",
+        "Context: 95% (952k/1.0M)",
         comptime "5h: " ++ attribute.sequence(.reset) ++ role.sequence(.@"error") ++ "90%",
     });
 }
@@ -729,7 +729,7 @@ test "the model value and the effort level leave the faint intensity" {
 test "a cut keeps the color it lands in and drops the color it takes away" {
     const gpa = std.testing.allocator;
     var info = test_info;
-    info.context_tokens = 950_000;
+    info.context_tokens = 984_000;
     const label_columns = terminal.width.ofText(gauge.context_label);
     var rig: testing.Rig = undefined;
     rig.init(gpa);

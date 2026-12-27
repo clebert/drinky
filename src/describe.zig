@@ -97,8 +97,14 @@ const keys_tail =
     \\- Enter during a turn sends a waiting message. The turn adds it to the conversation when it
     \\  continues after tool calls or a loaded skill. A waiting message that did not join returns
     \\  to the editor at the end of the turn or at a cancel. Ctrl+N returns it at once.
-    \\- After a failed turn, Ctrl+N sends the conversation again. When the conversation ends with
-    \\  model text, the request also asks the model to continue from the committed work.
+    \\- When little context remains, Drinky sends the model the last known remaining token count.
+    \\  An interactive turn can pause before tool calls. Ctrl+R runs the calls and prevents another
+    \\  context pause in this turn. Ctrl+T drops the pending calls and requests a handoff to the
+    \\  next agent. Drinky runs no tools for that reply. The conversation stays. Esc cancels the
+    \\  turn. The context can overflow before the pause or during the handoff.
+    \\- After a failed turn, Ctrl+N sends the conversation again, except after a failed handoff.
+    \\  When the conversation ends with model text, the request also asks the model to continue
+    \\  from the committed work.
     \\- After a canceled turn, Ctrl+N returns the last message that joined the turn to the editor.
     \\  If no message joined, Ctrl+N returns the original prompt. Drinky removes that prompt or
     \\  message and the rest of the turn from the conversation. Earlier work and tool changes stay.
@@ -260,7 +266,8 @@ const program_resume_section = std.fmt.comptimePrint(
     \\  of the terminal keeps the command.
     \\- A resume returns the conversation, the waiting messages, and the last saved draft. Drinky
     \\  saves the draft after a pause in typing, and not during a sign-in.
-    \\- A turn that the restart stopped ends as a failed turn, so Ctrl+N continues the work.
+    \\- A turn that the restart stopped ends as a failed turn. Ctrl+N continues the work unless
+    \\  the restart stopped a handoff.
     \\  A tool call can change files before Drinky saves its result. Drinky warns before a rewind
     \\  that drops a call with possible file changes.
     \\

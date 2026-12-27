@@ -368,6 +368,10 @@ pub const StepClock = struct {
     }
 };
 
+pub fn contextWarning(remaining: u64, buffer: *[80]u8) []const u8 {
+    return std.mem.print(buffer, "Remaining: {d}", .{remaining}) catch unreachable;
+}
+
 pub const Harness = struct {
     gpa: std.mem.Allocator,
     provider: FakeProvider,
@@ -401,6 +405,8 @@ pub const Harness = struct {
             .sink = self.recorder.sink(),
             .runner = self.runner.runner(),
             .tools = options.offered,
+            .handoff_request = "Handoff.",
+            .context_warning = contextWarning,
         });
         if (options.restored) |durable| try self.session.restore(durable);
         try self.session.start();
@@ -631,6 +637,11 @@ fn writeEvent(writer: *std.Io.Writer, event: *const Session.Event) std.Io.Writer
             try writer.print("context:{d}", .{tokens})
         else
             try writer.writeAll("context:none"),
+        .context_paused => try writer.writeAll("context_paused"),
+        .context_note => |note| switch (note) {
+            .warning => |count| try writer.print("context_warning:{d}", .{count}),
+            .handoff => try writer.writeAll("handoff"),
+        },
         .model_served => |served| try writer.print("model_served:{s}>{s}", .{
             served.requested,
             served.served,

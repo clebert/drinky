@@ -38,6 +38,7 @@ pub const Source = union(Kind) {
 
 pub const Note = union(enum) {
     skill: core.Session.Event.SkillLoaded,
+    context: core.Session.ContextNote,
     retry,
 };
 
@@ -235,7 +236,7 @@ pub const Event = union(enum) {
         server: ?[]const u8 = null,
         next: Next,
 
-        pub const Next = union(enum) { retry_turn, step: Step };
+        pub const Next = union(enum) { retry_turn, send_message, step: Step };
     };
     pub const Fetch = struct {
         account: usize,
@@ -483,7 +484,7 @@ fn dupeNote(gpa: std.mem.Allocator, note: *const Note) error{OutOfMemory}!Note {
             errdefer gpa.free(name);
             break :skill .{ .skill = .{ .name = name, .source = try gpa.dupe(u8, skill.source) } };
         },
-        .retry => .retry,
+        .retry, .context => note.*,
     };
 }
 
@@ -524,7 +525,7 @@ pub fn deinit(self: *Record, gpa: std.mem.Allocator) void {
                 gpa.free(skill.name);
                 gpa.free(skill.source);
             },
-            .retry => {},
+            .retry, .context => {},
         },
         .tool_result => |*result| {
             gpa.free(result.name);
