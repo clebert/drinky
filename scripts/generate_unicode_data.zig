@@ -109,14 +109,7 @@ pub fn main(init: std.process.Init) !void {
     const classes = try arena.alloc(Class, codepoint_max + 1);
     @memset(classes, .other);
     assignGraphemeBreak(grapheme_break, classes);
-    const pictographic = try arena.alloc(bool, codepoint_max + 1);
-    @memset(pictographic, false);
-    mark(emoji, &.{"Extended_Pictographic"}, pictographic);
-    for (0..codepoint_max + 1) |codepoint| {
-        if (pictographic[codepoint] and classes[codepoint] == .other) {
-            classes[codepoint] = .extended_pictographic;
-        }
-    }
+    assignExtendedPictographic(emoji, classes);
     assignIndicConjunct(derived, classes);
     const class_ranges = try coalesceClasses(arena, classes);
 
@@ -208,6 +201,16 @@ fn graphemeBreakClass(value: []const u8) ?Class {
         if (std.mem.eql(u8, value, entry[0])) return entry[1];
     }
     return null;
+}
+
+fn assignExtendedPictographic(text: []const u8, classes: []Class) void {
+    var records: Records = .init(text);
+    while (records.next()) |record| {
+        if (!std.mem.eql(u8, record.fields[0], "Extended_Pictographic")) continue;
+        for (record.first..record.last + 1) |codepoint| {
+            if (classes[codepoint] == .other) classes[codepoint] = .extended_pictographic;
+        }
+    }
 }
 
 fn assignIndicConjunct(text: []const u8, classes: []Class) void {
