@@ -412,36 +412,26 @@ fn decode(
     const self: *Messages = @ptrCast(@alignCast(ptr));
     const object = (try json.parseObject(arena, payload)) orelse return .ignored;
     const kind = json.string(object.getPtr("type")) orelse return .ignored;
+    const message_start = std.mem.eql(u8, kind, "message_start");
+    const block_event = std.mem.cutPrefix(u8, kind, "content_block_");
 
-    if (std.mem.eql(u8, kind, "ping")) return .ignored;
     if (std.mem.eql(u8, kind, "error")) {
         try events.append(arena, .{ .failed = .{
             .reason = errorReason(object) orelse .invalid_request,
             .message = errorMessage(object) orelse "",
         } });
-        return .progress;
-    }
-    if (std.mem.eql(u8, kind, "message_delta")) {
+    } else if (std.mem.eql(u8, kind, "message_delta")) {
         if (json.object(object.getPtr("usage"))) |usage| {
             mergeUsage(&self.reply.usage, usage);
             try events.append(arena, .{ .usage = self.reply.usage });
         }
         if (messageDeltaStopReason(object)) |reason| self.stop_reason = foldStop(reason);
-        return .progress;
-    }
-    if (std.mem.eql(u8, kind, "message_stop")) {
+    } else if (std.mem.eql(u8, kind, "message_stop")) {
         if (self.open_block != null) self.reply.reject(.invalid);
         try self.stop(arena, events);
-        return .progress;
-    }
-
-    const content = std.mem.eql(u8, kind, "message_start") or
-        std.mem.startsWith(u8, kind, "content_block_");
-    if (content and self.stop_reason != .none) {
+    } else if (self.stop_reason != .none and (message_start or block_event != null)) {
         self.reply.reject(.invalid);
-        return .progress;
-    }
-    if (std.mem.eql(u8, kind, "message_start")) {
+    } else if (message_start) {
         if (json.object(object.getPtr("message"))) |message| {
             if (json.object(message.getPtr("usage"))) |usage| {
                 mergeUsage(&self.reply.usage, usage);
@@ -451,21 +441,16 @@ fn decode(
                 try self.reply.serve(self.gpa, model_name);
             }
         }
-        return .progress;
-    }
-    if (std.mem.eql(u8, kind, "content_block_start")) {
-        try self.startBlock(arena, object, events);
-        return .progress;
-    }
-    if (std.mem.eql(u8, kind, "content_block_delta")) {
-        try self.appendBlockDelta(arena, object, events);
-        return .progress;
-    }
-    if (std.mem.eql(u8, kind, "content_block_stop")) {
-        try self.stopBlock(arena, object, events);
-        return .progress;
-    }
-    return if (std.mem.startsWith(u8, kind, "content_block_")) .progress else .ignored;
+    } else if (block_event) |action| {
+        if (std.mem.eql(u8, action, "start")) {
+            try self.startBlock(arena, object, events);
+        } else if (std.mem.eql(u8, action, "delta")) {
+            try self.appendBlockDelta(arena, object, events);
+        } else if (std.mem.eql(u8, action, "stop")) {
+            try self.stopBlock(arena, object, events);
+        }
+    } else return .ignored;
+    return .progress;
 }
 
 fn stop(
