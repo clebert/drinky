@@ -463,7 +463,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
                 var lines = table_rows.rows();
                 while (lines.next()) |row| {
                     emitter.source(blocks.offset(row));
-                    try paragraph(Emitter, emitter, columns, row);
+                    try paragraph(Emitter, emitter, columns, std.mem.trimEnd(u8, row, "\r"));
                 }
             },
             .heading => |heading| {
@@ -1358,6 +1358,23 @@ test "a table below its narrowest grid stays prose" {
     defer gpa.free(bytes);
     try testing.expectHides(bytes, &.{"┌"});
     try std.testing.expect(std.mem.findScalar(u8, bytes, '|') != null);
+}
+
+test "a narrow CRLF table renders like LF and keeps byte offsets" {
+    const lf = "|a|b|\n|-|-|\n|1|2345|\nend";
+    const crlf = "|a|b|\r\n|-|-|\r\n|1|2345|\r\nend";
+    const expected = [_][]const u8{ "|a|b|", "|-|-|", "|1|2345|", "end" };
+    for ([_][]const u8{ lf, crlf }) |text| {
+        try expectPlainRows(std.testing.allocator, text, 8, &expected);
+        try std.testing.expectEqual(expected.len, rows(text, 8));
+    }
+    for ([_]usize{ 0, 7, 14, 24 }, 0..) |offset, row| {
+        try std.testing.expectEqual(offset, sourceAtRow(crlf, &.{ .columns = 8, .row = row }));
+        try std.testing.expectEqual(row, rowAtSource(crlf, &.{
+            .columns = 8,
+            .source_offset = offset,
+        }));
+    }
 }
 
 test "a table appears only when its delimiter row is complete" {
