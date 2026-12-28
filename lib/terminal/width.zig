@@ -338,8 +338,9 @@ pub fn boundaryBefore(text: []const u8, offset: usize) usize {
 }
 
 pub fn boundaryAtOrAfter(text: []const u8, offset: usize) usize {
+    if (offset >= text.len) return text.len;
     var index: usize = 0;
-    while (index < offset and index < text.len) index = boundaryAfter(text, index);
+    while (index < offset) index = boundaryAfter(text, index);
     return index;
 }
 
