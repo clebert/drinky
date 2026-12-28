@@ -1252,13 +1252,9 @@ const test_options: Options = .{
     .endpoint = "https://api.x.ai/v1/responses",
 };
 
-fn proofItem(account: []const u8, stored: *const Stored) !core.Conversation.Item {
-    const payload = try std.json.Stringify.valueAlloc(std.testing.allocator, stored.*, .{});
+fn proofItem(account: []const u8, comptime stored: *const Stored) core.Conversation.Item {
+    const payload = comptime std.fmt.comptimePrint("{f}", .{std.json.fmt(stored.*, .{})});
     return .{ .reasoning = .{ .account = account, .payload = payload } };
-}
-
-fn freeProofs(items: []const core.Conversation.Item) void {
-    for (items) |item| if (item == .reasoning) std.testing.allocator.free(item.reasoning.payload);
 }
 
 const Rig = testing.DialectRig(Responses);
@@ -1440,24 +1436,20 @@ test "tool call arguments go out as a JSON string and a failed result takes the 
 
 test "the body replays only the complete proof of its own account" {
     const items = [_]core.Conversation.Item{
-        try proofItem("openai-codex", &.{
+        proofItem("openai-codex", &.{
             .id = "rs_1",
             .text = "weigh it",
             .encrypted_content = "enc",
         }),
-        try proofItem("openai", &.{
+        proofItem("openai", &.{
             .id = "rs_other",
             .text = "foreign",
             .encrypted_content = "other",
         }),
-        try proofItem("openai-codex", &.{ .id = "rs_2", .text = "no blob" }),
-        .{ .reasoning = .{
-            .account = "openai-codex",
-            .payload = try std.testing.allocator.dupe(u8, "not json"),
-        } },
+        proofItem("openai-codex", &.{ .id = "rs_2", .text = "no blob" }),
+        .{ .reasoning = .{ .account = "openai-codex", .payload = "not json" } },
         .{ .message = .{ .role = .assistant, .text = "done" } },
     };
-    defer freeProofs(&items);
     const parsed = try Rig.body(
         .{ .account = "openai-codex", .endpoint = "e" },
         &testRequest(&items, null),
@@ -1530,20 +1522,19 @@ test "the golden bytes keep the Responses wire shape stable" {
 
 test "a routed request requires its parameters and replays plain reasoning" {
     const items = [_]core.Conversation.Item{
-        try proofItem("openrouter", &.{
+        proofItem("openrouter", &.{
             .id = "rs_or",
             .text = "think",
             .encrypted_content = "enc",
             .raw_text = "raw reasoning",
         }),
-        try proofItem("deepseek", &.{
+        proofItem("deepseek", &.{
             .id = "rs_foreign",
             .text = "foreign summary",
             .raw_text = "foreign reasoning",
         }),
-        try proofItem("openrouter", &.{ .id = "rs_plain", .raw_text = "plain reasoning" }),
+        proofItem("openrouter", &.{ .id = "rs_plain", .raw_text = "plain reasoning" }),
     };
-    defer freeProofs(&items);
     var request = testRequest(&items, null);
     request.tools = &testing.tools;
     const parsed = try Rig.body(.{
@@ -2669,12 +2660,11 @@ const chatgpt_options: Options = .{
 
 test "ChatGPT replays calls from any account but only its own encrypted proofs" {
     const items = [_]core.Conversation.Item{
-        try proofItem("openai-codex", &.{ .id = "rs_old", .encrypted_content = "foreign" }),
+        proofItem("openai-codex", &.{ .id = "rs_old", .encrypted_content = "foreign" }),
         .{ .tool_call = .{ .id = "prior", .name = "read", .arguments = "{}" } },
         .{ .tool_result = .{ .call_id = "prior", .output = .{ .content = "old" } } },
-        try proofItem("openai-chatgpt", &.{ .id = "rs_new", .encrypted_content = "local" }),
+        proofItem("openai-chatgpt", &.{ .id = "rs_new", .encrypted_content = "local" }),
     };
-    defer freeProofs(&items);
     var request = testRequest(&items, null);
     request.tools = &testing.tools;
     const parsed = try Rig.body(chatgpt_options, &request);
