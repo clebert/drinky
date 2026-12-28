@@ -70,18 +70,6 @@ const Rejection = enum {
     unsupported,
     uncorrelated,
 
-    fn outranks(self: Rejection, other: Rejection) bool {
-        return self != .invalid and other == .invalid;
-    }
-
-    fn latch(self: Rejection, slot: *?Rejection) void {
-        const latched = slot.* orelse {
-            slot.* = self;
-            return;
-        };
-        if (self.outranks(latched)) slot.* = self;
-    }
-
     fn failure(self: Rejection) core.Provider.Failure {
         return switch (self) {
             .invalid => .{ .reason = .invalid_reply },
@@ -113,7 +101,7 @@ pub const Reply = struct {
     }
 
     pub fn reject(self: *Reply, rejection: Rejection) void {
-        rejection.latch(&self.rejection);
+        if (self.rejection == null or self.rejection == .invalid) self.rejection = rejection;
     }
 
     pub fn serve(self: *Reply, gpa: std.mem.Allocator, model: []const u8) error{OutOfMemory}!void {
