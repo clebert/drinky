@@ -7,6 +7,7 @@ const tools = @import("tools");
 const project = @import("project.zig");
 const Record = @import("Record.zig");
 const Reports = @import("Reports.zig");
+const SessionFile = @import("SessionFile.zig");
 const testing = @import("testing.zig");
 
 const shared_temporary_directory = "/tmp";
@@ -113,11 +114,13 @@ pub fn policy(
             &protected,
         ),
     };
+    const sessions = try SessionFile.directory(arena, home);
     return .{
         .sandbox = .{
             .directories = directories.items,
             .files = files.items,
             .protected = protected.items,
+            .run_files = SessionFile.runFiles(try physicalPath(arena, io, sessions)),
         },
         .reports = reports,
     };
@@ -379,6 +382,13 @@ test "the sandbox of a worktree holds its root, its Git directory, caches, and D
     try std.testing.expectEqual(expected_files.len, sandbox.files.len);
     for (expected_files, sandbox.files) |expected, file|
         try std.testing.expectEqualStrings(expected, file);
+    const runs = sandbox.run_files.?;
+    try std.testing.expectEqualStrings(try tree.path("home/.drinky/sessions"), runs.directory);
+    try std.testing.expectEqual(8, runs.id_bytes);
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{ ".json", ".json.lock", ".json.tmp" }),
+        runs.suffixes,
+    );
 }
 
 test "an empty TMPDIR adds no writable directory" {

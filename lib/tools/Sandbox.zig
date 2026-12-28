@@ -1,11 +1,41 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const core = @import("core");
 
 const Sandbox = @This();
 
 directories: []const []const u8,
 files: []const []const u8,
 protected: []const []const u8,
+run_files: ?RunFiles = null,
+
+pub const RunFiles = struct {
+    directory: []const u8,
+    id_bytes: usize,
+    suffixes: []const []const u8,
+
+    pub const environment = "DRINKY_RUN_ID";
+
+    fn availablePaths(
+        self: *const RunFiles,
+        arena: std.mem.Allocator,
+        io: std.Io,
+        id: []const u8,
+    ) error{ OutOfMemory, Canceled }!?[]const []const u8 {
+        const paths = try arena.alloc([]const u8, self.suffixes.len);
+        for (paths, self.suffixes) |*path, suffix| {
+            path.* = try arena.print("{s}/{s}{s}", .{ self.directory, id, suffix });
+            _ = std.Io.Dir.cwd().statFile(io, path.*, .{ .follow_symlinks = false }) catch |err|
+                switch (err) {
+                    error.FileNotFound => continue,
+                    error.Canceled => return error.Canceled,
+                    else => return null,
+                };
+            return null;
+        }
+        return paths;
+    }
+};
 
 pub const Access = enum { writable, outside, protected };
 
@@ -58,10 +88,13 @@ pub fn access(self: *const Sandbox, path: []const u8) Access {
 pub fn argv(
     self: *const Sandbox,
     arena: std.mem.Allocator,
+    io: std.Io,
     program: []const ?[*:0]const u8,
-) error{OutOfMemory}![:null]?[*:0]const u8 {
+    run_id: ?[]const u8,
+) error{ OutOfMemory, Canceled }![:null]?[*:0]const u8 {
+    const paths = if (run_id) |id| try self.run_files.?.availablePaths(arena, io, id) else null;
     var profile: std.Io.Writer.Allocating = .init(arena);
-    self.writeProfile(&profile.writer) catch return error.OutOfMemory;
+    self.writeProfile(&profile.writer, paths) catch return error.OutOfMemory;
     const text = try profile.toOwnedSliceSentinel(0);
     const wrapped = try arena.allocSentinel(?[*:0]const u8, program.len + 3, null);
     wrapped[0] = executable;
@@ -79,8 +112,20 @@ fn contains(options: *const struct { directory: []const u8, path: []const u8 }) 
     return std.mem.endsWith(u8, directory, "/") or path[directory.len] == '/';
 }
 
-fn writeProfile(self: *const Sandbox, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    try writer.writeAll("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n");
+fn writeProfile(
+    self: *const Sandbox,
+    writer: *std.Io.Writer,
+    run_paths: ?[]const []const u8,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("(version 1)\n(allow default)\n(deny file-write*)\n");
+    if (run_paths) |paths| {
+        try writer.writeAll("(allow file-write-create\n");
+        try writeFilter(writer, "literal", self.run_files.?.directory);
+        try writer.writeAll(")\n(allow file-write*\n");
+        for (paths) |path| try writeFilter(writer, "literal", path);
+        try writer.writeAll(")\n");
+    }
+    try writer.writeAll("(allow file-write*\n");
     for (devices) |device| try writeFilter(writer, "literal", device);
     for (device_patterns) |pattern| try writeFilter(writer, "regex", pattern);
     for (self.directories) |directory| try writeFilter(writer, "subpath", directory);
@@ -133,6 +178,77 @@ fn writeRegexQuoted(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Erro
     for (text) |byte| {
         if (std.mem.findScalar(u8, regex_special, byte) != null) try writer.writeAll("\\\\");
         try writeQuoted(writer, &.{byte});
+    }
+}
+
+test "only the subagent profile grants the named files and creation of their directory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkRunProfile,
+        .{root},
+    );
+}
+
+fn checkRunProfile(gpa: std.mem.Allocator, root: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const sandbox: Sandbox = .{
+        .directories = &.{},
+        .files = &.{},
+        .protected = &.{},
+        .run_files = .{
+            .directory = try allocator.print("{s}/a\"b/sessions", .{root}),
+            .id_bytes = 8,
+            .suffixes = &.{ ".json", ".json.lock", ".json.tmp" },
+        },
+    };
+    const bash = try sandbox.argv(allocator, io, &.{"bash"}, null);
+    try std.testing.expect(std.mem.find(u8, std.mem.span(bash[2].?), "sessions") == null);
+    const run = try sandbox.argv(allocator, io, &.{"drinky"}, "1234567890abcdef");
+    const profile = std.mem.span(run[2].?);
+    const directory = try allocator.print("{s}/a\\\"b/sessions", .{root});
+    try std.testing.expectEqual(4, std.mem.count(u8, profile, directory));
+    const create = try allocator.print(
+        "(allow file-write-create\n  (literal \"{s}\")\n)",
+        .{directory},
+    );
+    try std.testing.expect(std.mem.find(u8, profile, create) != null);
+    for ([_][]const u8{ ".json", ".json.lock", ".json.tmp" }) |suffix| {
+        const rule = try allocator.print(
+            "(literal \"{s}/1234567890abcdef{s}\")",
+            .{ directory, suffix },
+        );
+        try std.testing.expect(std.mem.find(u8, profile, rule) != null);
+    }
+}
+
+test "an occupied run path prevents all additional sandbox permissions" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    const suffixes = [_][]const u8{ ".json", ".json.lock", ".json.tmp" };
+    const sandbox: Sandbox = .{
+        .directories = &.{},
+        .files = &.{},
+        .protected = &.{},
+        .run_files = .{ .directory = root, .id_bytes = 8, .suffixes = &suffixes },
+    };
+    const id = "1234567890abcdef";
+    for (suffixes) |suffix| {
+        const path = try arena.allocator().print("{s}{s}", .{ id, suffix });
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "other" });
+        const run = try sandbox.argv(arena.allocator(), io, &.{"drinky"}, id);
+        try std.testing.expect(std.mem.find(u8, std.mem.span(run[2].?), root) == null);
+        try tmp.dir.deleteFile(io, path);
     }
 }
 

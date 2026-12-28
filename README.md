@@ -119,13 +119,15 @@ Rex functions below.
 
 With resume on, a conversation in Rex lives as long as its tab. Drinky keeps the open conversation
 in an owner-only file in `~/.drinky/sessions/`. By default, a quit deletes the file. A signal or the
-loss of the terminal keeps the file. A start without `--resume` deletes each file that is older than
-7 days. The `session.retention_days` config key sets that number of days.
+loss of the terminal keeps the file. A new interactive session or a standalone run deletes unused
+session files older than 7 days at startup. The `session.retention_days` config key sets that number
+of days.
 
 ## Sandbox and security
 
 On macOS, a sandbox lets the tools write only to the project, the temporary and cache directories,
-and the account and config files of Drinky. Reads and the network stay open. Linux has no sandbox.
+and the account and config files of Drinky. A subagent and its commands can also write the session
+files of that subagent. Reads and the network stay open. Linux has no sandbox.
 
 A build tool that writes to another directory, such as Cargo to `~/.cargo`, fails with
 `Operation not permitted`. Add each such directory to `~/.drinky/sandbox.json`, and then clear the

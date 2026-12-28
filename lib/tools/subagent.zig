@@ -10,6 +10,7 @@ const parse = @import("parse.zig");
 const process = @import("process.zig");
 const read = @import("read.zig");
 const ReportPipe = @import("ReportPipe.zig");
+const Sandbox = @import("Sandbox.zig");
 const testing = @import("testing.zig");
 
 const capture_bytes_max = 8 << 20;
@@ -316,17 +317,33 @@ fn spawnRun(
     const allocator = arena.allocator();
     const executable = try allocator.dupeSentinel(u8, context.host.executable.?, 0);
     const model = try allocator.dupeSentinel(u8, request.agent.model, 0);
-    const report = try allocator.printSentinel("{s}={d}", .{
+    var variables: std.ArrayList([:0]const u8) = .empty;
+    try variables.append(allocator, try allocator.printSentinel("{s}={d}", .{
         ReportPipe.environment,
         files.report.?,
-    }, 0);
-    const variables: []const [:0]const u8 = if (files.stop) |handle| &.{
-        report,
-        try allocator.printSentinel("{s}={d}", .{ process.stop_environment, handle }, 0),
-    } else &.{report};
+    }, 0));
+    if (files.stop) |handle| try variables.append(allocator, try allocator.printSentinel(
+        "{s}={d}",
+        .{ process.stop_environment, handle },
+        0,
+    ));
+    const run_files = if (context.host.sandbox) |sandbox| sandbox.run_files else null;
+    const run_id = if (run_files) |grant| id: {
+        const bytes = try allocator.alloc(u8, grant.id_bytes);
+        context.host.io.random(bytes);
+        const value = try allocator.print("{x}", .{bytes});
+        try variables.append(allocator, try allocator.printSentinel("{s}={s}", .{
+            Sandbox.RunFiles.environment, value,
+        }, 0));
+        break :id value;
+    } else null;
     const environ = try process.environ(allocator, context.host.environ, &.{
-        .set = variables,
-        .dropped = &.{ bash.marker_variable, process.stop_environment },
+        .set = variables.items,
+        .dropped = &.{
+            bash.marker_variable,
+            process.stop_environment,
+            Sandbox.RunFiles.environment,
+        },
     });
     const program = [_]?[*:0]const u8{
         executable.ptr,
@@ -341,6 +358,7 @@ fn spawnRun(
         .program = std.mem.sliceTo(&program, null),
         .environ = environ.ptr,
         .files = files.*,
+        .run_id = run_id,
     });
 }
 
@@ -763,6 +781,74 @@ test "a subagent without a description uses the session values and reports its p
             try std.testing.expectEqual(phase, std.meta.activeTag(subagent.phase));
         }
     }
+}
+
+test "a subagent gets a fresh file grant even when its host inherited a run id" {
+    if (!Sandbox.available) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\#!/bin/sh
+        \\set -e
+        \\cat >/dev/null
+        \\cd "${0%/*}"
+        \\test -d sessions || mkdir sessions
+        \\path="sessions/$DRINKY_RUN_ID.json"
+        \\: > "$path.lock"
+        \\echo saved > "$path.tmp"
+        \\mv "$path.tmp" "$path"
+        \\rm "$path.lock"
+        \\(echo other > sessions/0000000000000000.json) 2>/dev/null || :
+        \\printf '%s' "$DRINKY_RUN_ID"
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "drinky",
+        .data = script,
+        .flags = .{ .permissions = .executable_file },
+    });
+    const executable = try tmp.dir.realPathFileAlloc(io, "drinky", gpa);
+    defer gpa.free(executable);
+    const directory = try std.Io.Dir.path.join(gpa, &.{
+        std.Io.Dir.path.dirname(executable).?, "sessions",
+    });
+    defer gpa.free(directory);
+    const sandbox: Sandbox = .{
+        .directories = &.{},
+        .files = &.{},
+        .protected = &.{},
+        .run_files = .{
+            .directory = directory,
+            .id_bytes = 8,
+            .suffixes = &.{ ".json", ".json.lock", ".json.tmp" },
+        },
+    };
+    const inherited = [_:null]?[*:0]const u8{ "PATH=/bin:/usr/bin", "DRINKY_RUN_ID=old" };
+    const variables = Context.sessionVariables("openai/gpt-5.6-sol", .high);
+    const context: Context = .{
+        .gpa = gpa,
+        .host = .{
+            .io = io,
+            .executable = executable,
+            .environ = .{ .block = .{ .slice = &inherited } },
+            .sandbox = &sandbox,
+        },
+        .sink = testing.discard_sink,
+        .variables = &variables,
+    };
+    const result = try runReadOnly(&context, "{\"prompt\":\"Check.\"}");
+    defer result.deinit(gpa);
+    try testing.expectConditions(&result, &.{});
+    try std.testing.expectEqual(16, result.content.len);
+    const path = try gpa.print("sessions/{s}.json", .{result.content});
+    defer gpa.free(path);
+    try expectFile(&tmp, path, "saved\n");
+    if (!Sandbox.inherited()) try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(io, "sessions/0000000000000000.json", .{}),
+    );
 }
 
 fn expectFile(tmp: *std.testing.TmpDir, name: []const u8, expected: []const u8) !void {

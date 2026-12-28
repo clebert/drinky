@@ -3,6 +3,7 @@ const std = @import("std");
 
 const accounts = @import("accounts");
 const core = @import("core");
+const tools = @import("tools");
 
 const testing = @import("testing.zig");
 const Transcript = @import("Transcript.zig");
@@ -22,6 +23,7 @@ gpa: std.mem.Allocator,
 path: []u8,
 lock: std.Io.File,
 owned_lock_path: ?[]const u8,
+temporary: union(enum) { random, reserved, pending: std.Io.File } = .random,
 failed: bool = false,
 
 pub const Request = union(enum) { unresumable, resumable, @"resume": []const u8 };
@@ -65,9 +67,9 @@ pub const Loaded = union(enum) {
 };
 
 pub const OpenError = std.Io.Dir.CreateDirPathError || std.Io.Dir.StatFileError ||
-    error{OutOfMemory};
+    error{ OutOfMemory, InvalidRunId };
 pub const WriteError = std.Io.File.OpenError || std.Io.File.Writer.Error ||
-    std.Io.File.SyncError || std.Io.Dir.RenameError;
+    std.Io.File.SyncError || std.Io.Dir.RenameError || std.Io.Dir.StatFileError || RemoveError;
 pub const RemoveError = std.Io.Dir.DeleteFileError;
 
 pub const Disposal = enum { release, delete };
@@ -78,19 +80,55 @@ pub fn directory(gpa: std.mem.Allocator, home: []const u8) error{OutOfMemory}![]
     return std.Io.Dir.path.join(gpa, &.{ home, ".drinky", "sessions" });
 }
 
-fn randomName(io: std.Io) [2 * id_bytes + name_suffix.len]u8 {
+pub fn randomId(io: std.Io) [2 * id_bytes]u8 {
     var id: [id_bytes]u8 = undefined;
     io.random(&id);
-    return std.fmt.bytesToHex(id, .lower) ++ name_suffix.*;
+    return std.fmt.bytesToHex(id, .lower);
 }
 
-pub fn create(gpa: std.mem.Allocator, io: std.Io, home: []const u8) OpenError!SessionFile {
+fn randomName(io: std.Io) [2 * id_bytes + name_suffix.len]u8 {
+    return randomId(io) ++ name_suffix.*;
+}
+
+pub fn runFiles(root: []const u8) tools.Sandbox.RunFiles {
+    return .{
+        .directory = root,
+        .id_bytes = id_bytes,
+        .suffixes = &.{ name_suffix, name_suffix ++ lock_suffix, name_suffix ++ temporary_suffix },
+    };
+}
+
+pub fn create(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    run_id: ?[]const u8,
+) OpenError!SessionFile {
+    const name = if (run_id) |id| name: {
+        if (!validId(id)) return error.InvalidRunId;
+        break :name id[0 .. 2 * id_bytes].* ++ name_suffix.*;
+    } else randomName(io);
     const root = try directory(gpa, home);
     defer gpa.free(root);
-    _ = try std.Io.Dir.cwd().createDirPathStatus(io, root, .fromMode(directory_mode));
-    const path = try std.Io.Dir.path.join(gpa, &.{ root, &randomName(io) });
+    const cwd = std.Io.Dir.cwd();
+    _ = try cwd.createDirPathStatus(io, root, .fromMode(directory_mode));
+    const path = try std.Io.Dir.path.join(gpa, &.{ root, &name });
     defer gpa.free(path);
-    return try claim(gpa, io, path) orelse error.WouldBlock;
+    var file = try claim(gpa, io, path) orelse return error.WouldBlock;
+    errdefer file.close(io, .release);
+    if (run_id != null) {
+        if (try exists(cwd, io, path)) return error.PathAlreadyExists;
+        file.temporary = .reserved;
+    }
+    return file;
+}
+
+fn exists(dir: std.Io.Dir, io: std.Io, path: []const u8) std.Io.Dir.StatFileError!bool {
+    _ = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
 }
 
 pub fn claim(gpa: std.mem.Allocator, io: std.Io, path: []const u8) OpenError!?SessionFile {
@@ -133,17 +171,17 @@ fn openLock(dir: std.Io.Dir, io: std.Io, path: []const u8) std.Io.Dir.StatFileEr
         });
     };
     errdefer file.close(io);
-    if (!try sameLock(dir, io, path, file)) return error.WouldBlock;
+    if (!try sameFile(dir, io, path, file)) return error.WouldBlock;
     return .{ .file = file, .created = created };
 }
 
-fn sameLock(
+fn sameFile(
     dir: std.Io.Dir,
     io: std.Io,
     path: []const u8,
-    lock: std.Io.File,
+    file: std.Io.File,
 ) std.Io.Dir.StatFileError!bool {
-    const held = try lock.stat(io);
+    const held = try file.stat(io);
     const current = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
@@ -151,14 +189,15 @@ fn sameLock(
     return current.inode == held.inode;
 }
 
-fn removeLock(dir: std.Io.Dir, io: std.Io, path: []const u8, lock: std.Io.File) !void {
-    if (try sameLock(dir, io, path, lock)) try dir.deleteFile(io, path);
+fn removeOwned(dir: std.Io.Dir, io: std.Io, path: []const u8, file: std.Io.File) !void {
+    if (try sameFile(dir, io, path, file)) try dir.deleteFile(io, path);
 }
 
 pub fn close(self: *SessionFile, io: std.Io, disposal: Disposal) void {
+    if (self.temporary == .pending) self.temporary.pending.close(io);
     if (disposal == .delete) self.remove(io) catch {};
     if (self.owned_lock_path) |path| {
-        removeLock(std.Io.Dir.cwd(), io, path, self.lock) catch {};
+        removeOwned(std.Io.Dir.cwd(), io, path, self.lock) catch {};
         self.gpa.free(path);
     }
     self.lock.close(io);
@@ -179,23 +218,29 @@ pub fn load(self: *const SessionFile, gpa: std.mem.Allocator, io: std.Io) error{
     return decode(gpa, bytes);
 }
 
-pub fn write(self: *const SessionFile, io: std.Io, bytes: []const u8) WriteError!void {
+pub fn write(self: *SessionFile, io: std.Io, bytes: []const u8) WriteError!void {
     const cwd = std.Io.Dir.cwd();
-    const parent = self.path[0 .. self.path.len - std.Io.Dir.path.basename(self.path).len];
+    const name = std.Io.Dir.path.basename(self.path);
+    const parent = self.path[0 .. self.path.len - name.len];
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const temporary = std.fmt.bufPrint(&buffer, "{s}{s}{s}", .{
-        parent, &randomName(io), temporary_suffix,
+        parent, if (self.temporary == .random) &randomName(io) else name, temporary_suffix,
     }) catch return error.NameTooLong;
+    if (self.temporary == .pending) {
+        try removeOwned(cwd, io, temporary, self.temporary.pending);
+        self.temporary.pending.close(io);
+        self.temporary = .reserved;
+    }
     const file = try cwd.createFile(io, temporary, .{
         .exclusive = true,
         .permissions = .fromMode(file_mode),
     });
-    errdefer cwd.deleteFile(io, temporary) catch {};
-    {
-        defer file.close(io);
-        try file.writeStreamingAll(io, bytes);
-        try syncBeforeRename(io, file);
-    }
+    defer if (self.temporary != .pending) file.close(io);
+    errdefer removeOwned(cwd, io, temporary, file) catch {
+        if (self.temporary == .reserved) self.temporary = .{ .pending = file };
+    };
+    try file.writeStreamingAll(io, bytes);
+    try syncBeforeRename(io, file);
     try std.Io.Dir.rename(cwd, temporary, cwd, self.path, io);
 }
 
@@ -319,7 +364,7 @@ fn removeStale(
             else => {},
         };
     }
-    removeLock(dir, io, lock_name, lock.file) catch |err| {
+    removeOwned(dir, io, lock_name, lock.file) catch |err| {
         if (err == error.Canceled) return error.Canceled;
     };
 }
@@ -343,13 +388,18 @@ fn sessionName(name: []const u8) ?[]const u8 {
     const session = for ([_][]const u8{ lock_suffix, temporary_suffix }) |suffix| {
         if (std.mem.endsWith(u8, name, suffix)) break name[0 .. name.len - suffix.len];
     } else name;
-    if (session.len != id_bytes * 2 + name_suffix.len) return null;
     if (!std.mem.endsWith(u8, session, name_suffix)) return null;
-    for (session[0 .. id_bytes * 2]) |byte| switch (byte) {
-        '0'...'9', 'a'...'f' => {},
-        else => return null,
-    };
+    if (!validId(session[0 .. session.len - name_suffix.len])) return null;
     return session;
+}
+
+fn validId(id: []const u8) bool {
+    if (id.len != id_bytes * 2) return false;
+    for (id) |byte| switch (byte) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
 }
 
 fn checksumOf(body: []const u8) u64 {
@@ -393,7 +443,7 @@ test "a session file keeps its content through a write and a load" {
     defer tree.deinit();
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var file = try create(gpa, io, tree.root);
+    var file = try create(gpa, io, tree.root, null);
     defer file.close(io, .delete);
     try std.testing.expect(std.mem.startsWith(u8, file.path, tree.root));
 
@@ -523,6 +573,33 @@ fn checkPreviousHandoff(gpa: std.mem.Allocator) !void {
     try std.testing.expect(loaded.content.value.records[0].source.user_note.context == .handoff);
 }
 
+test "a run id cannot select a path or replace another session" {
+    var tree: testing.Tree = try .init();
+    defer tree.deinit();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.InvalidRunId, create(gpa, io, tree.root, "../other"));
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkRunFile,
+        .{tree.root},
+    );
+    const path = ".drinky/sessions/0123456789abcdef.json";
+    try tree.write(path, "keep");
+    try std.testing.expectError(
+        error.PathAlreadyExists,
+        create(gpa, io, tree.root, "0123456789abcdef"),
+    );
+    var buffer: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", try tree.tmp.dir.readFile(io, path, &buffer));
+    try std.testing.expectError(error.FileNotFound, tree.tmp.dir.access(io, path ++ ".lock", .{}));
+}
+
+fn checkRunFile(gpa: std.mem.Allocator, home: []const u8) !void {
+    var file = try create(gpa, std.testing.io, home, "0123456789abcdef");
+    defer file.close(std.testing.io, .release);
+}
+
 test "a claim never deletes a lock file that already exists" {
     var tree: testing.Tree = try .init();
     defer tree.deinit();
@@ -601,14 +678,35 @@ test "a save retries after both the rename and the temporary file cleanup fail" 
     var tree: testing.Tree = try .init();
     defer tree.deinit();
     const io = std.testing.io;
-    var file = try create(std.testing.allocator, io, tree.root);
-    defer file.close(io, .delete);
+    var vtable = io.vtable.*;
+    vtable.dirRename = testing.refuseRename;
+    vtable.dirDeleteFile = refuseDelete;
+    const blocked: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    for ([_]?[]const u8{ null, "0123456789abcdef" }) |id| {
+        var file = try create(std.testing.allocator, io, tree.root, id);
+        defer file.close(io, .delete);
+        try std.testing.expectError(error.AccessDenied, file.write(blocked, "first"));
+        try file.write(io, "retry");
+    }
+}
+
+test "a run does not delete a replacement at its temporary path on retry" {
+    var tree: testing.Tree = try .init();
+    defer tree.deinit();
+    const io = std.testing.io;
+    var file = try create(std.testing.allocator, io, tree.root, "0123456789abcdef");
+    defer file.close(io, .release);
     var vtable = io.vtable.*;
     vtable.dirRename = testing.refuseRename;
     vtable.dirDeleteFile = refuseDelete;
     const blocked: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
     try std.testing.expectError(error.AccessDenied, file.write(blocked, "first"));
-    try file.write(io, "retry");
+    const temporary = ".drinky/sessions/0123456789abcdef.json.tmp";
+    try tree.tmp.dir.deleteFile(io, temporary);
+    try tree.write(temporary, "keep");
+    try std.testing.expectError(error.PathAlreadyExists, file.write(io, "retry"));
+    var buffer: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", try tree.tmp.dir.readFile(io, temporary, &buffer));
 }
 
 fn refuseDelete(_: ?*anyopaque, _: std.Io.Dir, _: []const u8) std.Io.Dir.DeleteFileError!void {
@@ -620,7 +718,7 @@ test "a second claim of a session file finds the lock of the first" {
     defer tree.deinit();
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var first = try create(gpa, io, tree.root);
+    var first = try create(gpa, io, tree.root, null);
     defer first.close(io, .delete);
     try std.testing.expect(try claim(gpa, io, first.path) == null);
 }
@@ -645,7 +743,7 @@ test "a sweep deletes the unlocked session files older than the retention" {
     defer tree.deinit();
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var held = try create(gpa, io, tree.root);
+    var held = try create(gpa, io, tree.root, null);
     defer held.close(io, .delete);
     try held.write(io, "{}");
     const old = ".drinky/sessions/00000000000000aa.json";

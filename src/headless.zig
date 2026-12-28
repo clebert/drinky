@@ -33,6 +33,7 @@ const Listener = struct {
     final: std.ArrayList(u8) = .empty,
     outcome: ?application.Outcome = null,
     refusal: ?application.StartupRefusal = null,
+    unsaved: ?application.Record.Event = null,
     mail: std.Io.Queue(application.Mail),
     mail_buffer: [queue_capacity]application.Mail = undefined,
     activity: Activity = .{},
@@ -60,6 +61,7 @@ const Listener = struct {
         self.activity.deinit(self.gpa);
         if (self.outcome) |*outcome| outcome.deinit(self.gpa);
         if (self.refusal) |*refusal| refusal.deinit(self.gpa);
+        if (self.unsaved) |*event| event.deinit(self.gpa);
     }
 
     fn closeMail(self: *Listener) void {
@@ -99,6 +101,12 @@ const Listener = struct {
                 self.reportPhase();
             },
             .append_record => |*record| {
+                if (record.content == .event and record.content.event == .session_unsaved and
+                    self.unsaved == null)
+                {
+                    self.unsaved = record.content.event.dupe(self.gpa) catch
+                        application.support.outOfMemory();
+                }
                 self.activity.observeRecord(record);
                 self.reportPhase();
             },
@@ -169,6 +177,11 @@ const Listener = struct {
 
     fn report(self: *Listener, options: *const Options) !bool {
         if (self.refusal) |*refusal| return refuseStartup(self.gpa, options.stderr, refusal);
+        if (self.unsaved) |*event| {
+            const message = try wording.event(self.gpa, event);
+            defer message.deinit(self.gpa);
+            try options.stderr.print("{s}\n", .{message.content});
+        }
         switch (self.outcome.?) {
             .stopped => |reason| {
                 try self.writeFinal(options.stdout);
@@ -513,6 +526,82 @@ test "a subagent run reports a rejected grant and keeps the sign-in and the mode
         "If no saved credential works, use /logout and then /login in the Drinky terminal.");
     try std.testing.expect(try rig.listModels());
     try testing.expectContains(rig.stdout.written(), "openai-codex/gpt-5.6-sol");
+}
+
+test "subagents read retention at startup and keep independent sessions in every mode" {
+    const io = std.testing.io;
+    var rig: Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = providers.testing.reply_stream },
+        .{ .body = marker_call_stream },
+        .{ .body = providers.testing.reply_stream },
+        .{ .body = providers.testing.reply_stream },
+        .{ .body = truncated_stream },
+    } });
+    defer rig.deinit();
+    const dir = rig.tmp.dir;
+    const config_path = ".drinky/config.json";
+    const sessions = ".drinky/sessions/";
+    const model = "openai/gpt-5.6-sol";
+    try dir.writeFile(io, .{ .sub_path = config_path, .data = application.testing.config_resume });
+    const cases = [_]struct { mode: application.RunMode, id: []const u8, prompt: []const u8 }{
+        .{ .mode = .normal, .id = "0000000000000001", .prompt = "Skip this session." },
+        .{ .mode = .normal, .id = "0000000000000002", .prompt = "Print the marker." },
+        .{ .mode = .read_only, .id = "0000000000000003", .prompt = "Read the file." },
+        .{ .mode = .isolated, .id = "0000000000000004", .prompt = "Answer in isolation." },
+    };
+    for (cases, 0..) |case, index| {
+        var reports: Reports = undefined;
+        try reports.init();
+        defer reports.deinit();
+        try rig.reportTo(&reports.pipe);
+        try rig.environment.put(tools.Sandbox.RunFiles.environment, case.id);
+        const succeeded = try run(std.testing.allocator, io, &rig.setup(), &.{
+            .run = .{ .mode = case.mode, .model = model, .effort = .high },
+            .prompt = case.prompt,
+        });
+        try reports.collect();
+        try std.testing.expectEqual(case.mode != .isolated, succeeded);
+        if (index == 0) {
+            try std.testing.expectError(error.FileNotFound, dir.access(io, sessions, .{}));
+            try dir.writeFile(io, .{
+                .sub_path = config_path,
+                .data = application.testing.config_retain,
+            });
+        }
+    }
+    const gpa = std.testing.allocator;
+    for (cases[1..]) |case| {
+        const path = try gpa.print(sessions ++ "{s}.json", .{case.id});
+        defer gpa.free(path);
+        const bytes = try dir.readFileAlloc(io, path, gpa, .unlimited);
+        defer gpa.free(bytes);
+        try testing.expectContains(bytes, case.prompt);
+        try testing.expectContains(bytes, switch (case.mode) {
+            .normal => "marker:1:openai/gpt-5.6-sol:high",
+            .read_only => "done",
+            .isolated => "partial",
+        });
+        for ([_][]const u8{ ".lock", ".tmp" }) |suffix| {
+            const other = try gpa.print("{s}{s}", .{ path, suffix });
+            defer gpa.free(other);
+            try std.testing.expectError(error.FileNotFound, dir.access(io, other, .{}));
+        }
+    }
+}
+
+test "a session storage failure warns on stderr without replacing the run result" {
+    var rig: Rig = undefined;
+    try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
+    defer rig.deinit();
+    try rig.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".drinky/config.json",
+        .data = application.testing.config_retain,
+    });
+    try rig.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".drinky/sessions", .data = "" });
+    try std.testing.expect(try rig.ask(.high, "openai/gpt-5.6-sol", "check"));
+    try std.testing.expectEqualStrings("done\n", rig.stdout.written());
+    try testing.expectContains(rig.stderr.written(), "Drinky could not save the session");
 }
 
 test "a run reports each change of its phase for the subagent tool" {

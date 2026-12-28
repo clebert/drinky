@@ -100,6 +100,10 @@ const sandbox_rules = std.fmt.comptimePrint(
     \\- `auth.json`, `models.json`, and their lock files in `~/.drinky/`.
     \\- `config.json` in `~/.drinky/`, so that the agent can change the config file for the user.
     \\
+    \\Each subagent can also write its own session file, lock file, and temporary file.
+    \\Its `bash` commands have the same access. Drinky reserves `{s}` for the random file name
+    \\in the subagent sandbox. Do not set this variable.
+    \\
     \\A command fails with `Operation not permitted` when it writes elsewhere, and the `write` and
     \\`edit` tools refuse such a path. Reads and the network stay open. Programs with the setuid
     \\bit, such as `ps` and `sudo`, do not start. A program that starts its own sandbox fails, so
@@ -127,7 +131,7 @@ const sandbox_rules = std.fmt.comptimePrint(
     \\  writable directory.
     \\- `config.json` holds no writable directories.
     \\
-, .{sandbox.writable_directories_max});
+, .{ tools.Sandbox.RunFiles.environment, sandbox.writable_directories_max });
 
 const accounts_head =
     \\
@@ -227,10 +231,12 @@ const session_files = std.fmt.comptimePrint(
     \\- A clear, a rewind, a prompt removal, or a quit can require a session file change.
     \\  If Drinky cannot save or delete the file, it refuses the action. The conversation and
     \\  the draft stay. Retry the action after storage recovers.
-    \\- A `drinky run` saves no file.
+    \\- Each run reads `{[retain]s}` at startup. A subagent can save its own file even if the
+    \\  parent saves none. A resume of a read-only or isolated run starts an interactive
+    \\  session with the usual tools.
     \\- An instance locks its file through a lock file with the suffix `.lock`. When it closes the
-    \\  session, it removes only its own lock file. Each save uses a temporary file with a random
-    \\  name.
+    \\  session, it removes only its own lock file. An interactive session uses a new random name
+    \\  for the temporary file at each save. A run uses one random name for all its saves.
     \\- Drinky does not resume a file that another instance uses, a damaged or edited file, or a
     \\  file of an unsupported format version. It keeps such a file and starts a new session.
     \\- A resume uses the account, the model, and the effort of the session while they are still

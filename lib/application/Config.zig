@@ -322,18 +322,18 @@ const keys = [_]Key{
     .{
         .path = "session.retain",
         .description = "The retain switch. While it is true, Drinky keeps the original " ++
-            "conversation after a quit, a clear, or a rewind. Drinky then saves every " ++
-            "interactive session in `~/.drinky/sessions/` even when `session.resume` is false. " ++
-            "The files support analysis of past sessions. `session.retention_days` limits " ++
-            "their age. A clear reads this key again.",
+            "conversation after a quit, a clear, or a rewind. Drinky saves each interactive " ++
+            "session and each `drinky run` in `~/.drinky/sessions/` even when `session.resume` " ++
+            "is false. The files support analysis of past sessions. `session.retention_days` " ++
+            "limits their age. A clear reads this key again.",
     },
     .{
         .path = "session.retention_days",
         .description = std.fmt.comptimePrint(
-            "The number of days that a session file stays after its last save. Each start " ++
-                "that resumes no session deletes an older file that no instance uses. The " ++
-                "count must be from {d} to {d}. Drinky reports a value it cannot use and keeps " ++
-                "the default.",
+            "The number of days that a session file stays after its last save. At startup, " ++
+                "a new interactive session or a standalone run deletes older files that no " ++
+                "instance uses. The count must be from {d} to {d}. Drinky reports a value it " ++
+                "cannot use and keeps the default.",
             .{ session_retention_days_min, session_retention_days_max },
         ),
     },

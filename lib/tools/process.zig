@@ -76,6 +76,7 @@ pub const Options = struct {
     program: []const ?[*:0]const u8,
     environ: [*:null]const ?[*:0]const u8,
     files: Files,
+    run_id: ?[]const u8 = null,
 };
 
 pub const SpawnError = std.process.SpawnError || std.Io.File.ReadStreamingError;
@@ -145,7 +146,9 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
     const program = try arena.allocator().dupeSentinel(?[*:0]const u8, options.program, null);
     var argv: [*:null]const ?[*:0]const u8 = program.ptr;
     if (context.host.sandbox) |sandbox| {
-        if (!Sandbox.inherited()) argv = (try sandbox.argv(arena.allocator(), program)).ptr;
+        if (!Sandbox.inherited()) {
+            argv = (try sandbox.argv(arena.allocator(), io, program, options.run_id)).ptr;
+        }
     }
     const path = context.host.environ.getPosix("PATH") orelse std.Io.Threaded.default_PATH;
 

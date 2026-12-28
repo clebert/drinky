@@ -643,6 +643,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
         var environment = try options.environment.clone(gpa);
         defer environment.deinit();
         _ = environment.swapRemove(tools.ReportPipe.environment);
+        _ = environment.swapRemove(tools.Sandbox.RunFiles.environment);
         try environment.put(reference.nested, "1");
         self.run_block = try environment.createPosixBlock(gpa, .{});
         environ = .{ .block = self.run_block.? };
@@ -728,7 +729,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     }
     self.publish();
     self.surface.muted = false;
-    if (options.startup == .run) try self.startRun(options.startup.run.prompt);
+    if (options.startup == .run) try self.startRun(options);
 }
 fn startupRefusal(options: *const Options) ?StartupRefusal {
     if (options.environment.get(reference.nested) != null) return .nested;
@@ -738,9 +739,12 @@ fn startupRefusal(options: *const Options) ?StartupRefusal {
     if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) return .prompt_missing;
     return null;
 }
-fn startRun(self: *Controller, prompt: []const u8) !void {
+fn startRun(self: *Controller, options: *const Options) !void {
     if (self.startup_refusal) |refusal| return self.emit(&.{ .startup_refused = refusal });
-    try self.startUserTurn(prompt);
+    if (options.environment.get(tools.ReportPipe.environment) != null) {
+        try self.createSessionFile(options.environment.get(tools.Sandbox.RunFiles.environment));
+    } else try self.openSessionFile(.unresumable);
+    try self.startUserTurn(options.startup.run.prompt);
     self.publish();
 }
 fn openRegistry(self: *Controller, options: *const Options, config: *const Config) !void {
@@ -1604,7 +1608,7 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome, turn: *const
     self.turns.end(self.surface.transcript.entries().len);
     self.dropOffer();
     try self.refreshBranch();
-    if (self.startup == .run) return;
+    if (self.startup == .run and self.session_file == null) return;
     const turns = self.turns.all();
     switch (outcome.*) {
         .stopped, .exhausted => {},
@@ -1613,7 +1617,7 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome, turn: *const
         },
         .failed => |*failure| {
             if (turn.context != .handoff) try self.offerRetry(failure);
-            if (failure.reason == .unauthorized) {
+            if (self.startup == .session and failure.reason == .unauthorized) {
                 const account = self.choice.account orelse return;
                 const target: accounts.Registry.Target = .{
                     .account = account,
@@ -1996,6 +2000,7 @@ fn currentMark(self: *const Controller) Mark {
     return .{ .revision = self.revision, .work = self.work.view(), .offer = self.currentOffer() };
 }
 fn currentOffer(self: *const Controller) State.Offer {
+    if (self.startup == .run) return .none;
     const offer = self.offer orelse return .none;
     return switch (offer) {
         .retry => .retry,
@@ -2164,7 +2169,7 @@ fn endSession(self: *Controller) !void {
     if (self.refuseBusy()) return;
     const retain = self.harness.loaded.config.session_retain and self.turns.all().len > 0;
     const created = retain and self.session_file == null;
-    if (created) self.session_file = try self.newSessionFile();
+    if (created) self.session_file = try self.newSessionFile(null);
     errdefer if (created) self.emit(&.session_moved);
     const file = if (self.session_file) |*file| file else return;
     const bytes = if (retain) try self.settledSession(.conversation) orelse unreachable else null;
@@ -2206,13 +2211,13 @@ fn saveReplacement(self: *Controller, replacement: Replacement, retain: bool) !b
             return false;
         }
     }
-    var next = try self.newSessionFile();
+    var next = try self.newSessionFile(null);
     errdefer next.close(self.io, .delete);
     if (bytes != null) try self.saveFile(&next, bytes);
     if (archive) {
         const original = try self.settledSession(.conversation) orelse unreachable;
         defer self.gpa.free(original);
-        var previous = self.session_file orelse try self.newSessionFile();
+        var previous = self.session_file orelse try self.newSessionFile(null);
         errdefer if (self.session_file == null) previous.close(self.io, .delete);
         try self.saveFile(&previous, original);
         previous.close(self.io, .release);
@@ -2249,10 +2254,10 @@ fn releaseSession(self: *Controller) void {
 fn openSessionFile(self: *Controller, request: SessionFile.Request) !void {
     const resume_configured = self.harness.loaded.config.session_resume;
     switch (request) {
-        .unresumable => try self.createSessionFile(),
+        .unresumable => try self.createSessionFile(null),
         .resumable => {
             self.resume_file = resume_configured;
-            try self.createSessionFile();
+            try self.createSessionFile(null);
         },
         .@"resume" => |path| {
             self.resume_file = resume_configured;
@@ -2269,16 +2274,21 @@ fn openSessionFile(self: *Controller, request: SessionFile.Request) !void {
     );
 }
 
-fn createSessionFile(self: *Controller) !void {
+fn createSessionFile(self: *Controller, granted_id: ?[]const u8) !void {
     if (!self.resume_file and !self.harness.loaded.config.session_retain) return;
-    self.session_file = self.newSessionFile() catch |err| switch (err) {
+    const run_id = switch (self.startup) {
+        .session => null,
+        .run => granted_id orelse &SessionFile.randomId(self.io),
+    };
+    self.session_file = self.newSessionFile(run_id) catch |err| switch (err) {
         error.SessionUnsaved => return,
         error.OutOfMemory, error.Canceled => return err,
     };
 }
 
-fn newSessionFile(self: *Controller) !SessionFile {
-    return SessionFile.create(self.gpa, self.io, self.home_directory) catch |err| switch (err) {
+fn newSessionFile(self: *Controller, run_id: ?[]const u8) !SessionFile {
+    const file = SessionFile.create(self.gpa, self.io, self.home_directory, run_id);
+    return file catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |known| return known,
         else => |cause| {
             const root = try SessionFile.directory(self.gpa, self.home_directory);
@@ -2303,12 +2313,12 @@ fn resumeSessionFile(self: *Controller, path: []const u8) !void {
                 .path = absolute,
                 .cause = @errorName(cause),
             } });
-            return self.createSessionFile();
+            return self.createSessionFile(null);
         },
     };
     var file = claimed orelse {
         try self.recordEvent(&.{ .session_locked = absolute });
-        return self.createSessionFile();
+        return self.createSessionFile(null);
     };
     const rejection = (self.restoreFrom(&file, absolute) catch |err| {
         file.close(self.io, .release);
@@ -2321,7 +2331,7 @@ fn resumeSessionFile(self: *Controller, path: []const u8) !void {
     };
     file.close(self.io, .release);
     try self.recordEvent(&rejection);
-    try self.createSessionFile();
+    try self.createSessionFile(null);
 }
 
 fn restoreFrom(
@@ -4257,6 +4267,93 @@ test "a run refuses an empty prompt at its start, then refuses a snapshot, and s
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
+test "a standalone run preserves an existing session on a random name collision" {
+    const collision = struct {
+        fn random(_: ?*anyopaque, bytes: []u8) void {
+            if (bytes.len == 8) @memset(bytes, 0xab) else std.testing.io.random(bytes);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.random = collision.random;
+    const path = ".drinky/sessions/abababababababab.json";
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable },
+        .config = testing.config_retain,
+        .files = &.{.{ path, "earlier session" }},
+        .startup = .{ .run = .{
+            .prompt = "New task.",
+            .model = "openai/gpt-5.6-sol",
+            .effort = .high,
+        } },
+        .replies = &.{.{ .body = providers.testing.reply_stream }},
+    });
+    defer rig.deinit();
+    try rig.expectTurn(.stopped);
+    const gpa = std.testing.allocator;
+    const original = try rig.tree.tmp.dir.readFileAlloc(std.testing.io, path, gpa, .unlimited);
+    defer gpa.free(original);
+    try std.testing.expectEqualStrings("earlier session", original);
+    const snapshot = try rig.snapshot();
+    defer snapshot.deinit(gpa);
+    try std.testing.expect(testing.eventOf(snapshot.records, .session_unsaved) != null);
+}
+
+test "a retained run saves a tool result before the next reply and resumes as a session" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = testing.config_retain,
+        .startup = .{ .run = .{
+            .prompt = "Check the file.",
+            .model = "openai/gpt-5.6-sol",
+            .effort = .max,
+        } },
+        .replies = &.{
+            .{ .body = testing.write_call_stream },
+            .{ .body = providers.testing.reply_stream, .hold = &hold },
+        },
+    });
+    defer rig.deinit();
+    defer hold.released.set(io);
+    const current = rig.controller.sessionFile() orelse return error.TestExpectedFile;
+    const path = try gpa.dupe(u8, current);
+    defer gpa.free(path);
+    try std.testing.expect(rig.controller.resumeFile() == null);
+    for (0..16) |_| {
+        const event = try rig.eventOf(.append_record);
+        defer event.deinit(gpa);
+        if (event.append_record.content == .tool_result) break;
+    } else return error.TestExpectedResult;
+    try hold.reached.wait(io);
+    const running = try rig.snapshot();
+    defer running.deinit(gpa);
+    try std.testing.expect(running.state.work == .turn);
+    const bytes = try retainedSessionText(gpa, &rig);
+    defer gpa.free(bytes);
+    var saved = try SessionFile.decode(gpa, bytes);
+    defer saved.content.deinit();
+    const content = &saved.content.value;
+    try std.testing.expect(!content.turns[0].ended);
+    try std.testing.expectEqualStrings("Check the file.", content.turns[0].prompt.?);
+    try std.testing.expectEqualStrings("write", content.durable.items[1].tool_call.name);
+    try std.testing.expectEqualStrings("call_1", content.durable.items[2].tool_result.call_id);
+    try std.testing.expectEqualStrings("write", content.records[1].source.tool_result.name);
+    hold.released.set(io);
+    try rig.expectTurn(.stopped);
+    rig.created.startup = .session;
+    try rig.restart(.{ .@"resume" = path });
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try testing.expectUsers(resumed.records, &.{"Check the file."});
+    try std.testing.expectEqual(.max, resumed.state.choice.effort);
+    try std.testing.expectEqualStrings("done", resumed.records[2].content.model.items);
+    try std.testing.expectEqual(@as(?u64, 12), resumed.statistics.context_tokens);
+    try std.testing.expect(testing.eventOf(resumed.records, .session_resumed) != null);
+}
+
 test "only an isolated run skips discovery and omits paths but keeps the date and user text" {
     for (std.enums.values(tools.RunMode)) |mode| {
         var rig: testing.Rig = undefined;
@@ -4505,14 +4602,48 @@ test "a failed handoff returns to the editor without a retry or a second pause" 
     try std.testing.expect(testing.eventOf(ended.records, .request_failed) != null);
 }
 
-test "a run accepts only a cancel and a snapshot" {
+test "a failed run offers retry only after an interactive resume" {
+    const gpa = std.testing.allocator;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = testing.config_retain,
+        .startup = .{ .run = .{
+            .model = "openai/gpt-5.6-sol",
+            .effort = .high,
+            .prompt = "Try this.",
+            .mode = .isolated,
+        } },
+        .replies = &.{ rejected_reply, .{ .body = providers.testing.reply_stream } },
+    });
+    defer rig.deinit();
+    try rig.expectTurn(.failed);
+    const ended = try rig.snapshot();
+    defer ended.deinit(gpa);
+    try std.testing.expect(ended.state.offer == .none);
+    try std.testing.expect(testing.eventOf(ended.records, .key_rejected) == null);
+    try expectRefusal(rig.send(&.retry), .unavailable);
+    const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
+    defer gpa.free(path);
+    rig.created.startup = .session;
+    try rig.restart(.{ .@"resume" = path });
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(gpa);
+    try std.testing.expect(resumed.state.offer == .retry);
+    try std.testing.expect(rig.send(&.retry).accepted());
+    try rig.expectTurn(.stopped);
+    try expectRequest(&rig, 1, "Try this.");
+}
+
+test "a run accepts only a cancel and a snapshot and offers prompt removal after resume" {
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: testing.Rig = undefined;
     try rig.init(&.{
+        .config = testing.config_retain,
         .startup = .{ .run = .{
             .model = "openai/gpt-5.6-sol",
             .effort = .high,
             .prompt = "Task.",
+            .mode = .read_only,
         } },
         .replies = &.{.{ .stall = &stall }},
     });
@@ -4527,7 +4658,17 @@ test "a run accepts only a cancel and a snapshot" {
     );
     try std.testing.expect(rig.send(&.{ .cancel = running.state.work.operation().? }).accepted());
     try rig.expectTurn(.canceled);
+    try std.testing.expect(stall.canceled);
     try std.testing.expectEqual(@as(usize, 1), rig.transport.requests.items.len);
+    const path = try std.testing.allocator.dupe(u8, rig.controller.sessionFile().?);
+    defer std.testing.allocator.free(path);
+    rig.created.startup = .session;
+    try rig.restart(.{ .@"resume" = path });
+    const resumed = try rig.snapshot();
+    defer resumed.deinit(std.testing.allocator);
+    try std.testing.expect(resumed.state.offer == .removal);
+    const removed = rig.send(&.{ .remove_last_prompt = resumed.state.offer.removal.turn });
+    try std.testing.expectEqualStrings("Task.", removed.recovered.?);
 }
 
 test "the state reaches the client only when it changes" {
@@ -6924,13 +7065,25 @@ test "a start creates a new session file only while the config turns resume or r
 test "a start without a resume deletes a session file older than the configured retention" {
     const io = std.testing.io;
     const sub_path = ".drinky/sessions/fedcba9876543210.json";
-    const cases = [_]struct { config: []const u8, kept: bool }{
-        .{ .config = "{}", .kept = false },
-        .{ .config = "{\"session\":{\"retention_days\":30}}", .kept = true },
+    const run: Startup = .{ .run = .{
+        .model = "openai/gpt-5.6-sol",
+        .effort = .high,
+        .prompt = "Check.",
+    } };
+    const longer = "{\"session\":{\"retention_days\":30}}";
+    const cases = [_]struct { startup: Startup, config: []const u8, kept: bool }{
+        .{ .startup = .session, .config = "{}", .kept = false },
+        .{ .startup = .session, .config = longer, .kept = true },
+        .{ .startup = run, .config = testing.config_resume, .kept = false },
+        .{ .startup = run, .config = longer, .kept = true },
     };
     for (cases) |case| {
         var rig: testing.Rig = undefined;
-        try rig.init(&.{ .config = case.config, .files = &.{.{ sub_path, "{}" }} });
+        try rig.init(&.{
+            .config = case.config,
+            .files = &.{.{ sub_path, "{}" }},
+            .replies = &.{.{ .body = providers.testing.reply_stream }},
+        });
         defer rig.deinit();
         const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
         const age_ms = 10 * std.time.ms_per_day;
@@ -6940,7 +7093,12 @@ test "a start without a resume deletes a session file older than the configured 
         } });
         file.close(io);
 
+        rig.created.startup = case.startup;
         try rig.restart(.unresumable);
+        if (case.startup == .run) {
+            try rig.expectTurn(.stopped);
+            try std.testing.expect(rig.controller.sessionFile() == null);
+        }
         const lookup = rig.tree.tmp.dir.access(io, sub_path, .{});
         if (case.kept) try lookup else try std.testing.expectError(error.FileNotFound, lookup);
     }
