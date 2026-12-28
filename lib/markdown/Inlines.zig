@@ -14,7 +14,7 @@ maybe_code: ?Code = null,
 start: usize = 0,
 index: usize = 0,
 done: bool = false,
-queue: [4]Part = undefined,
+queue: [2]Part = undefined,
 queue_len: usize = 0,
 queue_head: usize = 0,
 
@@ -185,26 +185,16 @@ fn apply(self: *Inlines, event: Parser.Event) void {
 }
 
 fn openLink(self: *Inlines, at: usize) void {
-    const later = self.events[self.event_index + 1 .. self.events_len];
-    const close_index = for (later, self.event_index + 1..) |event, index| {
-        if (event.style == .link) break index;
+    const close = for (self.events[self.event_index + 1 .. self.events_len]) |event| {
+        if (event.style == .link) break event;
     } else unreachable;
-    const close = self.events[close_index].at;
-    std.debug.assert(self.events[close_index].side == .close);
-    const destination = Parser.destinationAt(self.text, close + 1) orelse unreachable;
-    const label = self.text[at + 1 .. close];
+    std.debug.assert(close.side == .close);
+    const destination = Parser.destinationAt(self.text, close.at + 1) orelse unreachable;
     self.enqueue(&.{ .link_open = .{
-        .label = label,
+        .label = self.text[at + 1 .. close.at],
         .url = destination.url,
         .style = self.style(),
     } });
-    if (label.len == 0) {
-        self.enqueue(&.{ .link_close = self.style() });
-        self.event_index = close_index;
-        self.index = destination.after;
-        self.start = self.index;
-        return;
-    }
     self.index = at + 1;
     self.start = self.index;
 }
