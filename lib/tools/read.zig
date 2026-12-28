@@ -88,29 +88,27 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     errdefer out.deinit();
     var index: usize = 0;
     var shown: usize = 0;
-    var bytes: usize = 0;
-    var last = start;
     var truncated = false;
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |line| : (index += 1) {
         if (index >= total) break;
         if (index < start) continue;
         if (shown >= shown_max) break;
-        if (shown > 0 and bytes + line.len > bytes_max) break;
-        if (shown == 0 and line.len > bytes_max) {
+        if (shown > 0) {
+            const separator = "\n";
+            if (out.written().len + separator.len + line.len > bytes_max) break;
+            try out.writer.writeAll(separator);
+        } else if (line.len > bytes_max) {
             try out.writer.writeAll(format.truncate(line, bytes_max));
-            last = index;
             shown = 1;
             truncated = true;
             break;
         }
-        if (shown > 0) try out.writer.writeAll("\n");
         try out.writer.writeAll(line);
-        bytes += line.len + 1;
-        last = index;
         shown += 1;
     }
-    if (total > 0 and !truncated and (last + 1 < total or data[data.len - 1] == '\n'))
+    const end = start + shown;
+    if (total > 0 and !truncated and (end < total or data[data.len - 1] == '\n'))
         try out.writer.writeAll("\n");
     if (truncated) {
         const written = out.written();
@@ -118,16 +116,16 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
             if (written.len > 0 and written[written.len - 1] == '\n') "\n" else "\n\n";
         try out.writer.print(
             "{s}[Line {d} is longer than {d} bytes. Drinky truncated it.]",
-            .{ separator, last + 1, bytes_max },
+            .{ separator, end, bytes_max },
         );
     }
-    if (last + 1 < total) {
+    if (end < total) {
         const written = out.written();
         const separator =
             if (written.len > 0 and written[written.len - 1] == '\n') "\n" else "\n\n";
         try out.writer.print(
             "{s}[Drinky shows lines {d}–{d} of {d}. Use offset={d} to continue.]",
-            .{ separator, start + 1, last + 1, total, last + 2 },
+            .{ separator, start + 1, end, total, end + 1 },
         );
     }
 
