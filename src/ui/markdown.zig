@@ -516,13 +516,11 @@ fn RowWriter(comptime Emitter: type) type {
         width: usize,
         used: usize = 0,
         painted: usize = 0,
-        pending: usize = 0,
         pending_look: paint.Look = .{},
 
         fn reset(self: *@This()) void {
             self.used = 0;
             self.painted = 0;
-            self.pending = 0;
         }
 
         fn room(self: *const @This()) usize {
@@ -532,22 +530,17 @@ fn RowWriter(comptime Emitter: type) type {
         fn place(self: *@This(), look: *const paint.Look, shown: []const u8) !void {
             const body = terminal.width.rowText(shown);
             if (body.len > 0) {
-                try self.paintPending();
-                self.painted += terminal.width.ofText(body);
+                const pending = self.used - self.painted;
+                try writeBlanks(Emitter, self.emitter, &self.pending_look, pending);
                 try self.emitter.span(look, body);
+                self.used += terminal.width.ofText(body);
+                self.painted = self.used;
             }
             const trailing = terminal.width.ofText(shown[body.len..]);
             if (trailing > 0) {
-                self.pending += trailing;
+                self.used += trailing;
                 self.pending_look = look.*;
             }
-            self.used += terminal.width.ofText(body) + trailing;
-        }
-
-        fn paintPending(self: *@This()) !void {
-            try writeBlanks(Emitter, self.emitter, &self.pending_look, self.pending);
-            self.painted += self.pending;
-            self.pending = 0;
         }
 
         fn wordRun(self: *const @This(), text: []const u8) usize {
