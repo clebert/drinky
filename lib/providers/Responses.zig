@@ -217,14 +217,16 @@ pub fn identify(
     request.authorization = try arena.print("Bearer {s}", .{options.token});
     request.user_agent = Transport.client_name;
     const account_id = options.codex_account_id orelse return;
-    request.headers = try std.mem.concat(arena, std.http.Header, &.{ request.headers, &.{
-        .{ .name = "chatgpt-account-id", .value = account_id },
-        .{ .name = "originator", .value = Transport.client_name },
-    } });
-    const session_id = options.session_id orelse return;
-    request.headers = try std.mem.concat(arena, std.http.Header, &.{ request.headers, &.{
-        .{ .name = "session-id", .value = session_id },
-    } });
+    request.headers = try std.mem.concat(arena, std.http.Header, &.{
+        request.headers,
+        &.{
+            .{ .name = "chatgpt-account-id", .value = account_id },
+            .{ .name = "originator", .value = Transport.client_name },
+        },
+        if (options.session_id) |session_id| &.{
+            .{ .name = "session-id", .value = session_id },
+        } else &.{},
+    });
 }
 
 pub fn body(
