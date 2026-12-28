@@ -335,24 +335,15 @@ fn writeItem(
 }
 
 fn writeMessage(stringify: *std.json.Stringify, role: Role, text: []const u8) !void {
-    try stringify.beginObject();
-    try stringify.objectField("type");
-    try stringify.write("message");
-    try stringify.objectField("role");
-    try stringify.write(@tagName(role));
-    try stringify.objectField("content");
-    try stringify.beginArray();
-    try stringify.beginObject();
-    try stringify.objectField("type");
-    try stringify.write(switch (role) {
+    const content_type = switch (role) {
         .developer, .user => "input_text",
         .assistant => "output_text",
+    };
+    try stringify.write(.{
+        .type = "message",
+        .role = @tagName(role),
+        .content = .{.{ .type = content_type, .text = text }},
     });
-    try stringify.objectField("text");
-    try stringify.write(text);
-    try stringify.endObject();
-    try stringify.endArray();
-    try stringify.endObject();
 }
 
 fn writeReasoning(stringify: *std.json.Stringify, stored: *const Stored) !void {
@@ -364,12 +355,7 @@ fn writeReasoning(stringify: *std.json.Stringify, stored: *const Stored) !void {
     try stringify.objectField("summary");
     try stringify.beginArray();
     if (stored.text.len > 0) {
-        try stringify.beginObject();
-        try stringify.objectField("type");
-        try stringify.write("summary_text");
-        try stringify.objectField("text");
-        try stringify.write(stored.text);
-        try stringify.endObject();
+        try stringify.write(.{ .type = "summary_text", .text = stored.text });
     }
     try stringify.endArray();
     if (stored.encrypted_content.len != 0) {
@@ -377,14 +363,7 @@ fn writeReasoning(stringify: *std.json.Stringify, stored: *const Stored) !void {
         try stringify.write(stored.encrypted_content);
     } else if (stored.raw_text.len != 0) {
         try stringify.objectField("content");
-        try stringify.beginArray();
-        try stringify.beginObject();
-        try stringify.objectField("type");
-        try stringify.write("reasoning_text");
-        try stringify.objectField("text");
-        try stringify.write(stored.raw_text);
-        try stringify.endObject();
-        try stringify.endArray();
+        try stringify.write(.{.{ .type = "reasoning_text", .text = stored.raw_text }});
     }
     try stringify.endObject();
 }
@@ -394,20 +373,13 @@ fn writeToolCall(
     stringify: *std.json.Stringify,
     call: *const core.Tool.Call,
 ) !void {
-    try stringify.beginObject();
-    try stringify.objectField("type");
-    try stringify.write("function_call");
-    if (self.options.switches.chatgpt) {
-        try stringify.objectField("namespace");
-        try stringify.write(tool_namespace);
-    }
-    try stringify.objectField("call_id");
-    try stringify.write(call.id);
-    try stringify.objectField("name");
-    try stringify.write(call.name);
-    try stringify.objectField("arguments");
-    try stringify.write(call.argumentsJson());
-    try stringify.endObject();
+    try stringify.write(.{
+        .type = "function_call",
+        .namespace = if (self.options.switches.chatgpt) tool_namespace else null,
+        .call_id = call.id,
+        .name = call.name,
+        .arguments = call.argumentsJson(),
+    });
 }
 
 fn writeToolResult(
@@ -415,18 +387,14 @@ fn writeToolResult(
     stringify: *std.json.Stringify,
     result: *const core.Tool.Result,
 ) !void {
-    try stringify.beginObject();
-    try stringify.objectField("type");
-    try stringify.write("function_call_output");
-    try stringify.objectField("call_id");
-    try stringify.write(result.call_id);
-    try stringify.objectField("output");
-    if (result.output.hasFailure()) {
-        try stringify.write(try arena.print("Error: {s}", .{result.output.content}));
-    } else {
-        try stringify.write(result.output.content);
-    }
-    try stringify.endObject();
+    try stringify.write(.{
+        .type = "function_call_output",
+        .call_id = result.call_id,
+        .output = if (result.output.hasFailure())
+            try arena.print("Error: {s}", .{result.output.content})
+        else
+            result.output.content,
+    });
 }
 
 fn writeTool(stringify: *std.json.Stringify, tool: *const core.Tool) !void {
