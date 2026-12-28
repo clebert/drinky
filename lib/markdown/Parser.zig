@@ -70,7 +70,6 @@ const Delimiter = struct {
 const Bracket = struct {
     at: usize,
     bottom: usize,
-    active: bool = true,
 };
 
 pub fn run(self: *Parser) usize {
@@ -128,7 +127,6 @@ fn closeBracket(self: *Parser, at: usize) usize {
     if (self.brackets_len == 0) return at + 1;
     self.brackets_len -= 1;
     const bracket = self.brackets[self.brackets_len];
-    if (!bracket.active) return at + 1;
     const destination = destinationAt(self.text, at + 1) orelse return at + 1;
     const added = self.add(&.{
         .{ .at = bracket.at, .style = .link, .side = .open },
@@ -136,7 +134,7 @@ fn closeBracket(self: *Parser, at: usize) usize {
     });
     if (!added) return at + 1;
     self.emphasize(bracket.bottom);
-    for (self.brackets[0..self.brackets_len]) |*earlier| earlier.active = false;
+    self.brackets_len = 0;
     return destination.after;
 }
 
