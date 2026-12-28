@@ -85,35 +85,31 @@ fn readLine(self: *Sse) Error!?[]const u8 {
 }
 
 test "next yields the payload of each data line and skips every other line" {
-    const lines = try drain(std.testing.allocator, std.testing.io, "event: message_start\r\n" ++
+    const body =
+        "event: message_start\r\n" ++
         "data: {\"type\":\"message_start\"}\r\n" ++
         "\r\n" ++
         ": keepalive comment\n" ++
         "data:{\"bare\":true}\n" ++
         "id: 7\n" ++
-        "data:   [DONE]\n");
-    defer std.testing.allocator.free(lines);
-    try std.testing.expectEqualStrings(
-        "{\"type\":\"message_start\"}\n{\"bare\":true}\n[DONE]\n",
-        lines,
-    );
+        "data:   [DONE]\n";
+    var reader: std.Io.Reader = .fixed(body);
+    var sse = testSse(std.testing.io, &reader, .{ .idle_ms = 60_000 });
+    defer sse.deinit();
+
+    for ([_][]const u8{
+        "{\"type\":\"message_start\"}",
+        "{\"bare\":true}",
+        "[DONE]",
+    }) |expected| {
+        try std.testing.expectEqualStrings(expected, (try sse.next()).?);
+        sse.renewIdleWindow();
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), try sse.next());
 }
 
 fn testSse(io: std.Io, body: *std.Io.Reader, options: Options) Sse {
     return .init(std.testing.allocator, io, body, options);
-}
-
-fn drain(gpa: std.mem.Allocator, io: std.Io, body: []const u8) ![]u8 {
-    var reader: std.Io.Reader = .fixed(body);
-    var sse = testSse(io, &reader, .{ .idle_ms = 60_000 });
-    defer sse.deinit();
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    while (try sse.next()) |payload| {
-        try out.writer.print("{s}\n", .{payload});
-        sse.renewIdleWindow();
-    }
-    return out.toOwnedSlice();
 }
 
 test "next ends at the end of the body and reads a line larger than the reader buffer" {
