@@ -591,10 +591,8 @@ pub fn plainText(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
     defer out.deinit(gpa);
     var index: usize = 0;
     while (index < bytes.len) {
-        if (std.mem.startsWith(u8, bytes[index..], escape.link_set)) {
-            const rest = bytes[index + escape.link_set.len ..];
-            const end = std.mem.find(u8, rest, escape.string_end) orelse rest.len;
-            index = bytes.len - rest.len + end + escape.string_end.len;
+        if (std.mem.startsWith(u8, bytes[index..], "\x1b]")) {
+            index += Emulator.osc(bytes[index..]);
             continue;
         }
         if (bytes[index] == 0x1b and index + 1 < bytes.len and bytes[index + 1] == '[') {
@@ -659,7 +657,8 @@ test "an OSC string ends at ST, at BEL, or on the escape that aborts it" {
 
 test "the plain text of painted bytes holds the rows alone" {
     const gpa = std.testing.allocator;
-    const bytes = escape.sync_set ++ "\x1b[1mbold\x1b[0m\r\n" ++
+    const bytes = escape.program_status_set ++ "state=idle:app=drinky" ++ escape.string_end ++
+        escape.sync_set ++ "\x1b[1mbold\x1b[0m\r\n" ++
         escape.link_set ++ "https://example.com" ++ escape.string_end ++ "link" ++
         escape.link_reset ++ "\u{200B}!" ++ escape.sync_reset;
     const plain = try plainText(gpa, bytes);
