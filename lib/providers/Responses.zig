@@ -934,28 +934,19 @@ fn callArguments(
     object: *const std.json.ObjectMap,
     events: *Dialect.Events,
 ) error{OutOfMemory}!Dialect.Decoded {
-    if (self.open_calls.items.len == 0) return .progress;
+    const calls = self.open_calls.items;
+    if (calls.len == 0) return .progress;
     const id = json.string(object.getPtr("item_id"));
     const index = outputIndex(object);
-    var matched_call: ?usize = null;
-    var conflicted = false;
-    for (self.open_calls.items, 0..) |*call, call_index| {
-        if (call.conflicts(id, index)) {
-            conflicted = true;
-            continue;
-        }
-        const matched = (id != null and call.item_id != null) or
-            (index != null and call.output_index != null);
-        if (!matched) continue;
-        matched_call = call_index;
-        break;
-    }
-    const call_index = matched_call orelse {
-        if (self.open_calls.items.len == 1 and !conflicted) return .progress;
+    const call = for (calls) |*open| {
+        if (open.conflicts(id, index)) continue;
+        if (id != null and open.item_id != null) break open;
+        if (index != null and open.output_index != null) break open;
+        if (calls.len == 1) return .progress;
+    } else {
         self.reply.reject(.uncorrelated);
         return .progress;
     };
-    const call = &self.open_calls.items[call_index];
     if (call.name == null) return .progress;
     switch (call.progress) {
         .queued => return .progress,
