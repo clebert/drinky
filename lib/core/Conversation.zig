@@ -64,13 +64,12 @@ pub fn init(io: std.Io) Conversation {
 }
 
 pub fn deinit(self: *Conversation, gpa: std.mem.Allocator) void {
-    for (self.items.items) |item| item.deinit(gpa);
+    self.truncate(gpa, 0);
     self.items.deinit(gpa);
 }
 
 pub fn clear(self: *Conversation, gpa: std.mem.Allocator, io: std.Io) void {
-    for (self.items.items) |item| item.deinit(gpa);
-    self.items.clearRetainingCapacity();
+    self.truncate(gpa, 0);
     self.cache_key = newCacheKey(io);
 }
 
