@@ -151,26 +151,20 @@ fn mark(text: []const u8, wanted: []const []const u8, flags: []bool) void {
 }
 
 fn coalesce(arena: std.mem.Allocator, zero: []const bool, wide: []const bool) ![]WidthRange {
-    var width_ranges: std.ArrayList(WidthRange) = .empty;
-    var open: ?WidthRange = null;
-    for (0..codepoint_max + 1) |codepoint| {
-        const columns: u8 = if (zero[codepoint]) 0 else if (wide[codepoint]) 2 else 1;
-        if (columns == 1) {
-            if (open) |range| try width_ranges.append(arena, range);
-            open = null;
-            continue;
-        }
-        if (open) |*range| {
-            if (range.columns == columns) {
-                range.last = @intCast(codepoint);
+    var ranges: std.ArrayList(WidthRange) = .empty;
+    for (0..codepoint_max + 1) |index| {
+        const columns: u8 = if (zero[index]) 0 else if (wide[index]) 2 else continue;
+        const codepoint: u21 = @intCast(index);
+        if (ranges.items.len > 0) {
+            const tail = &ranges.items[ranges.items.len - 1];
+            if (tail.columns == columns and tail.last + 1 == codepoint) {
+                tail.last = codepoint;
                 continue;
             }
-            try width_ranges.append(arena, range.*);
         }
-        open = .{ .first = @intCast(codepoint), .last = @intCast(codepoint), .columns = columns };
+        try ranges.append(arena, .{ .first = codepoint, .last = codepoint, .columns = columns });
     }
-    if (open) |range| try width_ranges.append(arena, range);
-    return width_ranges.toOwnedSlice(arena);
+    return ranges.toOwnedSlice(arena);
 }
 
 fn assignGraphemeBreak(text: []const u8, classes: []Class) void {
@@ -232,24 +226,19 @@ fn assignIndicConjunct(text: []const u8, classes: []Class) void {
 
 fn coalesceClasses(arena: std.mem.Allocator, classes: []const Class) ![]ClassRange {
     var ranges: std.ArrayList(ClassRange) = .empty;
-    var open: ?ClassRange = null;
-    for (0..codepoint_max + 1) |codepoint| {
-        const class = classes[codepoint];
-        if (class == .other) {
-            if (open) |range| try ranges.append(arena, range);
-            open = null;
-            continue;
-        }
-        if (open) |*range| {
-            if (range.class == class) {
-                range.last = @intCast(codepoint);
+    for (0..codepoint_max + 1) |index| {
+        const class = classes[index];
+        if (class == .other) continue;
+        const codepoint: u21 = @intCast(index);
+        if (ranges.items.len > 0) {
+            const tail = &ranges.items[ranges.items.len - 1];
+            if (tail.class == class and tail.last + 1 == codepoint) {
+                tail.last = codepoint;
                 continue;
             }
-            try ranges.append(arena, range.*);
         }
-        open = .{ .first = @intCast(codepoint), .last = @intCast(codepoint), .class = class };
+        try ranges.append(arena, .{ .first = codepoint, .last = codepoint, .class = class });
     }
-    if (open) |range| try ranges.append(arena, range);
     return ranges.toOwnedSlice(arena);
 }
 
