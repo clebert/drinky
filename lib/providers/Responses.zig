@@ -506,7 +506,9 @@ fn decode(
     const object = (try json.parseObject(arena, payload)) orelse return .ignored;
     const kind = json.string(object.getPtr("type")) orelse return .ignored;
 
-    if (std.mem.eql(u8, kind, "error") or std.mem.eql(u8, kind, "response.failed")) {
+    const response_failed = std.mem.eql(u8, kind, "response.failed");
+    if (response_failed or std.mem.eql(u8, kind, "error")) {
+        if (response_failed) try self.appendUsage(arena, object, events);
         try events.append(arena, .{ .failed = try self.streamedFailure(arena, object) });
         return .progress;
     }
@@ -585,11 +587,20 @@ fn terminal(
     if (reason == .complete and self.incomplete_message) self.reply.reject(.invalid);
     if (reason == .complete and self.open_calls.items.len != 0 and self.hasCompletedCall())
         self.reply.reject(.unsupported);
-    if (completedUsage(object)) |usage| {
-        mergeUsage(&self.reply.usage, usage);
-        try events.append(arena, .{ .usage = self.reply.usage });
-    }
+    try self.appendUsage(arena, object, events);
     try self.reply.end(arena, events, reason);
+}
+
+fn appendUsage(
+    self: *Responses,
+    arena: std.mem.Allocator,
+    object: *const std.json.ObjectMap,
+    events: *Dialect.Events,
+) error{OutOfMemory}!void {
+    const response = json.object(object.getPtr("response")) orelse return;
+    const usage = json.object(response.getPtr("usage")) orelse return;
+    mergeUsage(&self.reply.usage, usage);
+    try events.append(arena, .{ .usage = self.reply.usage });
 }
 
 fn captureServedModel(self: *Responses, response: *const std.json.ObjectMap) !void {
@@ -1003,11 +1014,6 @@ fn errorReason(
 fn resetHint(detail: *const std.json.ObjectMap) ?u64 {
     const seconds = json.unsigned(detail.getPtr("resets_in_seconds")) orelse return null;
     return seconds *| 1000;
-}
-
-fn completedUsage(object: *const std.json.ObjectMap) ?*const std.json.ObjectMap {
-    const response = json.object(object.getPtr("response")) orelse return null;
-    return json.object(response.getPtr("usage"));
 }
 
 fn errorMessage(object: *const std.json.ObjectMap) ?[]const u8 {
@@ -2337,6 +2343,13 @@ test "a streamed error frame fails with its reason and message" {
             .expected = "failed:overloaded|-|server failed\n",
         },
         .{
+            .payload =
+            \\{"type":"response.failed","response":{"status":"failed","usage":{"output_tokens":4},
+            \\"error":{"code":"server_error","message":"server failed"}}}
+            ,
+            .expected = "usage:0/4/0/0\nfailed:overloaded|-|server failed\n",
+        },
+        .{
             .payload = "{\"type\":\"response.failed\",\"response\":{\"error\":" ++
                 "{\"code\":\"rate_limit_exceeded\",\"message\":\"rate limited\"}}}",
             .expected = "failed:rate_limited|-|rate limited\n",
@@ -2379,6 +2392,7 @@ test "a streamed error frame fails with its reason and message" {
         defer rig.deinit();
         try rig.frames.feed(&.{case.payload});
         try rig.frames.expect(case.expected);
+        try Rig.checkDecodeAllocationFailures(test_options, &.{case.payload});
     }
 }
 
