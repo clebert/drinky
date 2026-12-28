@@ -544,7 +544,10 @@ test "the runner hands a call to its tool with the state of the host" {
         .arguments = "{}",
     }, &.{}, &.{}, testing.discard_sink);
     defer described.deinit(gpa);
+    try std.testing.expect(!described.hasFailure());
     try std.testing.expectEqualStrings("# Drinky\n", described.content);
+    try testing.expectMeasures(&described, &.{});
+    try testing.expectConditions(&described, &.{});
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

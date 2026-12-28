@@ -27,21 +27,6 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     return .{ .content = try context.gpa.dupe(u8, document) };
 }
 
-test "the tool returns the injected document and measures nothing" {
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = std.testing.allocator,
-        .host = .{ .io = std.testing.io, .document = "# Drinky\n" },
-    };
-    const result = try run(&context, "{}");
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(!result.hasFailure());
-    try std.testing.expectEqualStrings("# Drinky\n", result.content);
-    try testing.expectMeasures(&result, &.{});
-    try testing.expectConditions(&result, &.{});
-}
-
 test "a host without a document reports an error" {
     const context: Context = .{
         .sink = testing.discard_sink,
