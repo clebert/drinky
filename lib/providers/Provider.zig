@@ -97,7 +97,7 @@ fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
         const maybe_payload = sse.next() catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             error.OutOfMemory => error.OutOfMemory,
-            error.TooLarge => self.endTooLarge(),
+            error.TooLarge => try self.endTooLarge(),
             error.Timeout,
             error.ConcurrencyUnavailable,
             error.Incomplete,
@@ -120,7 +120,7 @@ fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
         if (try self.take()) |event| return event;
         if (self.ended) return null;
     }
-    return self.endTooLarge();
+    return try self.endTooLarge();
 }
 
 fn close(ptr: *anyopaque) void {
@@ -250,13 +250,12 @@ fn fail(self: *Provider, failure: core.Provider.Failure) error{OutOfMemory}!void
     try self.push(.{ .failed = failure });
 }
 
-fn end(self: *Provider, failure: core.Provider.Failure) core.Provider.Error!?core.Provider.Event {
+fn end(self: *Provider, failure: core.Provider.Failure) core.Provider.Event {
     self.ended = true;
-    try self.fail(failure);
-    return self.take();
+    return .{ .failed = failure };
 }
 
-fn endTooLarge(self: *Provider) core.Provider.Error!?core.Provider.Event {
+fn endTooLarge(self: *Provider) error{OutOfMemory}!core.Provider.Event {
     const message = try self.frame_arena.allocator().print(
         "The reply exceeded {d} MiB.",
         .{self.bytes_max >> 20},
