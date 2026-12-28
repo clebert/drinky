@@ -624,7 +624,6 @@ fn run(self: *Session) void {
     self.serve() catch {};
     self.mailbox.cancel(self.io);
     self.mailbox.reap(self.io);
-    self.mailbox.drain(self.io, self.gpa);
 }
 
 fn serve(self: *Session) actor.Mailbox(Mail, mail_capacity).Error!void {
