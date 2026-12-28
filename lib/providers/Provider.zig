@@ -39,12 +39,6 @@ const Options = struct {
     bytes_max: usize = Sse.bytes_max_default,
 };
 
-const Attempt = union(enum) {
-    streaming,
-    failed,
-    unauthorized: Dialect.Failed,
-};
-
 const vtable: core.Provider.VTable = .{ .open = open, .next = next, .close = close };
 
 pub fn init(gpa: std.mem.Allocator, io: std.Io, options: *const Options) Provider {
@@ -80,22 +74,15 @@ fn open(ptr: *anyopaque, request: *const core.Provider.Request) core.Provider.Er
     const self: *Provider = @ptrCast(@alignCast(ptr));
     self.release();
     const arena = self.arena.allocator();
-    switch (try self.attempt(request)) {
-        .streaming, .failed => return,
-        .unauthorized => |failed| {
-            const renewed = self.credential.renew(&self.attempted.?) catch |err|
-                return self.credentialFailed(err, &failed);
-            if (!renewed) return self.fail(try self.dialect.failure(arena, &failed));
-            switch (try self.attempt(request)) {
-                .streaming, .failed => return,
-                .unauthorized => |again| {
-                    var failure = try self.dialect.failure(arena, &again);
-                    failure.reason = .unauthorized;
-                    return self.fail(failure);
-                },
-            }
-        },
-    }
+    const unauthorized = (try self.attempt(request)) orelse return;
+    const renewed = self.credential.renew(&self.attempted.?) catch |err|
+        return self.credentialFailed(err, &unauthorized);
+    if (!renewed) return self.fail(try self.dialect.failure(arena, &unauthorized));
+
+    const unauthorized_again = (try self.attempt(request)) orelse return;
+    var failure = try self.dialect.failure(arena, &unauthorized_again);
+    failure.reason = .unauthorized;
+    return self.fail(failure);
 }
 
 fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
@@ -141,15 +128,18 @@ fn close(ptr: *anyopaque) void {
     self.release();
 }
 
-fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider.Error!Attempt {
+fn attempt(
+    self: *Provider,
+    request: *const core.Provider.Request,
+) core.Provider.Error!?Dialect.Failed {
     const arena = self.arena.allocator();
     const maybe_token = self.credential.token(arena) catch |err| {
         try self.credentialFailed(err, null);
-        return .failed;
+        return null;
     };
     const token = maybe_token orelse {
         try self.credentialFailed(error.NotAuthenticated, null);
-        return .failed;
+        return null;
     };
     self.attempted = token;
     const id = token.account_id orelse "";
@@ -159,7 +149,7 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
             .reason = .unauthorized,
             .message = "The credential cannot be a header value.",
         });
-        return .failed;
+        return null;
     }
     var prepared = try self.dialect.prepare(arena, request, &token);
     prepared.timeout_ms = self.timeouts.connect_ms;
@@ -171,7 +161,7 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
                 "The connection failed because of error {s}.",
                 .{@errorName(err)},
             ) });
-            return .failed;
+            return null;
         },
     };
     self.transport_open = true;
@@ -185,7 +175,7 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
             .idle_ms = self.timeouts.idle_ms,
             .bytes_max = self.bytes_max,
         });
-        return .streaming;
+        return null;
     }
     const failed: Dialect.Failed = .{
         .status = reply.status,
@@ -193,9 +183,9 @@ fn attempt(self: *Provider, request: *const core.Provider.Request) core.Provider
         .body = try self.errorBody(reply.body),
     };
     self.closeTransport();
-    if (reply.status == .unauthorized) return .{ .unauthorized = failed };
+    if (reply.status == .unauthorized) return failed;
     try self.fail(try self.dialect.failure(arena, &failed));
-    return .failed;
+    return null;
 }
 
 fn credentialFailed(
