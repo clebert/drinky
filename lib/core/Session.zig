@@ -818,7 +818,7 @@ test "a turn streams the reply and keeps what the model completed" {
             .{ .usage = .{ .input = 1200, .output = 48, .cache_read = 1000 } },
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try std.testing.expectEqualStrings(
         \\reasoning_started
@@ -909,7 +909,7 @@ test "a turn reports only the last usage of each attempt before it runs tools" {
             .{ .usage = .{ .input = 4 } },
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try std.testing.expectEqualStrings(
         \\usage:2/0/0/0
@@ -937,6 +937,7 @@ const fixture = struct {
     };
     const write_call: Tool.Call = .{ .id = "w1", .name = "write", .arguments = "{}" };
     const stop_complete: Provider.Event = .{ .stopped = .{} };
+    const reply_ok: testing.FakeProvider.Reply = .{ .done = &.{ message("ok"), stop_complete } };
     const canceled_text = "Drinky canceled the call before it received its result. " ++
         "The call can have completed some or all of its work.";
     const unstarted_text = "Drinky did not run the call because the turn ended.";
@@ -1042,7 +1043,7 @@ test "a canceled turn keeps the partial answer on the screen and in the conversa
             .{ .usage = .{ .input = 1200 } },
             .{ .text = "I read " },
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try harness.prompt("hi");
     try harness.expect("reasoning_started");
@@ -1076,7 +1077,7 @@ test "a cut reasoning block leaves the screen and the conversation with the bloc
             .reasoning_started,
             .{ .reasoning = "Second" },
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try harness.prompt("hi");
     try harness.expect("reasoning_started");
@@ -1109,7 +1110,7 @@ test "a cancel while a tool call runs answers the next call as a call that did n
             fixture.toolCall(fixture.call),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     harness.runner.hook = .{ .session = &harness.session, .command = .cancel };
     try std.testing.expectEqualStrings(
@@ -1142,7 +1143,7 @@ test "a cancel ends a running read-only call, and the call keeps a canceled resu
             fixture.toolCall(fixture.call),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     harness.runner.hook = .{
         .session = &harness.session,
@@ -1176,7 +1177,7 @@ test "a cancel during a write answers the write as started and the next call as 
             fixture.toolCall(fixture.call),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     harness.runner.hook = .{
         .session = &harness.session,
@@ -1213,7 +1214,7 @@ test "a cancel while the model streams removes the tool calls of the unfinished 
             fixture.toolCall(fixture.call),
             .{ .text = "more" },
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try harness.prompt("hi");
     try harness.expect("tool_call_started:read");
@@ -1243,7 +1244,7 @@ test "a cancel keeps the result of a read-only call that completed before the ca
             fixture.toolCall(fixture.next_call),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     harness.runner.hook = .{
         .session = &harness.session,
@@ -1284,7 +1285,7 @@ test "a reasoning item with no output item behind it never enters the conversati
             .{ .output = .{ .reasoning = fixture.proof } },
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try std.testing.expectEqualStrings(
         \\text_started
@@ -1377,7 +1378,7 @@ test "a failure that the policy allows no repeat ends the turn and keeps its tex
                 .message = "Rate limit reached.",
             } },
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try std.testing.expectEqualStrings(
         \\text_started
@@ -1404,7 +1405,7 @@ test "a cancel that arrives during the wait ends the turn as canceled" {
 
     harness.provider.load(&.{
         .{ .done = &.{ .{ .text = "I read " }, .{ .failed = .{ .reason = .overloaded } } } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try harness.prompt("hi");
     try harness.expect("text_started");
@@ -1456,10 +1457,9 @@ test "a turn that calls a tool in every round ends when it uses its rounds" {
     defer harness.deinit();
 
     const calling = [_]Provider.Event{ fixture.toolCall(fixture.call), fixture.stop_complete };
-    const answering = [_]Provider.Event{ fixture.message("ok"), fixture.stop_complete };
     var replies: [Turn.rounds_max + 1]testing.FakeProvider.Reply = undefined;
     @memset(replies[0..Turn.rounds_max], .{ .done = &calling });
-    replies[Turn.rounds_max] = .{ .done = &answering };
+    replies[Turn.rounds_max] = fixture.reply_ok;
     harness.provider.load(&replies);
     const ended = try harness.turn("hi");
     try std.testing.expect(std.mem.endsWith(u8, ended,
@@ -1600,7 +1600,7 @@ test "a reply without a stop fails as an invalid reply and keeps its text" {
     harness.provider.load(&.{
         .{ .done = &.{.{ .text = "I read " }} },
         .{ .done = &.{ .{ .usage = .{ .input = 5 } }, fixture.stop_complete } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try std.testing.expectEqualStrings(
         \\text_started
@@ -1651,7 +1651,7 @@ test "an empty message, an incomplete proof, or a bad tool call makes the reply 
             fixture.toolCall(.{ .id = "c1", .name = "read", .arguments = "" }),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try std.testing.expectEqualStrings(
         \\tool_call_started:read
@@ -1721,7 +1721,7 @@ test "read-only calls of one reply run at once, and a mutating call is a barrier
             fixture.toolCall(.{ .id = "c3", .name = "read", .arguments = "{}" }),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try std.testing.expectEqualStrings(
         \\tool_call_started:read
@@ -1782,7 +1782,7 @@ test "limited calls share the lowest bound without counting ordinary reads or re
             fixture.toolCall(.{ .id = "d", .name = "compare", .arguments = "{}" }),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     const events = try harness.turn("hi");
     try std.testing.expect(!harness.runner.timed_out);
@@ -1808,7 +1808,7 @@ test "a burst of read-only calls runs at most the bound at a time" {
     harness.runner.rendezvous = Turn.read_only_calls_max;
     harness.provider.load(&.{
         .{ .done = &events },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     _ = try harness.turn("hi");
     try std.testing.expect(!harness.runner.timed_out);
@@ -1849,7 +1849,7 @@ test "a turn whose task cannot start fails as unavailable concurrency and sends 
     try harness.init(std.testing.allocator, threaded.io(), &.{});
     defer harness.deinit();
 
-    harness.provider.load(&.{.{ .done = &.{ fixture.message("ok"), fixture.stop_complete } }});
+    harness.provider.load(&.{fixture.reply_ok});
     try std.testing.expectEqualStrings(
         "turn_ended:failed:concurrency_unavailable:",
         try harness.turn("hi"),
@@ -2031,7 +2031,7 @@ test "a warning joins the next request once and a critical final reply needs no 
             .{ .usage = .{ .input = 79_999 } },
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     const log = try harness.turn("start");
     try std.testing.expectEqual(1, std.mem.count(u8, log, "context_warning:20000"));
@@ -2203,7 +2203,7 @@ test "rewinding the last joined message keeps the earlier prompts and completed 
     harness.provider.load(&.{
         .{ .done = &.{ fixture.toolCall(fixture.call), fixture.stop_complete } },
         .{ .open = &.{.{ .text = "partial" }} },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try harness.session.putWaiting("keep");
     try harness.session.putWaiting("replace");
@@ -2258,7 +2258,7 @@ test "a reply keeps its reasoning and tool calls in stream order" {
             fixture.toolCall(fixture.next_call),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     _ = try harness.turn("hi");
     try std.testing.expectEqualStrings(
@@ -2325,7 +2325,7 @@ test "the session opens a block for a reasoning delta or an output that arrived 
             fixture.toolCall(fixture.call),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try std.testing.expectEqualStrings(
         \\reasoning_started
@@ -2357,7 +2357,7 @@ test "a message output closes its block, and a message that streamed its text sh
             fixture.toolCall(fixture.call),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     try std.testing.expectEqualStrings(
         \\text_started
@@ -2428,7 +2428,7 @@ test "a restored session shows its measure, sends its items and tail, and rewind
     try harness.init(std.testing.allocator, std.testing.io, &.{ .restored = &restored });
     defer harness.deinit();
     try harness.expect("context:40");
-    harness.provider.load(&.{.{ .done = &.{ fixture.message("ok"), fixture.stop_complete } }});
+    harness.provider.load(&.{fixture.reply_ok});
     _ = try harness.turn("next");
     try std.testing.expectEqualStrings(
         "model-a|user:hi|reasoning:account-a:p1|assistant:I read the file.|" ++
@@ -2492,7 +2492,7 @@ test "the durable tail treats both running and queued calls as uncertain until a
             fixture.toolCall(later),
             fixture.stop_complete,
         } },
-        .{ .done = &.{ fixture.message("ok"), fixture.stop_complete } },
+        fixture.reply_ok,
     });
     _ = try harness.turn("hi");
     const uncertain = "Drinky did not save a result for the call before the interruption. " ++
