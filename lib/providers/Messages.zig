@@ -401,10 +401,6 @@ fn reset(ptr: *anyopaque) void {
     self.reply.reset();
     self.stop_reason = .none;
     self.open_block = null;
-    self.block_text.clearRetainingCapacity();
-    self.block_proof.clearRetainingCapacity();
-    self.tool_call_id.clearRetainingCapacity();
-    self.tool_name.clearRetainingCapacity();
 }
 
 fn decode(
