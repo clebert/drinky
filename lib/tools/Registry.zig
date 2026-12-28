@@ -28,13 +28,8 @@ skill_guard: ?*SkillGuard = null,
 const Entry = struct {
     tool: core.Tool,
     run: *const fn (*const Context, []const u8) Context.Error!core.Tool.Output,
-    subject: ?Subject = null,
+    subject_kind: ?Description.Kind = null,
     timeout_ms: ?u64 = null,
-
-    const Subject = struct {
-        argument: []const u8,
-        kind: Description.Kind,
-    };
 };
 
 pub const Description = struct {
@@ -73,19 +68,19 @@ const read_only_entries = [_]Entry{
     .{
         .tool = read.spec,
         .run = read.run,
-        .subject = .{ .argument = "path", .kind = .path },
+        .subject_kind = .path,
         .timeout_ms = fs.timeout_ms,
     },
     .{
         .tool = find.spec,
         .run = find.run,
-        .subject = .{ .argument = "pattern", .kind = .pattern },
+        .subject_kind = .pattern,
         .timeout_ms = search.timeout_ms,
     },
     .{
         .tool = grep.spec,
         .run = grep.run,
-        .subject = .{ .argument = "pattern", .kind = .pattern },
+        .subject_kind = .pattern,
         .timeout_ms = search.timeout_ms,
     },
     .{ .tool = describe_drinky.spec, .run = describe_drinky.run },
@@ -95,19 +90,19 @@ const run_entries = read_only_entries ++ [_]Entry{
     .{
         .tool = write.spec,
         .run = write.run,
-        .subject = .{ .argument = "path", .kind = .path },
+        .subject_kind = .path,
         .timeout_ms = fs.timeout_ms,
     },
     .{
         .tool = edit.spec,
         .run = edit.run,
-        .subject = .{ .argument = "path", .kind = .path },
+        .subject_kind = .path,
         .timeout_ms = fs.timeout_ms,
     },
     .{
         .tool = bash.spec,
         .run = bash.run,
-        .subject = .{ .argument = "command", .kind = .command },
+        .subject_kind = .command,
     },
 };
 
@@ -115,17 +110,17 @@ const entries = run_entries ++ [_]Entry{
     .{
         .tool = subagent.spec,
         .run = subagent.run,
-        .subject = .{ .argument = "prompt", .kind = .prompt },
+        .subject_kind = .prompt,
     },
     .{
         .tool = subagent.read_only_spec,
         .run = subagent.runReadOnly,
-        .subject = .{ .argument = "prompt", .kind = .prompt },
+        .subject_kind = .prompt,
     },
     .{
         .tool = subagent.isolated_spec,
         .run = subagent.runIsolated,
-        .subject = .{ .argument = "prompt", .kind = .prompt },
+        .subject_kind = .prompt,
     },
 };
 
@@ -228,12 +223,12 @@ pub fn describe(
     call: *const core.Tool.Call,
 ) error{OutOfMemory}!Description {
     const entry = entryNamed(&entries, call.name) orelse return .{ .subject = null };
-    const subject = entry.subject orelse return .{ .subject = null };
+    const kind = entry.subject_kind orelse return .{ .subject = null };
     const text = try stringArgument(gpa, &entry.tool, &.{
         .arguments = call.arguments,
-        .name = subject.argument,
+        .name = @tagName(kind),
     }) orelse return .{ .subject = null };
-    return .{ .subject = .{ .kind = subject.kind, .text = text } };
+    return .{ .subject = .{ .kind = kind, .text = text } };
 }
 
 pub fn purpose(
@@ -250,8 +245,7 @@ pub fn purposeOf(
     request: *const struct { name: []const u8, arguments: []const u8 },
 ) error{OutOfMemory}!?Purpose {
     const entry = entryNamed(&entries, request.name) orelse return null;
-    const subject = entry.subject orelse return null;
-    const kind: std.meta.Tag(Purpose) = switch (subject.kind) {
+    const kind: std.meta.Tag(Purpose) = switch (entry.subject_kind orelse return null) {
         .command => .command,
         .prompt => .task,
         .path, .pattern => return null,
