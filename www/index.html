@@ -631,31 +631,20 @@ zig build -Doptimize=safe
         const age = ` · Time: ${duration(phaseMs)}`;
         const timeout = ` · Timeout: ${duration(120000 - Math.floor(phaseMs / 1000) * 1000)}`;
         const hint = "\u00a0· Ctrl+K: Stop";
-        const hintShown = columns >= "Bash".length + hint.length;
+        const shownHint = columns >= "Bash".length + hint.length ? hint : "";
+        const room = columns - "Bash: ".length - shownHint.length;
+        const showDescription = room >= 2 || phase.description.length <= room;
+        const timingRoom = room - phase.description.length;
         let fields = "";
-        let bodyRoom = 0;
-        if (columns >= "Bash: ".length + (hintShown ? hint.length : 0)) {
-          const room = columns - "Bash: ".length - (hintShown ? hint.length : 0);
-          bodyRoom = room;
-          if (columns > 40 && phase.description.length + age.length + timeout.length <= room) {
-            fields = age + timeout;
-            bodyRoom = room - fields.length;
-          } else if (phase.description.length + age.length <= room) {
-            fields = age;
-            bodyRoom = room - fields.length;
-          }
+        if (columns > 40 && age.length + timeout.length <= timingRoom) {
+          fields = age + timeout;
+        } else if (age.length <= timingRoom) {
+          fields = age;
         }
-        const value = bodyRoom > 0 ? cut(phase.description, bodyRoom) : "";
-        const showDescription =
-          bodyRoom > 0 && (phase.description.length <= bodyRoom || bodyRoom >= 2);
-        const labelText = showDescription ? "Bash: " : "Bash";
-        if (commandLabel.textContent !== labelText) commandLabel.textContent = labelText;
-        if (description.textContent !== (showDescription ? value : ""))
-          description.textContent = showDescription ? value : "";
-        if (timing.textContent !== (showDescription ? fields : ""))
-          timing.textContent = showDescription ? fields : "";
-        if (commandHint.textContent !== (hintShown ? hint : ""))
-          commandHint.textContent = hintShown ? hint : "";
+        setText(commandLabel, showDescription ? "Bash: " : "Bash");
+        setText(description, showDescription ? cut(phase.description, room) : "");
+        setText(timing, fields);
+        setText(commandHint, shownHint);
       }
 
       function drawSegment(columns, tick, quietTicks) {
