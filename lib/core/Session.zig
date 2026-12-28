@@ -645,8 +645,10 @@ fn handle(self: *Session, command: Command) void {
         },
         .cancel => self.mailbox.cancel(self.io),
         .configure => |setup| self.configure(setup),
-        .clear => self.requestClear(),
-        .rewind => |target| self.rewind(target),
+        .clear => if (self.mailbox.busy()) {
+            self.clear_pending = true;
+        } else self.resetConversation(&.clear),
+        .rewind => |target| self.resetConversation(&.{ .rewind = target }),
     }
 }
 
@@ -736,38 +738,27 @@ fn configure(self: *Session, setup: Setup) void {
     self.emit(&.{ .context = self.contextShown() });
 }
 
-fn requestClear(self: *Session) void {
-    if (!self.mailbox.busy()) return self.clear();
-    self.clear_pending = true;
-}
-
-fn clear(self: *Session) void {
-    const revision = revision: {
-        self.shared.lock(self.io);
-        defer self.shared.unlock(self.io);
-        self.handled += 1;
-        self.conversation.clear(self.gpa, self.io);
-        self.turn_count = 0;
-        self.prompts.clearRetainingCapacity();
-        self.forgetMeasured();
-        break :revision self.shared.advance();
-    };
-    self.options.runner.reset();
-    self.emit(&.{ .context = 0 });
-    self.emit(&.{ .checkpoint = revision });
-}
-
-fn rewind(self: *Session, target: Rewind) void {
+fn resetConversation(self: *Session, change: *const union(enum) { clear, rewind: Rewind }) void {
     std.debug.assert(!self.mailbox.busy());
     const revision = revision: {
         const locked = self.lockDurable();
         defer self.unlockDurable();
-        const kept = locked.durable.before(target);
-        self.conversation.truncate(self.gpa, kept.items.len);
-        self.prompts.shrinkRetainingCapacity(kept.prompts.len);
-        self.turn_count = kept.turn_count;
+        switch (change.*) {
+            .clear => {
+                self.conversation.clear(self.gpa, self.io);
+                self.turn_count = 0;
+                self.prompts.clearRetainingCapacity();
+            },
+            .rewind => |target| {
+                const kept = locked.durable.before(target);
+                self.conversation.truncate(self.gpa, kept.items.len);
+                self.prompts.shrinkRetainingCapacity(kept.prompts.len);
+                self.turn_count = kept.turn_count;
+            },
+        }
         self.handled += 1;
-        self.forgetMeasured();
+        if (self.measured) |*measured| measured.deinit(self.gpa);
+        self.measured = null;
         break :revision self.shared.advance();
     };
     self.options.runner.reset();
@@ -775,16 +766,11 @@ fn rewind(self: *Session, target: Rewind) void {
     self.emit(&.{ .checkpoint = revision });
 }
 
-fn forgetMeasured(self: *Session) void {
-    if (self.measured) |*measured| measured.deinit(self.gpa);
-    self.measured = null;
-}
-
 fn end(self: *Session, outcome: Outcome) void {
     self.mailbox.reap(self.io);
     if (self.clear_pending) {
         self.clear_pending = false;
-        self.clear();
+        self.resetConversation(&.clear);
     }
     self.emit(&.{ .turn_ended = outcome });
     outcome.deinit(self.gpa);
