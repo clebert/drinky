@@ -155,22 +155,39 @@ test "read of missing file reports an error" {
     try testing.expectMeasures(&result, &.{});
 }
 
-test "read paginates and points at the next offset" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+const TestFile = struct {
+    name: []const u8 = "f.txt",
+    data: []const u8,
+    offset: ?usize = null,
+    limit: ?usize = null,
+};
+
+fn readTestFile(file: *const TestFile) !core.Tool.Output {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "one\ntwo\nthree" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file.name, .data = file.data });
+
+    var path_buffer: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, ".zig-cache/tmp/{s}/{s}", .{
+        tmp.sub_path, file.name,
+    });
     var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/f.txt","limit":1}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
+    var input: std.Io.Writer = .fixed(&input_buffer);
+    try std.json.Stringify.value(.{
+        .path = path,
+        .offset = file.offset,
+        .limit = file.limit,
+    }, .{ .emit_null_optional_fields = false }, &input);
+    return run(&.{
+        .sink = testing.discard_sink,
+        .gpa = std.testing.allocator,
+        .host = .{ .io = std.testing.io },
+    }, input.buffered());
+}
+
+test "read paginates and points at the next offset" {
+    const result = try readTestFile(&.{ .data = "one\ntwo\nthree", .limit = 1 });
+    defer result.deinit(std.testing.allocator);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expect(std.mem.startsWith(u8, result.content, "one\n"));
     try std.testing.expect(std.mem.find(u8, result.content, "Use offset=2 to continue") != null);
@@ -183,21 +200,8 @@ test "read paginates and points at the next offset" {
 }
 
 test "read measures a fully shown file" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "one\ntwo\nthree" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/f.txt"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
+    const result = try readTestFile(&.{ .data = "one\ntwo\nthree" });
+    defer result.deinit(std.testing.allocator);
     try std.testing.expect(!result.hasFailure());
     try testing.expectMeasures(&result, &.{
         .{ .lines, 3 },
@@ -207,21 +211,8 @@ test "read measures a fully shown file" {
 }
 
 test "read does not count a trailing newline as an empty line" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "one\n" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/f.txt"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
+    const result = try readTestFile(&.{ .data = "one\n" });
+    defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("one\n", result.content);
     try testing.expectMeasures(&result, &.{
         .{ .lines, 1 },
@@ -231,21 +222,8 @@ test "read does not count a trailing newline as an empty line" {
 }
 
 test "read measures an empty file as zero lines" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/f.txt"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
+    const result = try readTestFile(&.{ .data = "" });
+    defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("", result.content);
     try testing.expectMeasures(&result, &.{
         .{ .lines, 0 },
@@ -255,69 +233,36 @@ test "read measures an empty file as zero lines" {
 }
 
 test "read rejects an offset past the end of the file and names its line count" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
+    const cases = [_]struct { name: []const u8, data: []const u8, count: []const u8 }{
+        .{ .name = "two.txt", .data = "one\ntwo", .count = "The file has 2 lines." },
+        .{ .name = "one.txt", .data = "one\n", .count = "The file has 1 line." },
     };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "two.txt", .data = "one\ntwo" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "one.txt", .data = "one\n" });
-    const cases = [_]struct { name: []const u8, count: []const u8 }{
-        .{ .name = "two.txt", .count = "The file has 2 lines." },
-        .{ .name = "one.txt", .count = "The file has 1 line." },
-    };
-    for (cases) |case| {
-        var input_buffer: [128]u8 = undefined;
-        const input = try std.mem.print(&input_buffer,
-            \\{{"path":".zig-cache/tmp/{s}/{s}","offset":100000}}
-        , .{ tmp.sub_path, case.name });
-        const result = try run(&context, input);
-        defer result.deinit(gpa);
+    for (&cases) |*case| {
+        const result = try readTestFile(&.{
+            .name = case.name,
+            .data = case.data,
+            .offset = 100000,
+        });
+        defer result.deinit(std.testing.allocator);
         try testing.expectConditions(&result, &.{.invalid_arguments});
         try std.testing.expectStringEndsWith(result.content, case.count);
     }
 }
 
 test "read rejects a zero limit" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "one" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/f.txt","limit":0}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
+    const result = try readTestFile(&.{ .data = "one", .limit = 0 });
+    defer result.deinit(std.testing.allocator);
     try testing.expectConditions(&result, &.{.invalid_arguments});
 }
 
 test "read rejects a binary or non-UTF-8 file" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
+    const cases = [_]TestFile{
+        .{ .name = "bin.dat", .data = "a\x00b" },
+        .{ .name = "latin1.txt", .data = "caf\xE9" },
     };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin.dat", .data = "a\x00b" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "latin1.txt", .data = "caf\xE9" });
-    for ([_][]const u8{ "bin.dat", "latin1.txt" }) |name| {
-        var input_buffer: [128]u8 = undefined;
-        const input = try std.mem.print(&input_buffer,
-            \\{{"path":".zig-cache/tmp/{s}/{s}"}}
-        , .{ tmp.sub_path, name });
-        const result = try run(&context, input);
-        defer result.deinit(gpa);
+    for (&cases) |*file| {
+        const result = try readTestFile(file);
+        defer result.deinit(std.testing.allocator);
         try testing.expectConditions(&result, &.{.path_not_text});
         try std.testing.expect(
             std.mem.find(u8, result.content, "not a UTF-8 text file") != null,
@@ -327,22 +272,10 @@ test "read rejects a binary or non-UTF-8 file" {
 
 test "read rejects an oversized file" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
     const data = try gpa.alloc(u8, fs.file_bytes_max + 1);
     defer gpa.free(data);
     @memset(data, 'a');
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.txt", .data = data });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/big.txt"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    const result = try readTestFile(&.{ .name = "big.txt", .data = data });
     defer result.deinit(gpa);
     try testing.expectConditions(&result, &.{.path_too_large});
     try std.testing.expect(std.mem.find(u8, result.content, "larger than") != null);
@@ -350,23 +283,11 @@ test "read rejects an oversized file" {
 
 test "read stops at the byte cap with a next-offset hint" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
     const data = try gpa.alloc(u8, 60 * 1024);
     defer gpa.free(data);
     @memset(data, 'x');
     for (0..60) |index| data[index * 1024 + 1023] = '\n';
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "wide.txt", .data = data });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/wide.txt"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    const result = try readTestFile(&.{ .name = "wide.txt", .data = data });
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expect(result.content.len <= bytes_max + 128);
@@ -381,27 +302,21 @@ test "read stops at the byte cap with a next-offset hint" {
 }
 
 test "read truncates to the line cap by default" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const data = try gpa.alloc(u8, (lines_max + 100) * 2);
-    defer gpa.free(data);
-    for (0..lines_max + 100) |index| {
-        data[index * 2] = 'x';
-        data[index * 2 + 1] = '\n';
-    }
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "many.txt", .data = data });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/many.txt"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
+    try expectLineCap(.{});
+}
+
+test "read clamps an explicit limit to the line cap" {
+    try expectLineCap(.{ .limit = 100000 });
+}
+
+fn expectLineCap(options: struct { limit: ?usize = null }) !void {
+    const lines: [lines_max + 100][2]u8 = @splat("x\n".*);
+    const result = try readTestFile(&.{
+        .name = "many.txt",
+        .data = std.mem.asBytes(&lines),
+        .limit = options.limit,
+    });
+    defer result.deinit(std.testing.allocator);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expect(
         std.mem.find(u8, result.content, "Use offset=2001 to continue") != null,
@@ -462,22 +377,10 @@ test "a read whose file never opens fails at the time limit" {
 
 test "read truncates a single line longer than the byte cap" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
     const line = try gpa.alloc(u8, bytes_max + 100);
     defer gpa.free(line);
     @memset(line, 'a');
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "long.txt", .data = line });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/long.txt"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    const result = try readTestFile(&.{ .name = "long.txt", .data = line });
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expect(result.content.len < bytes_max + 100);
@@ -488,32 +391,4 @@ test "read truncates a single line longer than the byte cap" {
         .{ .line_first, 1 },
         .{ .lines_total, 1 },
     });
-}
-
-test "read clamps an explicit limit to the line cap" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const data = try gpa.alloc(u8, (lines_max + 100) * 2);
-    defer gpa.free(data);
-    for (0..lines_max + 100) |index| {
-        data[index * 2] = 'x';
-        data[index * 2 + 1] = '\n';
-    }
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "many.txt", .data = data });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/many.txt","limit":100000}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
-    try std.testing.expect(!result.hasFailure());
-    try std.testing.expect(
-        std.mem.find(u8, result.content, "Use offset=2001 to continue") != null,
-    );
 }
