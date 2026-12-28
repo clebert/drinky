@@ -566,7 +566,7 @@ pub fn render(
     switch (self.look()) {
         .caption => |caption| _ = try caption.render(placement),
         .box => |*shown| try paint.box(placement, shown.role, &shown.body),
-        .markdown => |shown| try markdown.render(placement, shown.role, shown.text),
+        .markdown => |shown| try markdown.render(placement, .{ .tint = shown.role }, shown.text),
         .raw => |*shown| try shown.render(placement),
     }
     try self.cache.retain(gpa, placement, first_row);

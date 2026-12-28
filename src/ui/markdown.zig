@@ -34,6 +34,11 @@ const SourceOptions = struct {
     source_offset: usize,
 };
 
+const RenderOptions = struct {
+    tint: ?role.Name = null,
+    separate_first_row: bool = false,
+};
+
 const Counter = struct {
     count: usize = 0,
 
@@ -84,7 +89,7 @@ const RowAtSource = struct {
 
 const Painter = struct {
     placement: *const paint.Placement,
-    tint: ?role.Name,
+    options: RenderOptions,
     line: usize,
     hidden: bool = false,
 
@@ -95,13 +100,15 @@ const Painter = struct {
     }
 
     fn nativeRow(self: *Painter, continued: bool) void {
-        if (!self.hidden) self.placement.sink.nativeRow(continued);
+        if (self.hidden) return;
+        const separate = self.options.separate_first_row and self.line == self.placement.skip;
+        self.placement.sink.nativeRow(continued and !separate);
     }
 
     fn span(self: *Painter, look: *const paint.Look, bytes: []const u8) !void {
         if (self.hidden or bytes.len == 0) return;
         var shown = look.*;
-        if (self.tint) |tint| {
+        if (self.options.tint) |tint| {
             shown.role = tint;
             shown.italic = true;
         }
@@ -421,8 +428,8 @@ pub fn rowAtSource(text: []const u8, options: *const SourceOptions) usize {
     return locator.result;
 }
 
-pub fn render(placement: *const paint.Placement, tint: ?role.Name, text: []const u8) !void {
-    var painter: Painter = .{ .placement = placement, .tint = tint, .line = placement.base };
+pub fn render(placement: *const paint.Placement, options: RenderOptions, text: []const u8) !void {
+    var painter: Painter = .{ .placement = placement, .options = options, .line = placement.base };
     try walk(Painter, &painter, text, placement.columns);
 }
 
@@ -851,7 +858,7 @@ fn painted(
     rig.init(gpa);
     defer rig.deinit();
     const placement = try rig.begin(&.{ .columns = columns, .rows = 2000, .skip = skip });
-    try render(&placement, tint, text);
+    try render(&placement, .{ .tint = tint }, text);
     return gpa.dupe(u8, try rig.painted());
 }
 
@@ -875,7 +882,7 @@ fn paintedWindow(
         .skip = options.skip,
     });
     placement.rows_max = options.rows_max;
-    try render(&placement, null, text);
+    try render(&placement, .{}, text);
     return gpa.dupe(u8, try rig.painted());
 }
 
@@ -936,7 +943,7 @@ fn composedRowCount(
     rig.init(gpa);
     defer rig.deinit();
     const placement = try rig.begin(&.{ .columns = columns, .rows = 2000 });
-    try render(&placement, tint, text);
+    try render(&placement, .{ .tint = tint }, text);
     return placement.sink.composed();
 }
 
@@ -1238,6 +1245,20 @@ test "fenced code uses native rows without a continuation gutter" {
     try testing.expectHides(bytes, &.{"↪"});
 }
 
+test "a clipped transcript keeps the native wrap from its prefix" {
+    const text = "~~~\nabcdefghijkl\n~~~";
+    var rig: testing.Rig = undefined;
+    rig.init(std.testing.allocator);
+    defer rig.deinit();
+
+    var placement = try rig.begin(&.{ .columns = 8, .rows = 4 });
+    placement.rows_max = 2;
+    try render(&placement, .{}, text);
+    placement.skip = 2;
+    try render(&placement, .{}, text);
+    try std.testing.expectEqualStrings("~~~\r\nabcdefghijkl\r\n~~~", try rig.plain());
+}
+
 test "a code line uses native rows without continuation marks" {
     const gpa = std.testing.allocator;
     const text =
@@ -1428,7 +1449,7 @@ test "the column fit matches a cell-by-cell shrink" {
         rig.view.forget();
         var placement = try rig.begin(&.{ .columns = columns, .rows = 1 });
         placement.rows_max = 1;
-        try render(&placement, null, text.items);
+        try render(&placement, .{}, text.items);
         const border = try terminal.testing.plainText(gpa, try rig.painted());
         defer gpa.free(border);
         const inner = border["┌".len .. border.len - "┐".len];
@@ -1905,7 +1926,7 @@ test "markdown holds row parity over arbitrary marker soup" {
             rig.out.clearRetainingCapacity();
             rig.view.forget();
             const placement = try rig.begin(&.{ .columns = columns, .rows = 2000 });
-            try render(&placement, null, text.items);
+            try render(&placement, .{}, text.items);
             try std.testing.expectEqual(rows(text.items, columns), placement.sink.composed());
         }
     }

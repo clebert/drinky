@@ -122,7 +122,7 @@ pub fn render(
     body_placement.skip = body_placement.base + self.scroll;
     body_placement.rows_max = size.rows - head_rows;
     if (self.content.len > 0 and self.presentation == .markdown) {
-        try markdown.render(&body_placement, null, self.content);
+        try markdown.render(&body_placement, .{ .separate_first_row = true }, self.content);
     } else {
         try renderPlain(&body_placement, self.content);
     }
@@ -263,10 +263,14 @@ fn renderForTest(page: *const Page, size: terminal.View.Size) ![]u8 {
     var rig: testing.Rig = undefined;
     rig.init(gpa);
     defer rig.deinit();
+    return gpa.dupe(u8, try frameForTest(page, size, &rig));
+}
+
+fn frameForTest(page: *const Page, size: terminal.View.Size, rig: *testing.Rig) ![]const u8 {
     var placement = try rig.begin(&.{ .columns = size.columns, .rows = size.rows });
     placement.id = 1;
     try page.render(&placement, size);
-    return gpa.dupe(u8, try rig.painted());
+    return rig.painted();
 }
 
 fn plainForTest(page: *const Page, size: terminal.View.Size) ![]u8 {
@@ -384,6 +388,31 @@ test "a blank row separates the caption from the body" {
     defer gpa.free(short);
     try testing.expectHides(short, &.{"first"});
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, short, "\r\n"));
+}
+
+test "scrolling into wrapped code keeps the gap below the page caption" {
+    const gpa = std.testing.allocator;
+    var page = try Page.init(gpa, &.{
+        .title = "Sources",
+        .content = "~~~\nabcdefghijkl\n~~~",
+    });
+    defer page.deinit();
+    const size: terminal.View.Size = .{ .columns = 8, .rows = 4 };
+    var rig: testing.Rig = undefined;
+    rig.init(gpa);
+    defer rig.deinit();
+    var screen = try terminal.testing.Emulator.init(gpa, size.columns);
+    defer screen.deinit();
+    screen.resize(size.rows);
+
+    page.moveDown(size);
+    try screen.feed(try frameForTest(&page, size, &rig));
+    try screen.expectScreen(&.{ "Sources", "", "abcdefgh", "ijkl" });
+    try std.testing.expect(screen.continued.items[3]);
+
+    page.moveEnd(size);
+    try screen.feed(try frameForTest(&page, size, &rig));
+    try screen.expectScreen(&.{ "Sources", "", "ijkl", "~~~" });
 }
 
 test "a one-row page renders only its caption" {
