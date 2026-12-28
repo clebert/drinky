@@ -186,6 +186,40 @@ test "a write through a dangling link creates the target and keeps the link" {
     try std.testing.expectEqualStrings("AGENTS.md", link_buffer[0..link_len]);
 }
 
+test "write rejects a trailing slash without replacing a directory link or creating a file" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const context: Context = .{
+        .sink = testing.discard_sink,
+        .gpa = gpa,
+        .host = .{ .io = io },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "target");
+    try tmp.dir.symLink(io, "target", "docs", .{ .is_directory = true });
+    var input_buffer: [128]u8 = undefined;
+    const input = try std.mem.print(&input_buffer,
+        \\{{"path":".zig-cache/tmp/{s}/docs/","content":"new"}}
+    , .{tmp.sub_path});
+    const result = try run(&context, input);
+    defer result.deinit(gpa);
+    const stat = try tmp.dir.statFile(io, "docs", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(.sym_link, stat.kind);
+    try testing.expectConditions(&result, &.{.path_not_file});
+
+    try tmp.dir.symLink(io, "missing/", "alias", .{ .is_directory = true });
+    for ([_][]const u8{ "missing/", "alias" }) |path| {
+        const missing = try std.mem.print(&input_buffer,
+            \\{{"path":".zig-cache/tmp/{s}/{s}","content":"new"}}
+        , .{ tmp.sub_path, path });
+        const refused = try run(&context, missing);
+        defer refused.deinit(gpa);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
+        try testing.expectConditions(&refused, &.{.path_not_file});
+    }
+}
+
 test "a write through a link cycle fails and keeps both links" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

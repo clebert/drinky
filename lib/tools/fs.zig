@@ -119,6 +119,7 @@ fn releaseWhole(data: *const []u8, args: *const std.meta.ArgsTuple(@TypeOf(readW
 fn writeWhole(gpa: std.mem.Allocator, io: std.Io, options: *const Options) WholeWriteError!void {
     const target = try resolveLinks(gpa, io, std.Io.Dir.cwd(), options.path);
     defer gpa.free(target);
+    if (std.mem.endsWith(u8, target, "/")) return error.IsDir;
     var parent = try std.Io.Dir.cwd().openDir(io, std.Io.Dir.path.dirname(target) orelse ".", .{});
     defer parent.close(io);
     const name = std.Io.Dir.path.basename(target);
