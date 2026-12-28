@@ -662,38 +662,37 @@ fn mergeUsage(usage: *core.Provider.Usage, object: *const std.json.ObjectMap) vo
         usage.cache_write = value;
 }
 
-const quota_windows = [_]struct { name: []const u8, minutes: u32 }{
-    .{ .name = "5h", .minutes = 300 },
-    .{ .name = "7d", .minutes = 10080 },
-};
-
 fn parseQuota(headers: []const std.http.Header, now_seconds: i64) ?core.Provider.Quota {
-    var used: [quota_windows.len]?f64 = @splat(null);
-    var reset_seconds: [quota_windows.len]?u64 = @splat(null);
+    const windows: core.Provider.Quota = .{
+        .primary = parseWindow(headers, now_seconds, "5h", 300),
+        .secondary = parseWindow(headers, now_seconds, "7d", 10080),
+    };
+    if (windows.primary == null and windows.secondary == null) return null;
+    return windows;
+}
+
+fn parseWindow(
+    headers: []const std.http.Header,
+    now_seconds: i64,
+    comptime name: []const u8,
+    minutes: u32,
+) ?core.Provider.Quota.Window {
+    const prefix = "anthropic-ratelimit-unified-" ++ name;
+    var used_percent: ?f64 = null;
+    var reset_seconds: ?u64 = null;
     for (headers) |header| {
         const value = std.mem.trim(u8, header.value, " \t");
-        inline for (quota_windows, 0..) |window, index| {
-            const prefix = "anthropic-ratelimit-unified-" ++ window.name;
-            if (std.ascii.eqlIgnoreCase(header.name, prefix ++ "-utilization")) {
-                used[index] = parseUtilization(value);
-            } else if (std.ascii.eqlIgnoreCase(header.name, prefix ++ "-reset")) {
-                reset_seconds[index] = parseResetSeconds(value, now_seconds);
-            }
+        if (std.ascii.eqlIgnoreCase(header.name, prefix ++ "-utilization")) {
+            used_percent = parseUtilization(value);
+        } else if (std.ascii.eqlIgnoreCase(header.name, prefix ++ "-reset")) {
+            reset_seconds = parseResetSeconds(value, now_seconds);
         }
     }
-    var parsed: [quota_windows.len]?core.Provider.Quota.Window = @splat(null);
-    var found = false;
-    for (quota_windows, 0..) |window, index| {
-        const share = used[index] orelse continue;
-        parsed[index] = .{
-            .used_percent = share,
-            .window_minutes = window.minutes,
-            .reset_seconds = reset_seconds[index],
-        };
-        found = true;
-    }
-    if (!found) return null;
-    return .{ .primary = parsed[0], .secondary = parsed[1] };
+    return .{
+        .used_percent = used_percent orelse return null,
+        .window_minutes = minutes,
+        .reset_seconds = reset_seconds,
+    };
 }
 
 fn parseUtilization(value: []const u8) ?f64 {
@@ -1696,6 +1695,16 @@ test "the head quota reads the unified windows against a given time" {
     try std.testing.expectApproxEqAbs(@as(f64, 4.2), windows.primary.?.used_percent, 1e-9);
     try std.testing.expectEqual(@as(?u32, 10080), windows.secondary.?.window_minutes);
     try std.testing.expectEqual(@as(?u64, 631_400), windows.secondary.?.reset_seconds);
+
+    const repeated = [_]std.http.Header{
+        .{ .name = "anthropic-ratelimit-unified-5h-utilization", .value = "bad" },
+        .{ .name = "anthropic-ratelimit-unified-7d-utilization", .value = "\t0.5 " },
+        .{ .name = "Anthropic-Ratelimit-Unified-7d-Reset", .value = "soon" },
+    };
+    try std.testing.expectEqual(
+        core.Provider.Quota{ .secondary = .{ .used_percent = 50, .window_minutes = 10080 } },
+        parseQuota(&(both ++ repeated), now),
+    );
 
     const stale = parseQuota(&.{
         .{ .name = "anthropic-ratelimit-unified-5h-utilization", .value = "0.9" },
