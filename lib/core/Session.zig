@@ -849,7 +849,7 @@ test "a canceled subagent call names its last phase for the model" {
     var harness: testing.Harness = undefined;
     try harness.init(std.testing.allocator, std.testing.io, &.{});
     defer harness.deinit();
-    harness.runner.progress = .{ .subagent = .{
+    const reports = [_]Runner.Event{.{ .progress = .{ .subagent = .{
         .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
         .phase = .{ .running = .{
             .names = &.{"bash"},
@@ -857,7 +857,8 @@ test "a canceled subagent call names its last phase for the model" {
         } },
         .phase_started_ms = std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds(),
         .reports = 1,
-    } };
+    } } }};
+    harness.runner.reports = &reports;
     harness.runner.hook = .{
         .session = &harness.session,
         .command = .cancel,
