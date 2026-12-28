@@ -408,9 +408,9 @@ pub const Harness = struct {
             .handoff_request = "Handoff.",
             .context_warning = contextWarning,
         });
+        errdefer self.deinit();
         if (options.restored) |durable| try self.session.restore(durable);
         try self.session.start();
-        errdefer self.deinit();
         try self.configure(&self.provider, "model-a");
         if (options.restored == null) try self.expect("context:0");
     }
@@ -468,6 +468,34 @@ pub const Harness = struct {
         return self.until("turn_ended");
     }
 };
+
+test "the harness frees session state when restore or start fails" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    try std.testing.checkAllAllocationFailures(no_resize_allocator, checkHarnessInit, .{
+        threaded.io(),
+    });
+}
+
+fn checkHarnessInit(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+) error{ OutOfMemory, TestExpectedEqual, TestExpectedError }!void {
+    const restored: Session.Durable = .{
+        .items = &.{.{ .message = .{ .role = .user, .text = "hi" } }},
+        .cache_key = "",
+        .prompts = &.{.{ .item = 0, .turn = 0 }},
+        .turn_count = 1,
+        .measured = null,
+    };
+    var harness: Harness = undefined;
+    harness.init(gpa, io, &.{ .restored = &restored }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return std.testing.expectEqual(error.ConcurrencyUnavailable, err);
+    };
+    harness.deinit();
+    return error.TestExpectedError;
+}
 
 fn renderWith(
     gpa: std.mem.Allocator,
