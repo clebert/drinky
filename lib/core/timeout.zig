@@ -48,6 +48,11 @@ const Finish = struct {
         sleep(self.io, timeout_ms) catch return;
         self.end(.timer);
     }
+
+    fn wait(self: *Finish) error{ Canceled, Timeout }!void {
+        try self.event.wait(self.io);
+        if (self.first.load(.acquire) == .timer) return error.Timeout;
+    }
 };
 
 fn Return(comptime Function: type) type {
@@ -107,31 +112,16 @@ fn race(
     if (timeout_ms != 0) timer = try io.concurrent(Finish.expire, .{ &finish, timeout_ms });
     defer if (timer) |*future| future.cancel(io);
     var work = try io.concurrent(Work.call, .{ &finish, args });
-    finish.event.wait(io) catch |err| {
-        try drop(Function, work.cancel(io), &args, release);
-        return err;
-    };
-    if (finish.first.load(.acquire) == .timer) {
-        try drop(Function, work.cancel(io), &args, release);
-        return error.Timeout;
-    }
-    return work.await(io);
-}
-
-fn drop(
-    comptime Function: type,
-    result: Return(Function),
-    args: *const std.meta.ArgsTuple(Function),
-    comptime release: ?Release(Function),
-) Failure(Function)!void {
-    const payload: Payload(Function) = if (@typeInfo(Return(Function)) == .error_union)
-        result catch |err| {
+    finish.wait() catch |stop| {
+        const late: Timed(Function) = work.cancel(io);
+        if (late) |*payload| {
+            if (release) |free| free(payload, &args);
+        } else |err| {
             if (err == error.OutOfMemory) return err;
-            return;
         }
-    else
-        result;
-    if (release) |free| free(&payload, args);
+        return stop;
+    };
+    return work.await(io);
 }
 
 pub fn sleep(io: std.Io, milliseconds: u64) std.Io.Cancelable!void {
