@@ -90,9 +90,14 @@ const PosixSetup = struct {
     original: *const std.posix.termios,
 
     const vtable: Termios.VTable = .{ .setRaw = setRaw, .restore = restoreOriginal };
+    const emergency_vtable: Termios.VTable = .{ .setRaw = setRaw, .restore = restoreBestEffort };
 
     fn termios(self: *PosixSetup) Termios {
         return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn emergencyTermios(self: *PosixSetup) Termios {
+        return .{ .ptr = self, .vtable = &emergency_vtable };
     }
 
     fn setRaw(ptr: *anyopaque) Termios.Error!void {
@@ -117,25 +122,9 @@ const PosixSetup = struct {
         const self: *PosixSetup = @ptrCast(@alignCast(ptr));
         try std.posix.tcsetattr(self.in_handle, .NOW, self.original.*);
     }
-};
 
-const RestoreSetup = struct {
-    in_handle: std.posix.fd_t,
-    original: *const std.posix.termios,
-
-    const vtable: Termios.VTable = .{ .setRaw = setRaw, .restore = restoreOriginal };
-
-    fn termios(self: *RestoreSetup) Termios {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    fn setRaw(_: *anyopaque) Termios.Error!void {
-        unreachable;
-    }
-
-    fn restoreOriginal(ptr: *anyopaque) Termios.Error!void {
-        const self: *RestoreSetup = @ptrCast(@alignCast(ptr));
-        std.posix.tcsetattr(self.in_handle, .NOW, self.original.*) catch {};
+    fn restoreBestEffort(ptr: *anyopaque) Termios.Error!void {
+        restoreOriginal(ptr) catch {};
     }
 };
 
@@ -188,8 +177,8 @@ pub fn restore() void {
     const tty = active.swap(null, .acq_rel) orelse return;
     var buffer: [256]u8 = undefined;
     var output: std.Io.Writer = .fixed(&buffer);
-    var setup: RestoreSetup = .{ .in_handle = tty.in_handle, .original = &tty.original };
-    cleanupWith(&tty.raw_state, &output, setup.termios());
+    var setup: PosixSetup = .{ .in_handle = tty.in_handle, .original = &tty.original };
+    cleanupWith(&tty.raw_state, &output, setup.emergencyTermios());
     writeHandle(tty.out_handle, output.buffered());
 }
 
