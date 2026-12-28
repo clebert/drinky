@@ -76,7 +76,7 @@ pub const Usage = struct {
     cache_write: u64 = 0,
 
     pub fn total(self: *const Usage) u64 {
-        return self.input +| self.output +| self.cache_read +| self.cache_write;
+        return self.prompt() +| self.output;
     }
 
     pub fn prompt(self: *const Usage) u64 {
