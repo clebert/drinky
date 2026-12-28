@@ -460,15 +460,6 @@ zig build -Doptimize=safe
       const subagentContextWindow = 872000;
       const quotaWait = "4h";
       const opening = { contextTokens: 34000, quota: 8, cache: 96 };
-      const reductions = [
-        "contextTokens",
-        "quotaWait",
-        "cache",
-        "quota",
-        "account",
-        "effort",
-        "model",
-      ];
       const status = {
         context: document.querySelector(".context"),
         contextTokens: document.querySelector(".context-tokens"),
@@ -483,6 +474,14 @@ zig build -Doptimize=safe
         status.model.textContent.length -
         status.account.textContent.length -
         status.effort.textContent.length;
+      const statusParts = [
+        status.effort,
+        status.account,
+        status.quota,
+        status.cache,
+        status.quotaWait,
+        status.contextTokens,
+      ];
 
       const activity = document.querySelector(".activity");
       const task = document.querySelector(".task");
@@ -543,50 +542,22 @@ zig build -Doptimize=safe
         return `${Math.floor((count + 500) / 1000)}k`;
       }
 
-      function statusTexts(state) {
-        const percent = Math.round((state.contextTokens / contextWindow) * 100);
-        return {
-          context: `Context: ${percent}%`,
-          contextTokens: ` (${tokens(state.contextTokens)}/${tokens(contextWindow)})`,
-          quota: ` · 5h: ${state.quota}%`,
-          quotaWait: ` (${quotaWait})`,
-          cache: ` · Cache: ${state.cache}%`,
-        };
-      }
-
-      function statusColumns(texts, shown) {
-        const width = (name) => (shown.has(name) ? texts[name].length : 0);
-        const quota = width("quota") + width("quotaWait");
-        const left = texts.context.length + width("contextTokens") + quota;
-        const account = shown.has("account") ? status.account.textContent.length : 0;
-        const effort = shown.has("effort") ? status.effort.textContent.length : 0;
-        return left + width("cache") + modelColumns + account + effort;
-      }
-
-      function fitStatus(texts, columns) {
-        const shown = new Set(reductions);
-        for (const reduction of reductions) {
-          if (statusColumns(texts, shown) + 1 <= columns) break;
-          shown.delete(reduction);
-        }
-        return shown;
-      }
-
       function cut(text, columns) {
         return text.length > columns ? `${text.slice(0, columns - 1)}…` : text;
       }
 
       function drawStatus(state, columns) {
-        const texts = statusTexts(state);
-        const shown = fitStatus(texts, columns);
-        texts.context = cut(texts.context, columns);
-        for (const [name, text] of Object.entries(texts)) {
-          if (status[name].textContent !== text) status[name].textContent = text;
-        }
-        for (const name of reductions) {
-          const hidden = !shown.has(name);
-          if (status[name].hidden !== hidden) status[name].hidden = hidden;
-        }
+        const percent = Math.round((state.contextTokens / contextWindow) * 100);
+        const context = `Context: ${percent}%`;
+        setText(status.context, cut(context, columns));
+        setText(status.contextTokens, ` (${tokens(state.contextTokens)}/${tokens(contextWindow)})`);
+        setText(status.quota, ` · 5h: ${state.quota}%`);
+        setText(status.quotaWait, ` (${quotaWait})`);
+        setText(status.cache, ` · Cache: ${state.cache}%`);
+
+        const room = columns - context.length - 1 - modelColumns;
+        setHidden(status.model, room < 0);
+        fitParts(statusParts, room);
       }
 
       function duration(ms) {
@@ -625,11 +596,15 @@ zig build -Doptimize=safe
         if (element.textContent !== text) element.textContent = text;
       }
 
+      function setHidden(element, hidden) {
+        if (element.hidden !== hidden) element.hidden = hidden;
+      }
+
       function fitParts(parts, columns) {
         let room = columns;
         for (const part of parts) {
           const length = part.textContent.length;
-          part.hidden = length === 0 || length > room;
+          setHidden(part, length === 0 || length > room);
           room -= length;
         }
       }
