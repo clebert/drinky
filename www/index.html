@@ -441,9 +441,8 @@ zig build -Doptimize=safe
         { text: "Work: agent waits for the model", ms: 1200, quiet: true },
         { text: "Work: agent thinks", ms: 5000 },
       ];
-      const loopMs = phases.reduce((sum, phase) => sum + phase.ms, 0);
       const readings = [];
-      phases.reduce((startedMs, phase) => {
+      const loopMs = phases.reduce((startedMs, phase) => {
         for (const reading of phase.readings ?? []) {
           readings.push({ ...reading, ms: startedMs + (reading.at ?? phase.ms) });
         }
@@ -510,19 +509,15 @@ zig build -Doptimize=safe
       const startMs = performance.now();
 
       function phaseAt(ms) {
-        let index = 0;
         let startedMs = 0;
-        while (ms - startedMs >= phases[index].ms) {
-          startedMs += phases[index].ms;
-          index += 1;
+        let toolCalls = 0;
+        let subagents = 0;
+        for (const phase of phases) {
+          toolCalls += phase.toolCalls ?? 0;
+          subagents += phase.subagents ?? 0;
+          if (ms - startedMs < phase.ms) return { phase, startedMs, toolCalls, subagents };
+          startedMs += phase.ms;
         }
-        const started = phases.slice(0, index + 1);
-        return {
-          phase: phases[index],
-          startedMs,
-          toolCalls: started.reduce((sum, phase) => sum + (phase.toolCalls ?? 0), 0),
-          subagents: started.reduce((sum, phase) => sum + (phase.subagents ?? 0), 0),
-        };
       }
 
       function statusAt(ms) {
