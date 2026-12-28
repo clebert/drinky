@@ -12,7 +12,7 @@ io: std.Io,
 body: *std.Io.Reader,
 idle_ms: u64,
 deadline: core.timeout.Deadline,
-budget: Budget,
+bytes_remaining: usize,
 line: std.Io.Writer.Allocating,
 
 const Error = error{
@@ -30,27 +30,13 @@ const Options = struct {
     bytes_max: usize = bytes_max_default,
 };
 
-const Budget = struct {
-    used: usize = 0,
-    max: usize,
-
-    fn take(self: *Budget, bytes: usize) error{TooLarge}!void {
-        self.used +|= bytes;
-        if (self.used > self.max) return error.TooLarge;
-    }
-
-    pub fn remaining(self: Budget) usize {
-        return self.max -| self.used;
-    }
-};
-
 pub fn init(gpa: std.mem.Allocator, io: std.Io, body: *std.Io.Reader, options: Options) Sse {
     return .{
         .io = io,
         .body = body,
         .idle_ms = options.idle_ms,
         .deadline = .start(io, options.idle_ms),
-        .budget = .{ .max = options.bytes_max },
+        .bytes_remaining = options.bytes_max,
         .line = .init(gpa),
     };
 }
@@ -64,11 +50,11 @@ pub fn renewIdleWindow(self: *Sse) void {
 }
 
 pub fn next(self: *Sse) Error!?[]const u8 {
-    const lines_max = self.budget.remaining() + 1;
+    const lines_max = self.bytes_remaining + 1;
     for (0..lines_max) |_| {
         if (self.deadline.expired(self.io)) return error.Timeout;
         const line = (try self.takeLine()) orelse return null;
-        try self.budget.take(line.len + 1);
+        self.bytes_remaining -= line.len + 1;
         const trimmed = std.mem.trimEnd(u8, line, "\r");
         if (!std.mem.startsWith(u8, trimmed, "data:")) continue;
         return std.mem.trimStart(u8, trimmed["data:".len..], " ");
@@ -83,7 +69,7 @@ fn takeLine(self: *Sse) Error!?[]const u8 {
 
 fn readLine(self: *Sse) Error!?[]const u8 {
     self.line.clearRetainingCapacity();
-    const cap: std.Io.Limit = .limited(self.budget.remaining());
+    const cap: std.Io.Limit = .limited(self.bytes_remaining);
     _ = self.body.streamDelimiterLimit(&self.line.writer, '\n', cap) catch |err| switch (err) {
         error.StreamTooLong => return error.TooLarge,
         error.WriteFailed => return error.OutOfMemory,

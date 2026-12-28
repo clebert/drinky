@@ -103,7 +103,7 @@ fn next(ptr: *anyopaque) core.Provider.Error!?core.Provider.Event {
     if (try self.take()) |event| return event;
     if (self.ended) return null;
     const sse = &(self.sse orelse return null);
-    const frames_max = sse.budget.remaining() + 1;
+    const frames_max = sse.bytes_remaining + 1;
     for (0..frames_max) |_| {
         self.clearFrame();
         const arena = self.frame_arena.allocator();
