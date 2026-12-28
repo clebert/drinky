@@ -476,7 +476,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
                 look.bold = heading.level <= 2;
                 look.underline = heading.level == 1;
                 try inlines(Flow(Emitter), &flow, &look, heading.body);
-                try flow.finish();
+                try flow.closeRow();
                 const parted = if (blocks.peek()) |next| paint.isBlank(next) else true;
                 if (!parted) {
                     emitter.begin();
@@ -486,7 +486,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
             .quote => |body| {
                 var flow = Flow(Emitter).init(emitter, columns, &.{});
                 try inlines(Flow(Emitter), &flow, &quote_look, body);
-                try flow.finish();
+                try flow.closeRow();
             },
             .list_item => |item| {
                 const depth: usize = @min(@divFloor(item.indentation, 2), 4);
@@ -497,7 +497,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
                 });
                 if (item.task_box) |box| try flow.write(&accent_look, box);
                 try inlines(Flow(Emitter), &flow, &.{}, item.body);
-                try flow.finish();
+                try flow.closeRow();
             },
             .paragraph => try paragraph(Emitter, emitter, columns, block.line),
         }
@@ -507,7 +507,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
 fn paragraph(comptime Emitter: type, emitter: *Emitter, columns: usize, line: []const u8) !void {
     var flow = Flow(Emitter).init(emitter, columns, &.{});
     try inlines(Flow(Emitter), &flow, &.{}, line);
-    try flow.finish();
+    try flow.closeRow();
 }
 
 fn RowWriter(comptime Emitter: type) type {
@@ -577,11 +577,8 @@ fn Flow(comptime Emitter: type) type {
     return struct {
         prefix: Prefix,
         row: RowWriter(Emitter),
-        prefix_owed: bool = false,
         open: bool = false,
         first: bool = true,
-
-        const Form = enum { whole, alone };
 
         const Lead = struct { marker: []const u8, look: paint.Look };
 
@@ -599,7 +596,6 @@ fn Flow(comptime Emitter: type) type {
         fn write(self: *@This(), look: *const paint.Look, bytes: []const u8) !void {
             var rest = bytes;
             while (rest.len > 0) {
-                try self.openRow();
                 const room = self.row.room();
                 const run = self.row.wordRun(rest);
                 if (run == 0) {
@@ -623,33 +619,20 @@ fn Flow(comptime Emitter: type) type {
         }
 
         fn place(self: *@This(), look: *const paint.Look, shown: []const u8) !void {
-            if (terminal.width.rowText(shown).len > 0) try self.payPrefix(.whole);
+            if (!self.open and terminal.width.rowText(shown).len > 0) try self.beginRow(.with_body);
             try self.row.place(look, shown);
         }
 
-        fn finish(self: *@This()) !void {
-            try self.openRow();
-            try self.closeRow();
-        }
-
-        fn openRow(self: *@This()) !void {
-            if (self.open) return;
+        fn beginRow(self: *@This(), form: enum { with_body, without_body }) !void {
             self.row.emitter.begin();
             self.open = true;
-            self.row.reset();
-            self.prefix_owed = true;
-        }
-
-        fn payPrefix(self: *@This(), form: Form) !void {
-            if (!self.prefix_owed) return;
-            self.prefix_owed = false;
             const lead = self.nextLead();
             self.first = false;
             const shown = switch (form) {
-                .whole => lead.marker,
-                .alone => terminal.width.rowText(lead.marker),
+                .with_body => lead.marker,
+                .without_body => terminal.width.rowText(lead.marker),
             };
-            if (form == .alone and shown.len == 0) return;
+            if (form == .without_body and shown.len == 0) return;
             try self.row.emitter.span(&.{}, self.prefix.indent);
             try self.row.emitter.span(&lead.look, shown);
         }
@@ -660,9 +643,10 @@ fn Flow(comptime Emitter: type) type {
         }
 
         fn closeRow(self: *@This()) !void {
-            try self.payPrefix(.alone);
+            if (!self.open) try self.beginRow(.without_body);
             self.row.emitter.end();
             self.open = false;
+            self.row.reset();
         }
     };
 }
