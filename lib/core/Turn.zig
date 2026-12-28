@@ -87,7 +87,6 @@ const Staging = struct {
     gpa: std.mem.Allocator,
     entries: std.ArrayList(Entry),
     text: std.ArrayList(u8),
-    failure_message: std.ArrayList(u8),
     text_slot: ?usize,
     open_block: ?Block,
     blocks: usize,
@@ -139,7 +138,6 @@ const Staging = struct {
             .gpa = gpa,
             .entries = .empty,
             .text = .empty,
-            .failure_message = .empty,
             .text_slot = null,
             .open_block = null,
             .blocks = 0,
@@ -151,12 +149,10 @@ const Staging = struct {
         self.discard();
         self.entries.deinit(self.gpa);
         self.text.deinit(self.gpa);
-        self.failure_message.deinit(self.gpa);
     }
 
     fn discard(self: *Staging) void {
         self.release(0);
-        self.failure_message.clearRetainingCapacity();
         self.text_slot = null;
         self.open_block = null;
         self.blocks = 0;
@@ -293,16 +289,6 @@ const Staging = struct {
 
     fn pendingAt(self: *Staging, index: usize) *Pending {
         return &self.entries.items[index].kind.call;
-    }
-
-    fn keepFailure(self: *Staging, failure: *const Provider.Failure) Provider.Failure {
-        self.failure_message.clearRetainingCapacity();
-        self.failure_message.appendSlice(self.gpa, failure.message) catch fatal.outOfMemory();
-        return .{
-            .reason = failure.reason,
-            .retry_after_ms = failure.retry_after_ms,
-            .message = self.failure_message.items,
-        };
     }
 
     fn resolve(self: *Staging) error{OutOfMemory}!Kept {
@@ -510,7 +496,7 @@ fn handoff(self: *Turn, staging: *Staging) Session.Outcome {
         else
             .{ .stopped = reason },
         .canceled => .canceled,
-        .failed => |*failure| .{ .failed = failure.dupe(self.gpa) catch fatal.outOfMemory() },
+        .failed => |failure| .{ .failed = failure },
     };
     self.commit(staging) catch fatal.outOfMemory();
     return outcome;
@@ -521,16 +507,17 @@ fn step(self: *Turn, staging: *Staging) Step {
     while (true) : (attempt += 1) {
         switch (self.reply(staging)) {
             .accepted => |reason| return .{ .reply = reason },
-            .canceled => return self.endCanceled(staging),
+            .canceled => return self.endStep(staging, .canceled),
             .failed => |failure| {
                 const delay_ms = self.setup.retry.delay(attempt, &failure) orelse
-                    return self.endFailed(staging, &failure);
+                    return self.endStep(staging, .{ .failed = failure });
                 if (staging.blocks > 0) self.emit(&.{ .tail_discarded = staging.blocks });
                 self.emit(&.{ .attempt_failed = .{
                     .attempt = attempt,
                     .failure = failure,
                     .delay_ms = delay_ms,
                 } });
+                failure.deinit(self.gpa);
                 staging.discard();
                 timeout.sleep(self.io, delay_ms) catch return .{ .ended = .canceled };
             },
@@ -538,15 +525,7 @@ fn step(self: *Turn, staging: *Staging) Step {
     }
 }
 
-fn endCanceled(self: *Turn, staging: *Staging) Step {
-    self.commit(staging) catch fatal.outOfMemory();
-    return .{ .ended = .canceled };
-}
-
-fn endFailed(self: *Turn, staging: *Staging, failure: *const Provider.Failure) Step {
-    const outcome: Session.Outcome = .{
-        .failed = failure.dupe(self.gpa) catch fatal.outOfMemory(),
-    };
+fn endStep(self: *Turn, staging: *Staging, outcome: Session.Outcome) Step {
     self.commit(staging) catch fatal.outOfMemory();
     return .{ .ended = outcome };
 }
@@ -599,7 +578,9 @@ fn read(self: *Turn, staging: *Staging, provider: Provider) Read {
                 if (invalid) return .{ .failed = .{ .reason = .invalid_reply } };
                 return .{ .stopped = stop };
             },
-            .failed => |*failure| return .{ .failed = staging.keepFailure(failure) },
+            .failed => |*failure| return .{
+                .failed = failure.dupe(self.gpa) catch fatal.outOfMemory(),
+            },
             .output => |*output| {
                 if (output.* == .tool_call) {
                     if (tool_calls == tool_calls_max) {
