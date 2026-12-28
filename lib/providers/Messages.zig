@@ -123,12 +123,42 @@ const ToolResultBlock = struct {
     cache_control: ?CacheControl = null,
 };
 
-const Breakpoints = struct {
-    current: ?usize = null,
-    previous: ?usize = null,
+const HistoryBlock = union(enum) {
+    text: *const core.Conversation.Message,
+    thinking: ThinkingBlock,
+    redacted_thinking: RedactedThinkingBlock,
+    tool_use: *const core.Tool.Call,
+    tool_result: *const core.Tool.Result,
 
-    fn carries(self: *const Breakpoints, index: usize) bool {
-        return index == self.current or index == self.previous;
+    fn role(self: *const HistoryBlock) core.Conversation.Role {
+        return switch (self.*) {
+            .text => |message| message.role,
+            .thinking, .redacted_thinking, .tool_use => .assistant,
+            .tool_result => .user,
+        };
+    }
+
+    fn write(self: *const HistoryBlock, stringify: *std.json.Stringify, cache: bool) !void {
+        const control: ?CacheControl = if (cache) .{} else null;
+        switch (self.*) {
+            .text => |message| try stringify.write(TextBlock{
+                .text = message.text,
+                .cache_control = control,
+            }),
+            inline .thinking, .redacted_thinking => |*thinking| try stringify.write(thinking),
+            .tool_use => |call| try stringify.write(ToolUseBlock{
+                .id = call.id,
+                .name = call.name,
+                .input = .{ .bytes = call.argumentsJson() },
+                .cache_control = control,
+            }),
+            .tool_result => |result| try stringify.write(ToolResultBlock{
+                .tool_use_id = result.call_id,
+                .is_error = result.output.hasFailure(),
+                .content = result.output.content,
+                .cache_control = control,
+            }),
+        }
     }
 };
 
@@ -270,19 +300,24 @@ fn writeBody(
     }
 
     const emit_thinking = request.effort != null;
-    const blocks = try arena.alloc(?Stored, request.items.len);
-    for (request.items, blocks) |*item, *block| {
-        block.* = try self.storedBlock(arena, item, emit_thinking);
+    var blocks: std.ArrayList(HistoryBlock) = try .initCapacity(arena, request.items.len);
+    var last_user: ?usize = null;
+    var user_breakpoint: ?usize = null;
+    for (request.items) |*item| {
+        const block = try self.historyBlock(arena, item, emit_thinking) orelse continue;
+        switch (block.role()) {
+            .user => last_user = blocks.items.len,
+            .assistant => user_breakpoint = last_user,
+        }
+        blocks.appendAssumeCapacity(block);
     }
 
     try stringify.objectField("messages");
     try stringify.beginArray();
-    const breakpoints = historyBreakpoints(request.items, blocks);
     var open_role: ?core.Conversation.Role = null;
-    for (request.items, blocks, 0..) |*item, *maybe_stored, index| {
-        if (item.* == .reasoning and maybe_stored.* == null) continue;
-        const role = itemRole(item);
-        if (open_role == null or open_role.? != role) {
+    for (blocks.items, 0..) |*block, index| {
+        const role = block.role();
+        if (open_role != role) {
             if (open_role != null) try endMessage(&stringify);
             try stringify.beginObject();
             try stringify.objectField("role");
@@ -291,29 +326,32 @@ fn writeBody(
             try stringify.beginArray();
             open_role = role;
         }
-        try writeItem(&stringify, item, maybe_stored, breakpoints.carries(index));
+        const cache = index == user_breakpoint or index + 1 == blocks.items.len;
+        try block.write(&stringify, cache);
     }
     if (open_role != null) try endMessage(&stringify);
     try stringify.endArray();
     try stringify.endObject();
 }
 
-fn storedBlock(
+fn historyBlock(
     self: *const Messages,
     arena: std.mem.Allocator,
     item: *const core.Conversation.Item,
     emit_thinking: bool,
-) error{OutOfMemory}!?Stored {
+) error{OutOfMemory}!?HistoryBlock {
     const proof = switch (item.*) {
+        .message => |*message| return .{ .text = message },
         .reasoning => |*proof| proof,
-        .message, .tool_call, .tool_result => return null,
+        .tool_call => |*call| return .{ .tool_use = call },
+        .tool_result => |*result| return .{ .tool_result = result },
     };
     if (!emit_thinking) return null;
     const account = self.options.account;
     const stored = (try Dialect.decodeProof(Stored, arena, account, proof)) orelse return null;
-    const unsigned = stored.signature.len == 0 and stored.redacted.len == 0;
-    if (unsigned and !self.options.switches.unsigned_thinking) return null;
-    return stored;
+    if (stored.redacted.len != 0) return .{ .redacted_thinking = .{ .data = stored.redacted } };
+    if (stored.signature.len == 0 and !self.options.switches.unsigned_thinking) return null;
+    return .{ .thinking = .{ .thinking = stored.thinking, .signature = stored.signature } };
 }
 
 fn writeTool(stringify: *std.json.Stringify, tool: *const core.Tool, cache: bool) !void {
@@ -331,68 +369,9 @@ fn writeTool(stringify: *std.json.Stringify, tool: *const core.Tool, cache: bool
     try stringify.endObject();
 }
 
-fn historyBreakpoints(items: []const core.Conversation.Item, blocks: []const ?Stored) Breakpoints {
-    var breakpoints: Breakpoints = .{};
-    var open_role: ?core.Conversation.Role = null;
-    for (items, blocks, 0..) |*item, maybe_stored, index| {
-        if (item.* == .reasoning and maybe_stored == null) continue;
-        const role = itemRole(item);
-        if (open_role == .user and role == .assistant) breakpoints.previous = breakpoints.current;
-        open_role = role;
-        breakpoints.current = index;
-    }
-    return breakpoints;
-}
-
-fn itemRole(item: *const core.Conversation.Item) core.Conversation.Role {
-    return switch (item.*) {
-        .message => |message| message.role,
-        .reasoning, .tool_call => .assistant,
-        .tool_result => .user,
-    };
-}
-
 fn endMessage(stringify: *std.json.Stringify) !void {
     try stringify.endArray();
     try stringify.endObject();
-}
-
-fn writeItem(
-    stringify: *std.json.Stringify,
-    item: *const core.Conversation.Item,
-    maybe_stored: *const ?Stored,
-    cache: bool,
-) !void {
-    const control: ?CacheControl = if (cache) .{} else null;
-    switch (item.*) {
-        .message => |message| try stringify.write(TextBlock{
-            .text = message.text,
-            .cache_control = control,
-        }),
-        .reasoning => {
-            const stored = &maybe_stored.*.?;
-            if (stored.redacted.len != 0) {
-                try stringify.write(RedactedThinkingBlock{ .data = stored.redacted });
-            } else {
-                try stringify.write(ThinkingBlock{
-                    .thinking = stored.thinking,
-                    .signature = stored.signature,
-                });
-            }
-        },
-        .tool_call => |*call| try stringify.write(ToolUseBlock{
-            .id = call.id,
-            .name = call.name,
-            .input = .{ .bytes = call.argumentsJson() },
-            .cache_control = control,
-        }),
-        .tool_result => |result| try stringify.write(ToolResultBlock{
-            .tool_use_id = result.call_id,
-            .is_error = result.output.hasFailure(),
-            .content = result.output.content,
-            .cache_control = control,
-        }),
-    }
 }
 
 fn failure(
