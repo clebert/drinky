@@ -201,16 +201,13 @@ const Table = struct {
         try self.borderRow(Emitter, emitter, &border_top);
         try self.cellRow(Emitter, emitter, header, &.{ .bold = true });
         emitter.source(blocks.offset(table_rows.delimiter));
+        if (table_rows.body.len > 0) try self.borderRow(Emitter, emitter, &border_inner);
         var lines = table_rows.rows();
-        var maybe_row = lines.next();
-        const middle = if (maybe_row == null) &border_bottom else &border_inner;
-        try self.borderRow(Emitter, emitter, middle);
-        while (maybe_row) |row| {
+        while (lines.next()) |row| {
             emitter.source(blocks.offset(row));
             try self.cellRow(Emitter, emitter, row, &.{});
-            maybe_row = lines.next();
-            if (maybe_row == null) try self.borderRow(Emitter, emitter, &border_bottom);
         }
+        try self.borderRow(Emitter, emitter, &border_bottom);
     }
 
     fn measureRow(widths: []usize, row: []const u8) void {
