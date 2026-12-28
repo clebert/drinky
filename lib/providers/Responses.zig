@@ -550,12 +550,6 @@ fn decode(
     if (std.mem.eql(u8, kind, "response.function_call_arguments.delta") or
         std.mem.eql(u8, kind, "response.function_call_arguments.done"))
         return self.callArguments(arena, object, events);
-    if (std.mem.eql(u8, kind, "response.reasoning_summary_text.done") or
-        std.mem.eql(u8, kind, "response.reasoning_summary_part.done") or
-        std.mem.eql(u8, kind, "response.reasoning_text.done"))
-    {
-        return .progress;
-    }
 
     const maybe_stop_reason: ?core.Provider.Stop.Reason =
         if (std.mem.eql(u8, kind, "response.completed"))
