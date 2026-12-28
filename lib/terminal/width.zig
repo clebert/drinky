@@ -227,17 +227,17 @@ pub fn writeFitted(writer: *std.Io.Writer, text: []const u8, options: Fitting) !
         const unit = displayUnit(bytes);
         index += unit.bytes;
         if (at_margin and unit.columns == 0) continue;
-        const columns_available = options.columns -| columns;
-        const unit_columns = fittedColumns(&unit, columns_available);
+        const fitted = fittedColumns(&unit, options.columns -| columns);
+        if (unit.columns > 0 and fitted == 0) break;
         const skip = if (at_margin) grapheme_boundary.len else 0;
         switch (unit.kind) {
-            .text => if (unit.columns == 0 or unit.columns <= columns_available) {
+            .text => if (unit.columns == fitted) {
                 try writer.writeAll(bytes[0..unit.bytes]);
-            } else if (unit_columns > 0) {
+            } else {
                 try writer.writeAll(replacement[skip..]);
             },
             .tab => switch (options.tabs) {
-                .single => if (unit_columns > 0) try writer.writeAll(tab[skip..]),
+                .single => try writer.writeAll(tab[skip..]),
                 .stops => |stops| {
                     const column = stops.column + columns;
                     const spaces = tabColumns(column, stops.column + options.columns);
@@ -252,11 +252,11 @@ pub fn writeFitted(writer: *std.Io.Writer, text: []const u8, options: Fitting) !
                     continue;
                 },
             },
-            .replacement => if (unit_columns > 0) try writer.writeAll(replacement[skip..]),
+            .replacement => try writer.writeAll(replacement[skip..]),
             .line_break => try writer.writeAll(grapheme_boundary),
         }
         at_margin = false;
-        columns += unit_columns;
+        columns += fitted;
     }
     return columns;
 }
@@ -470,6 +470,21 @@ test "writeFitted without a column limit writes each unit in its canonical form"
     const line_break_columns = try writeFitted(&out.writer, "\u{0D4E}\nA", unlimited);
     try std.testing.expectEqualStrings("\u{0D4E}" ++ grapheme_boundary ++ "A", out.written());
     try std.testing.expectEqual(line_break_columns, ofText(out.written()));
+}
+
+test "writeFitted keeps the selector after a tab only when the tab fits" {
+    const full = "#" ++ grapheme_boundary ++ " " ++ grapheme_boundary ++ "\u{FE0F}";
+    for ([_]struct { columns: usize, expected: []const u8 }{
+        .{ .columns = 2, .expected = full },
+        .{ .columns = 1, .expected = "#" },
+    }) |case| {
+        var buffer: [full.len]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        const columns = try writeFitted(&writer, "#\t\u{FE0F}", .{ .columns = case.columns });
+        try std.testing.expectEqual(case.columns, columns);
+        try std.testing.expectEqual(columns, ofText(writer.buffered()));
+        try std.testing.expectEqualStrings(case.expected, writer.buffered());
+    }
 }
 
 test "only a standardized emoji variation sequence widens a narrow character" {
