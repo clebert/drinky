@@ -230,23 +230,7 @@ fn releaseStubborn(
     args[2].* = true;
 }
 
-fn timedStubbornWork(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    released: *bool,
-) error{ OutOfMemory, Canceled, Timeout, ConcurrencyUnavailable }![]u8 {
-    return run(io, 0, stubbornWork, .{ io, gpa, released }, releaseStubborn);
-}
-
-test "a payload that arrives after a cancel goes to the release of the caller" {
-    const io = std.testing.io;
-    var released = false;
-    var future = try io.concurrent(timedStubbornWork, .{ io, std.testing.allocator, &released });
-    try std.testing.expectError(error.Canceled, future.cancel(io));
-    try std.testing.expect(released);
-}
-
-test "canceled and timed out work returns every allocation failure with or without a release" {
+test "cancel and timeout release late payloads when requested and propagate allocation failures" {
     for ([_]bool{ false, true }) |with_release| {
         for ([_]u64{ 0, 20 }) |timeout_ms| {
             try std.testing.checkAllAllocationFailures(
@@ -270,7 +254,8 @@ fn checkStoppedAllocations(gpa: std.mem.Allocator, stop: AllocationStop) !void {
     const result = if (stop.timeout_ms == 0) future.cancel(io) else future.await(io);
     result catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        try std.testing.expect(err == if (stop.timeout_ms == 0) error.Canceled else error.Timeout);
+        const expected = if (stop.timeout_ms == 0) error.Canceled else error.Timeout;
+        try std.testing.expectEqual(expected, err);
         try std.testing.expectEqual(stop.with_release, released);
         return;
     };
