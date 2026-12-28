@@ -2,8 +2,6 @@ const std = @import("std");
 
 const core = @import("core");
 
-const testing = @import("testing.zig");
-
 const Sse = @This();
 
 pub const bytes_max_default: usize = 256 << 20;
