@@ -48,7 +48,7 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io) Http {
 }
 
 pub fn deinit(self: *Http) void {
-    if (self.established) self.teardown();
+    self.teardown();
     self.header_arena.deinit();
 }
 
@@ -74,11 +74,9 @@ pub fn fetch(
 
 fn open(ptr: *anyopaque, request: *const Transport.Request) Transport.Error!Transport.Reply {
     const self: *Http = @ptrCast(@alignCast(ptr));
-    if (self.established) self.teardown();
-    core.timeout.run(self.io, request.timeout_ms, connect, .{ self, request }, null) catch |err| {
-        if (self.established) self.teardown();
-        return err;
-    };
+    self.teardown();
+    errdefer self.teardown();
+    try core.timeout.run(self.io, request.timeout_ms, connect, .{ self, request }, null);
     return .{
         .status = self.response.head.status,
         .headers = self.headers.items,
@@ -88,7 +86,7 @@ fn open(ptr: *anyopaque, request: *const Transport.Request) Transport.Error!Tran
 
 fn close(ptr: *anyopaque) void {
     const self: *Http = @ptrCast(@alignCast(ptr));
-    if (self.established) self.teardown();
+    self.teardown();
 }
 
 fn connect(self: *Http, request: *const Transport.Request) Transport.Error!void {
@@ -144,6 +142,7 @@ fn captureHeaders(self: *Http) error{OutOfMemory}!void {
 }
 
 fn teardown(self: *Http) void {
+    if (!self.established) return;
     self.established = false;
     self.request.deinit();
     self.client.deinit();
