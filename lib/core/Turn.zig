@@ -360,8 +360,15 @@ const CallSink = struct {
 
     const vtable: Runner.Sink.VTable = .{ .emit = forward };
 
-    fn sink(self: *CallSink) Runner.Sink {
-        return .{ .ptr = self, .vtable = &vtable };
+    fn run(self: *CallSink) Runner.Error!Tool.Output {
+        const turn = self.turn;
+        return turn.options.runner.run(
+            turn.gpa,
+            &self.pending.call,
+            turn.conversation.items.items,
+            turn.setup.variables,
+            .{ .ptr = self, .vtable = &vtable },
+        );
     }
 
     fn forward(ptr: *anyopaque, event: *const Runner.Event) void {
@@ -689,13 +696,7 @@ fn answer(self: *Turn, staging: *Staging) AnswerError!void {
             pending.started = true;
             self.emit(&.{ .tool_started = pending.call });
             var sink: CallSink = .{ .turn = self, .pending = pending };
-            const output = try self.options.runner.run(
-                self.gpa,
-                &pending.call,
-                self.history(),
-                self.setup.variables,
-                sink.sink(),
-            );
+            const output = try sink.run();
             self.settle(staging, calls[position], output);
             position += 1;
             continue;
@@ -762,17 +763,7 @@ fn runCall(sink: *CallSink, batch: *Batch, position: usize) Runner.Error!Tool.Ou
     try batch.ready.wait(turn.io);
     defer if (batch.finished) |*finished|
         finished.putOneUncancelable(turn.io, position) catch unreachable;
-    return turn.options.runner.run(
-        turn.gpa,
-        &sink.pending.call,
-        turn.history(),
-        turn.setup.variables,
-        sink.sink(),
-    );
-}
-
-fn history(self: *const Turn) []const Conversation.Item {
-    return self.conversation.items.items;
+    return sink.run();
 }
 
 fn settle(self: *Turn, staging: *Staging, index: usize, output: Tool.Output) void {
