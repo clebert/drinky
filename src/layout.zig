@@ -242,7 +242,7 @@ fn projectConversation(
         }
     }
     var measured_all = scene.repaint;
-    for (0..2) |_| {
+    for (0..2) |pass| {
         if (repaint and !measured_all) {
             rows = 0;
             for (0..total) |index| {
@@ -253,7 +253,9 @@ fn projectConversation(
             skip = 0;
             measured_all = true;
         }
-        const sink = if (repaint)
+        const sink = if (pass > 0)
+            try view.retryFrame(rows)
+        else if (repaint)
             try view.beginRepaint(size, .{ .pages = scene.window_pages, .rows = rows })
         else
             try view.beginFrame(size, scene.window_pages);

@@ -443,12 +443,22 @@ pub fn beginRepaint(
     size: Size,
     options: struct { pages: usize, rows: usize },
 ) !*Sink {
-    const sink = try self.beginFrame(size, options.pages);
-    const capacity = @max(sink.rows_max, options.rows);
+    _ = try self.beginFrame(size, options.pages);
+    return self.prepareRepaint(options.rows, true);
+}
+
+pub fn retryFrame(self: *View, rows: usize) !*Sink {
+    const reset = self.force_reset or self.size_changed or self.printed.items.len > 0;
+    _ = try self.beginFrame(.{ .columns = self.columns, .rows = self.rows }, self.pages);
+    return self.prepareRepaint(rows, reset);
+}
+
+fn prepareRepaint(self: *View, rows: usize, reset: bool) !*Sink {
+    const capacity = @max(self.sink.rows_max, rows);
     try self.frame.rows.ensureTotalCapacity(self.gpa, capacity);
-    sink.rows_max = capacity;
-    self.resetScreen();
-    return sink;
+    self.sink.rows_max = capacity;
+    if (reset) self.resetScreen();
+    return &self.sink;
 }
 
 pub fn repaintRequired(self: *const View) bool {

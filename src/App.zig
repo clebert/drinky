@@ -1862,6 +1862,31 @@ test "startup keeps shell scrollback, and a verbosity toggle clears it" {
     });
 }
 
+test "a wrapped startup warning keeps the full message and the shell history" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai", "key" }},
+        .model = "gpt-5.6-sol",
+        .config = "{\"interface\":{\"window_pages\":1},\"mystery\":1}",
+        .window = .{ .columns = 40, .rows = 6 },
+        .history = "$ seq 5\r\n1\r\n2\r\n3\r\n4\r\n5\r\n$ drinky\r\n",
+    });
+    defer rig.deinit();
+    try rig.device.waitFrame(0);
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const output = try rig.device.outputBytes(gpa);
+    const text = try terminal.testing.plainText(gpa, output);
+    const warning = try gpa.print(
+        "⚠ Drinky ignored the unknown config key \"mystery\" in {s}/.drinky/config.json.",
+        .{rig.directory},
+    );
+    try testing.expectContains(text, warning);
+    try rig.expectSees(&.{.{ .rows = &.{ "$ seq 5", "$ drinky", "⚠ Drinky ignored" } }});
+}
+
 test "raw scrollback preserves source lines, shows the tool state, and keeps the work summary" {
     const prompt = "How can a narrow terminal display this prompt without changing its text?";
     const paragraph = "**This sentence must stay on one source line when the terminal wraps it.**";
