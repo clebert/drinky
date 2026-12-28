@@ -2554,22 +2554,16 @@ test "a dropped tail of unstarted calls gets a new checkpoint revision" {
     _ = try harness.turn("hi");
     const locked = harness.session.lockDurable();
     defer harness.session.unlockDurable();
-    const pending = locked.durable.pending.len;
-    try std.testing.expectEqual(@as(usize, 0), pending);
-    try std.testing.expect(probe.count > 0);
-    for (probe.seen[0..probe.count]) |seen| {
-        if (seen.revision == locked.revision) try std.testing.expectEqual(pending, seen.pending);
-    }
+    try std.testing.expectEqual(@as(usize, 0), locked.durable.pending.len);
+    try std.testing.expect(probe.pending_revision_max != null);
+    try std.testing.expect(locked.revision > probe.pending_revision_max.?);
 }
 
 const CheckpointProbe = struct {
     session: *Session,
     forward: actor.Sink(Event),
-    seen: [checkpoints_max]Seen = undefined,
-    count: usize = 0,
+    pending_revision_max: ?u64 = null,
 
-    const checkpoints_max = 16;
-    const Seen = struct { revision: u64, pending: usize };
     const vtable: actor.Sink(Event).VTable = .{ .emit = observe };
 
     fn sink(self: *CheckpointProbe) actor.Sink(Event) {
@@ -2578,14 +2572,13 @@ const CheckpointProbe = struct {
 
     fn observe(ptr: *anyopaque, event: *const Event) void {
         const self: *CheckpointProbe = @ptrCast(@alignCast(ptr));
-        if (event.* == .checkpoint and self.count < checkpoints_max) {
+        if (event.* == .checkpoint) {
             const locked = self.session.lockDurable();
             defer self.session.unlockDurable();
-            self.seen[self.count] = .{
-                .revision = event.checkpoint,
-                .pending = locked.durable.pending.len,
-            };
-            self.count += 1;
+            if (locked.durable.pending.len > 0) {
+                const previous = self.pending_revision_max orelse event.checkpoint;
+                self.pending_revision_max = @max(previous, event.checkpoint);
+            }
         }
         self.forward.vtable.emit(self.forward.ptr, event);
     }
