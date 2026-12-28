@@ -22,8 +22,8 @@ pub const Wrapper = struct {
         var columns: usize = 0;
         var index = start;
         while (index < text.len) {
-            if (text[index] == '\n') {
-                self.line_start = index + 1;
+            if (NativeRows.LineBreaks.lf.length(text[index..])) |length| {
+                self.line_start = index + length;
                 return .{ .start = start, .end = index };
             }
             const word = nextWord(text[index..], self.columns_max);
@@ -300,7 +300,7 @@ pub fn nextWord(text: []const u8, columns_max: usize) Word {
     var result: Word = .{ .bytes = 0, .columns = 0, .blank_columns = 0 };
     while (result.bytes < text.len) {
         const rest = text[result.bytes..];
-        if (rest[0] == '\n') break;
+        if (NativeRows.LineBreaks.lf.length(rest) != null) return result;
         const unit = displayUnit(rest);
         if (blankUnit(rest, &unit)) break;
         result.columns += fittedColumns(&unit, columns_max);
@@ -565,6 +565,15 @@ test wrapper {
     try std.testing.expectEqualStrings("ab cd", narrow.next().?);
     try std.testing.expectEqualStrings("ef", narrow.next().?);
     try std.testing.expect(narrow.next() == null);
+}
+
+test "word wrapping keeps CRLF between source spans" {
+    for ([_]usize{ 4, 80, 0 }) |columns| {
+        var lines = wrapper("abcd\r\nx", columns);
+        try std.testing.expectEqual(Wrapper.Span{ .start = 0, .end = 4 }, lines.nextSpan().?);
+        try std.testing.expectEqual(Wrapper.Span{ .start = 6, .end = 7 }, lines.nextSpan().?);
+        try std.testing.expect(lines.nextSpan() == null);
+    }
 }
 
 test "the wrap breaks between words and keeps each word whole" {
