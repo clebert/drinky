@@ -369,12 +369,7 @@ const TestWriter = struct {
     },
     operations: [32]Operation = undefined,
     operations_len: usize = 0,
-    drain_count: usize = 0,
-    flush_count: usize = 0,
-    drain_fail_at: ?usize = null,
-    drain_fail_again_at: ?usize = null,
-    flush_fail_at: ?usize = null,
-    flush_fail_again_at: ?usize = null,
+    failures: std.EnumSet(Operation) = .empty,
 
     const Operation = enum {
         paste_set,
@@ -402,6 +397,11 @@ const TestWriter = struct {
         self.operations_len += 1;
     }
 
+    fn attempt(self: *TestWriter, item: Operation) std.Io.Writer.Error!void {
+        self.record(item);
+        if (self.failures.contains(item)) return error.WriteFailed;
+    }
+
     fn drain(
         interface: *std.Io.Writer,
         data: []const []const u8,
@@ -410,25 +410,13 @@ const TestWriter = struct {
         const self: *TestWriter = @alignCast(@fieldParentPtr("interface", interface));
         std.debug.assert(data.len == 1);
         std.debug.assert(splat == 1);
-        self.drain_count += 1;
-        self.record(operation(data[0]));
-        if (self.drain_fail_at == self.drain_count or
-            self.drain_fail_again_at == self.drain_count)
-        {
-            return error.WriteFailed;
-        }
+        try self.attempt(operation(data[0]));
         return data[0].len;
     }
 
     fn flush(interface: *std.Io.Writer) std.Io.Writer.Error!void {
         const self: *TestWriter = @alignCast(@fieldParentPtr("interface", interface));
-        self.flush_count += 1;
-        self.record(.flush);
-        if (self.flush_fail_at == self.flush_count or
-            self.flush_fail_again_at == self.flush_count)
-        {
-            return error.WriteFailed;
-        }
+        return self.attempt(.flush);
     }
 
     fn operation(bytes: []const u8) Operation {
@@ -451,23 +439,11 @@ const TestWriter = struct {
     }
 };
 
-const FailureOptions = struct {
-    drain_at: ?usize = null,
-    drain_again_at: ?usize = null,
-    flush_at: ?usize = null,
-    flush_again_at: ?usize = null,
-};
-
 fn expectSetupFailure(
     expected: []const TestWriter.Operation,
-    options: *const FailureOptions,
+    failures: std.EnumSet(TestWriter.Operation),
 ) !void {
-    var output: TestWriter = .{
-        .drain_fail_at = options.drain_at,
-        .drain_fail_again_at = options.drain_again_at,
-        .flush_fail_at = options.flush_at,
-        .flush_fail_again_at = options.flush_again_at,
-    };
+    var output: TestWriter = .{ .failures = failures };
     var control: TestControl = .{};
     var state: RawState = .{};
 
@@ -588,7 +564,7 @@ test "each alternate screen transition pairs its own keyboard and scroll modes" 
         );
     }
     {
-        var output: TestWriter = .{ .drain_fail_at = 2 };
+        var output: TestWriter = .{ .failures = .initOne(.scroll_alternate_set) };
         var control: TestControl = .{};
         var state: RawState = .{ .resets_pending = .initMany(&.{ .keyboard, .cursor }) };
         try std.testing.expectError(
@@ -643,11 +619,11 @@ test "a mouse report changes once per transition, and cleanup ends a report that
 test "setup failure restores cooked mode and only reverses attempted terminal modes" {
     try expectSetupFailure(
         &.{ .paste_set, .paste_reset, .flush },
-        &.{ .drain_at = 1, .flush_at = 1 },
+        .initMany(&.{ .paste_set, .flush }),
     );
     try expectSetupFailure(
         &.{ .paste_set, .keyboard_set, .keyboard_reset, .paste_reset, .flush },
-        &.{ .drain_at = 2 },
+        .initOne(.keyboard_set),
     );
     try expectSetupFailure(
         &.{
@@ -659,7 +635,7 @@ test "setup failure restores cooked mode and only reverses attempted terminal mo
             .paste_reset,
             .flush,
         },
-        &.{ .drain_at = 3 },
+        .initOne(.grapheme_set),
     );
     try expectSetupFailure(
         &.{
@@ -673,7 +649,7 @@ test "setup failure restores cooked mode and only reverses attempted terminal mo
             .paste_reset,
             .flush,
         },
-        &.{ .drain_at = 4, .drain_again_at = 5, .flush_at = 1 },
+        .initMany(&.{ .cursor_hide, .cursor_show, .flush }),
     );
     try expectSetupFailure(
         &.{
@@ -688,12 +664,12 @@ test "setup failure restores cooked mode and only reverses attempted terminal mo
             .paste_reset,
             .flush,
         },
-        &.{ .flush_at = 1, .flush_again_at = 2 },
+        .initOne(.flush),
     );
 }
 
 test "setup rollback preserves the setup error when termios restoration fails" {
-    var output: TestWriter = .{ .drain_fail_at = 1 };
+    var output: TestWriter = .{ .failures = .initOne(.paste_set) };
     var control: TestControl = .{ .restore_fails = true };
     var state: RawState = .{};
 
@@ -789,11 +765,12 @@ test "shutdown restores cooked mode before the potentially blocking presentation
 }
 
 test "shutdown restores cooked mode even when presentation output fails" {
-    var output: TestWriter = .{ .drain_fail_at = 5, .flush_fail_at = 2 };
+    var output: TestWriter = .{};
     var control: TestControl = .{ .log = &output };
     var state: RawState = .{};
 
     try enterWith(&state, &output.interface, control.termios());
+    output.failures = .initMany(&.{ .cursor_show, .flush });
     cleanupWith(&state, &output.interface, control.termios());
 
     try std.testing.expect(!control.raw);
