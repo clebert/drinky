@@ -958,10 +958,14 @@ fn streamedFailure(
     object: *const std.json.ObjectMap,
 ) error{OutOfMemory}!core.Provider.Failure {
     const detail = errorDetail(object);
+    const message = try self.errorDescription(arena, object, "");
     return .{
         .reason = self.errorReason(detail) orelse .invalid_request,
         .retry_after_ms = resetHint(detail),
-        .message = try self.errorDescription(arena, object, ""),
+        .message = if (message.len == 0 and hasUsageLimitType(detail))
+            try usageLimitText(arena, detail)
+        else
+            message,
     };
 }
 
@@ -2314,6 +2318,8 @@ test "a terminal event needs a response object, and an incomplete one carries it
 }
 
 test "a streamed error frame fails with its reason and message" {
+    const plan_failure = "failed:quota_exhausted|600000|" ++
+        "The Pro plan reached its usage limit. It resets in 10 minutes.\n";
     const cases = [_]struct { payload: []const u8, expected: []const u8 }{
         .{
             .payload =
@@ -2361,8 +2367,28 @@ test "a streamed error frame fails with its reason and message" {
             \\{"type":"error","error":{"type":"usage_limit_reached","plan_type":"pro",
             \\"resets_in_seconds":600}}
             ,
-            .expected = "failed:quota_exhausted|600000|" ++
-                "The Pro plan reached its usage limit. It resets in 10 minutes.\n",
+            .expected = plan_failure,
+        },
+        .{
+            .payload =
+            \\{"type":"response.failed","response":{"error":{"type":"usage_limit_reached",
+            \\"plan_type":"pro","resets_in_seconds":600,"message":"Daily model limit reached"}}}
+            ,
+            .expected = "failed:quota_exhausted|600000|Daily model limit reached\n",
+        },
+        .{
+            .payload =
+            \\{"type":"response.failed","metadata":{"raw":"Weekly limit reached"},
+            \\"response":{"error":{"type":"usage_limit_reached","message":"Limit reached"}}}
+            ,
+            .expected = "failed:quota_exhausted|-|Weekly limit reached\n",
+        },
+        .{
+            .payload =
+            \\{"type":"response.failed","response":{"error":{"type":"usage_limit_reached",
+            \\"plan_type":"pro","resets_in_seconds":600}}}
+            ,
+            .expected = plan_failure,
         },
         .{
             .payload =
