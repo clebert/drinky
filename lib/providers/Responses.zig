@@ -141,21 +141,6 @@ const vtable: Dialect.VTable = .{
     .decode = decode,
 };
 
-const Slot = struct {
-    used: ?f64 = null,
-    minutes: ?u32 = null,
-    reset_seconds: ?u64 = null,
-
-    fn window(self: *const Slot) ?core.Provider.Quota.Window {
-        if (self.minutes == 0) return null;
-        return .{
-            .used_percent = self.used orelse return null,
-            .window_minutes = self.minutes,
-            .reset_seconds = self.reset_seconds,
-        };
-    }
-};
-
 pub fn init(gpa: std.mem.Allocator, options: Options) Responses {
     return .{
         .gpa = gpa,
@@ -1163,30 +1148,36 @@ fn mergeUsage(usage: *core.Provider.Usage, object: *const std.json.ObjectMap) vo
 }
 
 fn parseQuota(headers: []const std.http.Header) ?core.Provider.Quota {
-    var primary: Slot = .{};
-    var secondary: Slot = .{};
-    for (headers) |header| {
-        const value = std.mem.trim(u8, header.value, " \t");
-        if (std.ascii.eqlIgnoreCase(header.name, "x-codex-primary-used-percent")) {
-            primary.used = parseQuotaPercent(value);
-        } else if (std.ascii.eqlIgnoreCase(header.name, "x-codex-primary-window-minutes")) {
-            primary.minutes = std.fmt.parseInt(u32, value, 10) catch null;
-        } else if (std.ascii.eqlIgnoreCase(header.name, "x-codex-primary-reset-after-seconds")) {
-            primary.reset_seconds = parseResetSeconds(value);
-        } else if (std.ascii.eqlIgnoreCase(header.name, "x-codex-secondary-used-percent")) {
-            secondary.used = parseQuotaPercent(value);
-        } else if (std.ascii.eqlIgnoreCase(header.name, "x-codex-secondary-window-minutes")) {
-            secondary.minutes = std.fmt.parseInt(u32, value, 10) catch null;
-        } else if (std.ascii.eqlIgnoreCase(header.name, "x-codex-secondary-reset-after-seconds")) {
-            secondary.reset_seconds = parseResetSeconds(value);
-        }
-    }
     const windows: core.Provider.Quota = .{
-        .primary = primary.window(),
-        .secondary = secondary.window(),
+        .primary = parseWindow(headers, "x-codex-primary-"),
+        .secondary = parseWindow(headers, "x-codex-secondary-"),
     };
     if (windows.primary == null and windows.secondary == null) return null;
     return windows;
+}
+
+fn parseWindow(headers: []const std.http.Header, prefix: []const u8) ?core.Provider.Quota.Window {
+    var used_percent: ?f64 = null;
+    var window_minutes: ?u32 = null;
+    var reset_seconds: ?u64 = null;
+    for (headers) |header| {
+        if (!std.ascii.startsWithIgnoreCase(header.name, prefix)) continue;
+        const field = header.name[prefix.len..];
+        const value = std.mem.trim(u8, header.value, " \t");
+        if (std.ascii.eqlIgnoreCase(field, "used-percent")) {
+            used_percent = parseQuotaPercent(value);
+        } else if (std.ascii.eqlIgnoreCase(field, "window-minutes")) {
+            window_minutes = std.fmt.parseInt(u32, value, 10) catch null;
+        } else if (std.ascii.eqlIgnoreCase(field, "reset-after-seconds")) {
+            reset_seconds = parseResetSeconds(value);
+        }
+    }
+    if (window_minutes == 0) return null;
+    return .{
+        .used_percent = used_percent orelse return null,
+        .window_minutes = window_minutes,
+        .reset_seconds = reset_seconds,
+    };
 }
 
 fn parseResetSeconds(value: []const u8) ?u64 {
@@ -2596,6 +2587,17 @@ test "the head quota reads the Codex windows" {
     try std.testing.expectEqual(@as(?u32, 10080), quota_both.secondary.?.window_minutes);
     try std.testing.expectEqual(@as(?u64, 580_769), quota_both.secondary.?.reset_seconds);
 
+    const repeated = [_]std.http.Header{
+        .{ .name = "X-Codex-Primary-Used-Percent", .value = "bad" },
+        .{ .name = "x-codex-secondary-used-percent", .value = "\t8 " },
+        .{ .name = "x-codex-secondary-window-minutes", .value = "bad" },
+        .{ .name = "x-codex-secondary-reset-after-seconds", .value = "0" },
+    };
+    try std.testing.expectEqual(
+        core.Provider.Quota{ .secondary = .{ .used_percent = 8 } },
+        parseQuota(&(both ++ repeated)),
+    );
+
     const weekly_primary = [_]std.http.Header{
         .{ .name = "x-codex-primary-used-percent", .value = "4" },
         .{ .name = "x-codex-primary-window-minutes", .value = "10080" },
@@ -2626,6 +2628,7 @@ test "the head quota reads the Codex windows" {
 
     try std.testing.expect(parseQuota(&.{}) == null);
     try std.testing.expect(parseQuota(&.{
+        .{ .name = "x-codex-primary-used-percent-extra", .value = "18" },
         .{ .name = "x-ratelimit-limit-requests", .value = "8300" },
         .{ .name = "x-ratelimit-remaining-tokens", .value = "53000000" },
     }) == null);
