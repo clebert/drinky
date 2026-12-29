@@ -914,7 +914,13 @@ const TestFlow = struct {
                 try test_refresh_release.wait(io);
             },
         }
-        return testTokens(gpa, "fresh", "next", std.math.maxInt(i64));
+        const access = try gpa.dupe(u8, "fresh");
+        errdefer gpa.free(access);
+        return .{
+            .access = access,
+            .refresh = try gpa.dupe(u8, "next"),
+            .expires_ms = std.math.maxInt(i64),
+        };
     }
 };
 
@@ -942,21 +948,6 @@ const KeyFlow = struct {
         }) };
     }
 };
-
-fn testTokens(
-    gpa: std.mem.Allocator,
-    access: []const u8,
-    refresh: []const u8,
-    expires_ms: i64,
-) error{OutOfMemory}!TestFlow.Tokens {
-    const access_copy = try gpa.dupe(u8, access);
-    errdefer gpa.free(access_copy);
-    return .{
-        .access = access_copy,
-        .refresh = try gpa.dupe(u8, refresh),
-        .expires_ms = expires_ms,
-    };
-}
 
 fn testSubject(
     comptime Flow: type,
