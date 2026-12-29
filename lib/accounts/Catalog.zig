@@ -164,33 +164,31 @@ pub fn reload(self: *Catalog) error{OutOfMemory}!void {
 pub fn configure(self: *Catalog, servers: []const Servers.Server) error{OutOfMemory}!void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    var next: std.ArrayList(ServerList) = try .initCapacity(self.gpa, servers.len);
-    defer next.deinit(self.gpa);
-    errdefer for (next.items) |*hosted| hosted.deinit(self.gpa);
-    for (servers) |*server| {
-        const name = try self.gpa.dupe(u8, server.name);
-        errdefer self.gpa.free(name);
-        const base_url = try self.gpa.dupe(u8, server.base_url);
-        next.appendAssumeCapacity(.{
-            .name = name,
-            .base_url = base_url,
-            .levels = server.levels(),
-            .models = &.{},
-            .unsaved = false,
-        });
+    {
+        var next: std.ArrayList(ServerList) = try .initCapacity(self.gpa, servers.len);
+        defer next.deinit(self.gpa);
+        defer for (next.items) |*hosted| hosted.deinit(self.gpa);
+        for (servers) |*server| {
+            const name = try self.gpa.dupe(u8, server.name);
+            errdefer self.gpa.free(name);
+            const base_url = try self.gpa.dupe(u8, server.base_url);
+            next.appendAssumeCapacity(.{
+                .name = name,
+                .base_url = base_url,
+                .levels = server.levels(),
+                .models = &.{},
+                .unsaved = false,
+            });
+        }
+        for (next.items) |*hosted| {
+            const kept = self.findServer(hosted.name) orelse continue;
+            if (!std.mem.eql(u8, kept.base_url, hosted.base_url)) continue;
+            hosted.models = kept.models;
+            hosted.unsaved = kept.unsaved;
+            kept.models = &.{};
+        }
+        std.mem.swap(std.ArrayList(ServerList), &self.servers, &next);
     }
-    try self.servers.ensureTotalCapacity(self.gpa, next.items.len);
-    for (next.items) |*hosted| {
-        const kept = self.findServer(hosted.name) orelse continue;
-        if (!std.mem.eql(u8, kept.base_url, hosted.base_url)) continue;
-        hosted.models = kept.models;
-        hosted.unsaved = kept.unsaved;
-        kept.models = &.{};
-    }
-    for (self.servers.items) |*hosted| hosted.deinit(self.gpa);
-    self.servers.clearRetainingCapacity();
-    self.servers.appendSliceAssumeCapacity(next.items);
-    next.clearRetainingCapacity();
     try self.loadLists(.servers);
 }
 
@@ -1367,8 +1365,16 @@ test "a missing or unreadable cache leaves an empty catalog" {
 }
 
 test "a server list carries its server name, holds with its base URL, and takes its levels" {
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkServerConfiguration,
+        .{},
+    );
+}
+
+fn checkServerConfiguration(gpa: std.mem.Allocator) !void {
     var rig: TestCatalog = undefined;
-    try rig.init(std.testing.allocator);
+    try rig.init(gpa);
     defer rig.deinit();
     const catalog = &rig.catalog;
     const account = testing.server;
@@ -1406,5 +1412,17 @@ test "a server list carries its server name, holds with its base URL, and takes 
 
     try catalog.dropServer("llama", .local_and_saved);
     try catalog.reload();
+    try std.testing.expect(catalog.isEmpty(account));
+
+    try catalog.setServer("llama", &.{try Model.init("local")}, .local);
+    try catalog.configure(&.{ mlx, llama });
+    var ordered: std.ArrayList(Model) = .empty;
+    defer ordered.deinit(gpa);
+    try catalog.list(account, &ordered, gpa);
+    try std.testing.expectEqual(@as(usize, 2), ordered.items.len);
+    try std.testing.expectEqualStrings("mlx/mlx-community/gemma", ordered.items[0].name());
+    try std.testing.expectEqualStrings("llama/local", ordered.items[1].name());
+
+    try catalog.configure(&.{});
     try std.testing.expect(catalog.isEmpty(account));
 }
