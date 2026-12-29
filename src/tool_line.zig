@@ -3,7 +3,6 @@ const application = @import("application");
 const format = @import("format.zig");
 
 const core = @import("core");
-const tools = @import("tools");
 
 const ui = @import("ui/root.zig");
 
@@ -22,8 +21,8 @@ const State = enum { complete, partial, canceled, failed };
 
 pub const Options = struct {
     name: []const u8,
-    subject: []const u8 = "",
-    subject_kind: ?application.ToolDescription.Kind = null,
+    subject: ?application.ToolDescription.Subject = null,
+    roots: *const format.Roots = &.{},
     output: *const application.ToolOutput,
     elapsed_ms: ?i64 = null,
     agent: ?application.ToolAgent = null,
@@ -52,23 +51,25 @@ const Parts = struct {
             .accent = if (warning) .{ .start = value_start, .role = .warning } else null,
         });
     }
+
+    fn writeInput(self: *Parts, kind: ui.paint.Box.Input.Kind, text: []const u8) !void {
+        try self.writer.writeByte('\n');
+        const start = self.writer.buffered().len;
+        try self.writer.writeAll(text);
+        self.input = .{ .start = start, .end = self.writer.buffered().len, .kind = kind };
+    }
 };
 
-pub fn subject(
-    gpa: std.mem.Allocator,
-    description: *const application.ToolDescription,
-    roots: *const format.Roots,
-) error{OutOfMemory}![]u8 {
-    const value = description.subject orelse return gpa.dupe(u8, "");
-    const label, const shown = switch (value.kind) {
-        .command, .prompt => return gpa.dupe(u8, value.text),
-        .path => .{ "File", try format.path(gpa, value.text, roots) },
-        .pattern => .{ "Pattern", try gpa.dupe(u8, value.text) },
+fn writeSubjectField(parts: *Parts, options: *const Options) !void {
+    const subject = options.subject orelse return;
+    const label, const shown = switch (subject.kind) {
+        .command, .prompt => return,
+        .path => .{ "File", try format.path(parts.gpa, subject.text, options.roots) },
+        .pattern => .{ "Pattern", try parts.gpa.dupe(u8, subject.text) },
     };
-    defer gpa.free(shown);
+    defer parts.gpa.free(shown);
     const line = format.singleLine(shown);
-    if (line.len == 0) return gpa.dupe(u8, "");
-    return gpa.print("{s}: {s}", .{ label, line });
+    if (line.len > 0) try parts.print("{s}: {s}", .{ label, line });
 }
 
 pub fn render(gpa: std.mem.Allocator, options: *const Options) error{OutOfMemory}!Line {
@@ -121,12 +122,7 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
         try ui.agent.write(parts.writer, &fields, agent);
         try parts.fields.appendSlice(parts.gpa, fields.items());
     }
-    const input_kind: ?ui.paint.Box.Input.Kind = if (options.subject_kind) |kind| switch (kind) {
-        .command => .command,
-        .prompt => .prompt,
-        .path, .pattern => null,
-    } else null;
-    if (input_kind == null and options.subject.len > 0) try parts.print("{s}", .{options.subject});
+    try writeSubjectField(parts, options);
     if (output.conditions.contains(.terminated)) try parts.print("Status: terminated", .{});
     if (output.conditions.contains(.timed_out)) try parts.print("Status: timed out", .{});
     if (output.conditions.contains(.stopped)) try parts.print("Status: stopped", .{});
@@ -148,11 +144,11 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
     if (output.measures.get(.matches_omitted)) |count| {
         try parts.print("Omitted matches: {d}", .{count});
     }
-    if (input_kind) |kind| {
-        const start = parts.writer.buffered().len + 1;
-        try parts.writer.print("\n{s}", .{options.subject});
-        parts.input = .{ .start = start, .end = parts.writer.buffered().len, .kind = kind };
-    }
+    if (options.subject) |*subject| switch (subject.kind) {
+        .command => try parts.writeInput(.command, subject.text),
+        .prompt => try parts.writeInput(.prompt, subject.text),
+        .path, .pattern => {},
+    };
     if (state == .failed and output.measures.count() == 0) {
         try parts.writer.print("\nError: {s}", .{output.content});
     }
@@ -315,7 +311,7 @@ test "a search that stops early names its state in yellow" {
     stopped.conditions.insert(.incomplete);
     const line = try render(gpa, &.{
         .name = "grep",
-        .subject = "Pattern: foobar",
+        .subject = .{ .kind = .pattern, .text = "foobar" },
         .output = &stopped,
     });
     defer line.deinit(gpa);
@@ -377,7 +373,7 @@ test "a canceled call names its state in yellow and shows no error sentence" {
     canceled.conditions.insert(.canceled);
     const line = try render(gpa, &.{
         .name = "grep",
-        .subject = "Pattern: x",
+        .subject = .{ .kind = .pattern, .text = "x" },
         .output = &canceled,
     });
     defer line.deinit(gpa);
@@ -410,7 +406,7 @@ test "a tool names its subject and preserves each command line below its metadat
     };
     const cases = [_]struct {
         name: []const u8,
-        subject: ?tools.Registry.Description.Subject,
+        subject: ?application.ToolDescription.Subject,
         expected: []const u8,
     }{
         .{
@@ -455,19 +451,33 @@ test "a tool names its subject and preserves each command line below its metadat
         },
     };
     const output: core.Tool.Output = .{};
-    for (cases) |case| {
-        const description: tools.Registry.Description = .{ .subject = case.subject };
-        const shown = try subject(gpa, &description, &roots);
-        defer gpa.free(shown);
+    for (&cases) |*case| {
         const line = try render(gpa, &.{
             .name = case.name,
-            .subject = shown,
-            .subject_kind = if (case.subject) |value| value.kind else null,
+            .subject = case.subject,
+            .roots = &roots,
             .output = &output,
         });
         defer line.deinit(gpa);
         try std.testing.expectEqualStrings(case.expected, line.text);
     }
+}
+
+test "an empty command keeps its input span before the error sentence" {
+    const gpa = std.testing.allocator;
+    const sentence = "Drinky could not run the command because of error AccessDenied.";
+    const line = try render(gpa, &.{
+        .name = "bash",
+        .subject = .{ .kind = .command, .text = "" },
+        .output = &.{ .content = sentence, .conditions = .initOne(.failed) },
+    });
+    defer line.deinit(gpa);
+    const head = "Tool: bash (failed)\n";
+    try std.testing.expectEqualStrings(head ++ "\nError: " ++ sentence, line.text);
+    const input = line.input.?;
+    try std.testing.expectEqual(.command, input.kind);
+    try std.testing.expectEqual(head.len, input.start);
+    try std.testing.expectEqual(head.len, input.end);
 }
 
 test "a subagent row names its time, model, and effort and keeps its prompt as input" {
@@ -476,8 +486,7 @@ test "a subagent row names its time, model, and effort and keeps its prompt as i
     output.measures.put(.duration_ms, 2_050_000);
     const line = try render(gpa, &.{
         .name = "subagent",
-        .subject = "Review.",
-        .subject_kind = .prompt,
+        .subject = .{ .kind = .prompt, .text = "Review." },
         .output = &output,
         .agent = .{ .model = "openai/gpt-5.6-sol", .effort = .high },
     });

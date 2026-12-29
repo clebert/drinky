@@ -366,14 +366,12 @@ fn skillBlock(self: *Screen, skill: *const application.SkillLoaded) !ui.Block {
 }
 
 fn toolBlock(self: *Screen, result: *const application.Record.Result) !ui.Block {
-    const subject = try tool_line.subject(self.gpa, &result.description, &self.display_roots);
-    defer self.gpa.free(subject);
     const purpose = try result.purpose(self.gpa);
     defer if (purpose) |*value| value.deinit(self.gpa);
     const line = try tool_line.render(self.gpa, &.{
         .name = result.name,
-        .subject = subject,
-        .subject_kind = if (result.description.subject) |value| value.kind else null,
+        .subject = result.description.subject,
+        .roots = &self.display_roots,
         .output = &result.output,
         .elapsed_ms = result.elapsed_ms,
         .agent = result.agent,
