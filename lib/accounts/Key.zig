@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const core = @import("core");
 const providers = @import("providers");
 
 const json_store = @import("json_store.zig");
@@ -42,14 +43,19 @@ pub fn deinit(self: *Key) void {
 
 pub fn load(self: *Key) store.Error!void {
     const loaded = try self.read(self.gpa) orelse return;
-    self.replace(loaded, .saved);
+    _ = self.replace(loaded, .saved);
 }
 
-fn replace(self: *Key, value: []const u8, storage: std.meta.Tag(store.Commit)) void {
+fn replace(self: *Key, owned: []const u8, storage: std.meta.Tag(store.Commit)) bool {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    if (self.held) |held| self.gpa.free(held.value);
-    self.held = .{ .value = value, .storage = storage };
+    var changed = true;
+    if (self.held) |held| {
+        changed = !std.mem.eql(u8, held.value, owned);
+        self.gpa.free(held.value);
+    }
+    self.held = .{ .value = owned, .storage = storage };
+    return changed;
 }
 
 pub fn signedIn(self: *Key) bool {
@@ -102,25 +108,14 @@ pub fn reload(self: *Key) error{OutOfMemory}!bool {
         else => return false,
     };
     const fresh = maybe_read orelse return false;
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    if (self.held) |*held| {
-        if (std.mem.eql(u8, held.value, fresh)) {
-            held.storage = .saved;
-            self.gpa.free(fresh);
-            return false;
-        }
-        self.gpa.free(held.value);
-    }
-    self.held = .{ .value = fresh, .storage = .saved };
-    return true;
+    return self.replace(fresh, .saved);
 }
 
 pub fn commit(self: *Key, value: []const u8) error{OutOfMemory}!store.Commit {
     const owned = try self.gpa.dupe(u8, value);
     errdefer self.gpa.free(owned);
     const committed = try self.save(value);
-    self.replace(owned, committed);
+    _ = self.replace(owned, committed);
     return committed;
 }
 
@@ -202,4 +197,35 @@ test "load distinguishes absent, malformed, and valid API key entries" {
     try testing.writeStore(io, &tmp, "{\"deepseek\":{\"api_key\":\"sk-test\"}}");
     try key.load();
     try std.testing.expect(key.holds("sk-test"));
+}
+
+test "reload reports the first key but not a change from memory-only to saved" {
+    try std.testing.checkAllAllocationFailures(core.testing.no_resize_allocator, checkReload, .{});
+}
+
+fn checkReload(gpa: std.mem.Allocator) !void {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
+    var key = try Key.init(gpa, io, &.{ .path = path, .account = "deepseek" });
+    defer key.deinit();
+
+    const saved = "{\"deepseek\":{\"api_key\":\"sk-test\"}}";
+    try testing.writeStore(io, &tmp, saved);
+    try std.testing.expect(try key.reload());
+    try testing.writeStore(io, &tmp, "not json");
+    try std.testing.expect(!try key.reload());
+    try std.testing.expect(key.holds("sk-test"));
+
+    try std.testing.expect(try key.commit("sk-test") == .memory_only);
+    const attempted = (try key.credential().token(gpa)).?;
+    defer attempted.deinit(gpa);
+    try std.testing.expect(try key.lockForModels(&attempted) == null);
+
+    try testing.writeStore(io, &tmp, saved);
+    try std.testing.expect(!try key.reload());
+    var auth = try key.lockForModels(&attempted) orelse return error.TestExpectedLock;
+    defer auth.deinit();
 }
