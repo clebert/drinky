@@ -62,11 +62,11 @@ server_facts: std.ArrayList(query.Server) = .empty,
 turn_facts: std.ArrayList(query.Turn) = .empty,
 skill_facts: std.ArrayList(query.Skill) = .empty,
 published: ?Mark = null,
-startup: Startup,
+startup: std.meta.Tag(Startup),
 settings: Settings,
 ready: bool = false,
 run_block: ?std.process.Environ.PosixBlock = null,
-startup_refusal: ?StartupRefusal = null,
+startup_refused: bool = false,
 session_file: ?SessionFile = null,
 resume_file: bool = false,
 commands_sent: u64 = 0,
@@ -608,17 +608,13 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
         .working_directory = cwd,
         .home_directory = "",
         .surface = undefined,
-        .startup = options.startup,
+        .startup = std.meta.activeTag(options.startup),
         .settings = .{},
     };
-    errdefer if (self.startup_refusal) |*refusal| refusal.deinit(gpa);
     errdefer self.turns.deinit();
     var environ = options.environ;
     if (options.startup == .run) {
-        if (startupRefusal(options)) |refusal| {
-            self.startup_refusal = refusal;
-            return self.emit(&.{ .startup_refused = refusal });
-        }
+        if (checkRun(options)) |*refusal| return self.refuseStartup(refusal);
         var environment = try options.environment.clone(gpa);
         defer environment.deinit();
         _ = environment.swapRemove(tools.ReportPipe.environment);
@@ -667,6 +663,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     errdefer self.clients.deinit();
     errdefer self.dropUnloadedChoice();
     const config = &self.harness.loaded.config;
+    var maybe_refusal: ?StartupRefusal = null;
     if (options.startup == .session) {
         self.choice.effort = self.saved.start.effort orelse
             config.effort_default orelse reference.effort_default;
@@ -674,7 +671,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
             self.adopt(self.account_registry.firstAuthenticated());
         if (self.stateAccount()) |account|
             try self.saved.seed(account, self.choice.modelName(), self.choice.effort);
-    } else try self.selectRun(options.startup.run.model, options.startup.run.effort);
+    } else maybe_refusal = self.selectRun(options.startup.run.model, options.startup.run.effort);
     self.settings = .{
         .window_pages = config.window_pages,
         .verbose = config.verbose,
@@ -708,9 +705,14 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     }
     self.publish();
     self.surface.muted = false;
+    if (maybe_refusal) |*refusal| return self.refuseStartup(refusal);
     if (options.startup == .run) try self.startRun(options);
 }
-fn startupRefusal(options: *const Options) ?StartupRefusal {
+fn refuseStartup(self: *Controller, refusal: *const StartupRefusal) void {
+    self.startup_refused = true;
+    self.emit(&.{ .startup_refused = refusal.* });
+}
+fn checkRun(options: *const Options) ?StartupRefusal {
     if (options.environment.get(reference.nested) != null) return .nested;
     if (options.environment.get(tools.bash.marker_variable) != null) return .bash_command;
     const prompt = options.startup.run.prompt;
@@ -719,7 +721,6 @@ fn startupRefusal(options: *const Options) ?StartupRefusal {
     return null;
 }
 fn startRun(self: *Controller, options: *const Options) !void {
-    if (self.startup_refusal) |refusal| return self.emit(&.{ .startup_refused = refusal });
     if (options.environment.get(tools.ReportPipe.environment) != null) {
         try self.createSessionFile(options.environment.get(tools.Sandbox.RunFiles.environment));
     } else try self.openSessionFile(.unresumable);
@@ -739,7 +740,6 @@ fn openRegistry(self: *Controller, options: *const Options, config: *const Confi
     });
 }
 fn deinit(self: *Controller) void {
-    if (self.startup_refusal) |*refusal| refusal.deinit(self.gpa);
     self.found_models.deinit(self.gpa);
     self.model_facts.deinit(self.gpa);
     self.server_facts.deinit(self.gpa);
@@ -762,29 +762,21 @@ fn deinit(self: *Controller) void {
     }
     if (self.run_block) |block| block.deinit(self.gpa);
 }
-fn selectRun(self: *Controller, value: []const u8, effort: core.Provider.Effort) !void {
+fn selectRun(self: *Controller, value: []const u8, effort: core.Provider.Effort) ?StartupRefusal {
     self.choice.effort = effort;
-    const slash = std.mem.findScalar(u8, value, '/') orelse return self.unknownRunModel(value);
-    const account = accounts.Account.index(value[0..slash]) orelse
-        return self.unknownRunModel(value);
+    const unknown: StartupRefusal = .{ .unknown_model = value };
+    const slash = std.mem.findScalar(u8, value, '/') orelse return unknown;
+    const account = accounts.Account.index(value[0..slash]) orelse return unknown;
     const name = value[slash + 1 ..];
-    if (self.startupLoadFailure(account, name)) |failure| {
-        self.startup_refusal = .{ .account_unloaded = failure };
-        return;
-    }
+    if (self.startupLoadFailure(account, name)) |failure|
+        return .{ .account_unloaded = failure };
     if (!self.account_registry.isAuthenticated(account)) {
-        self.startup_refusal = if (self.account_registry.lacksServers(account))
-            .{ .servers_missing = account }
-        else
-            .{ .signed_out = account };
-        return;
+        if (self.account_registry.lacksServers(account)) return .{ .servers_missing = account };
+        return .{ .signed_out = account };
     }
-    const model = self.account_registry.findModel(account, name) orelse
-        return self.unknownRunModel(value);
+    const model = self.account_registry.findModel(account, name) orelse return unknown;
     self.choice.selectModel(account, &model);
-}
-fn unknownRunModel(self: *Controller, value: []const u8) !void {
-    self.startup_refusal = .{ .unknown_model = try self.gpa.dupe(u8, value) };
+    return null;
 }
 fn homeDirectory(
     gpa: std.mem.Allocator,
@@ -2016,7 +2008,7 @@ fn execute(self: *Controller, value: *const Command) !void {
     self.response = .{};
     if (self.session_file == null) self.releaseReturned();
     errdefer if (self.response.refusal == null) self.refuse(.unavailable);
-    if (self.startup_refusal != null) return self.refuse(.unavailable);
+    if (self.startup_refused) return self.refuse(.unavailable);
     if (self.startup == .run) {
         switch (value.*) {
             .cancel => |id| try self.cancelWork(id),
@@ -5261,7 +5253,7 @@ const InitializationListener = struct {
     }
 };
 
-test "run initialization releases refusal text when the session task cannot start" {
+test "run initialization reports a session task failure instead of a model selection refusal" {
     var tree = try testing.Tree.init();
     defer tree.deinit();
     try tree.write(".git", "");
