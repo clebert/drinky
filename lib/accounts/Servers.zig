@@ -86,7 +86,7 @@ pub const Entry = struct {
 
 const Held = struct {
     key: Key,
-    id: []u8,
+    id_buffer: [id_bytes_max]u8,
 
     fn create(
         gpa: std.mem.Allocator,
@@ -95,16 +95,13 @@ const Held = struct {
     ) error{OutOfMemory}!*Held {
         const held = try gpa.create(Held);
         errdefer gpa.destroy(held);
-        var id_buffer: [id_bytes_max]u8 = undefined;
-        held.id = try gpa.dupe(u8, entryId(&id_buffer, options.name));
-        errdefer gpa.free(held.id);
-        held.key = try Key.init(gpa, io, &.{ .path = options.auth_path, .account = held.id });
+        const id = entryId(&held.id_buffer, options.name);
+        held.key = try Key.init(gpa, io, &.{ .path = options.auth_path, .account = id });
         return held;
     }
 
     fn destroy(self: *Held, gpa: std.mem.Allocator) void {
         self.key.deinit();
-        gpa.free(self.id);
         gpa.destroy(self);
     }
 };
