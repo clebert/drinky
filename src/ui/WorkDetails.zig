@@ -22,10 +22,7 @@ const Line = union(enum) {
     command: Command,
 
     const Task = struct {
-        start: usize,
-        label_end: usize,
-        description_start: usize,
-        value_end: usize,
+        purpose: PurposeOffsets,
         required_end: usize,
         fields: paint.Metadata.Fields = .{},
         result: ?role.Name = null,
@@ -33,14 +30,40 @@ const Line = union(enum) {
 
     const Command = struct {
         id: u64,
-        start: usize,
-        label_end: usize,
-        description_start: usize,
-        value_end: usize,
+        purpose: PurposeOffsets,
         time_end: usize,
         timeout_end: usize,
         end: usize,
     };
+};
+
+const PurposeOffsets = struct {
+    start: usize,
+    label_end: usize,
+    end: usize,
+
+    fn write(writer: *std.Io.Writer, comptime label: []const u8, options: *const struct {
+        number: ?usize = null,
+        description: ?[]const u8,
+        fallback: []const u8,
+    }) std.Io.Writer.Error!PurposeOffsets {
+        const start = writer.buffered().len;
+        try writer.writeAll("\n" ++ label);
+        if (options.number) |number| try writer.print(" {d}", .{number});
+        const label_end = writer.buffered().len;
+        try writer.writeAll(paint.purpose_lead);
+        const description_start = writer.buffered().len;
+        if (options.description) |description| try format.writeSingleLine(writer, description);
+        if (writer.buffered().len == description_start) try writer.writeAll(options.fallback);
+        return .{ .start = start + 1, .label_end = label_end, .end = writer.buffered().len };
+    }
+
+    fn view(self: *const PurposeOffsets, text: []const u8) paint.Box.Purpose {
+        return .{
+            .label = text[self.start..self.label_end],
+            .text = text[self.label_end + paint.purpose_lead.len .. self.end],
+        };
+    }
 };
 
 pub const Options = struct {
@@ -60,22 +83,12 @@ pub fn write(
     self.count = 0;
     for (live.calls) |*call| {
         const task = call.task() orelse continue;
-        const start = writer.buffered().len;
-        try writer.writeAll("\n" ++ paint.task_label);
-        if (options.parallel) try writer.print(" {d}", .{self.count + 1});
-        const label_end = writer.buffered().len;
-        try writer.writeAll(paint.purpose_lead);
-        const description_start = writer.buffered().len;
-        try format.writeSingleLine(writer, task);
-        if (writer.buffered().len == description_start) try writer.writeAll("Subagent");
-        const value_end = writer.buffered().len;
-        var line: Line.Task = .{
-            .start = start + 1,
-            .label_end = label_end,
-            .description_start = description_start,
-            .value_end = value_end,
-            .required_end = value_end,
-        };
+        const purpose = try PurposeOffsets.write(writer, paint.task_label, &.{
+            .number = if (options.parallel) self.count + 1 else null,
+            .description = task,
+            .fallback = "Subagent",
+        });
+        var line: Line.Task = .{ .purpose = purpose, .required_end = purpose.end };
         switch (call.phase) {
             .pending => unreachable,
             .running => |*running| {
@@ -125,14 +138,10 @@ pub fn write(
     const command = live.runningCommand() orelse return;
     const timing = command.timing orelse return;
     if (options.now_ms - timing.started_ms < reference.command_stop_delay_ms) return;
-    const start = writer.buffered().len;
-    try writer.writeAll("\n" ++ paint.command_label);
-    const label_end = writer.buffered().len;
-    try writer.writeAll(paint.purpose_lead);
-    const description_start = writer.buffered().len;
-    if (command.description) |description| try format.writeSingleLine(writer, description);
-    if (writer.buffered().len == description_start) try writer.writeAll("bash");
-    const value_end = writer.buffered().len;
+    const purpose = try PurposeOffsets.write(writer, paint.command_label, &.{
+        .description = command.description,
+        .fallback = "bash",
+    });
     var buffer: [24]u8 = undefined;
     if (!options.verbose or self.count > 0) {
         const time = format.durationSeconds(&buffer, options.now_ms - timing.started_ms);
@@ -147,10 +156,7 @@ pub fn write(
     try writer.writeAll(paint.separator ++ reference.stop_command_hint);
     self.buffer[self.count] = .{ .command = .{
         .id = timing.command_id,
-        .start = start + 1,
-        .label_end = label_end,
-        .description_start = description_start,
-        .value_end = value_end,
+        .purpose = purpose,
         .time_end = time_end,
         .timeout_end = timeout_end,
         .end = writer.buffered().len,
@@ -184,11 +190,8 @@ fn renderTask(
 ) !void {
     const sink = placement.sink;
     const columns = placement.columns;
-    const shown: paint.Box.Purpose = .{
-        .label = text[line.start..line.label_end],
-        .text = text[line.description_start..line.value_end],
-    };
-    const required = text[line.value_end..line.required_end];
+    const shown = line.purpose.view(text);
+    const required = text[line.purpose.end..line.required_end];
     const room = columns -| terminal.width.ofText(required);
     try paint.purpose(sink, &shown, &.{
         .columns = if (room > shown.leadColumns()) room else columns,
@@ -217,13 +220,10 @@ fn renderCommand(
 ) !void {
     const sink = placement.sink;
     const columns = placement.columns;
-    const shown: paint.Box.Purpose = .{
-        .label = text[line.start..line.label_end],
-        .text = text[line.description_start..line.value_end],
-    };
+    const shown = line.purpose.view(text);
     const hint = text[line.timeout_end..line.end];
-    const full_metadata = text[line.value_end..line.timeout_end];
-    const time_metadata = text[line.value_end..line.time_end];
+    const full_metadata = text[line.purpose.end..line.timeout_end];
+    const time_metadata = text[line.purpose.end..line.time_end];
     const label_columns = terminal.width.ofText(shown.label);
     const hint_columns = terminal.width.ofText(hint);
     const hint_shown = columns >= label_columns + hint_columns;
