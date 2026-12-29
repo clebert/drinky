@@ -15,9 +15,9 @@ pub const bytes_max = 50 * 1024;
 pub const spec: core.Tool = .{
     .name = "read",
     .description = std.fmt.comptimePrint(
-        "Read a UTF-8 text file. The output stops at {d} lines or {d} KiB, whichever comes " ++
-            "first. Use offset and limit to read a large file in parts. The output names the " ++
-            "offset of the next part.",
+        "Read a UTF-8 text file. A page holds at most {d} lines or {d} KiB of file data, " ++
+            "including line breaks. Use offset and limit to read a large file in parts. " ++
+            "A notice after the page gives the next offset.",
         .{ lines_max, @divExact(bytes_max, 1024) },
     ),
     .parameters = &.{
@@ -94,31 +94,31 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
         if (index >= total) break;
         if (index < start) continue;
         if (shown >= shown_max) break;
-        if (shown > 0) {
-            const separator = "\n";
-            if (out.written().len + separator.len + line.len > bytes_max) break;
-            try out.writer.writeAll(separator);
-        } else if (line.len > bytes_max) {
-            try out.writer.writeAll(format.truncate(line, bytes_max));
+        const newline = index + 1 < total or data[data.len - 1] == '\n';
+        if (out.written().len + line.len + @intFromBool(newline) > bytes_max) {
+            if (shown > 0) break;
+            const prefix = format.truncate(line, bytes_max);
+            try out.writer.writeAll(prefix);
             shown = 1;
-            truncated = true;
+            truncated = prefix.len < line.len;
+            if (truncated) {
+                try out.writer.print(
+                    "\n\n[Line {d} is longer than {d} bytes. Drinky truncated it.]",
+                    .{ index + 1, bytes_max },
+                );
+            } else {
+                try out.writer.print(
+                    "\n\n[Line {d} reached the byte limit. Drinky omitted its newline.]",
+                    .{index + 1},
+                );
+            }
             break;
         }
         try out.writer.writeAll(line);
+        if (newline) try out.writer.writeByte('\n');
         shown += 1;
     }
     const end = start + shown;
-    if (total > 0 and !truncated and (end < total or data[data.len - 1] == '\n'))
-        try out.writer.writeAll("\n");
-    if (truncated) {
-        const written = out.written();
-        const separator =
-            if (written.len > 0 and written[written.len - 1] == '\n') "\n" else "\n\n";
-        try out.writer.print(
-            "{s}[Line {d} is longer than {d} bytes. Drinky truncated it.]",
-            .{ separator, end, bytes_max },
-        );
-    }
     if (end < total) {
         const written = out.written();
         const separator =
@@ -297,6 +297,49 @@ test "read stops at the byte cap with a next-offset hint" {
         .{ .line_first, 1 },
         .{ .lines_total, 60 },
     });
+}
+
+test "read counts the final newline against the byte limit" {
+    const data = core.text.repeat("x", bytes_max) ++ "\n";
+    const exact = try readTestFile(&.{ .data = data[1..] });
+    defer exact.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(data[1..], exact.content);
+    try testing.expectConditions(&exact, &.{});
+
+    const over = try readTestFile(&.{ .data = data });
+    defer over.deinit(std.testing.allocator);
+    try testing.expectConditions(&over, &.{});
+    try std.testing.expectEqualStrings(
+        data[0..bytes_max] ++ "\n\n[Line 1 reached the byte limit. Drinky omitted its newline.]",
+        over.content,
+    );
+}
+
+test "read reports an omitted newline separately from the next offset" {
+    const line = core.text.repeat("x", bytes_max);
+    const result = try readTestFile(&.{ .data = "a\n" ++ line ++ "\nb", .offset = 2 });
+    defer result.deinit(std.testing.allocator);
+    try testing.expectConditions(&result, &.{});
+    try std.testing.expectEqualStrings(
+        line ++ "\n\n[Line 2 reached the byte limit. Drinky omitted its newline.]" ++
+            "\n\n[Drinky shows lines 2–2 of 3. Use offset=3 to continue.]",
+        result.content,
+    );
+}
+
+test "read moves a line to the next page when only its newline would exceed the limit" {
+    const tail = core.text.repeat("y", bytes_max - 2) ++ "\n";
+    const data = "x\n" ++ tail;
+    const first = try readTestFile(&.{ .data = data });
+    defer first.deinit(std.testing.allocator);
+    try std.testing.expectEqual(1, first.measures.get(.lines).?);
+    try std.testing.expectEqualStrings(
+        "x\n\n[Drinky shows lines 1–1 of 2. Use offset=2 to continue.]",
+        first.content,
+    );
+    const second = try readTestFile(&.{ .data = data, .offset = 2 });
+    defer second.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(tail, second.content);
 }
 
 test "read truncates to the line cap by default" {
