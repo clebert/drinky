@@ -1251,29 +1251,20 @@ test "each notice paints the symbol of its kind in its role" {
     var rig: testing.Rig = undefined;
     rig.init(gpa);
     defer rig.deinit();
-    var failure = try Block.init(gpa, &.{ .event = .{ .text = "boom", .severity = .failure } });
-    defer failure.deinit(gpa);
-    var warning = try Block.init(gpa, &.{ .event = .{
-        .text = "pass this state",
-        .severity = .warning,
-    } });
-    defer warning.deinit(gpa);
-    var information = try Block.init(gpa, &.{ .event = .{ .text = "all good" } });
-    defer information.deinit(gpa);
-    var note = try Block.init(gpa, &.{ .user_note = "Skill: zig-style" });
-    defer note.deinit(gpa);
-
+    const sources = [_]Block.Source{
+        .{ .event = .{ .text = "boom", .severity = .failure } },
+        .{ .event = .{ .text = "pass this state", .severity = .warning } },
+        .{ .event = .{ .text = "all good" } },
+        .{ .user_note = "Skill: zig-style" },
+    };
     var placement = try rig.begin(&.{ .columns = 40, .rows = 100, .pages = 8 });
-    try failure.render(gpa, &placement);
-    placement.id = 1;
-    placement.base = 1;
-    try warning.render(gpa, &placement);
-    placement.id = 2;
-    placement.base = 2;
-    try information.render(gpa, &placement);
-    placement.id = 3;
-    placement.base = 3;
-    try note.render(gpa, &placement);
+    for (&sources, 0..) |*source, index| {
+        var block = try Block.init(gpa, source);
+        defer block.deinit(gpa);
+        placement.id = index;
+        placement.base = index;
+        try block.render(gpa, &placement);
+    }
 
     const painted = try rig.painted();
     const accent_sequence = comptime role.sequence(.accent);
