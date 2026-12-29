@@ -187,16 +187,13 @@ const Keeper = struct {
         }
         try self.buffer.appendSlice(gpa, entry_path);
         const path = self.buffer.items;
-        if (self.heap.count() < self.retain) {
-            const owned = try gpa.dupe(u8, path);
-            errdefer gpa.free(owned);
-            try self.heap.push(gpa, owned);
-        } else if (std.mem.lessThan(u8, path, self.heap.peek().?)) {
-            const owned = try gpa.dupe(u8, path);
-            errdefer gpa.free(owned);
-            gpa.free(self.heap.pop().?);
-            try self.heap.push(gpa, owned);
-        }
+        const full = self.heap.count() >= self.retain;
+        if (full and !std.mem.lessThan(u8, path, self.heap.peek().?)) return;
+
+        const owned = try gpa.dupe(u8, path);
+        errdefer gpa.free(owned);
+        if (full) gpa.free(self.heap.pop().?);
+        try self.heap.push(gpa, owned);
     }
 
     fn toOwnedSorted(self: *Keeper, gpa: std.mem.Allocator) ![]const []const u8 {
