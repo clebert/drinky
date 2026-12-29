@@ -287,27 +287,16 @@ fn settle(fetched: anytype) core.Provider.Error!@typeInfo(@TypeOf(fetched)).erro
 
 test "a client reports credits before the stop and keeps the reply after a failed usage read" {
     const gpa = std.testing.allocator;
-    const account = &Account.table[testing.deepseek];
-    var transport: providers.testing.FakeTransport = .{
-        .gpa = gpa,
-        .replies = &.{
-            .{ .body = providers.testing.reply_stream },
-            .{ .body = "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"7.14\"}]}" },
-            .{ .body = providers.testing.reply_stream },
-            .{ .status = .internal_server_error },
-        },
-    };
-    defer transport.deinit();
-    var credential: providers.testing.FakeCredential = .{ .tokens = &.{"sk-deepseek"} };
-    var client: Client = undefined;
-    try client.init(gpa, std.testing.io, &.{
-        .account = account,
-        .access = .{ .credential = credential.credential() },
-        .transport = transport.transport(),
+    var rig: CredentialRig = undefined;
+    try rig.init(testing.deepseek, &.{"sk-deepseek"}, &.{
+        .{ .body = providers.testing.reply_stream },
+        .{ .body = "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"7.14\"}]}" },
+        .{ .body = providers.testing.reply_stream },
+        .{ .status = .internal_server_error },
     });
-    defer client.deinit();
+    defer rig.deinit();
 
-    const first = try traceReply(gpa, &client);
+    const first = try traceReply(gpa, &rig.client);
     defer gpa.free(first);
     try std.testing.expectEqualStrings(
         \\text:done
@@ -319,16 +308,16 @@ test "a client reports credits before the stop and keeps the reply after a faile
     , first);
     try std.testing.expect(std.mem.find(
         u8,
-        transport.requests.items[0],
+        rig.transport.requests.items[0],
         "POST https://api.deepseek.com/v1/responses\n",
     ) != null);
     try std.testing.expectEqualStrings(
         "GET https://api.deepseek.com/user/balance\nauthorization: Bearer sk-deepseek\n" ++
             "accept: application/json\n\n",
-        transport.requests.items[1],
+        rig.transport.requests.items[1],
     );
 
-    const second = try traceReply(gpa, &client);
+    const second = try traceReply(gpa, &rig.client);
     defer gpa.free(second);
     try std.testing.expectEqualStrings(
         \\text:done
@@ -339,6 +328,34 @@ test "a client reports credits before the stop and keeps the reply after a faile
     , second);
 }
 
+const CredentialRig = struct {
+    transport: providers.testing.FakeTransport,
+    credential: providers.testing.FakeCredential,
+    client: Client,
+
+    fn init(
+        self: *CredentialRig,
+        account: usize,
+        tokens: []const ?[]const u8,
+        replies: []const providers.testing.FakeTransport.Reply,
+    ) !void {
+        const gpa = std.testing.allocator;
+        self.transport = .{ .gpa = gpa, .replies = replies };
+        errdefer self.transport.deinit();
+        self.credential = .{ .tokens = tokens };
+        try self.client.init(gpa, std.testing.io, &.{
+            .account = &Account.table[account],
+            .access = .{ .credential = self.credential.credential() },
+            .transport = self.transport.transport(),
+        });
+    }
+
+    fn deinit(self: *CredentialRig) void {
+        self.client.deinit();
+        self.transport.deinit();
+    }
+};
+
 fn traceReply(gpa: std.mem.Allocator, client: *Client) providers.testing.TraceError![]u8 {
     return providers.testing.trace(gpa, client.provider(), &providers.testing.empty_request);
 }
@@ -347,21 +364,15 @@ test "a cancel during the usage read ends the reply without its stop" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var stall: providers.testing.FakeTransport.Stall = .{ .io = io };
-    var transport: providers.testing.FakeTransport = .{
-        .gpa = gpa,
-        .replies = &.{ .{ .body = providers.testing.reply_stream }, .{ .stall = &stall } },
+    const replies = [_]providers.testing.FakeTransport.Reply{
+        .{ .body = providers.testing.reply_stream },
+        .{ .stall = &stall },
     };
-    defer transport.deinit();
-    var credential: providers.testing.FakeCredential = .{ .tokens = &.{"sk-deepseek"} };
-    var client: Client = undefined;
-    try client.init(gpa, io, &.{
-        .account = &Account.table[testing.deepseek],
-        .access = .{ .credential = credential.credential() },
-        .transport = transport.transport(),
-    });
-    defer client.deinit();
+    var rig: CredentialRig = undefined;
+    try rig.init(testing.deepseek, &.{"sk-deepseek"}, &replies);
+    defer rig.deinit();
 
-    var reading = try io.concurrent(traceReply, .{ gpa, &client });
+    var reading = try io.concurrent(traceReply, .{ gpa, &rig.client });
     try stall.reached.wait(io);
     const text = reading.cancel(io) catch |err| {
         try std.testing.expectEqual(error.Canceled, err);
@@ -374,21 +385,11 @@ test "a cancel during the usage read ends the reply without its stop" {
 
 test "a client without a usage source passes the stream through" {
     const gpa = std.testing.allocator;
-    var transport: providers.testing.FakeTransport = .{
-        .gpa = gpa,
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
-    };
-    defer transport.deinit();
-    var credential: providers.testing.FakeCredential = .{ .tokens = &.{"sk-openai"} };
-    var client: Client = undefined;
-    try client.init(gpa, std.testing.io, &.{
-        .account = &Account.table[testing.openai],
-        .access = .{ .credential = credential.credential() },
-        .transport = transport.transport(),
-    });
-    defer client.deinit();
+    var rig: CredentialRig = undefined;
+    try rig.init(testing.openai, &.{"sk-openai"}, &.{.{ .body = providers.testing.reply_stream }});
+    defer rig.deinit();
 
-    const actual = try traceReply(gpa, &client);
+    const actual = try traceReply(gpa, &rig.client);
     defer gpa.free(actual);
     try std.testing.expectEqualStrings(
         \\text:done
@@ -399,33 +400,23 @@ test "a client without a usage source passes the stream through" {
     , actual);
     try std.testing.expect(std.mem.find(
         u8,
-        transport.requests.items[0],
+        rig.transport.requests.items[0],
         "POST https://api.openai.com/v1/responses\n",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
-        transport.requests.items[0],
+        rig.transport.requests.items[0],
         "authorization: Bearer sk-openai\n",
     ) != null);
 }
 
 test "a Thinking Machines client posts its key to Tinker and keeps unsigned thinking" {
     const gpa = std.testing.allocator;
-    var transport: providers.testing.FakeTransport = .{
-        .gpa = gpa,
-        .replies = &.{.{ .body = tinker_stream }},
-    };
-    defer transport.deinit();
-    var credential: providers.testing.FakeCredential = .{ .tokens = &.{"tml-key"} };
-    var client: Client = undefined;
-    try client.init(gpa, std.testing.io, &.{
-        .account = &Account.table[testing.thinkingmachines],
-        .access = .{ .credential = credential.credential() },
-        .transport = transport.transport(),
-    });
-    defer client.deinit();
+    var rig: CredentialRig = undefined;
+    try rig.init(testing.thinkingmachines, &.{"tml-key"}, &.{.{ .body = tinker_stream }});
+    defer rig.deinit();
 
-    const actual = try traceReply(gpa, &client);
+    const actual = try traceReply(gpa, &rig.client);
     defer gpa.free(actual);
     try std.testing.expectEqualStrings(
         \\usage:0/0/0/0
@@ -440,7 +431,7 @@ test "a Thinking Machines client posts its key to Tinker and keeps unsigned thin
     , actual);
     try std.testing.expect(std.mem.startsWith(
         u8,
-        transport.requests.items[0],
+        rig.transport.requests.items[0],
         "POST https://tinker.thinkingmachines.dev/services/tinker-prod/anthropic/api/v1/" ++
             "messages\ncontent-type: application/json\nx-api-key: tml-key\n",
     ));
