@@ -676,7 +676,7 @@ test "the subagent tools reject a zero byte in the model before progress or a ch
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try testing.writeReadings(&tmp, &.{});
-    const executable = try writeFakeRun(&tmp);
+    const executable = try installFakeRun(tmp.dir, record_inputs_script);
     defer gpa.free(executable);
     var events: testing.Events = .{};
     defer events.deinit();
@@ -714,24 +714,25 @@ test "the subagent tools reject a zero byte in the model before progress or a ch
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "arguments", .{}));
 }
 
-fn writeFakeRun(tmp: *std.testing.TmpDir) ![:0]u8 {
+const record_inputs_script =
+    \\#!/bin/sh
+    \\cd "$(dirname "$0")"
+    \\printf '%s\n' "$*" > arguments
+    \\cat > prompt
+    \\printf '%s' "${DRINKY_BASH:-unset}" > marker
+    \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
+    \\printf 'All good.\n'
+    \\
+;
+
+fn installFakeRun(dir: std.Io.Dir, script: []const u8) ![:0]u8 {
     const io = std.testing.io;
-    const script =
-        \\#!/bin/sh
-        \\cd "$(dirname "$0")"
-        \\printf '%s\n' "$*" > arguments
-        \\cat > prompt
-        \\printf '%s' "${DRINKY_BASH:-unset}" > marker
-        \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'All good.\n'
-        \\
-    ;
-    try tmp.dir.writeFile(io, .{
+    try dir.writeFile(io, .{
         .sub_path = "drinky",
         .data = script,
         .flags = .{ .permissions = .executable_file },
     });
-    return tmp.dir.realPathFileAlloc(io, "drinky", std.testing.allocator);
+    return dir.realPathFileAlloc(io, "drinky", std.testing.allocator);
 }
 
 test "a subagent without a description uses the session values and reports its phases" {
@@ -740,7 +741,7 @@ test "a subagent without a description uses the session values and reports its p
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try testing.writeReadings(&tmp, &.{ .{ .phase = .writing }, .{ .phase = .thinking } });
-    const executable = try writeFakeRun(&tmp);
+    const executable = try installFakeRun(tmp.dir, record_inputs_script);
     defer gpa.free(executable);
     const inherited = [_:null]?[*:0]const u8{ "PATH=/bin:/usr/bin", "DRINKY_BASH=1" };
     const variables = Context.sessionVariables("openai/gpt-5.6-sol", .max);
@@ -804,12 +805,7 @@ test "a subagent gets a fresh file grant even when its host inherited a run id" 
         \\printf '%s' "$DRINKY_RUN_ID"
         \\
     ;
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "drinky",
-        .data = script,
-        .flags = .{ .permissions = .executable_file },
-    });
-    const executable = try tmp.dir.realPathFileAlloc(io, "drinky", gpa);
+    const executable = try installFakeRun(tmp.dir, script);
     defer gpa.free(executable);
     const directory = try std.Io.Dir.path.join(gpa, &.{
         std.Io.Dir.path.dirname(executable).?, "sessions",
@@ -858,33 +854,27 @@ fn expectFile(tmp: *std.testing.TmpDir, name: []const u8, expected: []const u8) 
     try std.testing.expectEqualStrings(expected, text);
 }
 
+const report_only_script =
+    \\#!/bin/sh
+    \\cd "$(dirname "$0")"
+    \\cat > /dev/null
+    \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
+    \\printf 'Done.\n'
+    \\
+;
+
 test "the subagent forwards the quota and the credits of a run on the session account only" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const script =
-        \\#!/bin/sh
-        \\cd "$(dirname "$0")"
-        \\cat > /dev/null
-        \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'Done.\n'
-        \\
-    ;
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "drinky",
-        .data = script,
-        .flags = .{ .permissions = .executable_file },
-    });
+    const executable = try installFakeRun(tmp.dir, report_only_script);
+    defer gpa.free(executable);
     const quota: core.Provider.Quota = .{
         .primary = .{ .used_percent = 42, .window_minutes = 300, .reset_seconds = 600 },
     };
     const credits: core.Provider.Credits = .{ .total = 10, .used = 4 };
     try testing.writeReadings(&tmp, &.{ .{ .quota = quota }, .{ .credits = credits } });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
-    defer gpa.free(executable);
     const inherited = [_:null]?[*:0]const u8{"PATH=/bin:/usr/bin"};
     const variables = Context.sessionVariables("openai-codex/gpt-5.6-sol", .high);
     const cases = [_]struct { input: []const u8, forwarded: bool }{
@@ -936,29 +926,14 @@ test "the subagent progress shows the last context reading of its run across pha
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const script =
-        \\#!/bin/sh
-        \\cd "$(dirname "$0")"
-        \\cat > /dev/null
-        \\cat readings >"/dev/fd/$DRINKY_REPORT_FD"
-        \\printf 'Done.\n'
-        \\
-    ;
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "drinky",
-        .data = script,
-        .flags = .{ .permissions = .executable_file },
-    });
+    const executable = try installFakeRun(tmp.dir, report_only_script);
+    defer gpa.free(executable);
     const reading: core.Tool.Progress.Context = .{ .tokens = 45_000, .window = 128_000 };
     try testing.writeReadings(&tmp, &.{
         .{ .phase = .thinking },
         .{ .context = reading },
         .{ .phase = .writing },
     });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
-    defer gpa.free(executable);
     var events: testing.Events = .{};
     defer events.deinit();
     const variables = Context.sessionVariables("openai/gpt-5.6-sol", .high);
@@ -995,14 +970,7 @@ test "a cancel stops the subagent process and keeps its credit reading" {
     ;
     const credits: core.Provider.Credits = .{ .total = 10, .used = 4 };
     try testing.writeReadings(&tmp, &.{ .{ .credits = credits }, .{ .phase = .thinking } });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "drinky",
-        .data = script,
-        .flags = .{ .permissions = .executable_file },
-    });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
+    const executable = try installFakeRun(tmp.dir, script);
     defer gpa.free(executable);
     var events: testing.Events = .{};
     defer events.deinit();
@@ -1061,14 +1029,7 @@ test "repeated stops send one command id to the subagent and signal the run" {
             .timing = .{ .command_id = 72, .started_ms = 1, .deadline_ms = 2 },
         },
     } } }});
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "drinky",
-        .data = script,
-        .flags = .{ .permissions = .executable_file },
-    });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    const executable = try std.Io.Dir.path.join(gpa, &.{ root, "drinky" });
+    const executable = try installFakeRun(tmp.dir, script);
     defer gpa.free(executable);
     var events: testing.Events = .{};
     defer events.deinit();
