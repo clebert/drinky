@@ -6919,27 +6919,7 @@ test "a failed save warns once until a save succeeds again" {
 test "a resume restores a session file older than the retention" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const content: SessionFile.Content = .{
-        .awake_ms = 0,
-        .durable = .{
-            .items = &.{},
-            .cache_key = "",
-            .prompts = &.{},
-            .turn_count = 0,
-            .measured = null,
-        },
-        .records = &.{},
-        .turns = &.{},
-        .account = null,
-        .model = null,
-        .effort = .high,
-        .context_tokens = null,
-        .offer = null,
-        .waiting = &.{},
-        .draft = "Old draft.",
-        .verbose = false,
-        .raw = false,
-    };
+    const content = emptySessionContent("Old draft.");
     const bytes = try SessionFile.encode(gpa, &content);
     defer gpa.free(bytes);
     const sub_path = ".drinky/sessions/0123456789abcdef.json";
@@ -6956,6 +6936,30 @@ test "a resume restores a session file older than the retention" {
     defer resumed.deinit(gpa);
     try std.testing.expect(resumed.resumed);
     try std.testing.expectEqualStrings("Old draft.", resumed.draft);
+}
+
+fn emptySessionContent(draft: []const u8) SessionFile.Content {
+    return .{
+        .awake_ms = 0,
+        .durable = .{
+            .items = &.{},
+            .cache_key = "",
+            .prompts = &.{},
+            .turn_count = 0,
+            .measured = null,
+        },
+        .records = &.{},
+        .turns = &.{},
+        .account = null,
+        .model = null,
+        .effort = .high,
+        .context_tokens = null,
+        .offer = null,
+        .waiting = &.{},
+        .draft = draft,
+        .verbose = false,
+        .raw = false,
+    };
 }
 
 test "only a start without a resume deletes an old session file of another session" {
@@ -7048,35 +7052,20 @@ test "a start without a resume deletes a session file older than the configured 
 }
 
 test "a resume refuses a missing turn prompt or a missing removal target" {
-    var content: SessionFile.Content = .{
-        .awake_ms = 0,
-        .durable = .{
-            .items = &.{.{ .message = .{ .role = .user, .text = "Fix it." } }},
-            .cache_key = "",
-            .prompts = &.{},
-            .turn_count = 1,
-            .measured = null,
-        },
-        .records = &.{},
-        .turns = &.{.{
-            .id = 1,
-            .range = .{ .start = 0, .end = 0 },
-            .prompt = "Fix it.",
-            .mutated = false,
-            .joined = &.{},
-            .ended = true,
-        }},
-        .account = null,
-        .model = null,
-        .effort = .high,
-        .context_tokens = null,
-        .offer = null,
-        .waiting = &.{},
-        .draft = "",
-        .verbose = false,
-        .raw = false,
-    };
+    var content = emptySessionContent("");
+    content.durable.items = &.{.{ .message = .{ .role = .user, .text = "Fix it." } }};
+    content.durable.turn_count = 1;
+    content.turns = &.{.{
+        .id = 1,
+        .range = .{ .start = 0, .end = 0 },
+        .prompt = "Fix it.",
+        .mutated = false,
+        .joined = &.{},
+        .ended = true,
+    }};
+    content.durable.prompts = &.{};
     try expectInvalidSession(&content);
+
     content.durable.prompts = &.{.{ .item = 0, .turn = 0 }};
     content.offer = .removal;
     var turn = content.turns[0];
@@ -7109,33 +7098,13 @@ fn expectInvalidSession(content: *const SessionFile.Content) !void {
 
 test "a resume refuses a session file whose bytes changed after the save" {
     const gpa = std.testing.allocator;
-    const records = [_]Transcript.Saved{.{
+    var content = emptySessionContent("Draft.");
+    content.records = &.{.{
         .id = 1,
         .survives_discard = true,
         .work = null,
         .source = .{ .user = "Fix it." },
     }};
-    const content: SessionFile.Content = .{
-        .awake_ms = 0,
-        .durable = .{
-            .items = &.{},
-            .cache_key = "",
-            .prompts = &.{},
-            .turn_count = 0,
-            .measured = null,
-        },
-        .records = &records,
-        .turns = &.{},
-        .account = null,
-        .model = null,
-        .effort = .high,
-        .context_tokens = null,
-        .offer = null,
-        .waiting = &.{},
-        .draft = "Draft.",
-        .verbose = false,
-        .raw = false,
-    };
     const saved = try SessionFile.encode(gpa, &content);
     defer gpa.free(saved);
     const id_max = std.fmt.comptimePrint("\"id\":{d},", .{std.math.maxInt(u64)});
