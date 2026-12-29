@@ -123,59 +123,40 @@ fn parseTokens(gpa: std.mem.Allocator, response: *const Response) !Tokens {
     });
     errdefer reply.deinit(gpa);
 
-    const exp_ms = (try jwtExpiryMs(gpa, reply.access)) orelse return error.MissingExpiry;
-    const lifetime_ms = std.math.sub(i64, exp_ms, response.now_ms) catch
+    const access_payload = (try jwt.payload(gpa, reply.access)) orelse return error.MissingExpiry;
+    defer access_payload.deinit();
+    const access_claims = providers.json.object(&access_payload.value) orelse
         return error.MissingExpiry;
-    const expires_ms = wire.expiresAt(&.{
-        .now_ms = response.now_ms,
-        .lifetime_ms = lifetime_ms,
-    }) orelse return error.MissingExpiry;
+    const expires_ms = accessExpiryMs(access_claims, response.now_ms) orelse
+        return error.MissingExpiry;
 
     const maybe_id_token = providers.json.string(object.getPtr("id_token"));
-    const account_id = response.fallback.account_id;
+    const maybe_id_payload = if (maybe_id_token) |token| try jwt.payload(gpa, token) else null;
+    defer if (maybe_id_payload) |*id| id.deinit();
+    const id_claims = if (maybe_id_payload) |*id| providers.json.object(&id.value) else null;
+    const saved_id = response.fallback.account_id;
+    const account_id = claimAccountId(id_claims) orelse claimAccountId(access_claims) orelse
+        if (saved_id.len != 0) saved_id else return error.MissingAccountId;
+
     return .{
         .access = reply.access,
         .refresh = reply.refresh,
         .expires_ms = expires_ms,
-        .account_id = try accountId(gpa, &.{
-            .id_token = maybe_id_token,
-            .access_token = reply.access,
-            .fallback = account_id,
-        }),
+        .account_id = try gpa.dupe(u8, account_id),
     };
 }
 
-fn accountId(
-    gpa: std.mem.Allocator,
-    sources: *const struct {
-        id_token: ?[]const u8,
-        access_token: []const u8,
-        fallback: []const u8,
-    },
-) error{ OutOfMemory, MissingAccountId }![]const u8 {
-    if (sources.id_token) |id_token| {
-        if (try claimAccountId(gpa, id_token)) |found| return found;
-    }
-    if (try claimAccountId(gpa, sources.access_token)) |found| return found;
-    if (sources.fallback.len != 0) return gpa.dupe(u8, sources.fallback);
-    return error.MissingAccountId;
+fn accessExpiryMs(claims: *const std.json.ObjectMap, now_ms: i64) ?i64 {
+    const exp = providers.json.integer(claims.getPtr("exp")) orelse return null;
+    const exp_ms = std.math.mul(i64, exp, std.time.ms_per_s) catch return null;
+    const lifetime_ms = std.math.sub(i64, exp_ms, now_ms) catch return null;
+    return wire.expiresAt(&.{ .now_ms = now_ms, .lifetime_ms = lifetime_ms });
 }
 
-fn claimAccountId(gpa: std.mem.Allocator, token: []const u8) error{OutOfMemory}!?[]const u8 {
-    const parsed = (try jwt.payload(gpa, token)) orelse return null;
-    defer parsed.deinit();
-    const object = providers.json.object(&parsed.value) orelse return null;
-    const auth = providers.json.object(object.getPtr(auth_claim)) orelse return null;
-    const id = providers.json.string(auth.getPtr("chatgpt_account_id")) orelse return null;
-    return try gpa.dupe(u8, id);
-}
-
-fn jwtExpiryMs(gpa: std.mem.Allocator, token: []const u8) error{OutOfMemory}!?i64 {
-    const parsed = (try jwt.payload(gpa, token)) orelse return null;
-    defer parsed.deinit();
-    const object = providers.json.object(&parsed.value) orelse return null;
-    const exp = providers.json.integer(object.getPtr("exp")) orelse return null;
-    return std.math.mul(i64, exp, std.time.ms_per_s) catch null;
+fn claimAccountId(maybe_claims: ?*const std.json.ObjectMap) ?[]const u8 {
+    const claims = maybe_claims orelse return null;
+    const auth = providers.json.object(claims.getPtr(auth_claim)) orelse return null;
+    return providers.json.string(auth.getPtr("chatgpt_account_id"));
 }
 
 test authorizeUrl {
