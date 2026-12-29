@@ -243,14 +243,6 @@ fn discardTail(self: *Surface, turn: *Surface.Turn, count: usize) !void {
             const retained = block.transcript_index orelse continue;
             if (retained >= discarded) self.transcript.list.items[retained].survives_discard = true;
         }
-        for (turn.blocks.items[0..kept]) |*block| {
-            const retained = block.transcript_index orelse continue;
-            if (retained < discarded) continue;
-            var removed: usize = 0;
-            for (self.transcript.entries()[discarded..retained]) |*entry|
-                removed += @intFromBool(!entry.survives_discard);
-            block.transcript_index = retained - removed;
-        }
         if (self.thinking_active) |active| if (active >= discarded) finishThinking(self);
         self.transcript.discard(discarded);
     }
