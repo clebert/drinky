@@ -913,40 +913,21 @@ fn drawFrameRange(
 fn activityAt(frame: *const Frame, edge: FrameEdge, column: usize) bool {
     std.debug.assert(column < frame.columns);
     const activity = if (frame.activity) |*activity| activity else return false;
-    return segmentCovers(activity, &.{
-        .columns = frame.columns,
-        .edge = edge,
-        .column = column,
-    });
-}
 
-fn segmentCovers(activity: *const Activity, cell: *const struct {
-    columns: usize,
-    edge: FrameEdge,
-    column: usize,
-}) bool {
-    return trackCovers(activity, &.{
-        .columns = cell.columns,
-        .position = switch (cell.edge) {
-            .top => cell.column,
-            .bottom => 2 * cell.columns - 1 - cell.column,
-        },
-    });
-}
+    std.debug.assert(frame.columns > 0);
+    const track_columns = 2 * frame.columns;
+    const position = switch (edge) {
+        .top => column,
+        .bottom => track_columns - 1 - column,
+    };
 
-fn trackCovers(activity: *const Activity, track: *const struct {
-    columns: usize,
-    position: usize,
-}) bool {
-    std.debug.assert(track.columns > 0);
-    const track_columns = 2 * track.columns;
-    const offset = trackLengthBase(track.columns) - 1;
+    const offset = trackLengthBase(frame.columns) - 1;
     const head: usize = @intCast((activity.tick +% offset) % track_columns);
-    const distance = if (head >= track.position)
-        head - track.position
+    const distance = if (head >= position)
+        head - position
     else
-        track_columns - (track.position - head);
-    return distance < trackLength(activity.progress_age_ticks, track.columns);
+        track_columns - (position - head);
+    return distance < trackLength(activity.progress_age_ticks, frame.columns);
 }
 
 fn trackLengthBase(columns: usize) usize {
@@ -1217,16 +1198,11 @@ fn expectCovered(
     columns: usize,
     edges: *const [2][]const u8,
 ) !void {
+    const frame: Frame = .{ .columns = columns, .activity = activity.* };
     for ([_]FrameEdge{ .top, .bottom }, edges) |edge, expected| {
         var shown: [10]u8 = undefined;
-        for (shown[0..columns], 0..) |*slot, column| {
-            const covered = segmentCovers(activity, &.{
-                .columns = columns,
-                .edge = edge,
-                .column = column,
-            });
-            slot.* = if (covered) '#' else '-';
-        }
+        for (shown[0..columns], 0..) |*slot, column|
+            slot.* = if (activityAt(&frame, edge, column)) '#' else '-';
         try std.testing.expectEqualStrings(expected, shown[0..columns]);
     }
 }
