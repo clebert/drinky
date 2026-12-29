@@ -95,31 +95,6 @@ const Wait = struct {
     text: []const u8,
 };
 
-const Range = struct {
-    start: usize,
-    end: usize,
-};
-
-const RowMarks = struct {
-    line_role: role.Name,
-    current: bool,
-    name: Range,
-    extra: ?Range,
-    extra_pressure: bool,
-    tag: ?Tag = null,
-
-    fn clamp(self: *RowMarks, len: usize) void {
-        self.name.end = @min(self.name.end, len);
-        if (self.extra) |*extra| extra.end = @min(extra.end, len);
-        if (self.tag) |*tag| tag.range.end = @min(tag.range.end, len);
-    }
-};
-
-const Tag = struct {
-    range: Range,
-    pressure: bool,
-};
-
 pub fn init(
     gpa: std.mem.Allocator,
     title: []const u8,
@@ -339,32 +314,24 @@ fn composeList(self: *Picker, list: *const List) !void {
         try self.content.appendSlice(self.gpa, if (chosen) pad_selected else pad_plain);
         const name_start = self.content.items.len;
         try self.content.appendSlice(self.gpa, option.name);
-        var row: RowMarks = .{
-            .line_role = line_role,
-            .current = current,
-            .name = .{ .start = name_start, .end = self.content.items.len },
-            .extra = try self.appendExtra(option),
-            .extra_pressure = option.extra_pressure,
-        };
+        if (current) try self.markFrom(name_start, line_role, true);
+        try self.appendExtra(option);
         if (tag_columns < self.columns) {
             try self.cut(.{ .start = start, .columns_max = self.columns - tag_columns });
-            row.clamp(self.content.items.len);
-            row.tag = try self.appendTag(current, option);
+            try self.appendTag(current, option);
         } else {
-            row.tag = try self.appendTag(current, option);
+            try self.appendTag(current, option);
             try self.cut(.{ .start = start, .columns_max = self.columns });
-            row.clamp(self.content.items.len);
         }
-        try self.addRowMarks(&row);
     }
 }
 
-fn appendExtra(self: *Picker, option: *const Option) !?Range {
-    const extra = option.extra orelse return null;
+fn appendExtra(self: *Picker, option: *const Option) !void {
+    const extra = option.extra orelse return;
     const start = self.content.items.len;
     try self.content.appendSlice(self.gpa, paint.separator);
     try self.content.appendSlice(self.gpa, extra);
-    return .{ .start = start, .end = self.content.items.len };
+    try self.markFrom(start, pressureRole(option.extra_pressure), false);
 }
 
 fn tagColumns(current: bool, option: *const Option) usize {
@@ -374,37 +341,28 @@ fn tagColumns(current: bool, option: *const Option) usize {
         terminal.width.ofText(tag_close);
 }
 
-fn appendTag(self: *Picker, current: bool, option: *const Option) !?Tag {
+fn appendTag(self: *Picker, current: bool, option: *const Option) !void {
     const start = self.content.items.len;
     if (current) {
         try self.content.appendSlice(self.gpa, tag_current);
     } else {
-        const inner = option.tag orelse return null;
+        const inner = option.tag orelse return;
         try self.content.appendSlice(self.gpa, tag_open);
         try self.content.appendSlice(self.gpa, inner);
         try self.content.appendSlice(self.gpa, tag_close);
     }
-    return .{
-        .range = .{ .start = start, .end = self.content.items.len },
-        .pressure = !current and option.tag_pressure,
-    };
-}
-
-fn addRowMarks(self: *Picker, row: *const RowMarks) !void {
-    if (row.current) try self.addMark(row.name, row.line_role, true);
-    if (row.extra) |extra| try self.addMark(extra, pressureRole(row.extra_pressure), false);
-    if (row.tag) |tag| try self.addMark(tag.range, pressureRole(tag.pressure), false);
+    try self.markFrom(start, pressureRole(!current and option.tag_pressure), false);
 }
 
 fn pressureRole(pressure: bool) role.Name {
     return if (pressure) .warning else .muted;
 }
 
-fn addMark(self: *Picker, range: Range, name: role.Name, underline: bool) !void {
-    if (range.start >= range.end) return;
+fn markFrom(self: *Picker, start: usize, name: role.Name, underline: bool) !void {
+    if (start == self.content.items.len) return;
     try self.marks.append(self.gpa, .{
-        .start = range.start,
-        .end = range.end,
+        .start = start,
+        .end = self.content.items.len,
         .role = name,
         .underline = underline,
     });
@@ -413,8 +371,17 @@ fn addMark(self: *Picker, range: Range, name: role.Name, underline: bool) !void 
 fn cut(self: *Picker, tail: struct { start: usize, columns_max: usize }) !void {
     const shown = paint.cut(self.content.items[tail.start..], tail.columns_max);
     if (!shown.shortened) return;
-    self.content.shrinkRetainingCapacity(tail.start + shown.kept.len);
+    const kept_end = tail.start + shown.kept.len;
+    self.content.shrinkRetainingCapacity(kept_end);
     try self.content.appendSlice(self.gpa, paint.ellipsis);
+    while (self.marks.items.len > 0) {
+        const last = &self.marks.items[self.marks.items.len - 1];
+        if (last.start <= kept_end) {
+            if (last.end > kept_end) last.end = self.content.items.len;
+            break;
+        }
+        _ = self.marks.pop();
+    }
 }
 
 fn startLine(self: *Picker, name: role.Name) !void {
@@ -720,6 +687,25 @@ test "a row too wide for the window is cut and ends in an ellipsis" {
     const whole = try renderForTest(gpa, &picker, wide);
     defer gpa.free(whole);
     try testing.expectShows(whole, &.{ "claude-sonnet-5", "(Current)" });
+}
+
+test "a clipped name or extra keeps its style through the ellipsis before a reserved tag" {
+    const gpa = std.testing.allocator;
+    var picker = try Picker.init(gpa, "Effort", &.{
+        .{ .name = "medium", .extra = "The model drops this level.", .extra_pressure = true },
+        .{ .name = "high", .extra = "The model drops this level.", .extra_pressure = true },
+    }, &.{ .current = 1 });
+    defer picker.deinit();
+    const size: terminal.View.Size = .{ .columns = 16, .rows = 24 };
+    try picker.reflow(size, size.rows);
+    const painted = try renderForTest(gpa, &picker, size);
+    defer gpa.free(painted);
+    try testing.expectShows(painted, &.{
+        comptime role.sequence(.warning) ++ " · The…",
+        comptime attribute.sequence(.underline) ++ "hi…",
+        comptime role.sequence(.muted) ++ " (Current)",
+    });
+    try testing.expectHides(painted, &.{"�"});
 }
 
 test "a tall option list scrolls the window to keep the selection in view" {
