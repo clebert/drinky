@@ -13,6 +13,7 @@ const SessionFile = @This();
 
 const id_bytes = 8;
 const name_suffix = ".json";
+const name_bytes = 2 * id_bytes + name_suffix.len;
 const lock_suffix = ".lock";
 const temporary_suffix = ".tmp";
 const directory_mode = 0o700;
@@ -86,7 +87,7 @@ pub fn randomId(io: std.Io) [2 * id_bytes]u8 {
     return std.fmt.bytesToHex(id, .lower);
 }
 
-fn randomName(io: std.Io) [2 * id_bytes + name_suffix.len]u8 {
+fn randomName(io: std.Io) [name_bytes]u8 {
     return randomId(io) ++ name_suffix.*;
 }
 
@@ -312,11 +313,8 @@ pub fn sweep(
         else => return,
     };
     defer dir.close(io);
-    var stale: std.ArrayList([]u8) = .empty;
-    defer {
-        for (stale.items) |name| gpa.free(name);
-        stale.deinit(gpa);
-    }
+    var stale: std.ArrayList([name_bytes]u8) = .empty;
+    defer stale.deinit(gpa);
     var iterator = dir.iterate();
     for (0..names_scanned_max) |_| {
         const entry = (iterator.next(io) catch |err| switch (err) {
@@ -329,40 +327,34 @@ pub fn sweep(
             else => continue,
         };
         if (now_ms - stat.mtime.toMilliseconds() <= retention_ms) continue;
-        for (stale.items) |known| {
+        for (stale.items) |*known| {
             if (std.mem.eql(u8, known, name)) break;
-        } else {
-            try stale.ensureUnusedCapacity(gpa, 1);
-            stale.appendAssumeCapacity(try gpa.dupe(u8, name));
-        }
+        } else try stale.append(gpa, name.*);
     }
-    for (stale.items) |name| try removeStale(gpa, io, dir, name, retention_ms);
+    for (stale.items) |*name| try removeStale(io, dir, name, retention_ms);
 }
 
 fn removeStale(
-    gpa: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
-    name: []const u8,
+    name: *const [name_bytes]u8,
     retention_ms: i64,
-) error{ OutOfMemory, Canceled }!void {
-    const lock_name = try lockPath(gpa, name);
-    defer gpa.free(lock_name);
-    const lock = openLock(dir, io, lock_name) catch |err| switch (err) {
+) error{Canceled}!void {
+    const lock_name = name.* ++ lock_suffix.*;
+    const lock = openLock(dir, io, &lock_name) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return,
     };
     defer lock.file.close(io);
     if (!try canRemove(io, dir, name, retention_ms)) return;
-    const temporary_name = try std.mem.concat(gpa, u8, &.{ name, temporary_suffix });
-    defer gpa.free(temporary_name);
-    for ([_][]const u8{ name, temporary_name }) |stale| {
+    const temporary_name = name.* ++ temporary_suffix.*;
+    for ([_][]const u8{ name, &temporary_name }) |stale| {
         dir.deleteFile(io, stale) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => {},
         };
     }
-    removeOwned(dir, io, lock_name, lock.file) catch |err| {
+    removeOwned(dir, io, &lock_name, lock.file) catch |err| {
         if (err == error.Canceled) return error.Canceled;
     };
 }
@@ -382,13 +374,13 @@ fn canRemove(
     return now_ms - stat.mtime.toMilliseconds() > retention_ms;
 }
 
-fn sessionName(name: []const u8) ?[]const u8 {
+fn sessionName(name: []const u8) ?*const [name_bytes]u8 {
     const session = for ([_][]const u8{ lock_suffix, temporary_suffix }) |suffix| {
         if (std.mem.endsWith(u8, name, suffix)) break name[0 .. name.len - suffix.len];
     } else name;
     if (!std.mem.endsWith(u8, session, name_suffix)) return null;
     if (!validId(session[0 .. session.len - name_suffix.len])) return null;
-    return session;
+    return session[0..name_bytes];
 }
 
 fn validId(id: []const u8) bool {
