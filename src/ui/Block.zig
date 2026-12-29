@@ -872,60 +872,41 @@ fn emulatedRows(gpa: std.mem.Allocator, painted: []const u8, columns: usize) !us
     return emulator.document.items.len;
 }
 
-test "a streamed block drops the blank rows it ends on in the formatted and the raw view" {
+test "streamed blocks drop leading and trailing blank rows in formatted and raw views" {
     const gpa = std.testing.allocator;
     const columns = 20;
+    const modes = [_]Block.Mode{ .{ .verbose = true }, .{ .verbose = true, .raw = true } };
     const payloads = [_][2]Block.Source{
         .{ .{ .model = "the answer\n\n  \n" }, .{ .model = "the answer" } },
         .{ .{ .thinking = "the answer\n\n  \n" }, .{ .thinking = "the answer" } },
+        .{ .{ .model = "\n\n  \nthe answer" }, .{ .model = "the answer" } },
+        .{ .{ .thinking = "\n\n  \nthe answer" }, .{ .thinking = "the answer" } },
     };
-    for (&payloads) |*pair| for (streamed_modes) |mode| {
-        var trailing = try Block.init(gpa, &pair[0]);
-        defer trailing.deinit(gpa);
+    for (&payloads) |*pair| for (modes) |mode| {
+        var padded = try Block.init(gpa, &pair[0]);
+        defer padded.deinit(gpa);
         var tight = try Block.init(gpa, &pair[1]);
         defer tight.deinit(gpa);
-        trailing.present(mode);
+        padded.present(mode);
         tight.present(mode);
 
-        try std.testing.expectEqual(tight.rows(columns), trailing.rows(columns));
-        const trailing_paint = try rendered(gpa, &trailing, columns, 0);
-        defer gpa.free(trailing_paint);
+        try std.testing.expectEqual(tight.rows(columns), padded.rows(columns));
+        const padded_paint = try rendered(gpa, &padded, columns, 0);
+        defer gpa.free(padded_paint);
         const tight_paint = try rendered(gpa, &tight, columns, 0);
         defer gpa.free(tight_paint);
-        try std.testing.expectEqualStrings(tight_paint, trailing_paint);
+        try std.testing.expectEqualStrings(tight_paint, padded_paint);
     };
+}
 
+test "a model block with only blank rows renders one row" {
+    const gpa = std.testing.allocator;
+    const columns = 20;
     var blanks_only = try Block.init(gpa, &.{ .model = "\n\n" });
     defer blanks_only.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 1), blanks_only.rows(columns));
     try std.testing.expectEqual(@as(usize, 1), try renderedRows(gpa, &blanks_only, columns, 0));
 }
-
-test "a streamed block drops the blank rows it starts on in the formatted and the raw view" {
-    const gpa = std.testing.allocator;
-    const columns = 20;
-    const payloads = [_][2]Block.Source{
-        .{ .{ .model = "\n\n  \nthe answer" }, .{ .model = "the answer" } },
-        .{ .{ .thinking = "\n\n  \nthe answer" }, .{ .thinking = "the answer" } },
-    };
-    for (&payloads) |*pair| for (streamed_modes) |mode| {
-        var leading = try Block.init(gpa, &pair[0]);
-        defer leading.deinit(gpa);
-        var tight = try Block.init(gpa, &pair[1]);
-        defer tight.deinit(gpa);
-        leading.present(mode);
-        tight.present(mode);
-
-        try std.testing.expectEqual(tight.rows(columns), leading.rows(columns));
-        const leading_paint = try rendered(gpa, &leading, columns, 0);
-        defer gpa.free(leading_paint);
-        const tight_paint = try rendered(gpa, &tight, columns, 0);
-        defer gpa.free(tight_paint);
-        try std.testing.expectEqualStrings(tight_paint, leading_paint);
-    };
-}
-
-const streamed_modes = [_]Block.Mode{ .{ .verbose = true }, .{ .verbose = true, .raw = true } };
 
 test "a streamed block keeps the indentation of the first line it shows" {
     const gpa = std.testing.allocator;
