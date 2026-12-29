@@ -97,16 +97,6 @@ const Target = union(enum) {
     const ModelFetch = struct { account: usize, server: ?[]const u8 };
     const ServerPick = struct { account: usize, name: []const u8, purpose: Purpose };
     const Turn = struct { id: u64, mutated: bool };
-
-    fn deinit(self: *const Target, gpa: std.mem.Allocator) void {
-        switch (self.*) {
-            .author, .model => |named| gpa.free(named.name),
-            .server => |pick| gpa.free(pick.name),
-            .fetch => |fetch| if (fetch.server) |server| gpa.free(server),
-            .skill => |skill_name| gpa.free(skill_name),
-            .command, .vendor, .account, .effort, .sign_in, .sign_out, .turn => {},
-        }
-    }
 };
 
 pub const Fetch = struct { operation: u64, canceled: bool = false };
@@ -515,9 +505,11 @@ fn same(maybe_name: ?[]const u8, name: []const u8) bool {
 }
 
 fn clearRows(self: *Flow) void {
-    for (self.options.items) |*option| option.deinit(self.gpa);
+    for (self.options.items, self.targets.items) |*option, *item| {
+        option.deinit(self.gpa);
+        application.Record.freeData(self.gpa, item);
+    }
     self.options.clearRetainingCapacity();
-    for (self.targets.items) |*item| item.deinit(self.gpa);
     self.targets.clearRetainingCapacity();
 }
 
@@ -532,27 +524,7 @@ fn addRow(self: *Flow, item: Target, row: *const ui.Picker.Option) error{OutOfMe
     try self.targets.ensureUnusedCapacity(self.gpa, 1);
     const option = try row.dupe(self.gpa);
     errdefer option.deinit(self.gpa);
-    const owned: Target = switch (item) {
-        .author => |named| .{ .author = .{
-            .account = named.account,
-            .name = try self.gpa.dupe(u8, named.name),
-        } },
-        .server => |pick| .{ .server = .{
-            .account = pick.account,
-            .name = try self.gpa.dupe(u8, pick.name),
-            .purpose = pick.purpose,
-        } },
-        .fetch => |fetch| .{ .fetch = .{
-            .account = fetch.account,
-            .server = if (fetch.server) |server| try self.gpa.dupe(u8, server) else null,
-        } },
-        .model => |named| .{ .model = .{
-            .account = named.account,
-            .name = try self.gpa.dupe(u8, named.name),
-        } },
-        .skill => |name| .{ .skill = try self.gpa.dupe(u8, name) },
-        .command, .vendor, .account, .effort, .sign_in, .sign_out, .turn => item,
-    };
+    const owned = try application.Record.dupeData(self.gpa, item);
     self.options.appendAssumeCapacity(option);
     self.targets.appendAssumeCapacity(owned);
 }
@@ -1011,28 +983,43 @@ test "the server account lists its servers before their models, each purpose wit
     });
     defer rig.deinit();
     const choice = try currentChoice(&rig);
-    var flow: Flow = .init(std.testing.allocator);
-    defer flow.deinit();
-
     const step = forAccount(&rig.controller.listAccounts(), account);
-    const servers = try flow.show(rig.controller, &choice, step);
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkServerRows,
+        .{ rig.controller, &choice, step },
+    );
+}
+
+fn checkServerRows(
+    gpa: std.mem.Allocator,
+    controller: *application.Controller,
+    choice: *const application.Choice,
+    step: Step,
+) !void {
+    var flow: Flow = .init(gpa);
+    defer flow.deinit();
+    const servers = try flow.show(controller, choice, step);
     try expectRows(&servers, "Server: server", &.{ "llama", "mlx" });
     try std.testing.expect(servers.current == null);
     try std.testing.expectEqual(@as(?usize, 1), servers.preselected);
     try std.testing.expectEqualStrings("2 models", servers.options[0].extra.?);
     try std.testing.expectEqualStrings("0 models", servers.options[1].extra.?);
 
-    try flow.setServer(flow.target(0).server.name);
-    const models = try flow.show(rig.controller, &choice, .{ .server_models = account });
+    const pick = flow.target(0).server;
+    try flow.setServer(pick.name);
+    const models = try flow.show(controller, choice, .{ .server_models = pick.account });
     try expectRows(&models, "Model: server/llama", &.{
         "Refresh the model list",
         "llama/qwen4",
         "llama/gemma",
     });
+    try std.testing.expectEqualStrings("llama/gemma", flow.target(2).model.name);
+    try flow.setServer("mlx");
     try std.testing.expectEqualStrings("llama", flow.target(0).fetch.server.?);
 
-    const sign_in = try flow.show(rig.controller, &choice, .{ .servers = .{
-        .account = account,
+    const sign_in = try flow.show(controller, choice, .{ .servers = .{
+        .account = accounts.testing.server,
         .purpose = .sign_in,
     } });
     try expectRows(&sign_in, "Server: server", &.{ "llama", "mlx", "vllm" });
