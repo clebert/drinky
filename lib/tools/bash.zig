@@ -221,8 +221,7 @@ fn writeSpill(
     var random_bytes: [spill_random_bytes]u8 = undefined;
     std.Io.random(io, &random_bytes);
     const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-    const name = try gpa.print("drinky-bash-{s}.txt", .{&random_hex});
-    defer gpa.free(name);
+    const name = "drinky-bash-" ++ random_hex ++ ".txt";
     const path = try std.Io.Dir.path.join(gpa, &.{ directory, name });
     var saved = false;
     defer if (!saved) gpa.free(path);
