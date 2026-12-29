@@ -441,20 +441,16 @@ const Phases = struct {
                 self.publish();
             },
             .phase => |*phase| {
-                const previous = &self.current;
-                const changed = !phase.eql(&previous.phase);
-                const next: core.Tool.Progress = .{ .subagent = .{
-                    .agent = previous.agent,
-                    .phase = phase.*,
-                    .phase_started_ms = if (changed)
-                        std.Io.Timestamp.now(io, .awake).toMilliseconds()
-                    else
-                        previous.phase_started_ms,
-                    .reports = previous.reports + 1,
-                } };
-                const kept = try next.dupe(self.context.gpa);
-                self.deinit();
-                self.current = kept.subagent;
+                if (!phase.eql(&self.current.phase)) {
+                    var next: core.Tool.Progress = .{ .subagent = self.current };
+                    next.subagent.phase = phase.*;
+                    next.subagent.phase_started_ms =
+                        std.Io.Timestamp.now(io, .awake).toMilliseconds();
+                    const kept = try next.dupe(self.context.gpa);
+                    self.deinit();
+                    self.current = kept.subagent;
+                }
+                self.current.reports += 1;
                 self.publish();
             },
         }
@@ -740,7 +736,8 @@ test "a subagent without a description uses the session values and reports its p
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try testing.writeReadings(&tmp, &.{ .{ .phase = .writing }, .{ .phase = .thinking } });
+    const writing: ReportPipe.Report = .{ .phase = .writing };
+    try testing.writeReadings(&tmp, &.{ writing, writing, .{ .phase = .thinking } });
     const executable = try installFakeRun(tmp.dir, record_inputs_script);
     defer gpa.free(executable);
     const inherited = [_:null]?[*:0]const u8{ "PATH=/bin:/usr/bin", "DRINKY_BASH=1" };
@@ -770,7 +767,7 @@ test "a subagent without a description uses the session values and reports its p
         try expectFile(&tmp, "prompt", "Review the change.");
         try expectFile(&tmp, "marker", "unset");
         const expected = [_]std.meta.Tag(core.Tool.Progress.Phase){
-            .starting, .writing, .thinking,
+            .starting, .writing, .writing, .thinking,
         };
         const recorded = events.recorded();
         try std.testing.expectEqual(expected.len, recorded.len);
