@@ -3684,14 +3684,7 @@ test "ChatGPT renews through the issued client, saves the replacement and report
         },
     });
     defer rig.deinit();
-    var client: Client = undefined;
-    try rig.registry.open(&client, testing.openai_chatgpt);
-    defer client.deinit();
-    const trace = try providers.testing.trace(
-        gpa,
-        client.provider(),
-        &providers.testing.empty_request,
-    );
+    const trace = try traceChatGpt(&rig);
     defer gpa.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "quota:23/300m") != null);
     try std.testing.expect(std.mem.find(u8, trace, "stopped:complete") != null);
@@ -3716,6 +3709,13 @@ test "ChatGPT renews through the issued client, saves the replacement and report
         "chatgpt.tokens.use.direct offline_access",
         saved.get("scope").?.string,
     );
+}
+
+fn traceChatGpt(rig: *testing.Rig) ![]u8 {
+    var client: Client = undefined;
+    try rig.registry.open(&client, testing.openai_chatgpt);
+    defer client.deinit();
+    return providers.testing.trace(rig.gpa, client.provider(), &providers.testing.empty_request);
 }
 
 const invalid_user: providers.testing.FakeTransport.Reply = .{
@@ -3744,14 +3744,7 @@ test "ChatGPT keeps the 401 details and the grant when the client configuration 
         },
     });
     defer rig.deinit();
-    var client: Client = undefined;
-    try rig.registry.open(&client, account);
-    defer client.deinit();
-    const trace = try providers.testing.trace(
-        gpa,
-        client.provider(),
-        &providers.testing.empty_request,
-    );
+    const trace = try traceChatGpt(&rig);
     defer gpa.free(trace);
     try std.testing.expectEqualStrings(
         "failed:client_configuration|-|" ++ invalid_user_detail,
@@ -3778,14 +3771,7 @@ test "ChatGPT keeps the 401 details for sign-in after a rejected renewal" {
         },
     });
     defer rig.deinit();
-    var client: Client = undefined;
-    try rig.registry.open(&client, testing.openai_chatgpt);
-    defer client.deinit();
-    const trace = try providers.testing.trace(
-        gpa,
-        client.provider(),
-        &providers.testing.empty_request,
-    );
+    const trace = try traceChatGpt(&rig);
     defer gpa.free(trace);
     try std.testing.expectEqualStrings("failed:sign_in_required|-|" ++ invalid_user_detail, trace);
     try std.testing.expectEqual(2, rig.transport.requests.items.len);
