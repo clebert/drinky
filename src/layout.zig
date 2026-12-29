@@ -241,17 +241,14 @@ fn projectConversation(
             if (work.track.changed and work.track.epoch == view.resetEpoch()) repaint = true;
         }
     }
-    var measured_all = scene.repaint;
     for (0..2) |pass| {
-        if (repaint and !measured_all) {
-            rows = 0;
-            for (0..total) |index| {
+        if (repaint) {
+            for (0..start) |index| {
                 const slot = slotAt(scene, .{ .index = index, .columns = size.columns });
                 rows += @intFromBool(slot.leading_blank) + slot.component.measure(size);
             }
             start = 0;
             skip = 0;
-            measured_all = true;
         }
         const sink = if (pass > 0)
             try view.retryFrame(rows)
