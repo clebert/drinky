@@ -492,35 +492,36 @@ fn look(self: *const Block) Look {
             .body = work.summary.box(),
         } };
     }
-    if (self.mode.raw) switch (self.content) {
-        .user => |list| return .{ .raw = .{ .text = list.items, .role = .user_text } },
-        .model => |list| return .{ .raw = .{ .text = trimBlank(list.items) } },
-        .thinking => |list| return .{ .raw = .{
-            .text = trimBlank(list.items),
-            .role = .muted,
-            .style = .italic,
-        } },
-        .tool_result => |*result| return .{ .raw = .{
-            .text = result.raw.text,
-            .role = .muted,
-            .style = .{ .marks = result.raw.marks },
-        } },
-        .intro, .user_note, .event => {},
-    };
-    return switch (self.content) {
-        .intro => |list| .{ .caption = .{
+    switch (self.content) {
+        .intro => |list| return .{ .caption = .{
             .title = "Drinky",
             .controls = list.items,
             .rows_max = 1,
         } },
-        .user => |list| .{ .box = .{
-            .role = .user,
-            .body = .{ .text = list.items, .padded = true },
-        } },
-        .user_note, .event => |notice| .{ .raw = notice },
-        .thinking => |list| .{ .markdown = .{ .role = .muted, .text = trimBlank(list.items) } },
-        .model => |list| .{ .markdown = .{ .role = null, .text = trimBlank(list.items) } },
-        .tool_result => |*result| .{ .box = .{
+        .user => |list| return if (self.mode.raw)
+            .{ .raw = .{ .text = list.items, .role = .user_text } }
+        else
+            .{ .box = .{ .role = .user, .body = .{ .text = list.items, .padded = true } } },
+        .user_note, .event => |notice| return .{ .raw = notice },
+        .thinking => |list| {
+            const text = trimBlank(list.items);
+            return if (self.mode.raw)
+                .{ .raw = .{ .text = text, .role = .muted, .style = .italic } }
+            else
+                .{ .markdown = .{ .role = .muted, .text = text } };
+        },
+        .model => |list| {
+            const text = trimBlank(list.items);
+            return if (self.mode.raw)
+                .{ .raw = .{ .text = text } }
+            else
+                .{ .markdown = .{ .role = null, .text = text } };
+        },
+        .tool_result => |*result| return if (self.mode.raw) .{ .raw = .{
+            .text = result.raw.text,
+            .role = .muted,
+            .style = .{ .marks = result.raw.marks },
+        } } else .{ .box = .{
             .role = .text,
             .body = .{
                 .text = result.text.items,
@@ -529,7 +530,7 @@ fn look(self: *const Block) Look {
                 .input = result.input,
             },
         } },
-    };
+    }
 }
 
 pub fn isHidden(self: *const Block) bool {
