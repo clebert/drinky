@@ -112,12 +112,7 @@ pub fn write(
                 if (report) |shown| try agent.write(writer, &line.fields, &shown.agent);
             },
             .finished => |*finished| {
-                try writer.print(" ({t})", .{finished.status});
-                line.result = switch (finished.status) {
-                    .complete => .success,
-                    .partial, .canceled => .warning,
-                    .failed => .@"error",
-                };
+                line.result = try paint.writeOutcome(writer, finished.status);
                 line.required_end = writer.buffered().len;
                 if (options.parallel) {
                     var time_buffer: [24]u8 = undefined;

@@ -17,8 +17,6 @@ pub const Line = struct {
     }
 };
 
-const State = enum { complete, partial, canceled, failed };
-
 pub const Options = struct {
     name: []const u8,
     subject: ?application.ToolDescription.Subject = null,
@@ -90,21 +88,18 @@ pub fn render(gpa: std.mem.Allocator, options: *const Options) error{OutOfMemory
 
 fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
     const output = options.output;
-    const state: State = if (output.conditions.contains(.canceled))
+    const canceled = output.conditions.contains(.canceled);
+    const state: @FieldType(application.Live.Call.Finished, "status") = if (canceled)
         .canceled
     else if (output.hasFailure())
         .failed
     else if (partial(output)) .partial else .complete;
     try parts.writer.writeAll("Tool: ");
     try format.writeSingleLine(parts.writer, options.name);
-    try parts.writer.print(" ({s})", .{@tagName(state)});
+    const role = try ui.paint.writeOutcome(parts.writer, state);
     const identity: ui.paint.Metadata.Identity = .{
         .end = parts.writer.buffered().len,
-        .role = switch (state) {
-            .complete => .success,
-            .partial, .canceled => .warning,
-            .failed => .@"error",
-        },
+        .role = role,
     };
     var time_buffer: [24]u8 = undefined;
     if (options.elapsed_ms) |elapsed_ms| {

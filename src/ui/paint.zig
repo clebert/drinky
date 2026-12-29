@@ -420,6 +420,18 @@ fn identityCut(text: []const u8, identity: *const Metadata.Identity, columns: us
     return cut(first, columns);
 }
 
+pub fn writeOutcome(
+    writer: *std.Io.Writer,
+    status: @FieldType(application.Live.Call.Finished, "status"),
+) std.Io.Writer.Error!role.Name {
+    try writer.print(" ({t})", .{status});
+    return switch (status) {
+        .complete => .success,
+        .partial, .canceled => .warning,
+        .failed => .@"error",
+    };
+}
+
 pub fn metadataFields(
     sink: *terminal.View.Sink,
     fields: []const Metadata.Field,
