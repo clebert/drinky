@@ -23,8 +23,11 @@ pub const Range = struct {
 pub const Entry = struct {
     record: Record,
     survives_discard: bool = false,
-    revision: u32 = 0,
-    published: ?Mark = null,
+    publication: union(enum) {
+        unpublished,
+        published_bytes: usize,
+        replacement_pending,
+    } = .unpublished,
 
     pub fn deinit(self: *Entry, gpa: std.mem.Allocator) void {
         self.record.deinit(gpa);
@@ -39,16 +42,10 @@ pub const Entry = struct {
         };
     }
 
-    fn mark(self: *const Entry) Mark {
+    fn markPublished(self: *Entry) void {
         const text = self.record.streamedText() orelse "";
-        return .{ .text_length = text.len, .work = self.record.work, .revision = self.revision };
+        self.publication = .{ .published_bytes = text.len };
     }
-};
-
-const Mark = struct {
-    text_length: usize,
-    work: ?Record.Work,
-    revision: u32,
 };
 
 const Stream = struct {
@@ -125,7 +122,8 @@ pub fn replaceAuthorization(
 }
 
 fn revise(self: *Transcript, index: usize) void {
-    self.list.items[index].revision +%= 1;
+    const entry = &self.list.items[index];
+    if (entry.publication != .unpublished) entry.publication = .replacement_pending;
     self.dirty_from = @min(self.dirty_from, index);
 }
 
@@ -151,7 +149,7 @@ pub fn closeWork(self: *Transcript, end: *const Record.Work.End) void {
         const work = if (record.work) |*work| work else continue;
         if (work.end == null) {
             work.end = end.*;
-            self.dirty_from = @min(self.dirty_from, index);
+            self.revise(index);
         }
         return;
     }
@@ -261,8 +259,8 @@ fn drop(self: *Transcript, entry: *Entry) void {
 }
 
 fn unpublish(self: *Transcript, entry: *Entry) void {
-    if (entry.published == null) return;
-    entry.published = null;
+    if (entry.publication == .unpublished) return;
+    entry.publication = .unpublished;
     self.removed.appendAssumeCapacity(entry.record.id);
 }
 
@@ -289,26 +287,24 @@ pub fn flush(self: *Transcript, sink: Controller.Sink, io: std.Io) void {
     }
     for (self.list.items[self.dirty_from..]) |*entry| {
         const record = &entry.record;
-        defer entry.published = entry.mark();
-        const mark = entry.published orelse {
-            sink.emit(io, &.{ .append_record = record.* });
-            continue;
-        };
-        if (mark.revision != entry.revision or !std.meta.eql(mark.work, record.work)) {
-            sink.emit(io, &.{ .replace_record = record.* });
-            continue;
+        defer entry.markPublished();
+        switch (entry.publication) {
+            .unpublished => sink.emit(io, &.{ .append_record = record.* }),
+            .replacement_pending => sink.emit(io, &.{ .replace_record = record.* }),
+            .published_bytes => |length| {
+                const text = record.streamedText() orelse continue;
+                if (text.len > length) sink.emit(io, &.{ .record_text = .{
+                    .id = record.id,
+                    .text = text[length..],
+                } });
+            },
         }
-        const text = record.streamedText() orelse continue;
-        if (text.len > mark.text_length) sink.emit(io, &.{ .record_text = .{
-            .id = record.id,
-            .text = text[mark.text_length..],
-        } });
     }
     self.dirty_from = self.list.items.len;
 }
 
 pub fn sync(self: *Transcript) void {
-    for (self.list.items[self.dirty_from..]) |*entry| entry.published = entry.mark();
+    for (self.list.items[self.dirty_from..]) |*entry| entry.markPublished();
     self.dirty_from = self.list.items.len;
     self.removed.clearRetainingCapacity();
 }
