@@ -2034,7 +2034,6 @@ const Rig = struct {
     };
 
     const Options = struct {
-        allocator: std.mem.Allocator = std.testing.allocator,
         start: bool = true,
         history: []const u8 = "",
         variables: []const [2][]const u8 = &.{},
@@ -2043,7 +2042,6 @@ const Rig = struct {
         config: ?[]const u8 = null,
         files: []const [2][]const u8 = &.{},
         replies: []const providers.testing.FakeTransport.Reply = &.{},
-        transport: ?providers.Transport = null,
         model: ?[]const u8 = null,
         model_accounts: []const usize = &.{accounts.testing.openai},
         window: terminal.View.Size = .{ .columns = 160, .rows = 40 },
@@ -2096,13 +2094,13 @@ const Rig = struct {
         try self.device.device().writer().writeAll(options.history);
         try self.device.device().writer().flush();
 
-        try self.app.init(options.allocator, io, &.{
+        try self.app.init(gpa, io, &.{
             .working_directory = self.directory,
             .home = self.directory,
             .device = self.device.device(),
             .environment = &self.environment,
             .herdr = options.herdr,
-            .transport = options.transport orelse self.transport.transport(),
+            .transport = self.transport.transport(),
             .browser = self.browser.browser(),
             .loopback = self.loopback.loopback(),
             .saving = options.saving,
