@@ -246,18 +246,22 @@ fn refusalOf(
     });
 }
 
+fn checkWithoutHistory(gpa: std.mem.Allocator, path: []const u8) CheckOptions {
+    return .{
+        .gpa = gpa,
+        .io = std.testing.io,
+        .deadline = .unbounded,
+        .path = path,
+        .history = &.{},
+    };
+}
+
 test "a read of a matching path queues the skill file, and the delivery carries it whole" {
     const gpa = std.testing.allocator;
     var fixture: testing.SkillFixture = try .init(gpa);
     defer fixture.deinit(gpa);
 
-    try fixture.guard.queue(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "src/App.zig",
-        .history = &.{},
-    });
+    try fixture.guard.queue(&checkWithoutHistory(gpa, "src/App.zig"));
 
     const skill = (try fixture.guard.takeQueued(gpa, std.testing.io, &.{})).?;
     defer skill.deinit(gpa);
@@ -274,13 +278,7 @@ test "a read of a matching path queues the skill file, and the delivery carries 
     try std.testing.expect((try refusalOf(&fixture, gpa, &history)) == null);
 
     fixture.guard.forget(std.testing.io);
-    try fixture.guard.queue(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "README.md",
-        .history = &.{},
-    });
+    try fixture.guard.queue(&checkWithoutHistory(gpa, "README.md"));
     try std.testing.expect((try fixture.guard.takeQueued(gpa, std.testing.io, &.{})) == null);
 }
 
@@ -289,13 +287,7 @@ test "a forget drops a queued skill, so a new conversation receives none" {
     var fixture: testing.SkillFixture = try .init(gpa);
     defer fixture.deinit(gpa);
 
-    try fixture.guard.queue(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "src/App.zig",
-        .history = &.{},
-    });
+    try fixture.guard.queue(&checkWithoutHistory(gpa, "src/App.zig"));
     fixture.guard.forget(std.testing.io);
 
     const maybe_skill = try fixture.guard.takeQueued(gpa, std.testing.io, &.{});
@@ -307,13 +299,7 @@ test "the delivery of a queued skill stops at the time limit when its file never
     const gpa = std.testing.allocator;
     var fixture: testing.SkillFixture = try .init(gpa);
     defer fixture.deinit(gpa);
-    try fixture.guard.queue(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "src/App.zig",
-        .history = &.{},
-    });
+    try fixture.guard.queue(&checkWithoutHistory(gpa, "src/App.zig"));
     var stall: testing.StallIo = undefined;
     stall.init(gpa, .{ .open_file = "SKILL.md" });
     defer stall.deinit();
@@ -337,13 +323,7 @@ test "a stalled skill file leaves the later queued skills for the next delivery"
     const extra = try std.Io.Dir.path.join(gpa, &.{ fixture.root, "extra.md" });
     defer gpa.free(extra);
     try fixture.guard.add(.{ .glob = "**/*.zig", .skill = "extra", .source = extra });
-    try fixture.guard.queue(&.{
-        .gpa = gpa,
-        .io = io,
-        .deadline = .unbounded,
-        .path = "src/App.zig",
-        .history = &.{},
-    });
+    try fixture.guard.queue(&checkWithoutHistory(gpa, "src/App.zig"));
     var stall: testing.StallIo = undefined;
     stall.init(gpa, .{ .open_file = "SKILL.md" });
     defer stall.deinit();
@@ -369,13 +349,7 @@ test "two rules that share one skill file deliver it once" {
         .source = fixture.source,
     });
 
-    try fixture.guard.queue(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "src/App.zig",
-        .history = &.{},
-    });
+    try fixture.guard.queue(&checkWithoutHistory(gpa, "src/App.zig"));
 
     const skill = (try fixture.guard.takeQueued(gpa, std.testing.io, &.{})).?;
     defer skill.deinit(gpa);
@@ -385,13 +359,9 @@ test "two rules that share one skill file deliver it once" {
     try std.testing.expect(
         (try fixture.guard.takeQueued(gpa, std.testing.io, &history)) == null,
     );
-    try std.testing.expect((try fixture.guard.refusal(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "src/data.json",
-        .history = &.{},
-    })) == null);
+    try std.testing.expect(
+        (try fixture.guard.refusal(&checkWithoutHistory(gpa, "src/data.json"))) == null,
+    );
 }
 
 test "a rule never guards its own skill file" {
@@ -401,32 +371,14 @@ test "a rule never guards its own skill file" {
     var guard: SkillGuard = .{ .working_directory = fixture.root };
     try guard.add(.{ .glob = "**/*.md", .skill = "docs-style", .source = fixture.source });
 
-    try guard.queue(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = fixture.source,
-        .history = &.{},
-    });
+    try guard.queue(&checkWithoutHistory(gpa, fixture.source));
     try std.testing.expect((try guard.takeQueued(gpa, std.testing.io, &.{})) == null);
 
-    try std.testing.expect((try guard.refusal(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = fixture.source,
-        .history = &.{},
-    })) == null);
+    try std.testing.expect((try guard.refusal(&checkWithoutHistory(gpa, fixture.source))) == null);
 
     const other = try std.Io.Dir.path.join(gpa, &.{ fixture.root, "README.md" });
     defer gpa.free(other);
-    const refused = (try guard.refusal(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = other,
-        .history = &.{},
-    })).?;
+    const refused = (try guard.refusal(&checkWithoutHistory(gpa, other))).?;
     defer refused.deinit(gpa);
     try std.testing.expect(refused.hasFailure());
 }
@@ -435,13 +387,7 @@ test "a skill file that vanished leaves the queue silently" {
     const gpa = std.testing.allocator;
     var fixture: testing.SkillFixture = try .init(gpa);
     defer fixture.deinit(gpa);
-    try fixture.guard.queue(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "src/App.zig",
-        .history = &.{},
-    });
+    try fixture.guard.queue(&checkWithoutHistory(gpa, "src/App.zig"));
     try fixture.tmp.dir.deleteFile(std.testing.io, "SKILL.md");
 
     try std.testing.expect((try fixture.guard.takeQueued(gpa, std.testing.io, &.{})) == null);
@@ -506,42 +452,20 @@ test "a glob measures against the working directory, and against the absolute pa
     try rooted.add(.{ .glob = "src/**/*.zig", .skill = "zig-style", .source = fixture.source });
     const inside = try std.Io.Dir.path.join(gpa, &.{ fixture.root, "src", "App.zig" });
     defer gpa.free(inside);
-    const refused = (try rooted.refusal(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = inside,
-        .history = &.{},
-    })).?;
+    const refused = (try rooted.refusal(&checkWithoutHistory(gpa, inside))).?;
     defer refused.deinit(gpa);
     try std.testing.expect(refused.hasFailure());
-    try std.testing.expect((try rooted.refusal(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "/other/src/App.zig",
-        .history = &.{},
-    })) == null);
+    try std.testing.expect(
+        (try rooted.refusal(&checkWithoutHistory(gpa, "/other/src/App.zig"))) == null,
+    );
 
-    const outside = (try fixture.guard.refusal(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "/other/src/App.zig",
-        .history = &.{},
-    })).?;
+    const outside = (try fixture.guard.refusal(&checkWithoutHistory(gpa, "/other/src/App.zig"))).?;
     defer outside.deinit(gpa);
     try std.testing.expect(outside.hasFailure());
 
     var operations: SkillGuard = .{ .working_directory = fixture.root };
     try operations.add(.{ .glob = "/etc/**", .skill = "ops", .source = fixture.source });
-    const hosts = (try operations.refusal(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "/etc/hosts",
-        .history = &.{},
-    })).?;
+    const hosts = (try operations.refusal(&checkWithoutHistory(gpa, "/etc/hosts"))).?;
     defer hosts.deinit(gpa);
     try std.testing.expect(std.mem.find(u8, hosts.content, "skill ops") != null);
 }
@@ -550,13 +474,7 @@ test "an empty guard blocks nothing and the rule count is capped" {
     const gpa = std.testing.allocator;
     var guard: SkillGuard = .{ .working_directory = "/work" };
     try std.testing.expectEqual(@as(usize, 0), guard.rules().len);
-    try std.testing.expect((try guard.refusal(&.{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .deadline = .unbounded,
-        .path = "src/App.zig",
-        .history = &.{},
-    })) == null);
+    try std.testing.expect((try guard.refusal(&checkWithoutHistory(gpa, "src/App.zig"))) == null);
 
     for (0..rules_max) |_| {
         try guard.add(.{ .glob = "**", .skill = "any", .source = "/skills/any/SKILL.md" });
