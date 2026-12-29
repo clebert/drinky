@@ -90,7 +90,6 @@ waiting_end_ms: i64 = -reference.repeat_window_ms,
 escape: ?PendingEscape = null,
 queue: std.Io.Queue(UiEvent),
 queue_buffer: [queue_capacity]UiEvent = undefined,
-queue_closing: std.atomic.Value(bool) = .init(false),
 input_future: ?std.Io.Future(void) = null,
 resize_future: ?std.Io.Future(void) = null,
 tick: ?Tick = null,
@@ -283,14 +282,7 @@ fn emitApplicationEvent(ptr: *anyopaque, event: *const application.Event) void {
 }
 fn postMail(ptr: *anyopaque, mail: application.Mail) void {
     const self: *App = @ptrCast(@alignCast(ptr));
-    self.keep(.{ .mail = mail });
-}
-fn keep(self: *App, event: UiEvent) void {
-    if (self.queue_closing.load(.acquire)) return event.deinit(self.gpa);
-    self.queue.putOneUncancelable(self.io, event) catch {
-        event.deinit(self.gpa);
-        std.debug.assert(self.queue_closing.load(.acquire));
-    };
+    self.queue.putOneUncancelable(self.io, .{ .mail = mail }) catch mail.deinit(self.gpa);
 }
 
 pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Options) !void {
@@ -334,7 +326,7 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
         .executable = options.executable,
     });
     errdefer {
-        self.stopQueue();
+        self.queue.close(self.io);
         self.closeFlow();
         self.controller.destroy();
         self.drainQueue();
@@ -373,11 +365,11 @@ fn paneShowsProject(options: *const Options) bool {
     return std.mem.eql(u8, program, "rex");
 }
 pub fn deinit(self: *App) void {
-    self.stopQueue();
+    self.queue.close(self.io);
     self.closeFlow();
     self.closeKeyStep();
     self.controller.destroy();
-    self.closeQueue();
+    self.drainQueue();
     self.herdr.deinit();
     self.gpa.free(self.home_directory);
     self.gpa.free(self.directory_label);
@@ -510,21 +502,11 @@ fn unseenOfTurn(ended: *const application.Event.TurnEnd) ?Unseen {
 }
 
 fn stopTasks(self: *App) void {
-    self.stopQueue();
+    self.queue.close(self.io);
     if (self.input_future != null) self.device.stopInput();
     self.cancelFuture(&self.input_future);
     self.cancelFuture(&self.resize_future);
     self.cancelTick();
-}
-
-fn stopQueue(self: *App) void {
-    self.queue_closing.store(true, .release);
-    self.queue.close(self.io);
-}
-
-fn closeQueue(self: *App) void {
-    self.stopQueue();
-    self.drainQueue();
 }
 
 fn cancelFuture(self: *App, maybe_future: *?std.Io.Future(void)) void {
