@@ -19,11 +19,7 @@ const console: oauth.Authorization = .{
     .scope = "org%3Acreate_api_key%20user%3Aprofile",
 };
 
-const FieldOptions = struct {
-    body: []const u8,
-    name: []const u8,
-    missing_error: error{ MissingAccessToken, MissingApiKey },
-};
+const Field = enum { access_token, raw_key };
 
 pub fn authorizeUrl(gpa: std.mem.Allocator, pkce: *const wire.Pkce) ![]u8 {
     return oauth.authorizeUrlOf(gpa, console, pkce);
@@ -38,11 +34,7 @@ pub fn exchange(
 ) !store.ApiKey {
     const payload = try oauth.postCode(gpa, io, link, callback_port, redirect, pkce);
     defer gpa.free(payload);
-    const access = try parseField(gpa, &.{
-        .body = payload,
-        .name = "access_token",
-        .missing_error = error.MissingAccessToken,
-    });
+    const access = try parseField(gpa, payload, .access_token);
     defer gpa.free(access);
     return .{ .api_key = try createApiKey(gpa, io, link, access) };
 }
@@ -60,20 +52,19 @@ fn createApiKey(
         .authorization = authorization,
     });
     defer gpa.free(payload);
-    return parseField(gpa, &.{
-        .body = payload,
-        .name = "raw_key",
-        .missing_error = error.MissingApiKey,
-    });
+    return parseField(gpa, payload, .raw_key);
 }
 
-fn parseField(gpa: std.mem.Allocator, options: *const FieldOptions) ![]u8 {
-    const parsed = try wire.parseJson(gpa, options.body);
+fn parseField(gpa: std.mem.Allocator, body: []const u8, field: Field) ![]u8 {
+    const parsed = try wire.parseJson(gpa, body);
     defer parsed.deinit();
     const object = providers.json.object(&parsed.value) orelse return error.BadTokenResponse;
-    const value = providers.json.string(object.getPtr(options.name)) orelse
-        return options.missing_error;
-    return gpa.dupe(u8, value);
+    const value = object.getPtr(@tagName(field));
+    if (providers.json.string(value)) |text| return gpa.dupe(u8, text);
+    return switch (field) {
+        .access_token => error.MissingAccessToken,
+        .raw_key => error.MissingApiKey,
+    };
 }
 
 test authorizeUrl {
@@ -93,19 +84,12 @@ test authorizeUrl {
 test parseField {
     const gpa = std.testing.allocator;
     const body = "{\"raw_key\":\"sk-ant-api03-x\"}";
-    const key = try parseField(gpa, &.{
-        .body = body,
-        .name = "raw_key",
-        .missing_error = error.MissingApiKey,
-    });
+    const key = try parseField(gpa, body, .raw_key);
     defer gpa.free(key);
     try std.testing.expectEqualStrings("sk-ant-api03-x", key);
+    try std.testing.expectError(error.MissingAccessToken, parseField(gpa, body, .access_token));
     try std.testing.expectError(
         error.MissingApiKey,
-        parseField(gpa, &.{
-            .body = "{\"other\":\"y\"}",
-            .name = "raw_key",
-            .missing_error = error.MissingApiKey,
-        }),
+        parseField(gpa, "{\"other\":\"y\"}", .raw_key),
     );
 }
