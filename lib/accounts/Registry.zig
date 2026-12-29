@@ -846,7 +846,7 @@ fn serve(self: *Registry) core.actor.Mailbox(Mail, mail_capacity).Error!void {
             .browser_launch_failed => |account| self.emit(&.{ .browser_launch_failed = account }),
             .login_ended => |outcome| self.endLogin(outcome),
             .logout_ended => |outcome| {
-                const target = self.reap() orelse continue;
+                const target = self.reap();
                 self.emit(&.{ .logout_ended = .{ .account = target.account, .outcome = outcome } });
             },
             .fetch_ended => |outcome| self.endFetch(outcome),
@@ -927,11 +927,8 @@ fn startWorker(
     comptime work: anytype,
     args: std.meta.ArgsTuple(@TypeOf(work)),
 ) std.Io.ConcurrentError!void {
+    try self.mailbox.start(self.io, work, args);
     self.worker = .{ .kind = kind, .target = target.* };
-    self.mailbox.start(self.io, work, args) catch |err| {
-        self.worker = null;
-        return err;
-    };
 }
 
 fn refuse(
@@ -1066,12 +1063,12 @@ fn fixedBase(row: *const Account) []const u8 {
 }
 
 fn endLogin(self: *Registry, outcome: oauth.store.SignInError!oauth.store.Commit) void {
-    const target = self.reap() orelse return;
+    const target = self.reap();
     self.emit(&.{ .login_ended = .{ .account = target.account, .outcome = outcome } });
 }
 
 fn endFetch(self: *Registry, outcome: error{SignedOut}!Refresh) void {
-    const target = self.reap() orelse return;
+    const target = self.reap();
     const result = outcome catch return self.refuse(&target, .fetch, .signed_out);
     self.emit(&.{ .fetch_ended = .{
         .account = target.account,
@@ -1081,7 +1078,7 @@ fn endFetch(self: *Registry, outcome: error{SignedOut}!Refresh) void {
 }
 
 fn endCheck(self: *Registry, outcome: CheckError!Event.Checked) void {
-    const target = self.reap() orelse return;
+    const target = self.reap();
     self.emit(&.{ .key_checked = .{
         .account = target.account,
         .server = target.server,
@@ -1089,11 +1086,11 @@ fn endCheck(self: *Registry, outcome: CheckError!Event.Checked) void {
     } });
 }
 
-fn reap(self: *Registry) ?Target {
-    const worker = self.worker orelse return null;
+fn reap(self: *Registry) Target {
+    const target = self.worker.?.target;
     self.mailbox.reap(self.io);
     self.worker = null;
-    return worker.target;
+    return target;
 }
 
 fn post(self: *Registry, mail: Mail) void {
