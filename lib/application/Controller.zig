@@ -2009,68 +2009,22 @@ fn execute(self: *Controller, value: *const Command) !void {
     if (self.session_file == null) self.releaseReturned();
     errdefer if (self.response.refusal == null) self.refuse(.unavailable);
     if (self.startup_refused) return self.refuse(.unavailable);
-    if (self.startup == .run) {
-        switch (value.*) {
-            .cancel => |id| try self.cancelWork(id),
-            .snapshot => try self.sendSnapshot(),
-            .send_message,
-            .wait_message,
-            .return_messages,
-            .invoke_skill,
-            .new_conversation,
-            .select_account,
-            .sign_out,
-            .submit_callback,
-            .submit_key,
-            .fetch_models,
-            .select_model,
-            .set_effort,
-            .retry,
-            .remove_last_prompt,
-            .rewind,
-            .resolve_context,
-            .stop_command,
-            .dismiss_offer,
-            .dismiss_notice,
-            .refresh_project,
-            .report_session_file,
-            .keep_interface,
-            .end_session,
-            => self.refuse(.unavailable),
-        }
-        return;
+    switch (self.startup) {
+        .run => if (value.* != .cancel and value.* != .snapshot)
+            return self.refuse(.unavailable),
+        .session => {
+            if (value.* == .dismiss_notice and value.dismiss_notice != self.notice_id)
+                return self.refuse(.stale);
+            const keep_notice = value.* == .refresh_project or value.* == .snapshot or
+                value.* == .keep_interface or value.* == .end_session;
+            if (self.notice != null and !keep_notice) self.clearNotice();
+        },
     }
     switch (value.*) {
-        .refresh_project => return self.refreshBranch(),
-        .snapshot => return self.sendSnapshot(),
-        .keep_interface => |*interface| return self.keepInterface(interface),
-        .end_session => return self.endSession(),
-        .dismiss_notice => |id| if (id != self.notice_id) return self.refuse(.stale),
-        .send_message,
-        .wait_message,
-        .return_messages,
-        .invoke_skill,
-        .new_conversation,
-        .select_account,
-        .sign_out,
-        .submit_callback,
-        .submit_key,
-        .fetch_models,
-        .select_model,
-        .set_effort,
-        .retry,
-        .remove_last_prompt,
-        .rewind,
-        .cancel,
-        .resolve_context,
-        .stop_command,
-        .dismiss_offer,
-        .report_session_file,
-        => {},
-    }
-    if (self.notice != null) self.clearNotice();
-    switch (value.*) {
-        .snapshot, .refresh_project, .keep_interface, .end_session => unreachable,
+        .refresh_project => try self.refreshBranch(),
+        .snapshot => try self.sendSnapshot(),
+        .keep_interface => |*interface| try self.keepInterface(interface),
+        .end_session => try self.endSession(),
         .dismiss_offer => self.dropOffer(),
         .dismiss_notice => {},
         .send_message => |text| try self.sendMessage(text),
