@@ -5888,7 +5888,8 @@ test "a new key signs in after its check, and an unchanged key switches without 
     try std.testing.expect(rig.controller.readKey(&.{ .account = key }) == null);
     const started = rig.send(&.{ .submit_key = .{ .account = key, .value = " xai-new\n" } });
     const operation = started.operation.?;
-    const checking = try rig.snapshot();
+    try std.testing.expect(rig.send(&.snapshot).accepted());
+    const checking = (try rig.eventOf(.snapshot)).snapshot;
     defer checking.deinit(std.testing.allocator);
     try std.testing.expectEqual(State.SignIn{
         .operation = operation,
