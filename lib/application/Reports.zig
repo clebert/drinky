@@ -6,7 +6,6 @@ const Reports = @This();
 
 subject: Record.Event.Subject,
 items: std.ArrayList(Record.Event) = .empty,
-capped: bool = false,
 
 pub const count_max = 1024;
 
@@ -25,15 +24,13 @@ pub fn add(
     gpa: std.mem.Allocator,
     event: *const Record.Event,
 ) error{OutOfMemory}!void {
-    if (self.capped) return;
-    const omitting = self.items.items.len == count_max - 1;
-    const owned: Record.Event = if (omitting)
-        .{ .reports_omitted = self.subject }
-    else
-        try event.dupe(gpa);
+    const owned: Record.Event = switch (self.items.items.len) {
+        count_max => return,
+        count_max - 1 => .{ .reports_omitted = self.subject },
+        else => try event.dupe(gpa),
+    };
     errdefer owned.deinit(gpa);
     try self.items.append(gpa, owned);
-    self.capped = omitting;
 }
 
 test "the reports stop at their cap with one event that names the omission" {
