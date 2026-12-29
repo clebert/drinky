@@ -87,7 +87,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     errdefer out.deinit();
     for (matches.paths, 0..) |path, index| {
         if (index > 0) try out.writer.writeAll("\n");
-        try out.writer.writeAll(path);
+        try out.writer.print("{f}", .{std.unicode.fmtUtf8(path)});
     }
     const entries_unread = matches.entries_unread;
     if (matches.matched == 0) {
@@ -182,6 +182,40 @@ test "find matches files by glob under a directory" {
         try std.mem.print(&expected_buffer, ".zig-cache/tmp/{s}/a.zig", .{tmp.sub_path});
     try std.testing.expectEqualStrings(expected, result.content);
     try testing.expectTimed(&result, &.{.{ .matches, 1 }});
+    try testing.expectConditions(&result, &.{});
+}
+
+test "find replaces invalid UTF-8 in paths after sorting" {
+    const Directory = struct {
+        fn read(
+            _: ?*anyopaque,
+            reader: *std.Io.Dir.Reader,
+            entries: []std.Io.Dir.Entry,
+        ) std.Io.Dir.Reader.Error!usize {
+            const names = [_][]const u8{ "a\xff.zig", "a😀.zig" };
+            if (reader.index == names.len) {
+                reader.state = .finished;
+                return 0;
+            }
+            entries[0] = .{ .name = names[reader.index], .kind = .file, .inode = 1 };
+            reader.index += 1;
+            return 1;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.dirRead = Directory.read;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    const context: Context = .{
+        .sink = testing.discard_sink,
+        .gpa = std.testing.allocator,
+        .host = .{ .io = io },
+    };
+    const result = try run(&context,
+        \\{"pattern":"*.zig"}
+    );
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, "a😀.zig\na\u{FFFD}.zig", result.content);
+    try testing.expectTimed(&result, &.{.{ .matches, 2 }});
     try testing.expectConditions(&result, &.{});
 }
 
