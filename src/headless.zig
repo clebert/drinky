@@ -472,7 +472,7 @@ test "an isolated run offers no tools, rejects a stray call and reports a partia
         try testing.expectContains(request, "\"effort\":\"high\"");
         for ([_][]const u8{
             "\"tools\":", "\"tool_choice\":",     "Use the available tools", "## Environment",
-            "## Sandbox", "default_bash_timeout", "writable_directories",    rig.directory,
+            "## Sandbox", "default_bash_timeout", "writable_directories",    rig.tree.root,
         }) |marker| try std.testing.expect(std.mem.find(u8, request, marker) == null);
     }
     try std.testing.expect(std.mem.find(u8, requests[0], "describe_drinky") == null);
@@ -539,11 +539,11 @@ test "subagents read retention at startup and keep independent sessions in every
         .{ .body = truncated_stream },
     } });
     defer rig.deinit();
-    const dir = rig.tmp.dir;
+    const dir = rig.tree.tmp.dir;
     const config_path = ".drinky/config.json";
     const sessions = ".drinky/sessions/";
     const model = "openai/gpt-5.6-sol";
-    try dir.writeFile(io, .{ .sub_path = config_path, .data = application.testing.config_resume });
+    try rig.tree.write(config_path, application.testing.config_resume);
     const cases = [_]struct { mode: application.RunMode, id: []const u8, prompt: []const u8 }{
         .{ .mode = .normal, .id = "0000000000000001", .prompt = "Skip this session." },
         .{ .mode = .normal, .id = "0000000000000002", .prompt = "Print the marker." },
@@ -564,10 +564,7 @@ test "subagents read retention at startup and keep independent sessions in every
         try std.testing.expectEqual(case.mode != .isolated, succeeded);
         if (index == 0) {
             try std.testing.expectError(error.FileNotFound, dir.access(io, sessions, .{}));
-            try dir.writeFile(io, .{
-                .sub_path = config_path,
-                .data = application.testing.config_retain,
-            });
+            try rig.tree.write(config_path, application.testing.config_retain);
         }
     }
     const gpa = std.testing.allocator;
@@ -594,11 +591,8 @@ test "a session storage failure warns on stderr without replacing the run result
     var rig: Rig = undefined;
     try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
     defer rig.deinit();
-    try rig.tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = ".drinky/config.json",
-        .data = application.testing.config_retain,
-    });
-    try rig.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".drinky/sessions", .data = "" });
+    try rig.tree.write(".drinky/config.json", application.testing.config_retain);
+    try rig.tree.write(".drinky/sessions", "");
     try std.testing.expect(try rig.ask(.high, "openai/gpt-5.6-sol", "check"));
     try std.testing.expectEqualStrings("done\n", rig.stdout.written());
     try testing.expectContains(rig.stderr.written(), "Drinky could not save the session");
@@ -699,7 +693,7 @@ test "a run reports context to its parent and sends the warning only to the mode
     } });
     defer rig.deinit();
     var catalog: accounts.testing.Rig = undefined;
-    try catalog.init(gpa, std.testing.io, &.{ .home = rig.directory });
+    try catalog.init(gpa, std.testing.io, &.{ .home = rig.tree.root });
     defer catalog.deinit();
     var model = try accounts.Model.init("windowed-child");
     model.context_window = 128_000;
@@ -811,8 +805,7 @@ const Reports = struct {
 };
 
 const Rig = struct {
-    tmp: std.testing.TmpDir,
-    directory: [:0]const u8,
+    tree: application.testing.Tree,
     environment: std.process.Environ.Map,
     transport: providers.testing.FakeTransport,
     stdout: std.Io.Writer.Allocating,
@@ -838,23 +831,18 @@ const Rig = struct {
     fn init(self: *Rig, fixture: *const Fixture) !void {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
-        self.tmp = std.testing.tmpDir(.{});
-        errdefer self.tmp.cleanup();
-        try self.tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "" });
-        var store = try self.tmp.dir.createDirPathOpen(io, ".drinky", .{});
-        defer store.close(io);
-        try store.writeFile(io, .{ .sub_path = "config.json", .data = config });
-        if (fixture.store) |data|
-            try store.writeFile(io, .{ .sub_path = "auth.json", .data = data });
-        self.directory = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
-        errdefer gpa.free(self.directory);
+        self.tree = try .init();
+        errdefer self.tree.deinit();
+        try self.tree.write(".git", "");
+        try self.tree.write(".drinky/config.json", config);
+        if (fixture.store) |data| try self.tree.write(".drinky/auth.json", data);
         for (fixture.seeds) |seed| {
             var catalog: accounts.testing.Rig = undefined;
-            try catalog.init(gpa, io, &.{ .home = self.directory });
+            try catalog.init(gpa, io, &.{ .home = self.tree.root });
             defer catalog.deinit();
             try catalog.seed(seed.account, seed.names);
         }
-        try accounts.testing.saveKeys(gpa, io, self.directory, fixture.keys);
+        try accounts.testing.saveKeys(gpa, io, self.tree.root, fixture.keys);
         self.environment = .init(gpa);
         errdefer self.environment.deinit();
         for (fixture.variables) |variable| try self.environment.put(variable[0], variable[1]);
@@ -868,13 +856,12 @@ const Rig = struct {
         self.stdout.deinit();
         self.transport.deinit();
         self.environment.deinit();
-        std.testing.allocator.free(self.directory);
-        self.tmp.cleanup();
+        self.tree.deinit();
     }
 
     fn setup(self: *Rig) Options {
         return .{
-            .directories = .{ .working_directory = self.directory, .home = self.directory },
+            .directories = .{ .working_directory = self.tree.root, .home = self.tree.root },
             .environment = &self.environment,
             .stdout = &self.stdout.writer,
             .stderr = &self.stderr.writer,
@@ -929,22 +916,19 @@ const truncated_stream = frame(
 );
 
 test "a run respects drinky-run and ignores user-invocable in its system prompt" {
-    const io = std.testing.io;
     var rig: Rig = undefined;
     try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
     defer rig.deinit();
-    try rig.tmp.dir.createDirPath(io, ".agents/skills/listed");
-    try rig.tmp.dir.writeFile(io, .{
-        .sub_path = ".agents/skills/listed/SKILL.md",
-        .data = "---\nname: listed\ndescription: the listed skill\n" ++
+    try rig.tree.write(
+        ".agents/skills/listed/SKILL.md",
+        "---\nname: listed\ndescription: the listed skill\n" ++
             "user-invocable: false\n---\nbody\n",
-    });
-    try rig.tmp.dir.createDirPath(io, ".agents/skills/review");
-    try rig.tmp.dir.writeFile(io, .{
-        .sub_path = ".agents/skills/review/SKILL.md",
-        .data = "---\nname: review\ndescription: the review skill\n" ++
+    );
+    try rig.tree.write(
+        ".agents/skills/review/SKILL.md",
+        "---\nname: review\ndescription: the review skill\n" ++
             "metadata:\n  drinky-run: hidden\n---\nbody\n",
-    });
+    );
 
     try std.testing.expect(try rig.ask(.high, "openai/gpt-5.6-sol", "check"));
     const request = rig.transport.requests.items[0];
@@ -1082,12 +1066,9 @@ test "a run names the server whose key failed to load when another server is sig
         .seeds = &.{},
     });
     defer rig.deinit();
-    try rig.tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = ".drinky/config.json",
-        .data =
+    try rig.tree.write(".drinky/config.json",
         \\{"servers":{"a":{"base_url":"http://a/v1"},"b":{"base_url":"http://b/v1"}}}
-        ,
-    });
+    );
 
     try std.testing.expect(!try rig.ask(.high, "server/a/m", "Private."));
     try std.testing.expectEqualStrings(
