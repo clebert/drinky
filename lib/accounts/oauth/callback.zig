@@ -23,10 +23,18 @@ pub const Redirect = struct {
     state: ?[]const u8 = null,
     client_id: ?[]const u8 = null,
 
+    fn dupe(self: *const Redirect, gpa: std.mem.Allocator) error{OutOfMemory}!Redirect {
+        var copy: Redirect = .{ .code = try gpa.dupe(u8, self.code) };
+        errdefer copy.deinit(gpa);
+        if (self.state) |state| copy.state = try gpa.dupe(u8, state);
+        if (self.client_id) |id| copy.client_id = try gpa.dupe(u8, id);
+        return copy;
+    }
+
     pub fn deinit(self: *const Redirect, gpa: std.mem.Allocator) void {
-        gpa.free(self.code);
-        if (self.state) |state| gpa.free(state);
         if (self.client_id) |id| gpa.free(id);
+        if (self.state) |state| gpa.free(state);
+        gpa.free(self.code);
     }
 };
 
@@ -331,11 +339,11 @@ pub fn redirectOf(
             if (!std.mem.eql(u8, issued, expected)) return error.AuthorizationFailed;
         }
         if (grant.len == 0 or issued.len == 0) return error.AuthorizationFailed;
-        const owned = try gpa.dupe(u8, grant);
-        errdefer gpa.free(owned);
-        const matched = try gpa.dupe(u8, options.expected.state);
-        errdefer gpa.free(matched);
-        return .{ .code = owned, .state = matched, .client_id = try gpa.dupe(u8, issued) };
+        return try Redirect.dupe(&.{
+            .code = grant,
+            .state = options.expected.state,
+            .client_id = issued,
+        }, gpa);
     }
     const state = queryValue(&.{ .request_line = line, .needle = "state=" });
     const code = queryValue(&.{ .request_line = line, .needle = "code=" }) orelse {
@@ -343,12 +351,7 @@ pub fn redirectOf(
         if (!std.mem.eql(u8, state orelse return null, options.expected.state)) return null;
         return error.AuthorizationFailed;
     };
-    const owned = try gpa.dupe(u8, code);
-    errdefer gpa.free(owned);
-    return .{
-        .code = owned,
-        .state = if (state) |value| try gpa.dupe(u8, value) else null,
-    };
+    return try Redirect.dupe(&.{ .code = code, .state = state }, gpa);
 }
 
 fn registrationFields(
