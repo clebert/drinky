@@ -1180,36 +1180,32 @@ test "a replayed block drops the rows that the clip hides" {
     try std.testing.expectEqualStrings(composed, clipped);
 }
 
-const Pinned = struct {
-    source: Block.Source,
-    role: ?role.Name,
-};
-
 test "each block kind paints in the role of its kind" {
     const gpa = std.testing.allocator;
-    const pinned = [_]Pinned{
-        .{ .source = .{ .intro = "one line" }, .role = .accent },
-        .{ .source = .{ .user_note = "one line" }, .role = .user_note },
-        .{ .source = .{ .event = .{ .text = "one line" } }, .role = .accent },
+    const line = "one line";
+    const pinned = [_]struct { source: Source, expected: ?[]const u8 }{
+        .{ .source = .{ .intro = line }, .expected = role.sequence(.accent) },
+        .{ .source = .{ .user_note = line }, .expected = role.sequence(.user_note) },
+        .{ .source = .{ .event = .{ .text = line } }, .expected = role.sequence(.accent) },
         .{
-            .source = .{ .event = .{ .text = "one line", .severity = .warning } },
-            .role = .warning,
+            .source = .{ .event = .{ .text = line, .severity = .warning } },
+            .expected = role.sequence(.warning),
         },
         .{
-            .source = .{ .event = .{ .text = "one line", .severity = .failure } },
-            .role = .@"error",
+            .source = .{ .event = .{ .text = line, .severity = .failure } },
+            .expected = role.sequence(.@"error"),
         },
-        .{ .source = .{ .user = "one line" }, .role = .user },
+        .{ .source = .{ .user = line }, .expected = role.sequence(.user) },
         .{
             .source = .{ .tool_result = .{
-                .text = "one line",
+                .text = line,
                 .call = .{ .name = "read", .arguments = "{}" },
-                .metadata = .{ .identity = .{ .end = "one line".len } },
+                .metadata = .{ .identity = .{ .end = line.len } },
             } },
-            .role = .text,
+            .expected = comptime role.sequence(.muted) ++ line,
         },
-        .{ .source = .{ .thinking = "one line" }, .role = .muted },
-        .{ .source = .{ .model = "one line" }, .role = null },
+        .{ .source = .{ .thinking = line }, .expected = role.sequence(.muted) },
+        .{ .source = .{ .model = line }, .expected = null },
     };
     var seen: std.EnumSet(Block.Kind) = .empty;
     for (&pinned) |*pin| {
@@ -1217,10 +1213,13 @@ test "each block kind paints in the role of its kind" {
         defer block.deinit(gpa);
         const painted = try rendered(gpa, &block, 40, 0);
         defer gpa.free(painted);
-        inline for (comptime std.enums.values(role.Name)) |name| {
-            const shown = std.mem.find(u8, painted, role.sequence(name)) != null;
-            if (pin.role == name) try std.testing.expect(shown);
-            if (pin.role == null and comptime role.paints(name)) try std.testing.expect(!shown);
+        if (pin.expected) |sequence| {
+            try testing.expectShows(painted, &.{sequence});
+        } else {
+            inline for (comptime std.enums.values(role.Name)) |name| {
+                if (comptime !role.paints(name)) continue;
+                try testing.expectHides(painted, &.{role.sequence(name)});
+            }
         }
         seen.insert(pin.source);
     }
