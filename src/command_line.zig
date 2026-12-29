@@ -88,16 +88,13 @@ pub fn parse(arguments: []const [:0]const u8) Parsed {
     if (arguments.len == 0) return .{ .terminal = .default };
     const name = arguments[0];
     const rest = arguments[1..];
-    if (std.mem.eql(u8, name, resume_flag)) {
+    const is_resume = std.mem.eql(u8, name, resume_flag);
+    if (is_resume or std.mem.eql(u8, name, draft_flag)) {
+        const flag = if (is_resume) resume_flag else draft_flag;
         if (rest.len == 0 or rest[0].len == 0)
-            return .{ .refused = .{ .value_missing = resume_flag } };
+            return .{ .refused = .{ .value_missing = flag } };
         if (rest.len > 1) return .{ .refused = .{ .unknown_argument = rest[1] } };
-        return .{ .terminal = .{ .@"resume" = rest[0] } };
-    }
-    if (std.mem.eql(u8, name, draft_flag)) {
-        if (rest.len == 0 or rest[0].len == 0)
-            return .{ .refused = .{ .value_missing = draft_flag } };
-        if (rest.len > 1) return .{ .refused = .{ .unknown_argument = rest[1] } };
+        if (is_resume) return .{ .terminal = .{ .@"resume" = rest[0] } };
         if (!std.unicode.utf8ValidateSlice(rest[0])) return .{ .refused = .draft_not_utf8 };
         return .{ .terminal = .{ .draft = rest[0] } };
     }
