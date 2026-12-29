@@ -342,7 +342,7 @@ fn slotAt(
     if (index < blocks.len) return .{
         .component = .{ .block = &blocks[index] },
         .id = index,
-        .leading_blank = index > 0 and blocks[index].rows(options.columns) > 0,
+        .leading_blank = index > 0 and !blocks[index].isHidden(),
     };
     const offset = index - blocks.len;
     if (offset < tailCount(&scene.tail)) return tailSlot(&scene.tail, offset, options.columns);

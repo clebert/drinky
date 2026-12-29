@@ -538,7 +538,7 @@ fn look(self: *const Block) Look {
     };
 }
 
-fn isHidden(self: *const Block) bool {
+pub fn isHidden(self: *const Block) bool {
     if (!self.mode.verbose) return if (self.work) |*work| work.hidden else false;
     return self.content == .thinking and paint.isBlank(self.content.thinking.items);
 }
@@ -603,6 +603,8 @@ test "each block variant renders exactly the rows it counts" {
         .{ .user = "a user message long enough to wrap across the narrow test width more " ++
             "than once" },
         .{ .user_note = "Skill: zig-style · File: .agents/skills/zig-style/SKILL.md" },
+        .{ .model = "" },
+        .{ .thinking = "" },
         .{ .model = "model reply\nwith a blank\n\nthen a long paragraph that must wrap " ++
             "several rows" },
         .{ .thinking = "reasoning that runs on\n\nlong enough to wrap across the narrow " ++
@@ -634,14 +636,10 @@ test "each block variant renders exactly the rows it counts" {
         } },
         .{ .user = "你好世界" },
     };
-    const widths = [_]usize{ 16, 3, 2 };
     for (&cases) |*case| {
         var block = try Block.init(gpa, case);
         defer block.deinit(gpa);
-        for (widths) |columns| {
-            const counted = block.rows(columns);
-            try std.testing.expectEqual(counted, try composedRows(gpa, &block, columns));
-        }
+        try expectRowCounts(gpa, &block);
     }
 }
 
@@ -651,6 +649,8 @@ test "a raw block renders the rows it counts" {
         .{ .user = "a\tprompt long enough to wrap\n\n你好世界" },
         .{ .user_note = "Skill: 試験 · File: a  path/SKILL.md" },
         .{ .event = .{ .text = "a  path\n\n第二行", .severity = .warning } },
+        .{ .model = "" },
+        .{ .thinking = "" },
         .{ .model = "**reply** long enough to wrap\n- item" },
         .{ .thinking = "e\u{0301}\u{FE0F}x\u{200B}y" },
         failed_command.source,
@@ -659,10 +659,15 @@ test "a raw block renders the rows it counts" {
         var block = try Block.init(gpa, case);
         defer block.deinit(gpa);
         block.present(.{ .verbose = true, .raw = true });
-        for ([_]usize{ 16, 3, 2, 1 }) |columns| {
-            const counted = block.rows(columns);
-            try std.testing.expectEqual(counted, try composedRows(gpa, &block, columns));
-        }
+        try expectRowCounts(gpa, &block);
+    }
+}
+
+fn expectRowCounts(gpa: std.mem.Allocator, block: *Block) !void {
+    for ([_]usize{ 16, 3, 2, 1 }) |columns| {
+        const counted = block.rows(columns);
+        try std.testing.expectEqual(!block.isHidden(), counted > 0);
+        try std.testing.expectEqual(counted, try composedRows(gpa, block, columns));
     }
 }
 
