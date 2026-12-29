@@ -114,8 +114,10 @@ fn post(
 }
 
 fn parseTokens(gpa: std.mem.Allocator, response: *const Response) !Tokens {
-    const reply = try wire.parseReply(gpa, &.{
-        .body = response.body,
+    const parsed = try wire.parseJson(gpa, response.body);
+    defer parsed.deinit();
+    const object = providers.json.object(&parsed.value) orelse return error.BadTokenResponse;
+    const reply = try wire.readReply(gpa, object, &.{
         .now_ms = response.now_ms,
         .refresh_kept = response.fallback.refresh,
     });
@@ -129,9 +131,6 @@ fn parseTokens(gpa: std.mem.Allocator, response: *const Response) !Tokens {
         .lifetime_ms = lifetime_ms,
     }) orelse return error.MissingExpiry;
 
-    const parsed = try wire.parseJson(gpa, response.body);
-    defer parsed.deinit();
-    const object = providers.json.object(&parsed.value) orelse return error.BadTokenResponse;
     const maybe_id_token = providers.json.string(object.getPtr("id_token"));
     const account_id = response.fallback.account_id;
     return .{
