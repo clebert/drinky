@@ -857,7 +857,6 @@ fn frameEdgeCells(
         .columns = frame.columns,
     });
     if (maybe_label) |label| {
-        const label_end = labelColumns(label);
         try drawFrameRange(sink, frame, &.{
             .edge = edge,
             .start = 0,
@@ -868,18 +867,12 @@ fn frameEdgeCells(
         try sink.text(label);
         try sink.text(" ");
         try attribute.apply(sink, .reset);
-        try drawFrameRange(sink, frame, &.{
-            .edge = edge,
-            .start = label_end,
-            .end = frame.columns,
-        });
-    } else {
-        try drawFrameRange(sink, frame, &.{
-            .edge = edge,
-            .start = 0,
-            .end = frame.columns,
-        });
     }
+    try drawFrameRange(sink, frame, &.{
+        .edge = edge,
+        .start = sink.columns_written,
+        .end = frame.columns,
+    });
 }
 
 fn moreLabel(buffer: *[32]u8, options: *const LabelOptions) ?[]const u8 {
@@ -888,15 +881,8 @@ fn moreLabel(buffer: *[32]u8, options: *const LabelOptions) ?[]const u8 {
         options.edge.arrow(),
         options.more,
     }) catch return null;
-    return if (labelFits(options.columns, label)) label else null;
-}
-
-fn labelColumns(label: []const u8) usize {
-    return label_lead_columns + 1 + terminal.width.ofText(label) + 1;
-}
-
-fn labelFits(columns: usize, label: []const u8) bool {
-    return columns > labelColumns(label);
+    const label_end = label_lead_columns + 1 + terminal.width.ofText(label) + 1;
+    return if (options.columns > label_end) label else null;
 }
 
 fn drawFrameRange(
