@@ -6,13 +6,12 @@ const Containment = struct {
 };
 
 pub fn relativeTo(options: *const Containment) ?[]const u8 {
-    const boundary = options.boundary;
-    if (boundary.len == 0) return null;
     if (!contains(options)) return null;
-    const separated = std.Io.Dir.path.isSep(boundary[boundary.len - 1]);
-    const cut = if (separated) boundary.len else boundary.len + 1;
-    if (cut >= options.target.len) return null;
-    return options.target[cut..];
+    const suffix = options.target[options.boundary.len..];
+    for (suffix, 0..) |byte, index| {
+        if (!std.Io.Dir.path.isSep(byte)) return suffix[index..];
+    }
+    return null;
 }
 
 pub fn contains(options: *const Containment) bool {
@@ -62,6 +61,18 @@ test relativeTo {
         @as(?[]const u8, null),
         relativeTo(&.{ .boundary = "", .target = "/work/App.zig" }),
     );
+}
+
+test "relativeTo skips only the separators at the boundary" {
+    try std.testing.expectEqualStrings(
+        "src/a",
+        relativeTo(&.{ .boundary = "/work", .target = "/work//src/a" }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "src//a",
+        relativeTo(&.{ .boundary = "/work/", .target = "/work///src//a" }).?,
+    );
+    try std.testing.expect(relativeTo(&.{ .boundary = "/work", .target = "/work///" }) == null);
 }
 
 test contains {
