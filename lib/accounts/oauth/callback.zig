@@ -776,28 +776,24 @@ test "a maximal paste frames a request line at the wire byte limit" {
 }
 
 test "a replayed paste line completes the redirect wait" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var socket: Socket = .{ .io = io };
-    const loopback = socket.loopback();
-    try loopback.listen(0);
-    defer loopback.close();
-    const port = socket.server.?.socket.address.getPort();
-    const expected: Expected = .{ .state = "paste-state" };
-    var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
-    errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
-
-    try loopback.replay(
-        port,
+    const replay = try replayLine(
         "https://localhost:1455/auth/callback?code=paste-code&state=paste-state",
     );
-    const redirect = try future.await(io);
-    defer redirect.deinit(gpa);
+    const redirect = try replay.verdict;
+    defer redirect.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("paste-code", redirect.code);
     try std.testing.expectEqualStrings("paste-state", redirect.state.?);
 }
 
 test "a replayed denial line ends the redirect wait with the listener's verdict" {
+    const replay = try replayLine(
+        "https://localhost:1455/auth/callback?error=access_denied&state=paste-state",
+    );
+    defer if (replay.verdict) |redirect| redirect.deinit(std.testing.allocator) else |_| {};
+    try std.testing.expectError(error.AuthorizationFailed, replay.verdict);
+}
+
+fn replayLine(line: []const u8) !struct { verdict: Loopback.ReceiveError!Redirect } {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var socket: Socket = .{ .io = io };
@@ -809,11 +805,8 @@ test "a replayed denial line ends the redirect wait with the listener's verdict"
     var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
     errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
 
-    try loopback.replay(
-        port,
-        "https://localhost:1455/auth/callback?error=access_denied&state=paste-state",
-    );
-    try std.testing.expectError(error.AuthorizationFailed, future.await(io));
+    try loopback.replay(port, line);
+    return .{ .verdict = future.await(io) };
 }
 
 test "a silent connection cannot blind the listener to a replayed paste" {
