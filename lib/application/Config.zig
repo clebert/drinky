@@ -1514,30 +1514,23 @@ test "load resolves user instruction paths against the config directory in order
     var tree: testing.Tree = try .init();
     defer tree.deinit();
 
-    var drinky_directory = try tree.tmp.dir.createDirPathOpen(io, ".drinky", .{});
-    defer drinky_directory.close(io);
-    try drinky_directory.writeFile(io, .{
-        .sub_path = "config.json",
-        .data =
+    try tree.write(".drinky/config.json",
         \\{ "user_instructions": [
         \\  { "path": "second\u002emd" },
         \\  { "path": "first.md" },
         \\  { "path": "missing.md" }
         \\] }
-        ,
-    });
-    try drinky_directory.writeFile(io, .{ .sub_path = "first.md", .data = "First.\n" });
-    try drinky_directory.writeFile(io, .{ .sub_path = "second.md", .data = "Second.\n" });
+    );
+    try tree.write(".drinky/first.md", "First.\n");
+    try tree.write(".drinky/second.md", "Second.\n");
     const home = tree.root;
 
     var config = try loadForTest(gpa, io, home);
     defer config.deinit(gpa);
     const files = config.user_instructions.files();
     try std.testing.expectEqual(@as(usize, 2), files.len);
-    const second_path = try std.Io.Dir.path.join(gpa, &.{ home, ".drinky", "second.md" });
-    defer gpa.free(second_path);
-    const first_path = try std.Io.Dir.path.join(gpa, &.{ home, ".drinky", "first.md" });
-    defer gpa.free(first_path);
+    const second_path = try tree.path(".drinky/second.md");
+    const first_path = try tree.path(".drinky/first.md");
     try std.testing.expectEqualStrings(second_path, files[0].path);
     try std.testing.expectEqualStrings("Second.\n", files[0].content);
     try std.testing.expectEqualStrings(first_path, files[1].path);
@@ -1554,15 +1547,13 @@ test "load accepts an absolute path to user instructions" {
     var tree: testing.Tree = try .init();
     defer tree.deinit();
 
-    var drinky_directory = try tree.tmp.dir.createDirPathOpen(io, ".drinky", .{});
-    defer drinky_directory.close(io);
     try tree.write("instructions.md", "Use the configured absolute path.");
     const instructions_path = try tree.path("instructions.md");
     const config_data = try std.json.Stringify.valueAlloc(gpa, .{
         .user_instructions = &.{.{ .path = instructions_path }},
     }, .{});
     defer gpa.free(config_data);
-    try drinky_directory.writeFile(io, .{ .sub_path = "config.json", .data = config_data });
+    try tree.write(".drinky/config.json", config_data);
     const home = tree.root;
 
     var config = try loadForTest(gpa, io, home);
@@ -1595,8 +1586,6 @@ test "a file that Drinky cannot parse keeps every default and its error" {
     const io = std.testing.io;
     var tree: testing.Tree = try .init();
     defer tree.deinit();
-    var drinky_directory = try tree.tmp.dir.createDirPathOpen(io, ".drinky", .{});
-    defer drinky_directory.close(io);
     const home = tree.root;
 
     const cases = [_]struct { data: []const u8, err: LoadError }{
@@ -1605,7 +1594,7 @@ test "a file that Drinky cannot parse keeps every default and its error" {
         .{ .data = "{ \"bash\": { \"timeout_ms\": -1 } }", .err = error.Overflow },
     };
     for (cases) |case| {
-        try drinky_directory.writeFile(io, .{ .sub_path = "config.json", .data = case.data });
+        try tree.write(".drinky/config.json", case.data);
         var config = try loadForTest(gpa, io, home);
         defer config.deinit(gpa);
         try std.testing.expectEqual(@as(?LoadError, case.err), config.load_error);
@@ -1634,19 +1623,14 @@ test "the config load frees every partial allocation" {
     var tree: testing.Tree = try .init();
     defer tree.deinit();
 
-    var drinky_directory = try tree.tmp.dir.createDirPathOpen(io, ".drinky", .{});
-    defer drinky_directory.close(io);
-    try drinky_directory.writeFile(io, .{ .sub_path = "first.md", .data = "First.\n" });
-    try drinky_directory.writeFile(io, .{
-        .sub_path = "config.json",
-        .data =
+    try tree.write(".drinky/first.md", "First.\n");
+    try tree.write(".drinky/config.json",
         \\{ "user_instructions": [{ "path": "first.md" }, { "path": "missing.md" }],
         \\  "future": { "openai": "nope" }, "default_effort": "nope",
         \\  "unknown": 1, "interface": { "transcript_mode": "unknown" },
         \\  "servers": { "llama": { "base_url": "http://studio:8080/v1/",
         \\    "efforts": { "low": "low", "high": "xhigh", "medum": "x" } } } }
-        ,
-    });
+    );
     const home = tree.root;
 
     try std.testing.checkAllAllocationFailures(
