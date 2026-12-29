@@ -322,29 +322,24 @@ fn layout(self: *const Editor, columns: usize) terminal.width.NativeRows {
 }
 
 pub fn moveUp(self: *Editor, columns: usize) void {
-    const row = self.layout(columns).measure(self.caret).caret.row;
-    if (row == 0) {
-        self.moveHome();
-        return;
-    }
-    const goal = self.goal_column orelse
-        self.logical(columns, &.{ .row = row, .goal = .caret }).column;
-    self.goal_column = goal;
-    self.caret = self.logical(columns, &.{ .row = row - 1, .goal = .{ .column = goal } }).offset;
-    std.debug.assert(self.legalCaret(self.caret));
+    self.moveVertical(columns, .up);
 }
 
 pub fn moveDown(self: *Editor, columns: usize) void {
+    self.moveVertical(columns, .down);
+}
+
+fn moveVertical(self: *Editor, columns: usize, comptime direction: enum { up, down }) void {
     const measured = self.layout(columns).measure(self.caret);
     const row = measured.caret.row;
-    if (row + 1 >= measured.rows) {
-        self.moveEnd();
-        return;
-    }
+    const target = switch (direction) {
+        .up => if (row > 0) row - 1 else return self.moveHome(),
+        .down => if (row + 1 < measured.rows) row + 1 else return self.moveEnd(),
+    };
     const goal = self.goal_column orelse
         self.logical(columns, &.{ .row = row, .goal = .caret }).column;
     self.goal_column = goal;
-    self.caret = self.logical(columns, &.{ .row = row + 1, .goal = .{ .column = goal } }).offset;
+    self.caret = self.logical(columns, &.{ .row = target, .goal = .{ .column = goal } }).offset;
     std.debug.assert(self.legalCaret(self.caret));
 }
 
