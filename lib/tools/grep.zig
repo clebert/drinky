@@ -295,7 +295,7 @@ const Search = struct {
 };
 
 fn writeOversized(writer: *std.Io.Writer, files_oversized: usize) !void {
-    try writer.print("Drinky did not search {d} file{s} larger than {d} MiB.", .{
+    try writer.print("Drinky did not search {d} file{s} of at least {d} MiB.", .{
         files_oversized,
         core.text.pluralSuffix(files_oversized),
         file_bytes_max >> 20,
@@ -496,14 +496,27 @@ test "grep skips binary and oversized files" {
     const expected = try std.mem.print(
         &expected_buffer,
         ".zig-cache/tmp/{s}/small.txt:1:hit\n" ++
-            "[Drinky did not search 1 file larger than 4 MiB.]",
+            "[Drinky did not search 1 file of at least 4 MiB.]",
         .{tmp.sub_path},
     );
     try std.testing.expectEqualStrings(expected, result.content);
     try testing.expectConditions(&result, &.{.incomplete});
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "exact.txt",
+        .data = big[0..file_bytes_max],
+    });
+    const both = try run(&context, input);
+    defer both.deinit(gpa);
+    try testing.expectTimed(&both, &.{ .{ .matches, 1 }, .{ .files_oversized, 2 } });
+    try testing.expectConditions(&both, &.{.incomplete});
+    try std.testing.expectStringEndsWith(
+        both.content,
+        "/small.txt:1:hit\n[Drinky did not search 2 files of at least 4 MiB.]",
+    );
 }
 
-test "grep finds no match in an oversized file and names the file it did not search" {
+test "grep reports no matches for a file at or above the size limit" {
     const gpa = std.testing.allocator;
     const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
@@ -512,22 +525,24 @@ test "grep finds no match in an oversized file and names the file it did not sea
     defer gpa.free(big);
     @memset(big, 'a');
     @memcpy(big[0..3], "hit");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "huge.txt", .data = big });
     var input_buffer: [128]u8 = undefined;
     const input = try std.mem.print(&input_buffer,
         \\{{"pattern":"hit","path":".zig-cache/tmp/{s}/huge.txt"}}
     , .{tmp.sub_path});
 
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
-    try std.testing.expect(!result.hasFailure());
-    try std.testing.expectEqualStrings(
-        "Drinky found no matches for hit in the part that Drinky searched. " ++
-            "Drinky did not search 1 file larger than 4 MiB.",
-        result.content,
-    );
-    try testing.expectTimed(&result, &.{ .{ .matches, 0 }, .{ .files_oversized, 1 } });
-    try testing.expectConditions(&result, &.{.incomplete});
+    for ([_]usize{ file_bytes_max, file_bytes_max + 1 }) |size| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "huge.txt", .data = big[0..size] });
+        const result = try run(&context, input);
+        defer result.deinit(gpa);
+        try std.testing.expect(!result.hasFailure());
+        try testing.expectTimed(&result, &.{ .{ .matches, 0 }, .{ .files_oversized, 1 } });
+        try testing.expectConditions(&result, &.{.incomplete});
+        try std.testing.expectEqualStrings(
+            "Drinky found no matches for hit in the part that Drinky searched. " ++
+                "Drinky did not search 1 file of at least 4 MiB.",
+            result.content,
+        );
+    }
 }
 
 test "grep marks a search incomplete when it cannot read a file" {
