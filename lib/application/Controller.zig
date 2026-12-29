@@ -1961,14 +1961,11 @@ fn emit(self: *Controller, event: *const Event) void {
 }
 fn publish(self: *Controller) void {
     if (!self.ready) return;
-    const mark = self.currentMark();
+    const value = self.currentState();
+    const mark: Mark = .{ .revision = self.revision, .work = value.work, .offer = value.offer };
     const unchanged = if (self.published) |published| std.meta.eql(mark, published) else false;
     self.published = mark;
-    const value = self.currentState();
     self.surface.flush(self.sink, if (unchanged) null else &value);
-}
-fn currentMark(self: *const Controller) Mark {
-    return .{ .revision = self.revision, .work = self.work.view(), .offer = self.currentOffer() };
 }
 fn currentOffer(self: *const Controller) State.Offer {
     if (self.startup == .run) return .none;
