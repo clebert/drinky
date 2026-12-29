@@ -1874,6 +1874,10 @@ fn finishFetch(self: *Controller, ended: *const accounts.Registry.Event.FetchEnd
     self.endFetch(&fetch, refresh.models_error == null);
     const err = refresh.models_error orelse return;
     if (err != error.ModelListUnauthorized or refresh.credential_failure != null) return;
+    switch (accounts.Account.table[fetch.account].model_source) {
+        .openrouter => return,
+        .messages, .chatgpt, .codex, .responses, .tinker, .mistral, .server => {},
+    }
     const target: accounts.Registry.Target = .{ .account = fetch.account, .server = fetch.server };
     if (try self.rejectKey(&target)) try self.recordEvent(&.{ .credential_reloaded = .{
         .account = fetch.account,
@@ -5801,6 +5805,32 @@ test "a cancel ends the credential renewal of a model fetch and keeps the accoun
         ended.state.choice.account,
     );
     try expectRequest(&rig, 1, "https://auth.openai.com/oauth/token\n");
+}
+
+test "a 401 from the public OpenRouter model list neither rejects nor reloads the saved key" {
+    const gpa = std.testing.allocator;
+    const account = accounts.testing.openrouter;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openrouter", "sk-or" }},
+        .replies = &.{ rejected_reply, rejected_reply },
+    });
+    defer rig.deinit();
+
+    const fetch: Command = .{ .fetch_models = .{ .account = account } };
+    try expectFetchEnd(&rig, rig.send(&fetch).operation.?, false);
+    const replacement = [_][2][]const u8{.{ "openrouter", "new" }};
+    try accounts.testing.saveKeys(gpa, std.testing.io, rig.tree.root, &replacement);
+    try expectFetchEnd(&rig, rig.send(&fetch).operation.?, false);
+
+    const ended = try rig.snapshot();
+    defer ended.deinit(gpa);
+    try std.testing.expectEqualDeep(Record.Event.FetchFailure{
+        .account = account,
+        .cause = "ModelListUnauthorized",
+    }, testing.eventOf(ended.records, .models_unfetched).?);
+    try std.testing.expectEqual(null, testing.eventOf(ended.records, .key_rejected));
+    try std.testing.expectEqual(null, testing.eventOf(ended.records, .credential_reloaded));
 }
 
 test "a rejected key keeps its account and yields to the key that another instance saved" {
