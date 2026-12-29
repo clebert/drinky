@@ -175,7 +175,7 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
         error_files[1].close(io);
         error_files_owned = false;
         errdefer error_files[0].close(io);
-        if (try readChildError(io, error_files[0], .setup)) |err| return err;
+        try readChildError(io, error_files[0], .setup);
         slot.group.store(pid, .seq_cst);
         if (terminating.load(.seq_cst)) return error.Canceled;
         try io.checkCancel();
@@ -187,7 +187,7 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
         process_tree.kill(process_id);
         reapChild(process_id);
     }
-    if (try readChildError(io, error_files[0], .exec)) |err| return err;
+    try readChildError(io, error_files[0], .exec);
 
     return .{
         .child = .{
@@ -454,23 +454,23 @@ fn readChildError(
     io: std.Io,
     error_file: std.Io.File,
     phase: enum { setup, exec },
-) !?std.process.SpawnError {
+) SpawnError!void {
     var buffer: [@sizeOf(ChildErrorInt)]u8 = undefined;
     var offset: usize = 0;
     for (0..child_setup_attempts_max) |_| {
         const count = error_file.readStreaming(io, &.{buffer[offset..]}) catch |err| switch (err) {
-            error.EndOfStream => return if (phase == .exec and offset == 0)
-                null
-            else
-                error.Unexpected,
+            error.EndOfStream => {
+                if (phase == .exec and offset == 0) return;
+                return error.Unexpected;
+            },
             else => |read_error| return read_error,
         };
         offset += count;
         if (offset == buffer.len) {
             const code = std.mem.readInt(ChildErrorInt, &buffer, .little);
-            if (code == 0) return if (phase == .setup) null else error.Unexpected;
-            const child_error: std.process.SpawnError = @errorCast(@errorFromInt(code));
-            return @as(?std.process.SpawnError, child_error);
+            if (code != 0) return @as(std.process.SpawnError, @errorCast(@errorFromInt(code)));
+            if (phase == .setup) return;
+            return error.Unexpected;
         }
     }
     return error.SystemResources;
