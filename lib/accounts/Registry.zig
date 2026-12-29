@@ -1208,7 +1208,6 @@ fn finishRefresh(
     maybe_fetched: ?FetchedMetadata,
     result: *Refresh,
 ) void {
-    const index = target.account;
     if (maybe_fetched) |fetched| {
         if (fetched.outcome) |metadata| {
             const saved = self.catalog.setMetadata(fetched.provider, metadata);
@@ -1218,18 +1217,7 @@ fn finishRefresh(
             result.metadata_error = err;
         }
     }
-
-    var listed: std.ArrayList(Model) = .empty;
-    defer listed.deinit(self.gpa);
-    self.catalog.list(index, &listed, self.gpa) catch core.fatal.outOfMemory();
-    const server = target.server orelse {
-        result.count = listed.items.len;
-        return;
-    };
-    for (listed.items) |*model| {
-        const named = Servers.serverOf(model.name()) orelse continue;
-        if (std.mem.eql(u8, named, server.text())) result.count += 1;
-    }
+    result.count = self.catalog.count(target.account, serverText(target));
 }
 
 fn modelsUrl(gpa: std.mem.Allocator, base_url: []const u8) error{OutOfMemory}![]u8 {
@@ -2175,9 +2163,13 @@ test "a server can fetch its models with a memory-only key" {
     var rig: testing.Rig = undefined;
     try rig.init(std.testing.allocator, std.testing.io, &.{
         .store = "not json",
-        .servers = &.{.{ .name = "llama", .base_url = "http://studio/v1" }},
+        .servers = &.{
+            .{ .name = "llama", .base_url = "http://studio/v1" },
+            .{ .name = "llama2", .base_url = "http://studio2/v1" },
+        },
         .replies = &.{
             .{ .body = "{\"data\":[{\"id\":\"first\"}]}" },
+            .{ .body = "{\"data\":[{\"id\":\"local/model\",\"alias\":\"fast\"}]}" },
             .{ .body = "{\"data\":[{\"id\":\"second\"}]}" },
         },
     });
@@ -2193,6 +2185,13 @@ test "a server can fetch its models with a memory-only key" {
     var saved = try json_store.open(rig.gpa, std.testing.io, rig.registry.catalog.models_path);
     defer if (saved) |*file| file.deinit();
     try std.testing.expect(saved == null);
+
+    try rig.registry.send(&.{ .check_key = .{
+        .account = target.account,
+        .server = Servers.Name.init("llama2").?,
+        .key = "none",
+    } });
+    try rig.recorder.expect("key_checked:server/llama2:memory_only:2");
     try rig.registry.send(&.{ .fetch = target });
     try rig.recorder.expect("fetch_ended:server/llama:1");
     try std.testing.expect(rig.registry.findModel(target.account, "llama/second") != null);
@@ -3104,7 +3103,9 @@ test "a locked model list blocks the save and removal but not the fetch or logou
     try rig.init(gpa, io, &.{
         .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{
-            .{ .body = "{\"data\":[{\"id\":\"gpt-5.6-sol\"}]}" },
+            .{ .body =
+            \\{"data":[{"id":"gpt-5.6-sol"},{"id":"text-embedding-3-large"}]}
+            },
             .{ .body = testing.metadataDocument("gpt-5.6-sol", "responses") },
         },
         .timeouts = .initFill(.{ .connect_ms = 0, .idle_ms = 0 }),

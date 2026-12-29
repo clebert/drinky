@@ -215,6 +215,21 @@ pub fn isEmpty(self: *Catalog, index: usize) bool {
     return iterator.next() == null;
 }
 
+pub fn count(self: *Catalog, index: usize, server: ?[]const u8) usize {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    var iterator = self.offered(index);
+    var total: usize = 0;
+    while (iterator.next()) |*model| {
+        if (server) |name| {
+            const prefix = Servers.serverOf(model.name()) orelse continue;
+            if (!std.mem.eql(u8, prefix, name)) continue;
+        }
+        total += 1;
+    }
+    return total;
+}
+
 pub fn list(
     self: *Catalog,
     index: usize,
