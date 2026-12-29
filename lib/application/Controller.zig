@@ -2886,24 +2886,6 @@ test "the authorization record keeps its typed content and its id through the si
     } }, replaced.content.event);
 }
 
-test "a completed turn drops an earlier status notice from snapshots" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
-    defer rig.deinit();
-    const initial = try rig.snapshot();
-    defer initial.deinit(std.testing.allocator);
-    try std.testing.expect(rig.send(&.{ .set_effort = initial.state.choice.effort })
-        .accepted());
-    const noticed = try rig.snapshot();
-    defer noticed.deinit(std.testing.allocator);
-    try std.testing.expectEqual(Record.Event{ .effort_active = .high }, noticed.state.notice.?);
-    _ = rig.send(&.{ .send_message = "Task." });
-    try rig.expectTurn(.stopped);
-    const ended = try rig.snapshot();
-    defer ended.deinit(std.testing.allocator);
-    try std.testing.expect(ended.state.notice == null);
-}
-
 test "state-dependent refusals name their reason and change nothing" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{});
@@ -4154,14 +4136,14 @@ test "model and effort changes during a turn are refused as busy and keep the ch
     try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
 }
 
-test "unchanged selections are accepted with a notice and change nothing" {
+test "unchanged selections give notices, not records, and a completed turn leaves no notice" {
     var rig: testing.Rig = undefined;
-    try rig.init(&.{});
+    try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
     defer rig.deinit();
     const initial = try rig.snapshot();
-    initial.deinit(std.testing.allocator);
+    defer initial.deinit(std.testing.allocator);
+    try std.testing.expectEqual(.high, initial.state.choice.effort);
     const cases = [_]struct { command: Command, notice: Record.Event }{
-        .{ .command = .{ .set_effort = .high }, .notice = .{ .effort_active = .high } },
         .{
             .command = .{ .select_model = .{
                 .account = accounts.testing.openai,
@@ -4176,14 +4158,22 @@ test "unchanged selections are accepted with a notice and change nothing" {
             .command = .{ .select_account = accounts.testing.openai },
             .notice = .{ .account_active = accounts.testing.openai },
         },
+        .{ .command = .{ .set_effort = .high }, .notice = .{ .effort_active = .high } },
     };
     for (cases) |case| {
+        errdefer std.debug.print("The {s} case failed.\n", .{@tagName(case.command)});
         try std.testing.expect(rig.send(&case.command).accepted());
         const current = try rig.snapshot();
         defer current.deinit(std.testing.allocator);
-        try std.testing.expectEqualDeep(case.notice, current.state.notice.?);
+        try std.testing.expectEqualDeep(@as(?Record.Event, case.notice), current.state.notice);
         try std.testing.expectEqual(@as(usize, 0), current.records.len);
     }
+
+    try std.testing.expect(rig.send(&.{ .send_message = "Task." }).accepted());
+    try rig.expectTurn(.stopped);
+    const ended = try rig.snapshot();
+    defer ended.deinit(std.testing.allocator);
+    try std.testing.expect(ended.state.notice == null);
 }
 
 test "model prerequisites refuse skills and retry offers" {
