@@ -4245,12 +4245,19 @@ test "a window without a column or a row paints as one column and one row" {
     try rig.screen.paint(.{ .columns = 0, .rows = 0 }, rig.time, &no_caption);
 }
 
+const idle_snapshot: application.Snapshot = .{
+    .records = &.{},
+    .statistics = .{},
+    .state = .{ .choice = .{ .effort = .high } },
+    .working_directory = "/work",
+    .home_directory = "/home",
+};
+
 test "snapshot restoration releases every partial allocation and keeps the draft" {
-    var controller: application.testing.Rig = undefined;
-    try controller.init(&.{});
-    defer controller.deinit();
-    const initial = try controller.snapshot();
-    defer initial.deinit(std.testing.allocator);
+    const selected = try accounts.Model.init("gpt-5.6-sol");
+    var initial = idle_snapshot;
+    initial.state.choice.selectModel(accounts.testing.openai, &selected);
+    initial.state.branch = "main";
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
         checkSnapshotRestore,
@@ -4271,6 +4278,8 @@ fn checkSnapshotRestore(gpa: std.mem.Allocator, snapshot: *const application.Sna
     try std.testing.expectEqualStrings("Kept draft.", screen.editor.visible());
     try std.testing.expect(screen.verbose);
     try std.testing.expectEqual(snapshot.settings.window_pages, screen.window_pages);
+    try std.testing.expect(screen.choice.eql(&snapshot.state.choice));
+    try std.testing.expectEqualDeep(snapshot.state.branch, screen.branch());
 }
 
 test "a display change adopts the window pages" {
@@ -4288,13 +4297,6 @@ test "a snapshot keeps a local picker with its position and its wait" {
     for (&names, &options, 0..) |*buffer, *option, index| {
         option.* = .{ .name = try std.mem.print(buffer, "row{d:0>2}", .{index}) };
     }
-    const snapshot: application.Snapshot = .{
-        .records = &.{},
-        .statistics = .{},
-        .state = .{ .choice = .{ .effort = .high } },
-        .working_directory = "/work",
-        .home_directory = "/home",
-    };
     for ([_]usize{ 24, 80 }) |columns| {
         var rig: Rig = undefined;
         rig.init();
@@ -4305,13 +4307,13 @@ test "a snapshot keeps a local picker with its position and its wait" {
         try rig.screen.paint(size, rig.time, &no_caption);
         const scroll = rig.screen.activePicker().?.window.scroll;
         try std.testing.expect(scroll > 0);
-        try rig.screen.restore(&snapshot);
+        try rig.screen.restore(&idle_snapshot);
         try std.testing.expectEqual(names.len - 1, rig.screen.activePicker().?.cursor().?);
         try rig.screen.paint(size, rig.time, &no_caption);
         try std.testing.expectEqual(scroll, rig.screen.activePicker().?.window.scroll);
         try testing.expectContains(rig.screen.activePicker().?.content.items, " > row19");
         try rig.screen.beginPickerWait(Flow.fetch_wait_text);
-        try rig.screen.restore(&snapshot);
+        try rig.screen.restore(&idle_snapshot);
         try std.testing.expect(rig.screen.animating());
         const painted = try rig.paintPlain(columns);
         defer std.testing.allocator.free(painted);
@@ -4320,13 +4322,6 @@ test "a snapshot keeps a local picker with its position and its wait" {
 }
 
 test "a snapshot keeps a local page with its presentation and its scroll position" {
-    const snapshot: application.Snapshot = .{
-        .records = &.{},
-        .statistics = .{},
-        .state = .{ .choice = .{ .effort = .high } },
-        .working_directory = "/work",
-        .home_directory = "/home",
-    };
     const content = application.support.repeat(
         "# Heading\n\nA long paragraph with **bold text**.\n\n",
         40,
@@ -4344,7 +4339,7 @@ test "a snapshot keeps a local page with its presentation and its scroll positio
             page.moveEnd(size);
             const scroll = page.scroll;
             try std.testing.expect(scroll > 0);
-            try rig.screen.restore(&snapshot);
+            try rig.screen.restore(&idle_snapshot);
             try rig.screen.paint(size, rig.time, &no_caption);
             try std.testing.expectEqual(presentation, rig.screen.activePage().?.presentation);
             try std.testing.expectEqual(scroll, rig.screen.activePage().?.scroll);
@@ -4356,7 +4351,7 @@ test "a snapshot keeps a local page with its presentation and its scroll positio
             restored.reflow(resized);
             const resized_scroll = restored.scroll;
             restored.reflow(size);
-            try rig.screen.restore(&snapshot);
+            try rig.screen.restore(&idle_snapshot);
             try rig.screen.paint(resized, rig.time, &no_caption);
             try std.testing.expectEqual(resized_scroll, rig.screen.activePage().?.scroll);
         }
