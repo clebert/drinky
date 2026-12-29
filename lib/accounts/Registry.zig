@@ -1152,16 +1152,20 @@ fn refresh(self: *Registry, target: *const Target) error{SignedOut}!Refresh {
             error.NotAuthenticated,
             error.BadCredentials,
             => .sign_in_required,
-            error.ModelListUnauthorized,
-            error.BadModelListCredentials,
-            => if (refreshes(&Account.table[index])) .sign_in_required else null,
-            else => null,
+            else => if (rejectsModelToken(&Account.table[index], err)) .sign_in_required else null,
         };
         if (result.credential_failure != null) return result;
     }
     const metadata = self.fetchMetadata(index, &deadline);
     self.finishRefresh(target, metadata, &result);
     return result;
+}
+
+fn rejectsModelToken(row: *const Account, err: FetchError) bool {
+    return switch (err) {
+        error.ModelListUnauthorized, error.BadModelListCredentials => refreshes(row),
+        else => false,
+    };
 }
 
 fn fetchMetadata(
@@ -1267,13 +1271,12 @@ fn refreshModels(
     var token = try self.fetchToken(target, deadline, &secrets, null) orelse return error.SignedOut;
     for (0..2) |attempt| {
         const models = self.requestModels(target, deadline, &token) catch |err| {
-            if (!refreshes(row)) return err;
-            if (err == error.ModelListUnauthorized and attempt == 0) {
+            if (err == error.ModelListUnauthorized and attempt == 0 and refreshes(row)) {
                 token = try self.fetchToken(target, deadline, &secrets, &token) orelse
                     return error.NotAuthenticated;
                 continue;
             }
-            if (err == error.ModelListUnauthorized or err == error.BadModelListCredentials) {
+            if (rejectsModelToken(row, err)) {
                 switch (self.slots[target.account]) {
                     .login => |*login| switch (login.*) {
                         inline else => |*store| try store.rejectBefore(deadline, &token),
