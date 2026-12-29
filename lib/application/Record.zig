@@ -455,9 +455,9 @@ pub fn init(gpa: std.mem.Allocator, id: u64, source: *const Source) error{OutOfM
         },
         .content = switch (source.*) {
             .event => |*event| .{ .event = try event.dupe(gpa) },
-            .user_note => |*note| .{ .user_note = try dupeNote(gpa, note) },
+            .user_note => |*note| .{ .user_note = try dupeData(gpa, note.*) },
             .authorization => |*authorization| .{
-                .authorization = try dupeAuthorization(gpa, authorization),
+                .authorization = try dupeData(gpa, authorization.*),
             },
             .tool_result => |*result| result: {
                 var owned = result.*;
@@ -475,27 +475,6 @@ pub fn init(gpa: std.mem.Allocator, id: u64, source: *const Source) error{OutOfM
             inline else => |text, tag| @unionInit(Content, @tagName(tag), try copy(gpa, text)),
         },
     };
-}
-
-fn dupeNote(gpa: std.mem.Allocator, note: *const Note) error{OutOfMemory}!Note {
-    return switch (note.*) {
-        .skill => |skill| skill: {
-            const name = try gpa.dupe(u8, skill.name);
-            errdefer gpa.free(name);
-            break :skill .{ .skill = .{ .name = name, .source = try gpa.dupe(u8, skill.source) } };
-        },
-        .retry, .context => note.*,
-    };
-}
-
-fn dupeAuthorization(
-    gpa: std.mem.Allocator,
-    authorization: *const Authorization,
-) error{OutOfMemory}!Authorization {
-    const url = try gpa.dupe(u8, authorization.url);
-    errdefer gpa.free(url);
-    const code = if (authorization.code) |code| try gpa.dupe(u8, code) else null;
-    return .{ .account = authorization.account, .url = url, .code = code };
 }
 
 fn dupeDescription(
@@ -516,17 +495,8 @@ pub fn dupe(self: *const Record, gpa: std.mem.Allocator) error{OutOfMemory}!Reco
 pub fn deinit(self: *Record, gpa: std.mem.Allocator) void {
     switch (self.content) {
         .event => |*event| event.deinit(gpa),
-        .authorization => |*authorization| {
-            gpa.free(authorization.url);
-            if (authorization.code) |code| gpa.free(code);
-        },
-        .user_note => |*note| switch (note.*) {
-            .skill => |skill| {
-                gpa.free(skill.name);
-                gpa.free(skill.source);
-            },
-            .retry, .context => {},
-        },
+        .user_note => |*note| freeData(gpa, note),
+        .authorization => |*authorization| freeData(gpa, authorization),
         .tool_result => |*result| {
             gpa.free(result.name);
             result.description.deinit(gpa);
