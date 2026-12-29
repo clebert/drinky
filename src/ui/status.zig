@@ -411,7 +411,6 @@ fn asFloat(count: u64) f64 {
 }
 
 test "a token count shows in thousands and millions" {
-    const gpa = std.testing.allocator;
     const cases = [_]struct { tokens: u64, shown: []const u8 }{
         .{ .tokens = 22, .shown = "Context: 22 · " },
         .{ .tokens = 6700, .shown = "Context: 6.7k · " },
@@ -422,11 +421,7 @@ test "a token count shows in thousands and millions" {
         var info = test_info;
         info.context_tokens = case.tokens;
         info.context_window = null;
-        var rig: testing.Rig = undefined;
-        rig.init(gpa);
-        defer rig.deinit();
-        try renderForTest(&rig, &info, 200);
-        try testing.expectShows(try rig.plain(), &.{case.shown});
+        try expectPlainShows(&info, case.shown);
     }
 }
 
@@ -451,9 +446,12 @@ const test_info: Info = .{
     .credits = null,
 };
 
-fn renderForTest(rig: *testing.Rig, info: *const Info, columns: usize) !void {
+fn initAndRender(rig: *testing.Rig, info: *const Info, columns: usize) ![]const u8 {
+    rig.init(std.testing.allocator);
+    errdefer rig.deinit();
     const placement = try rig.begin(&.{ .columns = columns, .rows = 24, .pages = 4 });
     try render(&placement, info);
+    return rig.painted();
 }
 
 fn expectNoColor(painted: []const u8) !void {
@@ -467,13 +465,10 @@ fn expectNoColor(painted: []const u8) !void {
 }
 
 test render {
-    const gpa = std.testing.allocator;
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &test_info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &test_info, 200);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         "~/github/clebert/drinky (main)",
         "Context: 21% (206k/1.0M)",
@@ -491,38 +486,29 @@ test render {
 }
 
 test "an unmeasured context reads as unknown, and an unmeasured rate hides" {
-    const gpa = std.testing.allocator;
-
     var unknown = test_info;
     unknown.context_tokens = null;
     unknown.cache = null;
     var unknown_rig: testing.Rig = undefined;
-    unknown_rig.init(gpa);
+    const unknown_painted = try initAndRender(&unknown_rig, &unknown, 200);
     defer unknown_rig.deinit();
-    try renderForTest(&unknown_rig, &unknown, 200);
-    try testing.expectShows(try unknown_rig.painted(), &.{"Context: unknown"});
-    try testing.expectHides(
-        try unknown_rig.painted(),
-        &.{ "Context: 21%", "(206k/1.0M)", "Cache:" },
-    );
+    try testing.expectShows(unknown_painted, &.{"Context: unknown"});
+    try testing.expectHides(unknown_painted, &.{ "Context: 21%", "(206k/1.0M)", "Cache:" });
 
     var empty = test_info;
     empty.context_tokens = 0;
     var empty_rig: testing.Rig = undefined;
-    empty_rig.init(gpa);
+    const empty_painted = try initAndRender(&empty_rig, &empty, 200);
     defer empty_rig.deinit();
-    try renderForTest(&empty_rig, &empty, 200);
-    try testing.expectShows(try empty_rig.painted(), &.{"Context: 0% (0/1.0M)"});
+    try testing.expectShows(empty_painted, &.{"Context: 0% (0/1.0M)"});
 
     var narrow_rig: testing.Rig = undefined;
-    narrow_rig.init(gpa);
+    const narrow_painted = try initAndRender(&narrow_rig, &unknown, 20);
     defer narrow_rig.deinit();
-    try renderForTest(&narrow_rig, &unknown, 20);
-    try testing.expectShows(try narrow_rig.painted(), &.{"Context: unknown"});
+    try testing.expectShows(narrow_painted, &.{"Context: unknown"});
 }
 
 test "a narrow window shortens fields before it gives up parts" {
-    const gpa = std.testing.allocator;
     const steps = [_]struct {
         columns: usize,
         shows: []const []const u8,
@@ -590,14 +576,12 @@ test "a narrow window shortens fields before it gives up parts" {
     };
 
     for (steps) |step| {
-        var rig: testing.Rig = undefined;
-        rig.init(gpa);
-        defer rig.deinit();
         var info = test_info;
         info.model = step.model;
         info.account = step.account;
-        try renderForTest(&rig, &info, step.columns);
-        const painted = try rig.painted();
+        var rig: testing.Rig = undefined;
+        const painted = try initAndRender(&rig, &info, step.columns);
+        defer rig.deinit();
         try testing.expectShows(painted, step.shows);
         try testing.expectHides(painted, step.hides);
         try std.testing.expectEqual(
@@ -608,7 +592,6 @@ test "a narrow window shortens fields before it gives up parts" {
 }
 
 test "a narrow window drops the model author together with the account and before the branch" {
-    const gpa = std.testing.allocator;
     const steps = [_]struct {
         columns: usize,
         shows: []const []const u8,
@@ -626,13 +609,12 @@ test "a narrow window drops the model author together with the account and befor
         },
     };
     for (steps) |step| {
-        var rig: testing.Rig = undefined;
-        rig.init(gpa);
-        defer rig.deinit();
         var info = test_info;
         info.account = "openrouter";
         info.model = "openai/gpt-5.6-sol";
-        try renderForTest(&rig, &info, step.columns);
+        var rig: testing.Rig = undefined;
+        _ = try initAndRender(&rig, &info, step.columns);
+        defer rig.deinit();
         const plain = try rig.plain();
         try testing.expectShows(plain, step.shows);
         try testing.expectHides(plain, step.hides);
@@ -640,26 +622,20 @@ test "a narrow window drops the model author together with the account and befor
 }
 
 test "the context gauge survives every width" {
-    const gpa = std.testing.allocator;
     var columns: usize = 8;
     while (columns <= 200) : (columns += 1) {
         var rig: testing.Rig = undefined;
-        rig.init(gpa);
+        const painted = try initAndRender(&rig, &test_info, columns);
         defer rig.deinit();
-        try renderForTest(&rig, &test_info, columns);
         if (columns >= 12) {
-            try testing.expectShows(try rig.painted(), &.{"Context: 21%"});
+            try testing.expectShows(painted, &.{"Context: 21%"});
             continue;
         }
-        try testing.expectShows(
-            try rig.painted(),
-            &.{ "Context: 21%"[0 .. columns - 1], paint.ellipsis },
-        );
+        try testing.expectShows(painted, &.{ "Context: 21%"[0 .. columns - 1], paint.ellipsis });
     }
 }
 
 test "a gauge takes a color when it fills past its threshold" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.context_tokens = 952_000;
     info.quota = .{ .windows = .{
@@ -667,11 +643,9 @@ test "a gauge takes a color when it fills past its threshold" {
         .secondary = .{ .used_percent = 74, .window_minutes = 10080 },
     }, .age_ms = 0 };
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 200);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         comptime "Context: " ++ attribute.sequence(.reset) ++ role.sequence(.warning) ++
             "95% (952k/1.0M)" ++ role.sequence(.muted),
@@ -686,7 +660,6 @@ test "a gauge takes a color when it fills past its threshold" {
 }
 
 test "context uses exact tokens and quota uses the rounded share" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.context_tokens = 951_999;
     info.quota = .{ .windows = .{
@@ -694,11 +667,9 @@ test "context uses exact tokens and quota uses the rounded share" {
         .secondary = null,
     }, .age_ms = 0 };
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 200);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         "Context: 95% (952k/1.0M)",
         comptime "5h: " ++ attribute.sequence(.reset) ++ role.sequence(.@"error") ++ "90%",
@@ -706,13 +677,10 @@ test "context uses exact tokens and quota uses the rounded share" {
 }
 
 test "the model value and the effort level leave the faint intensity" {
-    const gpa = std.testing.allocator;
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &test_info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &test_info, 200);
 
-    const painted = try rig.painted();
     const reset = comptime attribute.sequence(.reset);
     const muted = comptime role.sequence(.muted);
     try testing.expectShows(painted, &.{
@@ -727,16 +695,13 @@ test "the model value and the effort level leave the faint intensity" {
 }
 
 test "a cut keeps the color it lands in and drops the color it takes away" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.context_tokens = 984_000;
     const label_columns = terminal.width.ofText(gauge.context_label);
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, label_columns + 2);
     defer rig.deinit();
-    try renderForTest(&rig, &info, label_columns + 2);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         comptime role.sequence(.muted) ++ gauge.context_label ++ attribute.sequence(.reset) ++
             role.sequence(.@"error") ++ "9",
@@ -744,46 +709,38 @@ test "a cut keeps the color it lands in and drops the color it takes away" {
     });
 
     var label_rig: testing.Rig = undefined;
-    label_rig.init(gpa);
+    const label_painted = try initAndRender(&label_rig, &info, label_columns + 1);
     defer label_rig.deinit();
-    try renderForTest(&label_rig, &info, label_columns + 1);
-    try testing.expectShows(try label_rig.painted(), &.{gauge.context_label});
-    try expectNoColor(try label_rig.painted());
+    try testing.expectShows(label_painted, &.{gauge.context_label});
+    try expectNoColor(label_painted);
 }
 
 test "shortening the directory never adds columns" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.directory = "~/a";
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 80);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 80);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{"~/a (main)"});
     try testing.expectHides(painted, &.{"…"});
 
-    var plain = test_info;
-    plain.directory = "/work";
-    var plain_rig: testing.Rig = undefined;
-    plain_rig.init(gpa);
-    defer plain_rig.deinit();
-    try renderForTest(&plain_rig, &plain, 80);
-    try testing.expectShows(try plain_rig.painted(), &.{"/work (main)"});
-    try testing.expectHides(try plain_rig.painted(), &.{"…"});
+    var absolute = test_info;
+    absolute.directory = "/work";
+    var absolute_rig: testing.Rig = undefined;
+    const absolute_painted = try initAndRender(&absolute_rig, &absolute, 80);
+    defer absolute_rig.deinit();
+    try testing.expectShows(absolute_painted, &.{"/work (main)"});
+    try testing.expectHides(absolute_painted, &.{"…"});
 }
 
 test "a long branch keeps 16 columns and a whole grapheme" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.branch = "feature/" ++ core.text.repeat("🇩🇪", 8);
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 162);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 162);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         "~/…/drinky (feature/" ++ core.text.repeat("🇩🇪", 4) ++ "…)",
         "Context: 21% (206k/1.0M)",
@@ -795,30 +752,24 @@ test "a long branch keeps 16 columns and a whole grapheme" {
 }
 
 test "a directory outside a repository shows without a branch" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.branch = null;
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 200);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{"~/github/clebert/drinky · Context:"});
     try testing.expectHides(painted, &.{"(main)"});
 }
 
 test "a notice replaces the status for exactly one row" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "hidden-model";
     info.notice = .{ .content = "boom\nnot another row", .severity = .failure };
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 40);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 40);
 
-    const painted = try rig.painted();
     try testing.expectShows(
         painted,
         &.{comptime role.sequence(.@"error") ++ "⚠ boom" ++ paint.ellipsis},
@@ -828,15 +779,12 @@ test "a notice replaces the status for exactly one row" {
 }
 
 test "a warning notice takes the warning symbol in the warning role" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.notice = .{ .content = "Enter: Send anyway", .severity = .warning };
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 40);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 40);
 
-    const painted = try rig.painted();
     try testing.expectShows(
         painted,
         &.{comptime role.sequence(.warning) ++ "⚠ Enter: Send anyway"},
@@ -879,13 +827,12 @@ test "semantic confirmations keep the terminal text, roles, and width reductions
     };
     for (cases) |case| for (std.enums.values(Message.Severity)) |severity| {
         for ([_]usize{ 1, 2, 8, 27, 40, 100 }) |columns| {
-            var actual: testing.Rig = undefined;
-            actual.init(std.testing.allocator);
-            defer actual.deinit();
             var info = test_info;
             info.notice = .{ .content = case.content, .severity = severity };
             info.confirmation = case.kind;
-            try renderForTest(&actual, &info, columns);
+            var actual: testing.Rig = undefined;
+            const painted = try initAndRender(&actual, &info, columns);
+            defer actual.deinit();
 
             var expected: testing.Rig = undefined;
             expected.init(std.testing.allocator);
@@ -893,21 +840,18 @@ test "semantic confirmations keep the terminal text, roles, and width reductions
             const style: paint.NoticeStyle = .of(severity);
             const placement = try expected.begin(&.{ .columns = columns, .rows = 1 });
             try paint.notice(&placement, &style, case.expected);
-            try std.testing.expectEqualStrings(try expected.painted(), try actual.painted());
+            try std.testing.expectEqualStrings(try expected.painted(), painted);
         }
     };
 }
 
 test "an information notice takes the information symbol in the accent role" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.notice = .{ .content = "You canceled the model fetch.", .severity = .information };
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 40);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 40);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         comptime role.sequence(.accent) ++ "ℹ You canceled the model fetch.",
     });
@@ -920,16 +864,13 @@ test "an information notice takes the information symbol in the accent role" {
 }
 
 test "a signed-out status names the state in the model value and keeps the effort" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.account = null;
     info.cache = null;
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 120);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 120);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         "Model: ",
         comptime attribute.sequence(.reset) ++ role.sequence(.warning) ++ "signed out" ++
@@ -941,16 +882,13 @@ test "a signed-out status names the state in the model value and keeps the effor
 }
 
 test "an account with no model shows the value in the warning role" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.model = null;
     info.context_window = null;
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 200);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{
         "Model: ",
         comptime attribute.sequence(.reset) ++ role.sequence(.warning) ++
@@ -962,31 +900,25 @@ test "an account with no model shows the value in the warning role" {
 }
 
 test "an unknown context window shows the tokens with no share" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.context_window = null;
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 200);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{"Context: 206k"});
     try testing.expectHides(painted, &.{ "Context: 21%", "206k/1.0M" });
 }
 
 test "quota windows show the used share, labeled by length" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.directory = "";
     info.model = "gpt-5.6-sol";
     info.account = "openai-codex";
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 160);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 160);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{ "5h: 12% (53m)", "Week: 74% (6d)" });
     try testing.expectHides(painted, &.{" · Context:"});
 }
@@ -1002,9 +934,8 @@ test "the shortest window prints first, whatever slot carries it" {
 
 fn expectPlainShows(info: *const Info, shown: []const u8) !void {
     var rig: testing.Rig = undefined;
-    rig.init(std.testing.allocator);
+    _ = try initAndRender(&rig, info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, info, 200);
     try testing.expectShows(try rig.plain(), &.{shown});
 }
 
@@ -1041,38 +972,30 @@ test "a window without a length prints after a window with a length" {
 }
 
 test "the credit pool shows the remaining amount" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "openai/gpt-5.6-sol";
     info.account = "openrouter";
     info.quota = null;
     info.credits = .{ .total = 10, .used = 2.864085024 };
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 200);
-    try testing.expectShows(
-        try rig.painted(),
-        &.{ "Credits: $7.14", "Cache: 87%" },
-    );
+    try testing.expectShows(painted, &.{ "Credits: $7.14", "Cache: 87%" });
 }
 
 test "a sub-cent credit pool never reads as an empty one" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "openai/gpt-5.6-sol";
     info.account = "openrouter";
     info.quota = null;
     info.credits = .{ .total = 0.02, .used = 0.015 };
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 200);
-    try testing.expectShows(try rig.painted(), &.{"Credits: <$0.01"});
+    try testing.expectShows(painted, &.{"Credits: <$0.01"});
 }
 
 test "the credit pool takes no color at any used share" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "openai/gpt-5.6-sol";
     info.account = "openrouter";
@@ -1084,37 +1007,33 @@ test "the credit pool takes no color at any used share" {
     }) |credits| {
         info.credits = credits;
         var rig: testing.Rig = undefined;
-        rig.init(gpa);
+        const painted = try initAndRender(&rig, &info, 200);
         defer rig.deinit();
-        try renderForTest(&rig, &info, 200);
-        try testing.expectShows(try rig.painted(), &.{"Credits: $"});
-        try expectNoColor(try rig.painted());
+        try testing.expectShows(painted, &.{"Credits: $"});
+        try expectNoColor(painted);
     }
 }
 
 test "a narrow window drops the credit pool before the account" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.model = "openai/gpt-5.6-sol";
     info.account = "openrouter";
     info.quota = null;
     info.credits = .{ .total = 10, .used = 2.86 };
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 104);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 104);
-    try testing.expectShows(try rig.painted(), &.{"Credits: $7.14"});
-    try testing.expectHides(try rig.painted(), &.{"Cache:"});
+    try testing.expectShows(painted, &.{"Credits: $7.14"});
+    try testing.expectHides(painted, &.{"Cache:"});
 
     var narrow_rig: testing.Rig = undefined;
-    narrow_rig.init(gpa);
+    const narrow_painted = try initAndRender(&narrow_rig, &info, 94);
     defer narrow_rig.deinit();
-    try renderForTest(&narrow_rig, &info, 94);
     try testing.expectShows(
-        try narrow_rig.painted(),
+        narrow_painted,
         &.{ "~/…/drinky (main)", "Context: 21%", "openrouter/" },
     );
-    try testing.expectHides(try narrow_rig.painted(), &.{ "Credits:", "Cache:" });
+    try testing.expectHides(narrow_painted, &.{ "Credits:", "Cache:" });
 }
 
 test "a quota countdown shows the time left in its largest unit and drops at its end" {
@@ -1148,17 +1067,14 @@ test "a quota countdown shows the time left in its largest unit and drops at its
 }
 
 test "the status line hides a cache rate, a quota, and credits that it does not hold" {
-    const gpa = std.testing.allocator;
     var info = test_info;
     info.cache = null;
     info.quota = null;
     info.credits = null;
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    const painted = try initAndRender(&rig, &info, 200);
     defer rig.deinit();
-    try renderForTest(&rig, &info, 200);
 
-    const painted = try rig.painted();
     try testing.expectShows(painted, &.{"Context: 21% (206k/1.0M)"});
     try testing.expectHides(painted, &.{ "5h:", "Week:", "Cache:", "Credits:" });
 }
