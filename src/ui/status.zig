@@ -48,37 +48,8 @@ const account_model_separator = "/";
 
 const branch_prefix_columns_max = 16;
 
-const Parts = struct {
-    place: Form,
-    branch: Form,
-    context: gauge.Form,
-    quota_wait: bool,
-    quota_short: bool,
-    quota_long: bool,
-    credits: bool,
-    cache: bool,
-    account: bool,
-    effort: bool,
-
-    const Form = enum { full, short, hidden };
-
-    const all: Parts = .{
-        .place = .full,
-        .branch = .full,
-        .context = .full,
-        .quota_wait = true,
-        .quota_short = true,
-        .quota_long = true,
-        .credits = true,
-        .cache = true,
-        .account = true,
-        .effort = true,
-    };
-};
-
-const reductions = std.enums.values(Reduction);
-
-const Reduction = enum {
+const Stage = enum {
+    full,
     shorten_directory,
     shorten_branch,
     shorten_context,
@@ -91,6 +62,10 @@ const Reduction = enum {
     drop_branch,
     drop_place,
     drop_effort,
+
+    fn before(self: Stage, threshold: Stage) bool {
+        return @backingInt(self) < @backingInt(threshold);
+    }
 };
 
 const Run = struct { start: usize, end: usize, name: role.Name };
@@ -122,23 +97,6 @@ const Line = struct {
         return self.runs[0..self.count];
     }
 };
-
-fn reduce(parts: *Parts, reduction: Reduction) void {
-    switch (reduction) {
-        .shorten_directory => parts.place = .short,
-        .shorten_branch => parts.branch = .short,
-        .shorten_context => parts.context = .short,
-        .shorten_quota => parts.quota_wait = false,
-        .drop_cache => parts.cache = false,
-        .drop_quota_long => parts.quota_long = false,
-        .drop_quota_short => parts.quota_short = false,
-        .drop_credits => parts.credits = false,
-        .drop_account => parts.account = false,
-        .drop_branch => parts.branch = .hidden,
-        .drop_place => parts.place = .hidden,
-        .drop_effort => parts.effort = false,
-    }
-}
 
 const runs_max = 3;
 
@@ -192,21 +150,18 @@ pub fn render(placement: *const paint.Placement, info: *const Info) !void {
 
     var left_scratch: [application.branch_bytes_max + 512]u8 = undefined;
     var right_scratch: [192]u8 = undefined;
-    var parts: Parts = .all;
     var left: Line = undefined;
     var right: Line = undefined;
     var left_columns: usize = 0;
     var right_columns: usize = 0;
-    for (0..reductions.len + 1) |index| {
+    for (std.enums.values(Stage)) |stage| {
         left = .init(&left_scratch);
         right = .init(&right_scratch);
-        writeLeft(&left, info, &parts) catch unreachable;
-        writeRight(&right, info, &parts) catch unreachable;
+        writeLeft(&left, info, stage) catch unreachable;
+        writeRight(&right, info, stage) catch unreachable;
         left_columns = terminal.width.ofText(left.text());
         right_columns = terminal.width.ofText(right.text());
         if (left_columns + right_columns + 1 <= placement.columns) break;
-        if (index == reductions.len) break;
-        reduce(&parts, reductions[index]);
     }
 
     try role.apply(placement.sink, .muted);
@@ -223,31 +178,32 @@ pub fn render(placement: *const paint.Placement, info: *const Info) !void {
     placement.end(placement.base);
 }
 
-fn writeRight(line: *Line, info: *const Info, parts: *const Parts) !void {
+fn writeRight(line: *Line, info: *const Info, stage: Stage) !void {
     try line.out.writeAll("Model: ");
     const value_start = line.offset();
     const account = info.account orelse {
         try line.out.writeAll(signed_out_value);
         line.mark(value_start, .warning);
-        return writeEffort(line, info, parts);
+        return writeEffort(line, info, stage);
     };
-    if (parts.account) {
+    const show_account = stage.before(.drop_account);
+    if (show_account) {
         try line.out.writeAll(account);
         try line.out.writeAll(account_model_separator);
     }
     const model = info.model orelse {
         try line.out.writeAll(no_model_value);
         line.mark(value_start, .warning);
-        return writeEffort(line, info, parts);
+        return writeEffort(line, info, stage);
     };
-    const shown = if (parts.account) model else application.query.modelWithoutAuthor(model);
+    const shown = if (show_account) model else application.query.modelWithoutAuthor(model);
     try line.out.writeAll(shown);
     line.mark(value_start, .text);
-    try writeEffort(line, info, parts);
+    try writeEffort(line, info, stage);
 }
 
-fn writeEffort(line: *Line, info: *const Info, parts: *const Parts) !void {
-    if (parts.effort) {
+fn writeEffort(line: *Line, info: *const Info, stage: Stage) !void {
+    if (stage.before(.drop_effort)) {
         try line.out.writeAll(paint.separator);
         try line.out.writeAll("Effort: ");
         const effort_start = line.offset();
@@ -256,19 +212,21 @@ fn writeEffort(line: *Line, info: *const Info, parts: *const Parts) !void {
     }
 }
 
-fn writeLeft(line: *Line, info: *const Info, parts: *const Parts) !void {
-    if (parts.place != .hidden and info.directory.len > 0) {
-        try writePlace(line, info, parts);
+fn writeLeft(line: *Line, info: *const Info, stage: Stage) !void {
+    if (stage.before(.drop_place) and info.directory.len > 0) {
+        try writePlace(line, info, stage);
         try line.out.writeAll(paint.separator);
     }
-    try writeContext(line, info, parts.context);
+    try writeContext(line, info, if (stage.before(.shorten_context)) .full else .short);
     if (info.quota) |*quota| {
         const windows = orderedWindows(&quota.windows);
-        if (parts.quota_short) try writeQuotaPart(line, &windows[0], quota.age_ms, parts);
-        if (parts.quota_long) try writeQuotaPart(line, &windows[1], quota.age_ms, parts);
+        if (stage.before(.drop_quota_short))
+            try writeQuotaPart(line, &windows[0], quota.age_ms, stage);
+        if (stage.before(.drop_quota_long))
+            try writeQuotaPart(line, &windows[1], quota.age_ms, stage);
     }
-    if (parts.credits) try writeCredits(line, info);
-    if (parts.cache) try writeCache(line, info);
+    if (stage.before(.drop_credits)) try writeCredits(line, info);
+    if (stage.before(.drop_cache)) try writeCache(line, info);
 }
 
 fn writeCredits(line: *Line, info: *const Info) !void {
@@ -292,33 +250,33 @@ fn writeQuotaPart(
     line: *Line,
     maybe_window: *const ?application.Quota.Window,
     age_ms: i64,
-    parts: *const Parts,
+    stage: Stage,
 ) !void {
     const window = maybe_window.* orelse return;
-    const wait_seconds = if (parts.quota_wait)
+    const wait_seconds = if (stage.before(.shorten_quota))
         waitSeconds(window.reset_seconds, age_ms)
     else
         null;
     try writeQuotaWindow(line, &window, wait_seconds);
 }
 
-fn writePlace(line: *Line, info: *const Info, parts: *const Parts) !void {
-    try writeDirectory(&line.out, info.directory, parts.place);
-    if (parts.branch == .hidden) return;
-    if (info.branch) |branch| {
+fn writePlace(line: *Line, info: *const Info, stage: Stage) !void {
+    try writeDirectory(&line.out, info.directory, stage);
+    if (stage.before(.drop_branch)) {
+        const branch = info.branch orelse return;
         try line.out.writeAll(" (");
-        try writeBranch(&line.out, branch, parts.branch);
+        try writeBranch(&line.out, branch, stage);
         try line.out.writeByte(')');
     }
 }
 
-fn writeDirectory(out: *std.Io.Writer, directory: []const u8, place: Parts.Form) !void {
+fn writeDirectory(out: *std.Io.Writer, directory: []const u8, stage: Stage) !void {
     const home_prefix = if (std.mem.startsWith(u8, directory, "~/")) "~/" else "";
     const mark = paint.ellipsis ++ "/";
     const base = std.Io.Dir.path.basename(directory);
     const short_columns = terminal.width.ofText(home_prefix) + terminal.width.ofText(mark) +
         terminal.width.ofText(base);
-    if (place != .short or short_columns >= terminal.width.ofText(directory)) {
+    if (stage.before(.shorten_directory) or short_columns >= terminal.width.ofText(directory)) {
         return out.writeAll(directory);
     }
     try out.writeAll(home_prefix);
@@ -326,8 +284,8 @@ fn writeDirectory(out: *std.Io.Writer, directory: []const u8, place: Parts.Form)
     try out.writeAll(base);
 }
 
-fn writeBranch(out: *std.Io.Writer, branch: []const u8, form: Parts.Form) !void {
-    if (form != .short) return out.writeAll(branch);
+fn writeBranch(out: *std.Io.Writer, branch: []const u8, stage: Stage) !void {
+    if (stage.before(.shorten_branch)) return out.writeAll(branch);
     const prefix = terminal.width.truncate(branch, branch_prefix_columns_max);
     const short_columns = terminal.width.ofText(prefix) + terminal.width.ofText(paint.ellipsis);
     if (prefix.len == branch.len or short_columns >= terminal.width.ofText(branch)) {
