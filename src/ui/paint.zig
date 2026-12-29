@@ -177,21 +177,6 @@ const BoxLines = struct {
     }
 };
 
-const BoxWrap = struct {
-    iterator: terminal.width.Wrapper,
-
-    const Shown = struct { text: []const u8 };
-
-    fn init(line: *const BoxLines.Line, room: usize) BoxWrap {
-        return .{ .iterator = terminal.width.wrapper(line.text, room) };
-    }
-
-    fn next(self: *BoxWrap) ?Shown {
-        const span = self.iterator.nextSpan() orelse return null;
-        return .{ .text = terminal.width.rowText(self.iterator.text[span.start..span.end]) };
-    }
-};
-
 fn inputContains(body: *const Box, offset: usize) bool {
     const input = body.input.?;
     if (offset < input.start or offset > input.end) return false;
@@ -396,8 +381,7 @@ pub fn boxRows(body: *const Box, columns: usize) usize {
             if (line.offset == last_input) count += 1;
             continue;
         }
-        var wrap = BoxWrap.init(&line, columns);
-        while (wrap.next()) |_| count += 1;
+        count += terminal.width.rows(line.text, columns);
     }
     return count;
 }
@@ -656,10 +640,10 @@ pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void
             if (source.offset == last_input) try inputFenceRow(placement, &line, "```");
             continue;
         }
-        var wrap = BoxWrap.init(&source, placement.columns);
-        while (wrap.next()) |shown| {
+        var iterator = terminal.width.wrapper(source.text, placement.columns);
+        while (iterator.next()) |content| {
             try boxRow(placement, &line, &.{
-                .content = shown.text,
+                .content = content,
                 .role = if (plain) .muted else base_role,
             });
         }
