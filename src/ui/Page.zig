@@ -60,11 +60,7 @@ pub fn reflow(self: *Page, size: terminal.View.Size) void {
         self.source_offset = source_offset;
     }
 
-    const scroll_max = self.scrollMax(size);
-    if (self.scroll > scroll_max) {
-        self.scroll = scroll_max;
-        self.source_offset = null;
-    }
+    self.setScroll(size, self.scroll);
 }
 
 pub fn moveUp(self: *Page, size: terminal.View.Size) void {
