@@ -344,16 +344,13 @@ pub fn init(gpa: std.mem.Allocator, source: *const Source) !Block {
             .tool_result => |*result| tool_result: {
                 const metadata = try copyMetadata(gpa, &result.metadata);
                 errdefer gpa.free(metadata.fields);
-                const raw = try ToolResult.composeRaw(gpa, result);
-                errdefer {
-                    gpa.free(raw.text);
-                    gpa.free(raw.marks);
-                }
                 const purpose = if (result.purpose) |*value| try copyPurpose(gpa, value) else null;
                 errdefer if (purpose) |*value| value.deinit(gpa);
+                var text = try copy(gpa, result.text);
+                errdefer text.deinit(gpa);
                 break :tool_result .{ .tool_result = .{
-                    .text = try copy(gpa, result.text),
-                    .raw = raw,
+                    .text = text,
+                    .raw = try ToolResult.composeRaw(gpa, result),
                     .metadata = metadata,
                     .input = result.input,
                     .purpose = purpose,
