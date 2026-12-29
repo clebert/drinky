@@ -709,23 +709,17 @@ pub fn Store(comptime Flow: type) type {
         }
 
         fn dupeTokens(self: *const Self, borrowed: *const Tokens) error{OutOfMemory}!Tokens {
-            var tokens = borrowed.*;
+            var owned = std.mem.zeroes(Tokens);
+            errdefer owned.deinit(self.gpa);
             const info = @typeInfo(Tokens).@"struct";
-            var filled: usize = 0;
-            errdefer {
-                inline for (info.field_names, info.field_types, 0..) |name, field_type, index| {
-                    if (comptime field_type == []const u8) {
-                        if (index < filled) self.gpa.free(@field(tokens, name));
-                    }
-                }
+            inline for (info.field_names, info.field_types) |name, field_type| {
+                const value = @field(borrowed, name);
+                @field(owned, name) = if (comptime field_type == []const u8)
+                    try self.gpa.dupe(u8, value)
+                else
+                    value;
             }
-            inline for (info.field_names, info.field_types, 0..) |name, field_type, index| {
-                if (comptime field_type == []const u8) {
-                    @field(tokens, name) = try self.gpa.dupe(u8, @field(tokens, name));
-                }
-                filled = index + 1;
-            }
-            return tokens;
+            return owned;
         }
 
         fn expired(self: *const Self, expires_ms: i64) bool {
