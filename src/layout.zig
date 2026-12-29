@@ -12,17 +12,12 @@ const id_status = id_page - 2;
 const id_work = id_page - 3;
 const status_rows = 1;
 
-pub const Scene = union(enum) {
-    conversation: Conversation,
-    page: *const ui.Page,
-
-    const Conversation = struct {
-        window_pages: usize,
-        repaint: bool = false,
-        transcript: *Transcript,
-        tail: Tail,
-        status: *const ui.status.Info,
-    };
+pub const Conversation = struct {
+    window_pages: usize,
+    repaint: bool = false,
+    transcript: *Transcript,
+    tail: Tail,
+    status: *const ui.status.Info,
 };
 
 pub const Tail = union(enum) {
@@ -185,20 +180,8 @@ pub fn editorRows(options: struct { viewport_rows: usize, extra_rows: usize = 0 
     return @max(@min(available, ui.paint.frame_edge_rows + 1), available -| reserved);
 }
 
-pub fn project(
-    gpa: std.mem.Allocator,
-    view: *terminal.View,
-    size: terminal.View.Size,
-    scene: *const Scene,
-) !void {
+pub fn projectPage(view: *terminal.View, size: terminal.View.Size, page: *const ui.Page) !void {
     std.debug.assert(size.columns > 0 and size.rows > 0);
-    switch (scene.*) {
-        .conversation => try projectConversation(gpa, view, size, &scene.conversation),
-        .page => |page| try projectPage(view, size, page),
-    }
-}
-
-fn projectPage(view: *terminal.View, size: terminal.View.Size, page: *const ui.Page) !void {
     const sink = try view.beginFrame(.{ .columns = size.columns, .rows = size.rows }, 1);
     const placement: ui.paint.Placement = .{
         .sink = sink,
@@ -211,12 +194,13 @@ fn projectPage(view: *terminal.View, size: terminal.View.Size, page: *const ui.P
     try view.render();
 }
 
-fn projectConversation(
+pub fn projectConversation(
     gpa: std.mem.Allocator,
     view: *terminal.View,
     size: terminal.View.Size,
-    scene: *const Scene.Conversation,
+    scene: *const Conversation,
 ) !void {
+    std.debug.assert(size.columns > 0 and size.rows > 0);
     std.debug.assert(scene.window_pages >= application.Settings.window_pages_min);
     std.debug.assert(scene.window_pages <= application.Settings.window_pages_max);
     const blocks = scene.transcript.block_list.items;
@@ -282,7 +266,7 @@ fn projectPrefix(
     gpa: std.mem.Allocator,
     view: *terminal.View,
     size: terminal.View.Size,
-    scene: *const Scene.Conversation,
+    scene: *const Conversation,
     clip: struct { start: usize, skip: usize },
 ) !void {
     const first = scene.transcript.firstChange(view.resetEpoch()) orelse return;
@@ -311,7 +295,7 @@ fn projectPrefix(
     try view.endPrefix(if (clip.start >= count) .{ .tail = id_work } else .adjacent);
 }
 
-fn stampSlot(scene: *const Scene.Conversation, index: usize, epoch: u64) void {
+fn stampSlot(scene: *const Conversation, index: usize, epoch: u64) void {
     const blocks = scene.transcript.block_list.items;
     if (index < blocks.len) return blocks[index].stampEpoch(epoch);
     const work = workAt(&scene.tail, index - blocks.len) orelse return;
@@ -334,7 +318,7 @@ fn tailCount(tail: *const Tail) usize {
 }
 
 fn slotAt(
-    scene: *const Scene.Conversation,
+    scene: *const Conversation,
     options: struct { index: usize, columns: usize },
 ) Slot {
     const index = options.index;
@@ -438,11 +422,11 @@ const test_status: ui.status.Info = .{
     .credits = null,
 };
 
-fn projected(gpa: std.mem.Allocator, size: terminal.View.Size, scene: *const Scene) ![]u8 {
+fn projected(gpa: std.mem.Allocator, size: terminal.View.Size, scene: *const Conversation) ![]u8 {
     var screen: ui.testing.Rig = undefined;
     screen.init(gpa);
     defer screen.deinit();
-    try project(gpa, &screen.view, size, scene);
+    try projectConversation(gpa, &screen.view, size, scene);
     return gpa.dupe(u8, screen.out.written());
 }
 
@@ -486,17 +470,17 @@ const Rig = struct {
         }
     }
 
-    fn prompt(self: *Rig, options: *const PromptOptions) Scene {
-        return .{ .conversation = .{
+    fn prompt(self: *Rig, options: *const PromptOptions) Conversation {
+        return .{
             .window_pages = options.window_pages,
             .transcript = &self.transcript,
             .tail = .{ .prompt = .{ .caption = options.caption, .editor = &self.editor } },
             .status = &test_status,
-        } };
+        };
     }
 
-    fn turn(self: *Rig, options: *const TurnOptions) Scene {
-        return .{ .conversation = .{
+    fn turn(self: *Rig, options: *const TurnOptions) Conversation {
+        return .{
             .window_pages = options.window_pages,
             .transcript = &self.transcript,
             .tail = .{ .turn = .{
@@ -506,7 +490,7 @@ const Rig = struct {
                 .editor = &self.editor,
             } },
             .status = &test_status,
-        } };
+        };
     }
 };
 
@@ -562,7 +546,7 @@ test "the prompt and turn tails show the editor caption above the editor" {
         .severity = .failure,
     } });
 
-    const scenes = [_][2]Scene{
+    const scenes = [_][2]Conversation{
         .{ rig.prompt(&.{ .caption = editor_caption }), rig.prompt(&.{}) },
         .{ rig.turn(&.{ .caption = editor_caption }), rig.turn(&.{}) },
     };
@@ -600,7 +584,7 @@ test "a narrow editor caption keeps every row inside the window in both tails" {
     var rig: Rig = .init();
     defer rig.deinit();
 
-    const scenes = [_]Scene{
+    const scenes = [_]Conversation{
         rig.prompt(&.{ .caption = editor_caption }),
         rig.turn(&.{ .caption = editor_caption }),
     };
@@ -655,21 +639,21 @@ test "a repeated projection composes the rows of the first one" {
     defer screen.deinit();
     const size: terminal.View.Size = .{ .columns = 40, .rows = 24 };
 
-    try project(gpa, &screen.view, size, &scene);
+    try projectConversation(gpa, &screen.view, size, &scene);
     const composed = screen.out.written().len;
     for (rig.transcript.block_list.items) |*block| {
         try std.testing.expectEqual(size.columns, block.cache.columns);
         try std.testing.expect(block.cache.lines.count() > 0);
     }
 
-    try project(gpa, &screen.view, size, &scene);
+    try projectConversation(gpa, &screen.view, size, &scene);
     const replayed = screen.out.written()[composed..];
     try ui.testing.expectHides(replayed, &.{"useryy"});
     try ui.testing.expectHides(replayed, &.{"replyzz"});
 
     const streamed = screen.out.written().len;
     try rig.transcript.block_list.items[1].appendText(gpa, "\n\ngrownxx");
-    try project(gpa, &screen.view, size, &scene);
+    try projectConversation(gpa, &screen.view, size, &scene);
     const grown = screen.out.written()[streamed..];
     try ui.testing.expectShows(grown, &.{"grownxx"});
     try ui.testing.expectHides(grown, &.{"useryy"});
@@ -741,9 +725,9 @@ const StreamRig = struct {
 
     fn paint(self: *StreamRig, repaint: bool) !void {
         var scene = self.rig.prompt(&.{ .window_pages = 1 });
-        scene.conversation.repaint = repaint;
+        scene.repaint = repaint;
         self.screen.out.clearRetainingCapacity();
-        try project(std.testing.allocator, &self.screen.view, self.size, &scene);
+        try projectConversation(std.testing.allocator, &self.screen.view, self.size, &scene);
         try self.emulator.feed(self.screen.out.written());
     }
 
@@ -842,14 +826,14 @@ test "hidden thinking keeps the work row aligned after a full repaint" {
     var screen: ui.testing.Rig = undefined;
     screen.init(gpa);
     defer screen.deinit();
-    scene.conversation.repaint = true;
-    try project(gpa, &screen.view, size, &scene);
-    scene.conversation.repaint = false;
+    scene.repaint = true;
+    try projectConversation(gpa, &screen.view, size, &scene);
+    scene.repaint = false;
     const painted = screen.out.written().len;
-    try project(gpa, &screen.view, size, &scene);
+    try projectConversation(gpa, &screen.view, size, &scene);
     try std.testing.expect(!resetSince(screen.out.written(), painted));
     try rig.transcript.block_list.lastPtr().?.appendText(gpa, " more");
-    try project(gpa, &screen.view, size, &scene);
+    try projectConversation(gpa, &screen.view, size, &scene);
     try std.testing.expect(!resetSince(screen.out.written(), painted));
 }
 
@@ -919,28 +903,28 @@ test "a block rewrite above the window repaints the complete transcript" {
     screen.init(gpa);
     defer screen.deinit();
     const scene = rig.prompt(&.{ .window_pages = application.Settings.window_pages_min });
-    try project(gpa, &screen.view, size, &scene);
+    try projectConversation(gpa, &screen.view, size, &scene);
     try ui.testing.expectShows(screen.out.written(), &.{"waiting"});
 
     try rig.addModels(1, 7);
     const slid = rig.prompt(&.{ .window_pages = application.Settings.window_pages_min });
     var painted = screen.out.written().len;
-    try project(gpa, &screen.view, size, &slid);
+    try projectConversation(gpa, &screen.view, size, &slid);
     try ui.testing.expectShows(screen.out.written()[painted..], &.{"block6"});
     try ui.testing.expectHides(screen.out.written()[painted..], &.{"block0"});
     try std.testing.expect(!resetSince(screen.out.written(), painted));
 
     try rig.replace(0, &.{ .event = .{ .text = "changed above" } });
     painted = screen.out.written().len;
-    try project(gpa, &screen.view, size, &slid);
+    try projectConversation(gpa, &screen.view, size, &slid);
     try std.testing.expect(resetSince(screen.out.written(), painted));
     painted = screen.out.written().len;
-    try project(gpa, &screen.view, size, &slid);
+    try projectConversation(gpa, &screen.view, size, &slid);
     try std.testing.expect(!resetSince(screen.out.written(), painted));
 
     try rig.replace(0, &.{ .event = .{ .text = "changed again" } });
     painted = screen.out.written().len;
-    try project(gpa, &screen.view, size, &slid);
+    try projectConversation(gpa, &screen.view, size, &slid);
     try std.testing.expect(resetSince(screen.out.written(), painted));
     try ui.testing.expectShows(screen.out.written()[painted..], &.{ "changed again", "block0" });
 
@@ -948,11 +932,11 @@ test "a block rewrite above the window repaints the complete transcript" {
     defer reply.deinit(gpa);
     try rig.add(&.{ .model = reply.items });
     const streaming = rig.prompt(&.{ .window_pages = application.Settings.window_pages_min });
-    try project(gpa, &screen.view, size, &streaming);
+    try projectConversation(gpa, &screen.view, size, &streaming);
     for (0..4) |_| {
         try rig.transcript.block_list.lastPtr().?.appendText(gpa, "\nmore");
         painted = screen.out.written().len;
-        try project(gpa, &screen.view, size, &streaming);
+        try projectConversation(gpa, &screen.view, size, &streaming);
         try ui.testing.expectShows(screen.out.written()[painted..], &.{"more"});
         try std.testing.expect(!resetSince(screen.out.written(), painted));
     }
@@ -968,11 +952,11 @@ test "a block rewrite above the window repaints the complete transcript" {
         try fresh_rig.add(&.{ .model = text });
     }
     const hidden = fresh_rig.prompt(&.{ .window_pages = application.Settings.window_pages_min });
-    try project(gpa, &fresh_screen.view, size, &hidden);
+    try projectConversation(gpa, &fresh_screen.view, size, &hidden);
     try ui.testing.expectHides(fresh_screen.out.written(), &.{"unseen"});
     try fresh_rig.replace(0, &.{ .event = .{ .text = "changed unseen" } });
     painted = fresh_screen.out.written().len;
-    try project(gpa, &fresh_screen.view, size, &hidden);
+    try projectConversation(gpa, &fresh_screen.view, size, &hidden);
     try std.testing.expect(!resetSince(fresh_screen.out.written(), painted));
 }
 
@@ -995,7 +979,7 @@ test "a work row rewrite above the window repaints the complete transcript" {
         defer screen.deinit();
         const size: terminal.View.Size = .{ .columns = 40, .rows = case.rows };
         track = .{ .epoch = screen.view.resetEpoch() };
-        try project(gpa, &screen.view, size, &scene);
+        try projectConversation(gpa, &screen.view, size, &scene);
         try std.testing.expectEqual(
             case.above,
             std.mem.find(u8, screen.out.written(), "workbox") == null,
@@ -1003,18 +987,18 @@ test "a work row rewrite above the window repaints the complete transcript" {
 
         track.changed = true;
         var painted = screen.out.written().len;
-        try project(gpa, &screen.view, size, &scene);
+        try projectConversation(gpa, &screen.view, size, &scene);
         try std.testing.expectEqual(case.above, resetSince(screen.out.written(), painted));
         track.changed = false;
         for (0..3) |_| {
             painted = screen.out.written().len;
-            try project(gpa, &screen.view, size, &scene);
+            try projectConversation(gpa, &screen.view, size, &scene);
             try std.testing.expect(!resetSince(screen.out.written(), painted));
         }
 
         track = .{ .changed = true };
         painted = screen.out.written().len;
-        try project(gpa, &screen.view, size, &scene);
+        try projectConversation(gpa, &screen.view, size, &scene);
         try std.testing.expect(!resetSince(screen.out.written(), painted));
     }
 }

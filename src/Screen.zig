@@ -586,9 +586,7 @@ pub fn paint(
     switch (self.widget) {
         .page => |*page| {
             page.reflow(size);
-            const scene: layout.Scene = .{ .page = page };
-            try layout.project(self.gpa, &self.page_view, size, &scene);
-            return;
+            return layout.projectPage(&self.page_view, size, page);
         },
         .prompt, .turn, .picking => {},
     }
@@ -641,14 +639,13 @@ pub fn paint(
         },
         .page => unreachable,
     };
-    const scene: layout.Scene = .{ .conversation = .{
+    try layout.projectConversation(self.gpa, &self.view, size, &.{
         .window_pages = self.window_pages,
         .repaint = self.repaint_transcript,
         .transcript = &self.transcript,
         .tail = tail,
         .status = &status,
-    } };
-    try layout.project(self.gpa, &self.view, size, &scene);
+    });
     self.repaint_transcript = false;
 }
 
