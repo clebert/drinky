@@ -19,7 +19,7 @@ const Current = struct {
 
 const Lease = struct {
     client: *accounts.Client,
-    setups: usize,
+    references: usize,
 };
 
 pub fn init(gpa: std.mem.Allocator) Clients {
@@ -45,14 +45,15 @@ pub fn select(
     const client = try self.gpa.create(accounts.Client);
     errdefer self.gpa.destroy(client);
     try registry.open(client, account);
-    self.leases.appendAssumeCapacity(.{ .client = client, .setups = 0 });
+    self.leases.appendAssumeCapacity(.{ .client = client, .references = 1 });
     self.current = .{ .client = client, .account = account };
 }
 
 pub fn close(self: *Clients) void {
+    const maybe_current = self.current;
     self.current = null;
     self.configured = null;
-    self.sweep();
+    if (maybe_current) |current| self.release(current.client.provider());
 }
 
 pub fn addSetup(self: *Clients, choice: *const Choice) void {
@@ -60,31 +61,20 @@ pub fn addSetup(self: *Clients, choice: *const Choice) void {
     self.configured = choice.*;
     for (self.leases.items) |*lease| {
         if (lease.client != current.client) continue;
-        lease.setups += 1;
+        lease.references += 1;
         return;
     }
     unreachable;
 }
 
 pub fn release(self: *Clients, provider: core.Provider) void {
-    for (self.leases.items) |*lease| {
+    for (self.leases.items, 0..) |*lease, index| {
         if (lease.client.provider().ptr != provider.ptr) continue;
-        lease.setups -= 1;
-        break;
-    } else unreachable;
-    self.sweep();
-}
-
-fn sweep(self: *Clients) void {
-    const current_client = if (self.current) |current| current.client else null;
-    var index = self.leases.items.len;
-    while (index > 0) {
-        index -= 1;
-        const lease = self.leases.items[index];
-        if (lease.setups > 0 or lease.client == current_client) continue;
-        self.destroy(lease.client);
-        _ = self.leases.swapRemove(index);
+        lease.references -= 1;
+        if (lease.references == 0) self.destroy(self.leases.swapRemove(index).client);
+        return;
     }
+    unreachable;
 }
 
 fn destroy(self: *Clients, client: *accounts.Client) void {
