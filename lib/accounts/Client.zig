@@ -251,29 +251,16 @@ fn usage(self: *Client, route: *const Route) core.Provider.Error!?core.Provider.
         .bearer = token.value,
     }))) orelse return null;
     defer self.gpa.free(body);
-    return switch (self.account.usage) {
-        .xai_billing => try quotaEvent(xai.quota.parse(
-            self.gpa,
-            body,
-            std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
-        )),
-        .openrouter_credits => try creditsEvent(openrouter.credits.parse(self.gpa, body)),
-        .deepseek_balance => try creditsEvent(deepseek.balance.parse(self.gpa, body)),
+    const credits = switch (self.account.usage) {
+        .xai_billing => {
+            const now_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            const quota = (try xai.quota.parse(self.gpa, body, now_ms)) orelse return null;
+            return .{ .quota = quota };
+        },
+        .openrouter_credits => try openrouter.credits.parse(self.gpa, body),
+        .deepseek_balance => try deepseek.balance.parse(self.gpa, body),
         .none, .head => unreachable,
-    };
-}
-
-fn quotaEvent(
-    parsed: error{OutOfMemory}!?core.Provider.Quota,
-) error{OutOfMemory}!?core.Provider.Event {
-    const quota = try parsed orelse return null;
-    return .{ .quota = quota };
-}
-
-fn creditsEvent(
-    parsed: error{OutOfMemory}!?core.Provider.Credits,
-) error{OutOfMemory}!?core.Provider.Event {
-    const credits = try parsed orelse return null;
+    } orelse return null;
     return .{ .credits = credits };
 }
 
