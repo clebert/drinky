@@ -199,10 +199,6 @@ pub fn endMessage(self: *Transcript) void {
     self.held.clearRetainingCapacity();
 }
 
-pub fn truncate(self: *Transcript, count: usize) void {
-    self.remove(.{ .start = count, .end = self.list.items.len });
-}
-
 pub fn remove(self: *Transcript, range: Range) void {
     std.debug.assert(range.start <= range.end);
     std.debug.assert(range.end <= self.list.items.len);
@@ -409,14 +405,14 @@ test "endMessage and beginRun force the next delta into a new block" {
     try std.testing.expectEqualStrings("c", textAt(&transcript, 2));
 }
 
-test "truncate removes optimistic tail blocks" {
+test "remove drops the last user message and keeps the first" {
     const gpa = std.testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     try transcript.append(&.{ .user = "keep" }, .{});
     try transcript.append(&.{ .user = "rollback" }, .{});
-    transcript.truncate(1);
+    transcript.remove(.{ .start = 1, .end = 2 });
     try std.testing.expectEqual(@as(usize, 1), transcript.entries().len);
     try std.testing.expectEqualStrings("keep", textAt(&transcript, 0));
 }
