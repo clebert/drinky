@@ -205,52 +205,39 @@ const Discovery = struct {
         defer dir.close(self.io);
 
         var iterator = dir.iterateAssumeFirstIteration();
-        var agents_present = false;
         var claude_present = false;
         var agent_present = false;
-        var scan_complete = false;
         for (0..directory_entries_max + 1) |attempt| {
             const maybe_entry = iterator.next(self.io) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                else => {
-                    try self.result.report(&.{ .scan_stopped = .{
-                        .path = options.directory,
-                        .cause = @errorName(err),
-                    } });
-                    break;
-                },
+                else => return self.result.report(&.{ .scan_stopped = .{
+                    .path = options.directory,
+                    .cause = @errorName(err),
+                } }),
             };
-            const entry = maybe_entry orelse {
-                scan_complete = true;
-                break;
-            };
+            const entry = maybe_entry orelse break;
             if (attempt == directory_entries_max) {
-                try self.result.report(&.{ .scan_capped = .{
+                return self.result.report(&.{ .scan_capped = .{
                     .path = options.directory,
                     .limit = directory_entries_max,
                 } });
-                break;
             }
             if (std.mem.eql(u8, entry.name, "AGENTS.md")) {
-                agents_present = true;
-                scan_complete = true;
-                break;
+                const path = try std.Io.Dir.path.join(
+                    self.gpa,
+                    &.{ options.directory, entry.name },
+                );
+                defer self.gpa.free(path);
+                return self.loadCandidate(&.{
+                    .source_path = path,
+                    .source_boundary = options.source_boundary,
+                    .link_boundary = options.link_boundary,
+                });
             }
             if (std.mem.eql(u8, entry.name, "CLAUDE.md")) claude_present = true;
             if (std.mem.eql(u8, entry.name, "AGENT.md")) agent_present = true;
         }
 
-        if (agents_present) {
-            const path = try std.Io.Dir.path.join(self.gpa, &.{ options.directory, "AGENTS.md" });
-            defer self.gpa.free(path);
-            try self.loadCandidate(&.{
-                .source_path = path,
-                .source_boundary = options.source_boundary,
-                .link_boundary = options.link_boundary,
-            });
-            return;
-        }
-        if (!scan_complete) return;
         if (claude_present) {
             const path = try std.Io.Dir.path.join(self.gpa, &.{ options.directory, "CLAUDE.md" });
             defer self.gpa.free(path);
