@@ -95,10 +95,9 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
     else if (output.hasFailure())
         .failed
     else if (partial(output)) .partial else .complete;
-    const name = try parts.gpa.dupe(u8, options.name);
-    defer parts.gpa.free(name);
-    const shown_name = format.singleLine(name);
-    try parts.writer.print("Tool: {s} ({s})", .{ shown_name, @tagName(state) });
+    try parts.writer.writeAll("Tool: ");
+    try format.writeSingleLine(parts.writer, options.name);
+    try parts.writer.print(" ({s})", .{@tagName(state)});
     const identity: ui.paint.Metadata.Identity = .{
         .end = parts.writer.buffered().len,
         .role = switch (state) {
