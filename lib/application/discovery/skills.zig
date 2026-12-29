@@ -432,7 +432,6 @@ test "without a Git root the project scan covers only the working directory" {
 
 test "a skill file above the window of one read call is skipped" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
     var tree: testing.Tree = try .init();
     defer tree.deinit();
 
@@ -454,21 +453,23 @@ test "a skill file above the window of one read call is skipped" {
     while (tools.format.lines(edge.written()) < tools.read.lines_max)
         try edge.writer.writeAll("body\n");
     try tree.write("user/edge/SKILL.md", edge.written());
-    try tree.directory("work");
 
-    const user_root = try tree.path("user");
-    const project_start = try tree.path("work");
-    var registry = try discover(gpa, io, &.{
-        .user_root = user_root,
-        .project_start = project_start,
-        .project_root = null,
-    });
+    var registry = try discoverUserSkills(&tree);
     defer registry.deinit();
 
     try std.testing.expect(registry.get("wide") == null);
     try std.testing.expect(registry.get("tall") == null);
     try std.testing.expect(registry.get("edge") != null);
     try expectProblems(&registry, &.{ .too_long, .too_large });
+}
+
+fn discoverUserSkills(tree: *testing.Tree) !Registry {
+    try tree.directory("work");
+    return discover(std.testing.allocator, std.testing.io, &.{
+        .user_root = try tree.path("user"),
+        .project_start = try tree.path("work"),
+        .project_root = null,
+    });
 }
 
 fn expectProblems(
@@ -502,15 +503,8 @@ test "a skill that loads reports its fallbacks, and a skipped skill reports its 
         core.text.repeat("x", description_codepoints_max + 1) ++ "\n---\nbody\n");
     try tree.write("user/Bad Name/SKILL.md", "---\n" ++
         "description: a directory name that is not a valid skill name\n---\nbody\n");
-    try tree.directory("work");
 
-    const user_root = try tree.path("user");
-    const project_start = try tree.path("work");
-    var registry = try discover(gpa, io, &.{
-        .user_root = user_root,
-        .project_start = project_start,
-        .project_root = null,
-    });
+    var registry = try discoverUserSkills(&tree);
     defer registry.deinit();
 
     try std.testing.expect(registry.get("fallback") != null);
@@ -537,21 +531,12 @@ test "a skill that loads reports its fallbacks, and a skipped skill reports its 
 }
 
 test "an inline metadata value hides no skill from a run and reports the ignored metadata" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
     var tree: testing.Tree = try .init();
     defer tree.deinit();
     try tree.write("user/inline/SKILL.md", "---\nname: inline\ndescription: an inline map\n" ++
         "metadata: {drinky-run: hidden}\n---\nbody\n");
-    try tree.directory("work");
 
-    const user_root = try tree.path("user");
-    const project_start = try tree.path("work");
-    var registry = try discover(gpa, io, &.{
-        .user_root = user_root,
-        .project_start = project_start,
-        .project_root = null,
-    });
+    var registry = try discoverUserSkills(&tree);
     defer registry.deinit();
 
     try std.testing.expect(registry.get("inline").?.advertised(.run));
@@ -568,15 +553,8 @@ test "explicit invocation loads the full file and appends arguments" {
     defer tree.deinit();
     const source = "---\nname: invoke\ndescription: invocation test\n---\n# Instructions\nDo it.\n";
     try tree.write("user/invoke/SKILL.md", source);
-    try tree.directory("work");
 
-    const user_root = try tree.path("user");
-    const project_start = try tree.path("work");
-    var registry = try discover(gpa, io, &.{
-        .user_root = user_root,
-        .project_start = project_start,
-        .project_root = null,
-    });
+    var registry = try discoverUserSkills(&tree);
     defer registry.deinit();
 
     const skill = registry.get("invoke").?;
@@ -590,16 +568,11 @@ test "explicit invocation loads the full file and appends arguments" {
 
 test "an explicit invocation stops at the time limit when the skill file never opens" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
     var tree: testing.Tree = try .init();
     defer tree.deinit();
     try tree.skill("user/invoke", &.{ .name = "invoke", .description = "invocation test" });
-    try tree.directory("work");
-    var registry = try discover(gpa, io, &.{
-        .user_root = try tree.path("user"),
-        .project_start = try tree.path("work"),
-        .project_root = null,
-    });
+
+    var registry = try discoverUserSkills(&tree);
     defer registry.deinit();
     var stall: tools.testing.StallIo = undefined;
     stall.init(gpa, .{ .open_file = "SKILL.md" });
@@ -613,26 +586,18 @@ test "an explicit invocation stops at the time limit when the skill file never o
 }
 
 test "discovery follows directory symlinks once and skips cycles" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
     var tree: testing.Tree = try .init();
     defer tree.deinit();
 
     try tree.skill("external/pdf-tools", &.{ .name = "pdf-tools", .description = "linked skill" });
     try tree.directory("user");
-    try tree.directory("work");
 
     const external = try tree.path("external/pdf-tools");
     const user_root = try tree.path("user");
     try tree.link(external, "user/pdf-tools", .{});
     try tree.link(user_root, "user/loop", .{});
 
-    const project_start = try tree.path("work");
-    var registry = try discover(gpa, io, &.{
-        .user_root = user_root,
-        .project_start = project_start,
-        .project_root = null,
-    });
+    var registry = try discoverUserSkills(&tree);
     defer registry.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), registry.items().len);
