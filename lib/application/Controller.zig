@@ -873,11 +873,13 @@ fn applyStartupChoice(
         return true;
     }
     if (!self.account_registry.isAuthenticated(account)) return false;
-    self.adopt(account);
     if (maybe_name) |name| {
-        if (self.account_registry.findModel(account, name)) |model|
+        if (self.account_registry.findModel(account, name)) |model| {
             self.choice.selectModel(account, &model);
+            return true;
+        }
     }
+    self.adopt(account);
     return true;
 }
 
