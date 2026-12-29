@@ -134,29 +134,21 @@ fn writeRequest(
 ) !void {
     var id_buffer: [32]u8 = undefined;
     const id = try std.mem.print(&id_buffer, "drinky:{d}", .{sequence_number});
-    switch (request) {
-        .report => |state| try std.json.Stringify.value(.{
-            .id = id,
-            .method = "pane.report_agent",
-            .params = .{
-                .pane_id = endpoint.pane_id,
-                .source = source,
-                .agent = agent_label,
-                .state = state,
-                .seq = sequence_number,
-            },
-        }, .{}, writer),
-        .release => try std.json.Stringify.value(.{
-            .id = id,
-            .method = "pane.release_agent",
-            .params = .{
-                .pane_id = endpoint.pane_id,
-                .source = source,
-                .agent = agent_label,
-                .seq = sequence_number,
-            },
-        }, .{}, writer),
-    }
+    const method: []const u8, const maybe_state: ?State = switch (request) {
+        .report => |state| .{ "pane.report_agent", state },
+        .release => .{ "pane.release_agent", null },
+    };
+    try std.json.Stringify.value(.{
+        .id = id,
+        .method = method,
+        .params = .{
+            .pane_id = endpoint.pane_id,
+            .source = source,
+            .agent = agent_label,
+            .state = maybe_state,
+            .seq = sequence_number,
+        },
+    }, .{ .emit_null_optional_fields = false }, writer);
     try writer.writeByte('\n');
 }
 
