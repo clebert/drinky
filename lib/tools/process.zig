@@ -143,13 +143,11 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
     const io = context.host.io;
     var arena: std.heap.ArenaAllocator = .init(context.gpa);
     defer arena.deinit();
-    const program = try arena.allocator().dupeSentinel(?[*:0]const u8, options.program, null);
-    var argv: [*:null]const ?[*:0]const u8 = program.ptr;
-    if (context.host.sandbox) |sandbox| {
-        if (!Sandbox.inherited()) {
-            argv = (try sandbox.argv(arena.allocator(), io, program, options.run_id)).ptr;
-        }
-    }
+    const sandbox = context.host.sandbox;
+    const argv = if (sandbox != null and !Sandbox.inherited())
+        try sandbox.?.argv(arena.allocator(), io, options.program, options.run_id)
+    else
+        try arena.allocator().dupeSentinel(?[*:0]const u8, options.program, null);
     const path = context.host.environ.getPosix("PATH") orelse std.Io.Threaded.default_PATH;
 
     const error_files = try pipe();
@@ -166,7 +164,7 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
         const pid = try fork(&.{
             .start = start,
             .files = options.files,
-            .argv = argv,
+            .argv = argv.ptr,
             .environ = options.environ,
             .error_handle = error_files[1].handle,
             .path = path,
