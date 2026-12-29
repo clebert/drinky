@@ -546,8 +546,8 @@ fn encodeList(gpa: std.mem.Allocator, models: []const Model) ![]Encoded {
 
 fn encode(gpa: std.mem.Allocator, model: *const Model) !Encoded {
     return .{
-        .name = try gpa.dupe(u8, model.name()),
-        .served_as = if (model.servedName()) |alias| try gpa.dupe(u8, alias) else null,
+        .name = model.name(),
+        .served_as = model.servedName(),
         .context_window = model.context_window,
         .tokens_max = model.tokens_max,
         .thinking = @tagName(model.thinking),
@@ -559,7 +559,7 @@ fn encode(gpa: std.mem.Allocator, model: *const Model) !Encoded {
 fn encodeEntry(gpa: std.mem.Allocator, entry: *const Metadata.Entry) !EncodedEntry {
     const model = &entry.model;
     return .{
-        .name = try gpa.dupe(u8, model.name()),
+        .name = model.name(),
         .type = @tagName(entry.kind),
         .tools = entry.tools,
         .protocols = try joinTags(gpa, Metadata.Protocol, entry.protocols),
