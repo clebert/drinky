@@ -273,9 +273,9 @@ fn atomStartingAt(self: *const Editor, offset: usize) ?Draft.Atom {
     return null;
 }
 
-fn atomEndingAt(self: *const Editor, offset: usize) ?Draft.Atom {
-    for (self.draft.atoms.items) |atom| if (atom.end == offset) return atom;
-    return null;
+fn previousEditBoundary(self: *const Editor) usize {
+    for (self.draft.atoms.items) |atom| if (atom.end == self.caret) return atom.start;
+    return terminal.width.boundaryBefore(self.visible(), self.caret);
 }
 
 fn atomIndexAfter(atoms: []const Draft.Atom, offset: usize) usize {
@@ -286,22 +286,13 @@ fn atomIndexAfter(atoms: []const Draft.Atom, offset: usize) usize {
 
 pub fn backspace(self: *Editor) void {
     if (self.caret == 0) return;
-    if (self.atomEndingAt(self.caret)) |atom| {
-        self.splice(&.{ .from = atom.start, .to = atom.end }) catch unreachable;
-        return;
-    }
-    const previous = terminal.width.boundaryBefore(self.draft.visible.items, self.caret);
-    self.splice(&.{ .from = previous, .to = self.caret }) catch unreachable;
+    self.splice(&.{ .from = self.previousEditBoundary(), .to = self.caret }) catch unreachable;
 }
 
 pub fn moveLeft(self: *Editor) void {
     self.goal_column = null;
     if (self.caret == 0) return;
-    if (self.atomEndingAt(self.caret)) |atom| {
-        self.caret = atom.start;
-        return;
-    }
-    self.caret = terminal.width.boundaryBefore(self.draft.visible.items, self.caret);
+    self.caret = self.previousEditBoundary();
 }
 
 pub fn moveRight(self: *Editor) void {
