@@ -890,6 +890,13 @@ const TestFlow = struct {
         }
     };
 
+    fn prepareHeldRefresh() void {
+        test_refresh = .hold;
+        test_refresh_count = 0;
+        test_refresh_entered = .unset;
+        test_refresh_release = .unset;
+    }
+
     fn refresh(
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -1531,10 +1538,7 @@ test "concurrent stores share a single refresh and let another account save its 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .hold;
-    test_refresh_count = 0;
-    test_refresh_entered = .unset;
-    test_refresh_release = .unset;
+    TestFlow.prepareHeldRefresh();
     var first = try signedInSubject(io, &tmp, &.{
         .access = old_token.value,
         .refresh = "spent",
@@ -1595,10 +1599,7 @@ test "a rotating grant waits for an unrelated writer but stops at the commit lim
         var subject = try testSubject(TestFlow, clock, &tmp, .{ .timeouts = null });
         defer subject.deinit();
         try std.testing.expect(try subject.load());
-        test_refresh = .hold;
-        test_refresh_count = 0;
-        test_refresh_entered = .unset;
-        test_refresh_release = .unset;
+        TestFlow.prepareHeldRefresh();
         var request = try clock.concurrent(WatchedIo.renew, .{ &watched, subject.credential() });
         defer _ = request.cancel(clock) catch {};
         defer watched.resume_wait.set(io);
@@ -1844,10 +1845,7 @@ test "a concurrent change of expiry cannot revive a grant that just rotated" {
         .expires_ms = 0,
     });
     defer subject.deinit();
-    test_refresh = .hold;
-    test_refresh_count = 0;
-    test_refresh_entered = .unset;
-    test_refresh_release = .unset;
+    TestFlow.prepareHeldRefresh();
     var request = try io.concurrent(renewOld, .{subject.credential()});
     defer _ = request.cancel(io) catch {};
     try test_refresh_entered.wait(io);
@@ -2577,10 +2575,7 @@ test "a token request waits for the refresh that another task runs and refreshes
     watched.init(gpa);
     defer watched.threaded.deinit();
     const io = watched.io();
-    test_refresh = .hold;
-    test_refresh_count = 0;
-    test_refresh_entered = .unset;
-    test_refresh_release = .unset;
+    TestFlow.prepareHeldRefresh();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var subject = try signedInSubject(io, &tmp, &.{
@@ -2608,10 +2603,7 @@ test "a cancel during a refresh releases the credential lock without a write" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .hold;
-    test_refresh_count = 0;
-    test_refresh_entered = .unset;
-    test_refresh_release = .unset;
+    TestFlow.prepareHeldRefresh();
     var subject = try signedInSubject(io, &tmp, &.{
         .access = "stale",
         .refresh = "old",
