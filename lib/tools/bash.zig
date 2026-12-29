@@ -372,16 +372,25 @@ fn render(
     stop: Stop,
     details: *const struct { elapsed_ms: i64, maybe_cut: ?Cut },
 ) !core.Tool.Output {
-    const failed = switch (stop) {
-        .completed => |term| switch (term) {
-            .exited => |code| code != 0,
-            else => true,
-        },
-        .timed_out, .stopped, .held_after_stop, .oversized => true,
-    };
     const lines = format.lines(text);
-    const window = if (details.maybe_cut) |cut| text[cut.omitted_index_last + 1 ..] else text;
+    var result: core.Tool.Output = .{};
+    result.measures.put(.duration_ms, @intCast(@max(details.elapsed_ms, 0)));
+    switch (stop) {
+        .completed => |term| switch (term) {
+            .exited => |code| {
+                result.measures.put(.exit_code, code);
+                if (code != 0) result.conditions.insert(.failed);
+            },
+            else => result.conditions.insert(.terminated),
+        },
+        .timed_out => result.conditions.insert(.timed_out),
+        .stopped, .held_after_stop => result.conditions.insert(.stopped),
+        .oversized => result.conditions.insert(.overflowed),
+    }
+    if (lines > 0) result.measures.put(.lines, lines);
+    if (details.maybe_cut != null) result.conditions.insert(.output_truncated);
 
+    const window = if (details.maybe_cut) |cut| text[cut.omitted_index_last + 1 ..] else text;
     var result_writer: std.Io.Writer.Allocating = .init(gpa);
     errdefer result_writer.deinit();
     if (details.maybe_cut) |cut| {
@@ -410,8 +419,7 @@ fn render(
         try result_writer.writer.writeAll("]\n");
     }
     try result_writer.writer.writeAll(window);
-    if (text.len == 0 and !failed) try result_writer.writer.writeAll("(No output)");
-    if (failed) {
+    if (result.hasFailure()) {
         if (result_writer.writer.buffered().len > 0) try result_writer.writer.writeAll("\n\n");
         switch (stop) {
             .completed => |term| switch (term) {
@@ -450,23 +458,10 @@ fn render(
                 .{ capture_bytes_max >> 20, processes_stopped },
             ),
         }
+    } else if (text.len == 0) {
+        try result_writer.writer.writeAll("(No output)");
     }
-    var result: core.Tool.Output = .{ .content = try result_writer.toOwnedSlice() };
-    result.measures.put(.duration_ms, @intCast(@max(details.elapsed_ms, 0)));
-    switch (stop) {
-        .completed => |term| switch (term) {
-            .exited => |code| {
-                result.measures.put(.exit_code, code);
-                if (code != 0) result.conditions.insert(.failed);
-            },
-            else => result.conditions.insert(.terminated),
-        },
-        .timed_out => result.conditions.insert(.timed_out),
-        .stopped, .held_after_stop => result.conditions.insert(.stopped),
-        .oversized => result.conditions.insert(.overflowed),
-    }
-    if (lines > 0) result.measures.put(.lines, lines);
-    if (details.maybe_cut != null) result.conditions.insert(.output_truncated);
+    result.content = try result_writer.toOwnedSlice();
     return result;
 }
 
