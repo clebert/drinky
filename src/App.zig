@@ -1260,17 +1260,14 @@ fn submitLine(self: *App, line: []const u8) !void {
 }
 fn submitDuringTurn(self: *App, line: []const u8) !void {
     const command_name = command.name(line) orelse return self.sendMessage(line);
-    const skills = self.controller.listSkills();
-    const exact = command.isExact(command_name) or command.skillName(command_name) != null;
-    if (exact) {
-        if (try command.check(self.gpa, line, skills)) |message|
-            return self.confirm(.message, message);
-    }
-    if (try command.checkDuringTurn(self.gpa, line, skills)) |message| {
-        if (!exact and message.severity == .warning)
-            return self.confirm(.message, message);
-        defer message.deinit(self.gpa);
-        return self.showMessage(&message);
+    if (try command.checkDuringTurn(self.gpa, line, self.controller.listSkills())) |issue| {
+        switch (issue.kind) {
+            .invalid => return self.confirm(.message, issue.message),
+            .unavailable, .help => {
+                defer issue.message.deinit(self.gpa);
+                return self.showMessage(&issue.message);
+            },
+        }
     }
     try self.runCommand(command.lookupDuringTurn(command_name).?, .line);
 }
