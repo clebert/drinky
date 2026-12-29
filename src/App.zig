@@ -5273,18 +5273,8 @@ test "a complete reply leaves done, a failure or a limit leaves error, and a can
 
 fn expectProgramStatuses(rig: *Rig, expected: []const []const u8) !void {
     const gpa = std.testing.allocator;
-    const output = try rig.device.outputBytes(gpa);
-    defer gpa.free(output);
-    var reports: std.ArrayList([]const u8) = .empty;
-    defer reports.deinit(gpa);
-    var rest = output;
-    while (std.mem.find(u8, rest, terminal.escape.program_status_set)) |start| {
-        const body = rest[start + terminal.escape.program_status_set.len ..];
-        const end = std.mem.find(u8, body, terminal.escape.string_end) orelse
-            return error.TestUnterminatedProgramStatus;
-        try reports.append(gpa, body[0..end]);
-        rest = body[end..];
-    }
+    var reports = try readReports(gpa, rig, .status);
+    defer releaseReports(gpa, &reports);
     try std.testing.expectEqualDeep(expected, reports.items);
 }
 
@@ -5293,23 +5283,38 @@ const test_owner: ResumeOwner = .{
     .executable = "/usr/local/bin/drinky",
 };
 
-fn resumeReports(gpa: std.mem.Allocator, rig: *Rig) !std.ArrayList([]u8) {
+fn resumeReports(gpa: std.mem.Allocator, rig: *Rig) !Reports {
+    return readReports(gpa, rig, .@"resume");
+}
+
+const Reports = struct { output: []const u8, items: []const []const u8 };
+
+fn readReports(
+    gpa: std.mem.Allocator,
+    rig: *Rig,
+    comptime kind: enum { status, @"resume" },
+) !Reports {
+    const prefix, const unterminated = switch (kind) {
+        .status => .{ terminal.escape.program_status_set, error.TestUnterminatedProgramStatus },
+        .@"resume" => .{ terminal.escape.program_resume_set, error.TestUnterminatedResumeReport },
+    };
     const output = try rig.device.outputBytes(gpa);
-    defer gpa.free(output);
-    var reports: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (reports.items) |report| gpa.free(report);
-        reports.deinit(gpa);
-    }
+    errdefer gpa.free(output);
+    var items: std.ArrayList([]const u8) = .empty;
+    errdefer items.deinit(gpa);
     var rest = output;
-    while (std.mem.find(u8, rest, terminal.escape.program_resume_set)) |start| {
-        const body = rest[start + terminal.escape.program_resume_set.len ..];
-        const end = std.mem.find(u8, body, terminal.escape.string_end) orelse
-            return error.TestUnterminatedResumeReport;
-        try reports.append(gpa, try gpa.dupe(u8, body[0..end]));
+    while (std.mem.find(u8, rest, prefix)) |start| {
+        const body = rest[start + prefix.len ..];
+        const end = std.mem.find(u8, body, terminal.escape.string_end) orelse return unterminated;
+        try items.append(gpa, body[0..end]);
         rest = body[end..];
     }
-    return reports;
+    return .{ .output = output, .items = try items.toOwnedSlice(gpa) };
+}
+
+fn releaseReports(gpa: std.mem.Allocator, reports: *Reports) void {
+    gpa.free(reports.items);
+    gpa.free(reports.output);
 }
 
 fn reportedArgument(gpa: std.mem.Allocator, report: []const u8, index: usize) ![]u8 {
@@ -5324,11 +5329,6 @@ fn reportedArgument(gpa: std.mem.Allocator, report: []const u8, index: usize) ![
     errdefer gpa.free(decoded);
     try decoder.decode(decoded, encoded);
     return decoded;
-}
-
-fn releaseReports(gpa: std.mem.Allocator, reports: *std.ArrayList([]u8)) void {
-    for (reports.items) |report| gpa.free(report);
-    reports.deinit(gpa);
 }
 
 test "/session shows the resume command for the current file or reports no file" {
@@ -5651,7 +5651,6 @@ test "a typed draft is due one second after the last key press" {
 }
 
 test "a refused quit reports a newly available resume path before the next input" {
-    const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     try rig.init(&.{
         .start = false,
@@ -5678,7 +5677,15 @@ test "a refused quit reports a newly available resume path before the next input
     rig.clock.vtable.dirRename = rename;
     try std.testing.expect(!rig.app.quitting);
     const path = rig.app.controller.resumeFile().?;
-    var reports = try resumeReports(gpa, &rig);
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        expectResumeAfterRefusedQuit,
+        .{ &rig, path },
+    );
+}
+
+fn expectResumeAfterRefusedQuit(gpa: std.mem.Allocator, rig: *Rig, path: []const u8) !void {
+    var reports = try resumeReports(gpa, rig);
     defer releaseReports(gpa, &reports);
     try std.testing.expectEqual(2, reports.items.len);
     try testing.expectContains(reports.items[0], ":clear=1:");
