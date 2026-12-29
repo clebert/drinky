@@ -3501,26 +3501,14 @@ test "Ctrl+C and Ctrl+D in a picker end its command with its notice" {
 const refusal_offer = "Enter: Send as a message";
 
 test "ambiguous prefixes keep the unknown command confirmation" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai", "sk-openai" }},
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-
-    try rig.keys("/s\r");
-    try rig.waitFor(&.{
-        .{ .status = refusal_offer ++ " · Drinky does not recognize the command /s." },
-        .{ .editor = "/s" },
-        .{ .absent = "Command · ↑/↓" },
-    });
-    try rig.keys("\r");
-    try rig.waitFor(&.{ .{ .rows = &.{ "/s", "done" } }, .{ .activity = false } });
-    try expectRequested(&rig, "\"text\":\"/s\"");
+    try expectCommandSentOnSecondEnter("/s");
 }
 
 test "a refused command line reaches the model on the next Enter" {
+    try expectCommandSentOnSecondEnter("/nope");
+}
+
+fn expectCommandSentOnSecondEnter(comptime line: []const u8) !void {
     var rig: Rig = undefined;
     try rig.init(&.{
         .keys = &.{.{ "openai", "sk-openai" }},
@@ -3529,14 +3517,15 @@ test "a refused command line reaches the model on the next Enter" {
     });
     defer rig.deinit();
 
-    try rig.keys("/nope\r");
+    try rig.keys(line ++ "\r");
     try rig.waitFor(&.{
-        .{ .status = refusal_offer ++ " · Drinky does not recognize the command" },
-        .{ .editor = "/nope" },
+        .{ .status = refusal_offer ++ " · Drinky does not recognize the command " ++ line ++ "." },
+        .{ .editor = line },
+        .{ .absent = "Command · ↑/↓" },
     });
     try rig.keys("\r");
-    try rig.waitFor(&.{ .{ .rows = &.{ "/nope", "done" } }, .{ .activity = false } });
-    try expectRequested(&rig, "\"text\":\"/nope\"");
+    try rig.waitFor(&.{ .{ .rows = &.{ line, "done" } }, .{ .activity = false } });
+    try expectRequested(&rig, "\"text\":\"" ++ line ++ "\"");
 }
 
 test "a dismissed command confirmation stays absent after a terminal snapshot" {
