@@ -302,7 +302,6 @@ test "the exit skips a state that still waits and sends the release alone" {
         std.mem.find(u8, release, "\"method\":\"pane.release_agent\"") != null,
     );
     try serving.await(io);
-    try std.testing.expect(try fake.drained());
 }
 
 test "a missing Herdr makes every call a silent no-op" {

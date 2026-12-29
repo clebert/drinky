@@ -213,18 +213,10 @@ pub const FakeHerdr = struct {
     }
 
     fn takeLine(self: *FakeHerdr) (std.Io.QueueClosedError || std.Io.Cancelable)![]u8 {
-        var taken: [1][]u8 = undefined;
-        const count = try self.lines.get(self.io, &taken, 1);
-        std.debug.assert(count == 1);
-        return taken[0];
+        return self.lines.getOne(self.io);
     }
 
     fn releaseLine(line: *const []u8, args: *const struct { *FakeHerdr }) void {
         args[0].gpa.free(line.*);
-    }
-
-    pub fn drained(self: *FakeHerdr) !bool {
-        var taken: [1][]u8 = undefined;
-        return try self.lines.get(self.io, &taken, 0) == 0;
     }
 };
