@@ -279,7 +279,10 @@ pub const Rig = struct {
         self.loopback = .{ .io = io };
         self.mail = .init(&self.mail_buffer);
         self.turn_end_release = options.turn_end_release;
-        errdefer self.closeMail();
+        errdefer {
+            self.mail.close(io);
+            self.drainMail();
+        }
         const working_directory = if (options.working_directory) |sub_path|
             try self.tree.path(sub_path)
         else
@@ -299,27 +302,26 @@ pub const Rig = struct {
         self.controller = try Controller.Handle.create(self.allocator, options.io, &self.created);
     }
     pub fn restart(self: *Rig, saving: @FieldType(Controller.Options, "saving")) !void {
-        self.mail.close(std.testing.io);
-        self.controller.destroy();
-        self.closeMail();
-        self.skip();
+        self.destroyController();
         self.mail = .init(&self.mail_buffer);
         self.created.saving = saving;
         const io = std.testing.io;
         self.controller = try Controller.Handle.create(self.allocator, io, &self.created);
     }
     pub fn deinit(self: *Rig) void {
-        self.mail.close(std.testing.io);
-        self.controller.destroy();
-        self.closeMail();
-        for (self.events.items[self.taken..]) |*event| event.deinit(std.testing.allocator);
+        self.destroyController();
         self.events.deinit(std.testing.allocator);
         self.transport.deinit();
         self.environment.deinit();
         self.tree.deinit();
     }
-    fn closeMail(self: *Rig) void {
+    fn destroyController(self: *Rig) void {
         self.mail.close(std.testing.io);
+        self.controller.destroy();
+        self.drainMail();
+        self.skip();
+    }
+    fn drainMail(self: *Rig) void {
         var buffer: [16]Controller.Mail = undefined;
         while (true) {
             const count = self.mail.get(std.testing.io, &buffer, 0) catch break;
