@@ -522,9 +522,13 @@ pub const Raw = struct {
     }
 
     pub fn render(self: *const Raw, placement: *const Placement) !void {
+        _ = try self.renderFrom(placement, placement.base);
+    }
+
+    fn renderFrom(self: *const Raw, placement: *const Placement, first_line: usize) !usize {
         var iterator = terminal.width.NativeRows.init(self.text, placement.columns);
         const sink = placement.sink;
-        var line = placement.base;
+        var line = first_line;
         while (iterator.next()) |row| : (line += 1) {
             if (!placement.begin(line)) continue;
             sink.nativeRow(row.continued);
@@ -552,6 +556,7 @@ pub const Raw = struct {
             }
             placement.end(line);
         }
+        return line;
     }
 };
 
@@ -636,7 +641,8 @@ pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void
             const input = body.input.?;
             if (source.offset == input.start)
                 try inputFenceRow(placement, &line, inputFence(input.kind));
-            try inputRawRow(placement, &line, source.text);
+            const raw: Raw = .{ .text = source.text, .role = .code };
+            line = try raw.renderFrom(placement, line);
             if (source.offset == last_input) try inputFenceRow(placement, &line, "```");
             continue;
         }
@@ -669,15 +675,6 @@ fn boxRow(placement: *const Placement, line: *usize, row: *const BoxRow) !void {
     try sink.spaces(placement.columns -| sink.columns_written);
     try attribute.apply(sink, .reset);
     placement.end(line.*);
-}
-
-fn inputRawRow(placement: *const Placement, line: *usize, text: []const u8) !void {
-    const raw: Raw = .{ .text = text, .role = .code };
-    const count = raw.rows(placement.columns);
-    var native = placement.*;
-    native.base = line.*;
-    try raw.render(&native);
-    line.* += count;
 }
 
 fn inputFenceRow(placement: *const Placement, line: *usize, text: []const u8) !void {
