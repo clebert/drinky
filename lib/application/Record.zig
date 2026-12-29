@@ -404,6 +404,15 @@ pub const Event = union(enum) {
 pub fn dupeData(gpa: std.mem.Allocator, value: anytype) error{OutOfMemory}!@TypeOf(value) {
     const T = @TypeOf(value);
     if (T == []const u8) return gpa.dupe(u8, value);
+    if (T == []const []const u8) {
+        const copies = try gpa.alloc([]const u8, value.len);
+        errdefer gpa.free(copies);
+        for (value, 0..) |text, index| {
+            errdefer for (copies[0..index]) |previous| gpa.free(previous);
+            copies[index] = try gpa.dupe(u8, text);
+        }
+        return copies;
+    }
     switch (@typeInfo(T)) {
         .optional => return if (value) |inner| try dupeData(gpa, inner) else null,
         .@"struct" => |info| {
@@ -432,6 +441,10 @@ pub fn dupeData(gpa: std.mem.Allocator, value: anytype) error{OutOfMemory}!@Type
 pub fn freeData(gpa: std.mem.Allocator, value: anytype) void {
     const T = @typeInfo(@TypeOf(value)).pointer.child;
     if (T == []const u8) return gpa.free(value.*);
+    if (T == []const []const u8) {
+        for (value.*) |text| gpa.free(text);
+        return gpa.free(value.*);
+    }
     switch (@typeInfo(T)) {
         .optional => if (value.*) |*inner| freeData(gpa, inner),
         .@"struct" => |info| inline for (info.field_names) |name| {

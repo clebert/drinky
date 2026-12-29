@@ -32,17 +32,7 @@ pub fn dupe(self: *const Snapshot, gpa: std.mem.Allocator) error{OutOfMemory}!Sn
     errdefer gpa.free(result.home_directory);
     result.draft = try gpa.dupe(u8, self.draft);
     errdefer gpa.free(result.draft);
-    const returned = try gpa.alloc([]const u8, self.returned.len);
-    var count: usize = 0;
-    errdefer {
-        for (returned[0..count]) |text| gpa.free(text);
-        gpa.free(returned);
-    }
-    for (self.returned, returned) |text, *copy| {
-        copy.* = try gpa.dupe(u8, text);
-        count += 1;
-    }
-    result.returned = returned;
+    result.returned = try Record.dupeData(gpa, self.returned);
     return result;
 }
 
@@ -53,8 +43,7 @@ pub fn deinit(self: *const Snapshot, gpa: std.mem.Allocator) void {
     gpa.free(self.working_directory);
     gpa.free(self.home_directory);
     gpa.free(self.draft);
-    for (self.returned) |text| gpa.free(text);
-    gpa.free(self.returned);
+    Record.freeData(gpa, &self.returned);
 }
 
 fn dupeRecords(gpa: std.mem.Allocator, records: []const Record) error{OutOfMemory}![]Record {

@@ -511,7 +511,9 @@ pub const Event = union(enum) {
                 };
             },
             .startup_refused => |*value| .{ .startup_refused = try value.dupe(gpa) },
-            .messages_returned => |texts| .{ .messages_returned = try dupeTexts(gpa, texts) },
+            .messages_returned => |texts| .{
+                .messages_returned = try Record.dupeData(gpa, texts),
+            },
             .statistics,
             .clear_conversation,
             .paste_replayed,
@@ -540,7 +542,7 @@ pub const Event = union(enum) {
                 gpa.free(value.answer);
             },
             .startup_refused => |*value| value.deinit(gpa),
-            .messages_returned => |texts| freeTexts(gpa, texts),
+            .messages_returned => |*texts| Record.freeData(gpa, texts),
             .statistics,
             .clear_conversation,
             .paste_replayed,
@@ -553,28 +555,6 @@ pub const Event = union(enum) {
         }
     }
 };
-
-fn dupeTexts(
-    gpa: std.mem.Allocator,
-    texts: []const []const u8,
-) error{OutOfMemory}![]const []const u8 {
-    const copies = try gpa.alloc([]const u8, texts.len);
-    var count: usize = 0;
-    errdefer {
-        for (copies[0..count]) |copy| gpa.free(copy);
-        gpa.free(copies);
-    }
-    for (texts, copies) |text, *copy| {
-        copy.* = try gpa.dupe(u8, text);
-        count += 1;
-    }
-    return copies;
-}
-
-fn freeTexts(gpa: std.mem.Allocator, texts: []const []const u8) void {
-    for (texts) |text| gpa.free(text);
-    gpa.free(texts);
-}
 
 const surface_sink_vtable: Sink.VTable = .{ .emit = emitSurfaceEvent };
 const session_sink_vtable: core.Session.Sink.VTable = .{ .emit = emitSessionEvent };
