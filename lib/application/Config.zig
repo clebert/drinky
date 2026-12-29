@@ -141,8 +141,7 @@ const File = struct {
 };
 
 const DataOptions = struct {
-    directory: []const u8,
-    path: []const u8,
+    owned_path: []const u8,
     data: []const u8,
 };
 
@@ -680,8 +679,7 @@ pub fn load(
     directories: *const accounts.json_store.Directories,
 ) !Config {
     const path = try accounts.json_store.locate(gpa, directories, .config);
-    defer gpa.free(path);
-    const directory = std.Io.Dir.path.dirname(path).?;
+    errdefer gpa.free(path);
     const cwd = std.Io.Dir.cwd();
     const data = cwd.readFileAlloc(io, path, gpa, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return defaults(gpa, path, null),
@@ -689,16 +687,15 @@ pub fn load(
         else => return defaults(gpa, path, err),
     };
     defer gpa.free(data);
-    const data_options: DataOptions = .{ .directory = directory, .path = path, .data = data };
-    return loadFromData(gpa, io, &data_options) catch |err| switch (err) {
+    return loadFromData(gpa, io, &.{ .owned_path = path, .data = data }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return defaults(gpa, path, err),
     };
 }
 
-fn defaults(gpa: std.mem.Allocator, path: []const u8, load_error: ?LoadError) !Config {
+fn defaults(gpa: std.mem.Allocator, owned_path: []const u8, load_error: ?LoadError) Config {
     return .{
-        .path = try gpa.dupe(u8, path),
+        .path = owned_path,
         .user_instructions = .init(gpa, .user),
         .load_error = load_error,
     };
@@ -733,7 +730,7 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         path.* = configured.path.value;
     }
     var user_instructions = try discovery.instructions.load(gpa, io, &.{
-        .directory = options.directory,
+        .directory = std.Io.Dir.path.dirname(options.owned_path).?,
         .paths = path_buffer[0..path_count],
     });
     errdefer user_instructions.deinit();
@@ -777,8 +774,6 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
         unknown.deinit(gpa);
     }
     const unknown_keys_omitted = try collectUnknownKeys(gpa, &source.value, &unknown);
-    const owned_path = try gpa.dupe(u8, options.path);
-    errdefer gpa.free(owned_path);
     const unknown_keys = try unknown.toOwnedSlice(gpa);
     errdefer {
         for (unknown_keys) |key| gpa.free(key);
@@ -786,7 +781,7 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
     }
     const required_skills = try required.toOwnedSlice(gpa);
     return .{
-        .path = owned_path,
+        .path = options.owned_path,
         .timeouts = timeoutsOf(&request),
         .servers = servers,
         .retry = .{
