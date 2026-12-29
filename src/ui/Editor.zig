@@ -88,7 +88,7 @@ const Splice = struct {
     from: usize,
     to: usize,
     bytes: []const u8 = "",
-    new_atoms: []const Draft.Atom = &.{},
+    marker_payload: ?[]u8 = null,
 };
 
 const line_breaks: terminal.width.NativeRows.LineBreaks = .unicode;
@@ -181,12 +181,7 @@ fn finalizePaste(self: *Editor) !void {
         .from = self.caret,
         .to = self.caret,
         .bytes = span,
-        .new_atoms = &.{.{
-            .start = 0,
-            .end = span.len,
-            .payload = payload,
-            .payload_hash = std.hash.Wyhash.hash(0, payload),
-        }},
+        .marker_payload = payload,
     });
     self.paste_id_next += 1;
 }
@@ -245,7 +240,7 @@ fn splice(self: *Editor, edit: *const Splice) !void {
     const removed = edit.to - edit.from;
     const shifted_len = try std.math.add(usize, visible_list.items.len - removed, edit.bytes.len);
     try visible_list.ensureTotalCapacity(self.gpa, shifted_len);
-    try atoms.ensureUnusedCapacity(self.gpa, edit.new_atoms.len);
+    if (edit.marker_payload != null) try atoms.ensureUnusedCapacity(self.gpa, 1);
 
     for (atoms.items[remove_from..remove_to]) |atom| self.gpa.free(atom.payload);
     atoms.replaceRangeAssumeCapacity(remove_from, remove_to - remove_from, &.{});
@@ -256,13 +251,13 @@ fn splice(self: *Editor, edit: *const Splice) !void {
             atom.end = atom.end - removed + edit.bytes.len;
         }
     }
-    var insert_index = atomIndexAfter(atoms.items, edit.from);
-    for (edit.new_atoms) |atom| {
-        var shifted = atom;
-        shifted.start += edit.from;
-        shifted.end += edit.from;
-        atoms.insertAssumeCapacity(insert_index, shifted);
-        insert_index += 1;
+    if (edit.marker_payload) |payload| {
+        atoms.insertAssumeCapacity(atomIndexAfter(atoms.items, edit.from), .{
+            .start = edit.from,
+            .end = edit.from + edit.bytes.len,
+            .payload = payload,
+            .payload_hash = std.hash.Wyhash.hash(0, payload),
+        });
     }
     self.goal_column = null;
     if (self.caret >= edit.to) {
