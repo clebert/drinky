@@ -1733,13 +1733,11 @@ test "a successful model fetch cannot restore a list after another instance sign
         try expectLogout(&other.registry, &target);
         hold.released.set(io);
 
-        const ended = try rig.recorder.next();
-        defer gpa.free(ended);
+        try rig.recorder.expect("fetch_ended:" ++ id ++ ":0:NotAuthenticated");
         var saved = (try json_store.open(gpa, io, rig.registry.catalog.models_path)).?;
         defer saved.deinit();
         try std.testing.expect(try saved.checkedEntry(id) == null);
         try std.testing.expect(!rig.registry.offersModel(account));
-        try std.testing.expectEqualStrings("fetch_ended:" ++ id ++ ":0:NotAuthenticated", ended);
     }
 }
 
@@ -1815,8 +1813,10 @@ fn expectLateCodexList(change: enum { sign_in, rotation }) !void {
     try other.recorder.expect("fetch_ended:openai-codex:1");
     try std.testing.expect(other.registry.findModel(account, "new-only") != null);
     hold.released.set(io);
-    const ended = try rig.recorder.next();
-    defer gpa.free(ended);
+    try rig.recorder.expect(switch (change) {
+        .sign_in => "fetch_ended:openai-codex:0:CredentialChanged",
+        .rotation => "fetch_ended:openai-codex:1",
+    });
 
     var reopened: testing.Rig = undefined;
     try reopened.init(gpa, io, &.{ .home = home });
@@ -1830,14 +1830,11 @@ fn expectLateCodexList(change: enum { sign_in, rotation }) !void {
         .sign_in => {
             try std.testing.expectEqualStrings("new-only", saved.items[0].name());
             try std.testing.expect(local == null);
-            const expected = "fetch_ended:openai-codex:0:CredentialChanged";
-            try std.testing.expectEqualStrings(expected, ended);
             try std.testing.expectEqual(1, rig.transport.requests.items.len);
         },
         .rotation => {
             try std.testing.expectEqualStrings("old-only", saved.items[0].name());
             try std.testing.expect(local != null);
-            try std.testing.expectEqualStrings("fetch_ended:openai-codex:1", ended);
         },
     }
 }
@@ -1915,21 +1912,16 @@ fn expectLateList(
         const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
         try publishReplacement(account, home, if (storage == .saved) .logout_first else .no_key);
         hold.released.set(io);
-        const ended = try rig.recorder.next();
-        defer gpa.free(ended);
+        try rig.recorder.expect(switch (storage) {
+            .saved => "fetch_ended:" ++ id ++ ":0:CredentialChanged",
+            .memory_only => "fetch_ended:" ++ id ++ ":1",
+        });
         try expectReplacement(account, home);
         if (storage == .memory_only) try rig.registry.reloadModels();
         const local = rig.registry.findModel(account, prefix ++ "old-only");
         switch (storage) {
-            .saved => {
-                try std.testing.expect(local == null);
-                const expected = "fetch_ended:" ++ id ++ ":0:CredentialChanged";
-                try std.testing.expectEqualStrings(expected, ended);
-            },
-            .memory_only => {
-                try std.testing.expect(local != null);
-                try std.testing.expectEqualStrings("fetch_ended:" ++ id ++ ":1", ended);
-            },
+            .saved => try std.testing.expect(local == null),
+            .memory_only => try std.testing.expect(local != null),
         }
     }
 }
@@ -3920,8 +3912,7 @@ fn expectConcurrentLogout(comptime action: enum { revoke, cancel, sign_in }) !vo
         try signInAgain(&rig);
         try rig.seed(target.account, &.{"replacement"});
         hold.released.set(io);
-        const ended = try other.recorder.next();
-        defer gpa.free(ended);
+        try other.recorder.expect("logout_ended:openai-chatgpt:released_stale:confirmed");
         try std.testing.expectEqual(1, other.transport.requests.items.len);
         try std.testing.expect(std.mem.endsWith(
             u8,
@@ -3935,10 +3926,6 @@ fn expectConcurrentLogout(comptime action: enum { revoke, cancel, sign_in }) !vo
         defer saved.deinit();
         const entry = saved.entry("openai-chatgpt").?;
         try std.testing.expectEqualStrings("refresh-b", entry.get("refresh").?.string);
-        try std.testing.expectEqualStrings(
-            "logout_ended:openai-chatgpt:released_stale:confirmed",
-            ended,
-        );
         return;
     }
     const held = other.registry.credential(&target).?;
