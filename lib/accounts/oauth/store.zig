@@ -1701,12 +1701,14 @@ fn expectHeldWriter(outcome: enum { cancel, unavailable, winner }) !void {
     watched.vtable.dirOpenFile = WatchedIo.countReads;
     const io = watched.io();
     try saveTokens(io, &tmp, &.{ .access = "old", .refresh = "stored", .expires_ms = 0 });
-    var reply: PausedBody = .{
-        .io = io,
+    var reply: PausedBody = .{ .io = io };
+    var transport: providers.testing.FakeTransport = .{ .gpa = gpa, .replies = &.{.{
         .status = if (outcome == .cancel) .ok else .service_unavailable,
-    };
+        .reader = &reply.reader,
+    }} };
+    defer transport.deinit();
     var subject = try testSubject(@import("../anthropic/root.zig").oauth, io, &tmp, .{
-        .transport = .{ .ptr = &reply, .vtable = &PausedBody.vtable },
+        .transport = transport.transport(),
     });
     defer subject.deinit();
     try std.testing.expect(try subject.load());
@@ -1743,33 +1745,20 @@ fn expectHeldWriter(outcome: enum { cancel, unavailable, winner }) !void {
         },
     }
     try std.testing.expectEqual(0, watched.waited_ms);
-    try std.testing.expectEqual(1, reply.requests);
+    try std.testing.expectEqual(1, transport.requests.items.len);
 }
 
 const PausedBody = struct {
     io: std.Io,
-    status: std.http.Status,
     reached: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
     canceled: bool = false,
-    requests: usize = 0,
     reader: std.Io.Reader = .{
         .vtable = &.{ .stream = stream },
         .buffer = &.{},
         .seek = 0,
         .end = 0,
     },
-
-    const vtable: providers.Transport.VTable = .{ .open = open, .close = close };
-
-    fn open(
-        ptr: *anyopaque,
-        _: *const providers.Transport.Request,
-    ) providers.Transport.Error!providers.Transport.Reply {
-        const self: *PausedBody = @ptrCast(@alignCast(ptr));
-        self.requests += 1;
-        return .{ .status = self.status, .headers = &.{}, .body = &self.reader };
-    }
 
     fn stream(
         reader: *std.Io.Reader,
@@ -1784,8 +1773,6 @@ const PausedBody = struct {
         };
         return error.EndOfStream;
     }
-
-    fn close(_: *anyopaque) void {}
 };
 
 test "a sign-in or sign-out wins over a grant, a rejection, or a temporary failure" {
