@@ -208,8 +208,8 @@ pub const Registry = struct {
             .name = name_source,
             .directory = directory_name,
         } });
-        const description_length = std.unicode.utf8CountCodepoints(description) catch unreachable;
-        const description_truncated = description_length > description_codepoints_max;
+        const description_prefix = descriptionPrefix(description);
+        const description_truncated = description_prefix.len < description.len;
         if (description_truncated) try self.report(&.{ .description_shortened = .{
             .path = path,
             .limit = description_codepoints_max,
@@ -227,7 +227,7 @@ pub const Registry = struct {
             .scope = scope,
         };
         errdefer self.gpa.free(skill.name);
-        skill.description = try self.gpa.dupe(u8, descriptionPrefix(description));
+        skill.description = try self.gpa.dupe(u8, description_prefix);
         errdefer self.gpa.free(skill.description);
         skill.path = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(skill.path);
