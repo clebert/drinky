@@ -64,9 +64,7 @@ skill_facts: std.ArrayList(query.Skill) = .empty,
 published: ?Mark = null,
 startup: std.meta.Tag(Startup),
 settings: Settings,
-ready: bool = false,
 run_block: ?std.process.Environ.PosixBlock = null,
-startup_refused: bool = false,
 session_file: ?SessionFile = null,
 resume_file: bool = false,
 commands_sent: u64 = 0,
@@ -694,7 +692,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     if (options.startup == .session) try self.openSessionFile(options.saving);
     try self.session.start();
     if (options.startup == .session) try self.account_registry.start();
-    self.ready = true;
+    if (maybe_refusal) |*refusal| return self.refuseStartup(refusal);
     try self.sync();
     if (options.startup == .session) {
         self.branch_root = self.harness.loaded.project_instructions.projectRoot();
@@ -705,12 +703,11 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     }
     self.publish();
     self.surface.muted = false;
-    if (maybe_refusal) |*refusal| return self.refuseStartup(refusal);
     if (options.startup == .run) try self.startRun(options);
 }
-fn refuseStartup(self: *Controller, refusal: *const StartupRefusal) void {
-    self.startup_refused = true;
-    self.emit(&.{ .startup_refused = refusal.* });
+fn refuseStartup(self: *Controller, refusal: *const StartupRefusal) error{StartupRefused} {
+    self.sink.emit(self.io, &.{ .startup_refused = refusal.* });
+    return error.StartupRefused;
 }
 fn checkRun(options: *const Options) ?StartupRefusal {
     if (options.environment.get(reference.nested) != null) return .nested;
@@ -746,20 +743,18 @@ fn deinit(self: *Controller) void {
     self.turn_facts.deinit(self.gpa);
     self.skill_facts.deinit(self.gpa);
     if (self.key_read) |owned| self.gpa.free(owned);
-    if (self.ready) {
-        self.releaseSession();
-        if (self.notice) |*notice| notice.deinit(self.gpa);
-        self.dropOffer();
-        self.dropUnloadedChoice();
-        self.turns.deinit();
-        self.surface.deinit();
-        self.session.deinit();
-        self.clients.deinit();
-        if (self.startup == .session) self.saved.deinit();
-        self.gpa.free(self.home_directory);
-        self.account_registry.deinit();
-        self.harness.deinit(self.gpa);
-    }
+    self.releaseSession();
+    if (self.notice) |*notice| notice.deinit(self.gpa);
+    self.dropOffer();
+    self.dropUnloadedChoice();
+    self.turns.deinit();
+    self.surface.deinit();
+    self.session.deinit();
+    self.clients.deinit();
+    if (self.startup == .session) self.saved.deinit();
+    self.gpa.free(self.home_directory);
+    self.account_registry.deinit();
+    self.harness.deinit(self.gpa);
     if (self.run_block) |block| block.deinit(self.gpa);
 }
 fn selectRun(self: *Controller, value: []const u8, effort: core.Provider.Effort) ?StartupRefusal {
@@ -1960,7 +1955,6 @@ fn emit(self: *Controller, event: *const Event) void {
     self.sink.emit(self.io, event);
 }
 fn publish(self: *Controller) void {
-    if (!self.ready) return;
     const value = self.currentState();
     const mark: Mark = .{ .revision = self.revision, .work = value.work, .offer = value.offer };
     const unchanged = if (self.published) |published| std.meta.eql(mark, published) else false;
@@ -2005,7 +1999,6 @@ fn execute(self: *Controller, value: *const Command) !void {
     self.response = .{};
     if (self.session_file == null) self.releaseReturned();
     errdefer if (self.response.refusal == null) self.refuse(.unavailable);
-    if (self.startup_refused) return self.refuse(.unavailable);
     switch (self.startup) {
         .run => if (value.* != .cancel and value.* != .snapshot)
             return self.refuse(.unavailable),
@@ -3505,23 +3498,14 @@ test "a sign-out of the active server keeps the account while another server has
 }
 
 test "a run on the server account without servers refuses its start" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{
+    try testing.Rig.expectStartupRefusal(&.{
         .keys = &.{.{ "server/llama", "none" }},
         .startup = .{ .run = .{
             .model = "server/llama/qwen4",
             .effort = .high,
             .prompt = "Task.",
         } },
-    });
-    defer rig.deinit();
-    const refused = try rig.next();
-    defer refused.deinit(std.testing.allocator);
-    try std.testing.expectEqualDeep(
-        StartupRefusal{ .servers_missing = accounts.testing.server },
-        refused.startup_refused,
-    );
-    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
+    }, .{ .servers_missing = accounts.testing.server });
 }
 
 test "a run reports a key load error only for the requested server" {
@@ -3537,20 +3521,14 @@ test "a run reports a key load error only for the requested server" {
         .{ .store = "{\"server/a\":{},\"server/b\":{\"api_key\":\"key\"}}", .refusal = malformed },
     };
     for (&cases) |*case| {
-        var rig: testing.Rig = undefined;
-        try rig.init(&.{
+        try testing.Rig.expectStartupRefusal(&.{
             .authenticated = false,
             .config =
             \\{"servers":{"a":{"base_url":"http://a/v1"},"b":{"base_url":"http://b/v1"}}}
             ,
             .store = case.store,
             .startup = .{ .run = .{ .model = "server/a/m", .effort = .high, .prompt = "Task." } },
-        });
-        defer rig.deinit();
-        const refused = try rig.next();
-        defer refused.deinit(std.testing.allocator);
-        try std.testing.expectEqualDeep(case.refusal, refused.startup_refused);
-        try std.testing.expectEqual(0, rig.transport.requests.items.len);
+        }, case.refusal);
     }
 }
 
@@ -4153,19 +4131,12 @@ test "model prerequisites refuse skills and retry offers" {
     try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
 }
 
-test "a run refuses an empty prompt at its start, then refuses a snapshot, and sends no request" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .startup = .{ .run = .{
+test "an empty prompt reports the refusal without returning a controller or sending a request" {
+    try testing.Rig.expectStartupRefusal(&.{ .startup = .{ .run = .{
         .model = "openai/gpt-5.6-sol",
         .effort = .high,
         .prompt = "",
-    } } });
-    defer rig.deinit();
-    const refused = try rig.next();
-    defer refused.deinit(std.testing.allocator);
-    try std.testing.expectEqual(.prompt_missing, refused.startup_refused);
-    try std.testing.expect(!rig.send(&.snapshot).accepted());
-    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
+    } } }, .prompt_missing);
 }
 
 test "a new interactive session preserves an existing session on a random name collision" {
@@ -5182,6 +5153,14 @@ const InitializationListener = struct {
         mail.deinit(self.gpa);
     }
 };
+
+test "a refused run reports the unknown model without returning a controller" {
+    try testing.Rig.expectStartupRefusal(&.{ .startup = .{ .run = .{
+        .model = "unknown/model",
+        .effort = .high,
+        .prompt = "Task.",
+    } } }, .{ .unknown_model = "unknown/model" });
+}
 
 test "run initialization reports a session task failure instead of a model selection refusal" {
     var tree = try testing.Tree.init();

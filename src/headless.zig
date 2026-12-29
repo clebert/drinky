@@ -74,12 +74,8 @@ const Listener = struct {
         }
     }
 
-    fn ended(self: *const Listener) bool {
-        return self.outcome != null or self.refusal != null;
-    }
-
     fn wait(self: *Listener, controller: *application.Controller) void {
-        while (!self.ended()) {
+        while (self.outcome == null) {
             const mail = self.mail.getOneUncancelable(self.io) catch return;
             controller.receive(mail);
         }
@@ -176,7 +172,6 @@ const Listener = struct {
     }
 
     fn report(self: *Listener, options: *const Options) !bool {
-        if (self.refusal) |*refusal| return refuseStartup(self.gpa, options.stderr, refusal);
         if (self.unsaved) |*event| {
             const message = try wording.event(self.gpa, event);
             defer message.deinit(self.gpa);
@@ -305,7 +300,7 @@ pub fn run(
         .reference = document,
         .context_warning = wording.contextWarning,
     };
-    const controller = try application.Controller.create(gpa, io, &.{
+    const controller = application.Controller.create(gpa, io, &.{
         .directories = options.directories,
         .environment = options.environment,
         .transport = options.transport,
@@ -318,7 +313,10 @@ pub fn run(
         } },
         .sink = .{ .ptr = &listener, .vtable = &Listener.sink_vtable },
         .mailbox = .{ .ptr = &listener, .vtable = &Listener.mailbox_vtable },
-    });
+    }) catch |err| switch (err) {
+        error.StartupRefused => return refuseStartup(gpa, options.stderr, &listener.refusal.?),
+        else => return err,
+    };
     defer {
         listener.closeMail();
         controller.destroy();

@@ -227,6 +227,26 @@ pub const Rig = struct {
     };
 
     pub fn init(self: *Rig, options: *const Options) !void {
+        try self.prepare(options);
+        errdefer self.deinitWith(null);
+        self.controller = try Controller.Handle.create(self.allocator, options.io, &self.created);
+    }
+
+    pub fn expectStartupRefusal(
+        options: *const Options,
+        expected: Controller.StartupRefusal,
+    ) !void {
+        var rig: Rig = undefined;
+        try rig.prepare(options);
+        const result = Controller.Handle.create(rig.allocator, options.io, &rig.created);
+        defer rig.deinitWith(result catch null);
+        try std.testing.expectError(error.StartupRefused, result);
+        try std.testing.expectEqual(1, rig.events.items.len);
+        try std.testing.expectEqualDeep(expected, rig.events.items[0].startup_refused);
+        try std.testing.expectEqual(0, rig.transport.requests.items.len);
+    }
+
+    fn prepare(self: *Rig, options: *const Options) !void {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         self.allocator = options.allocator;
@@ -279,10 +299,6 @@ pub const Rig = struct {
         self.loopback = .{ .io = io };
         self.mail = .init(&self.mail_buffer);
         self.turn_end_release = options.turn_end_release;
-        errdefer {
-            self.mail.close(io);
-            self.drainMail();
-        }
         const working_directory = if (options.working_directory) |sub_path|
             try self.tree.path(sub_path)
         else
@@ -299,25 +315,27 @@ pub const Rig = struct {
             .mailbox = .{ .ptr = self, .vtable = &mailbox_vtable },
             .saving = options.saving,
         };
-        self.controller = try Controller.Handle.create(self.allocator, options.io, &self.created);
     }
     pub fn restart(self: *Rig, saving: @FieldType(Controller.Options, "saving")) !void {
-        self.destroyController();
+        self.destroyController(self.controller);
         self.mail = .init(&self.mail_buffer);
         self.created.saving = saving;
         const io = std.testing.io;
         self.controller = try Controller.Handle.create(self.allocator, io, &self.created);
     }
     pub fn deinit(self: *Rig) void {
-        self.destroyController();
+        self.deinitWith(self.controller);
+    }
+    fn deinitWith(self: *Rig, controller: ?*Controller.Handle) void {
+        self.destroyController(controller);
         self.events.deinit(std.testing.allocator);
         self.transport.deinit();
         self.environment.deinit();
         self.tree.deinit();
     }
-    fn destroyController(self: *Rig) void {
+    fn destroyController(self: *Rig, controller: ?*Controller.Handle) void {
         self.mail.close(std.testing.io);
-        self.controller.destroy();
+        if (controller) |handle| handle.destroy();
         self.drainMail();
         self.skip();
     }
