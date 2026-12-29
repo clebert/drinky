@@ -436,9 +436,11 @@ pub fn init(self: *Registry, gpa: std.mem.Allocator, io: std.Io, options: *const
     self.load_errors = @splat(null);
     var loaded: usize = 0;
     errdefer for (self.slots[0..loaded]) |*slot| slot.deinit();
-    for (&Account.table, &self.slots, &self.load_errors) |*row, *slot, *load_error| {
-        slot.* = try self.load(row, &options.directories, load_error);
-        loaded += 1;
+    for (&self.slots, 0..) |*slot, index| {
+        slot.* = try self.initSlot(index, &options.directories);
+        errdefer slot.deinit();
+        try self.reloadCredential(index);
+        loaded = index + 1;
     }
     self.catalog = try Catalog.init(gpa, io, &options.directories);
     errdefer self.catalog.deinit();
@@ -446,56 +448,29 @@ pub fn init(self: *Registry, gpa: std.mem.Allocator, io: std.Io, options: *const
     self.mailbox = .init;
 }
 
-fn load(
-    self: *Registry,
-    row: *const Account,
+fn initSlot(
+    self: *const Registry,
+    index: usize,
     directories: *const json_store.Directories,
-    load_error: *?oauth.store.Error,
 ) error{OutOfMemory}!Slot {
+    const row = &Account.table[index];
     if (row.hostsServers()) return .servers;
-    return switch (row.credential) {
-        .key => .{ .key = try self.openKey(row, load_error) },
-        .login => |flow| .{ .login = try self.openLogin(flow, &.{
-            .directories = directories.*,
+    const login = switch (row.credential) {
+        .key => return .{ .key = try Key.init(self.gpa, self.io, &.{
+            .path = self.auth_path,
             .account = row.id,
-            .link = .{ .transport = self.transport, .timeouts = self.timeouts.get(row.vendor) },
-        }, load_error) },
+        }) },
+        .login => |flow| flow,
     };
-}
-
-fn openKey(
-    self: *Registry,
-    row: *const Account,
-    load_error: *?oauth.store.Error,
-) error{OutOfMemory}!Key {
-    var key = try Key.init(self.gpa, self.io, &.{ .path = self.auth_path, .account = row.id });
-    key.load() catch |err| switch (err) {
-        error.OutOfMemory => {
-            key.deinit();
-            return error.OutOfMemory;
-        },
-        else => load_error.* = err,
+    const options: oauth.store.Options = .{
+        .directories = directories.*,
+        .account = row.id,
+        .link = .{ .transport = self.transport, .timeouts = self.timeoutsOf(index) },
     };
-    return key;
-}
-
-fn openLogin(
-    self: *Registry,
-    flow: Account.Login,
-    options: *const oauth.store.Options,
-    load_error: *?oauth.store.Error,
-) error{OutOfMemory}!Login {
-    switch (flow) {
+    switch (login) {
         inline else => |tag| {
-            var store = try @FieldType(Login, @tagName(tag)).init(self.gpa, self.io, options);
-            if (store.load()) |_| {} else |err| switch (err) {
-                error.OutOfMemory => {
-                    store.deinit();
-                    return error.OutOfMemory;
-                },
-                else => load_error.* = err,
-            }
-            return @unionInit(Login, @tagName(tag), store);
+            const store = try @FieldType(Login, @tagName(tag)).init(self.gpa, self.io, &options);
+            return .{ .login = @unionInit(Login, @tagName(tag), store) };
         },
     }
 }
