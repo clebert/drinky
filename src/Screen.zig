@@ -79,8 +79,7 @@ pub const Widget = union(enum) {
 };
 
 pub const Turn = struct {
-    calls: std.ArrayList(application.Live.Call),
-    thinking: bool,
+    live: application.Live,
     context_paused: bool = false,
     work_line: std.ArrayList(u8),
     work_layout: ui.Block.Work.Layout,
@@ -96,8 +95,7 @@ pub const Turn = struct {
     };
 
     const empty: Turn = .{
-        .calls = .empty,
-        .thinking = false,
+        .live = .{},
         .work_line = .empty,
         .work_layout = .{},
         .work_hash = null,
@@ -105,14 +103,8 @@ pub const Turn = struct {
     };
 
     fn deinit(self: *Turn, gpa: std.mem.Allocator) void {
-        self.releaseCalls(gpa);
-        self.calls.deinit(gpa);
+        self.live.deinit(gpa);
         self.work_line.deinit(gpa);
-    }
-
-    fn releaseCalls(self: *Turn, gpa: std.mem.Allocator) void {
-        for (self.calls.items) |*call| call.deinit(gpa);
-        self.calls.clearRetainingCapacity();
     }
 
     fn work(self: *Turn, gpa: std.mem.Allocator, options: *const WorkOptions) !?layout.Work {
@@ -130,10 +122,12 @@ pub const Turn = struct {
     }
 
     fn workBox(self: *Turn, gpa: std.mem.Allocator, options: *const WorkOptions) !?ui.paint.Box {
+        var live = self.live;
+        if (options.verbose) live.thinking = false;
         var run = options.open;
         var running_ms: ?i64 = null;
         var task_ms: ?i64 = null;
-        for (self.calls.items) |*call| {
+        for (live.calls) |*call| {
             run.include(call.opened_ms);
             const started_ms = switch (call.phase) {
                 .pending => continue,
@@ -156,12 +150,8 @@ pub const Turn = struct {
         const opened_ms = run.started_ms orelse return null;
         const start = if (options.verbose) active_ms orelse opened_ms else opened_ms;
         const elapsed_ms = options.now_ms - start;
-        const names = try gpa.alloc([]const u8, self.calls.items.len);
+        const names = try gpa.alloc([]const u8, live.calls.len);
         defer gpa.free(names);
-        const live: application.Live = .{
-            .calls = self.calls.items,
-            .thinking = self.thinking and !options.verbose,
-        };
         const summary: ui.Block.Work.Summary = .{
             .elapsed_ms = elapsed_ms,
             .parallel_elapsed_ms = parallel_elapsed_ms,
@@ -431,18 +421,9 @@ fn showLive(self: *Screen, live: *const application.Live) !void {
         std.debug.assert(live.calls.len == 0 and !live.thinking);
         return;
     };
-    var calls: std.ArrayList(application.Live.Call) = .empty;
-    errdefer {
-        for (calls.items) |*call| call.deinit(self.gpa);
-        calls.deinit(self.gpa);
-    }
-    try calls.ensureTotalCapacity(self.gpa, live.calls.len);
-    for (live.calls) |*call|
-        calls.appendAssumeCapacity(try call.dupe(self.gpa));
-    turn.releaseCalls(self.gpa);
-    turn.calls.deinit(self.gpa);
-    turn.calls = calls;
-    turn.thinking = live.thinking;
+    const copy = try live.dupe(self.gpa);
+    turn.live.deinit(self.gpa);
+    turn.live = copy;
 }
 
 fn clearConversation(self: *Screen) !void {
