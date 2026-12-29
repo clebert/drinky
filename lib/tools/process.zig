@@ -517,15 +517,10 @@ test "termination stops a running command and prevents another from starting dur
     var vtable = std.testing.io.vtable.*;
     vtable.operate = Interrupt.operate;
     const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
-    const context: Context = .{
-        .gpa = std.testing.allocator,
-        .host = .{ .io = io },
-        .sink = testing.discard_sink,
-    };
+    const context = testing.toolContext(io);
     const gate = try pipe();
     defer std.Io.File.closeMany(io, &gate);
-    var normal = context;
-    normal.host.io = std.testing.io;
+    const normal = testing.toolContext(std.testing.io);
     var running = try spawn(&normal, &.{
         .program = &.{ "/bin/sh", "-c", "read -r line" },
         .environ = &.{null},
@@ -565,11 +560,7 @@ test "cancel after exec stops descendants in other groups before spawn returns" 
     const io = std.testing.io;
     var vtable = io.vtable.*;
     vtable.operate = Interrupt.operate;
-    const context: Context = .{
-        .gpa = std.testing.allocator,
-        .host = .{ .io = .{ .userdata = io.userdata, .vtable = &vtable } },
-        .sink = testing.discard_sink,
-    };
+    const context = testing.toolContext(.{ .userdata = io.userdata, .vtable = &vtable });
     const gate = try pipe();
     defer std.Io.File.closeMany(io, &gate);
     Interrupt.output = try .init();
@@ -592,11 +583,7 @@ test "cancel after exec stops descendants in other groups before spawn returns" 
 
 test "a relayed stop selects one command and a stale signal cannot stop another" {
     const io = std.testing.io;
-    const context: Context = .{
-        .gpa = std.testing.allocator,
-        .host = .{ .io = io },
-        .sink = testing.discard_sink,
-    };
+    const context = testing.toolContext(io);
     const gate = try pipe();
     defer std.Io.File.closeMany(io, &gate);
     const command: Options = .{
@@ -642,11 +629,7 @@ test "a stop between reaping and retirement cannot change the exit result" {
     var vtable = std.testing.io.vtable.*;
     vtable.childWait = LateStop.wait;
     const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
-    const context: Context = .{
-        .gpa = std.testing.allocator,
-        .host = .{ .io = io },
-        .sink = testing.discard_sink,
-    };
+    const context = testing.toolContext(io);
     var tracked = try spawn(&context, &.{
         .program = &.{ "/bin/sh", "-c", "exit 0" },
         .environ = &.{null},
@@ -662,11 +645,7 @@ test "a stop between reaping and retirement cannot change the exit result" {
 test "a child inherits no pipe that another task opens during spawn" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .gpa = gpa,
-        .host = .{ .io = io },
-        .sink = testing.discard_sink,
-    };
+    const context = testing.toolContext(io);
     const check = check: {
         const first = try pipe();
         defer std.Io.File.closeMany(io, &first);

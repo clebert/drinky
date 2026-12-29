@@ -15,6 +15,14 @@ const discard_vtable: core.Runner.Sink.VTable = .{ .emit = discardEvent };
 
 fn discardEvent(_: *anyopaque, _: *const core.Runner.Event) void {}
 
+pub fn toolContext(io: std.Io) Context {
+    return .{
+        .gpa = std.testing.allocator,
+        .host = .{ .io = io },
+        .sink = discard_sink,
+    };
+}
+
 pub const Events = struct {
     io: std.Io = std.testing.io,
     gpa: std.mem.Allocator = std.testing.allocator,

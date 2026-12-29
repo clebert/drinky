@@ -304,11 +304,7 @@ fn writeOversized(writer: *std.Io.Writer, files_oversized: usize) !void {
 
 test "grep finds a literal substring with a glob filter" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "nope\nneedle here\n" });
@@ -337,11 +333,7 @@ fn expectMatches(result: *const core.Tool.Output, matches: u64) !void {
 
 test "grep searches a single file given as the path" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "nope\nneedle here\n" });
@@ -363,11 +355,7 @@ test "grep searches a single file given as the path" {
 
 test "grep ignores the glob when the path is a single file" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "needle here\n" });
@@ -397,13 +385,8 @@ test "grep treats an empty path as the working directory" {
     var stall: testing.StallIo = undefined;
     stall.init(gpa, .{ .open_directory = "." });
     defer stall.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = gpa,
-        .host = .{ .io = stall.io() },
-        .deadline = .start(stall.io(), search.timeout_ms),
-    };
+    var context = testing.toolContext(stall.io());
+    context.deadline = .start(stall.io(), search.timeout_ms);
     const result = try run(&context,
         \\{"pattern":"needle","path":""}
     );
@@ -417,11 +400,7 @@ test "grep treats an empty path as the working directory" {
 
 test "grep rejects an empty pattern" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     const result = try run(&context,
         \\{"pattern":""}
     );
@@ -440,11 +419,7 @@ test "grep replaces invalid UTF-8 in matched lines" {
         \\{{"pattern":"caf","path":".zig-cache/tmp/{s}"}}
     , .{tmp.sub_path});
 
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = std.testing.allocator,
-        .host = .{ .io = io },
-    };
+    const context = testing.toolContext(io);
     const result = try run(&context, input);
     defer result.deinit(std.testing.allocator);
     try std.testing.expect(!result.hasFailure());
@@ -456,11 +431,7 @@ test "grep replaces invalid UTF-8 in matched lines" {
 
 test "grep is case-insensitive when asked" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "Needle Here\n" });
@@ -476,11 +447,7 @@ test "grep is case-insensitive when asked" {
 
 test "grep stops at the result limit and reports it" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{
@@ -508,11 +475,7 @@ test "grep stops at the result limit and reports it" {
 
 test "grep skips binary and oversized files" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin.dat", .data = "hit\x00\n" });
@@ -542,11 +505,7 @@ test "grep skips binary and oversized files" {
 
 test "grep finds no match in an oversized file and names the file it did not search" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const big = try gpa.alloc(u8, file_bytes_max + 1);
@@ -574,11 +533,7 @@ test "grep finds no match in an oversized file and names the file it did not sea
 test "grep marks a search incomplete when it cannot read a file" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = io },
-    };
+    const context = testing.toolContext(io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hit\n" });
@@ -620,12 +575,8 @@ test "grep marks a search incomplete when it cannot read a file" {
 test "grep stops at the byte cap and states it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = gpa,
-        .host = .{ .io = io, .search = .{ .bytes_read_max = 1 << 20 } },
-    };
+    var context = testing.toolContext(io);
+    context.host.search.bytes_read_max = 1 << 20;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const data = try gpa.alloc(u8, 1 << 20);
@@ -670,12 +621,8 @@ test "grep stops at the byte cap and states it" {
 test "grep states a file tree that is too large to scan" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = gpa,
-        .host = .{ .io = io, .search = .{ .entries_max = 2 } },
-    };
+    var context = testing.toolContext(io);
+    context.host.search.entries_max = 2;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_][]const u8{ "a.txt", "b.txt", "c.txt" }) |name| {
@@ -697,11 +644,7 @@ test "grep states a file tree that is too large to scan" {
 
 test "grep caps the reported line length" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const line = "hit" ++ core.text.repeat("a", 397);
@@ -737,11 +680,7 @@ test "grep caps the reported line length" {
 
 test "grep refuses a zero limit" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     const result = try run(&context,
         \\{"pattern":"hit","limit":0}
     );
@@ -753,11 +692,7 @@ test "grep refuses a zero limit" {
 
 test "grep reports no matches of a complete search" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "hit\n" });
@@ -776,11 +711,7 @@ test "grep reports no matches of a complete search" {
 test "grep reports skipped noise after an empty search" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = io },
-    };
+    const context = testing.toolContext(io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var dependency = try tmp.dir.createDirPathOpen(io, "node_modules/pkg", .{});
@@ -809,13 +740,8 @@ test "grep reports a search that ran out of time" {
     var stall: testing.StallIo = undefined;
     stall.init(gpa, .{ .open_file = "b.txt" });
     defer stall.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = gpa,
-        .host = .{ .io = stall.io() },
-        .deadline = .start(stall.io(), search.timeout_ms),
-    };
+    var context = testing.toolContext(stall.io());
+    context.deadline = .start(stall.io(), search.timeout_ms);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "nope\n" });
@@ -842,13 +768,8 @@ test "grep keeps the matches it found before the time limit" {
     var stall: testing.StallIo = undefined;
     stall.init(gpa, .{ .open_file = "b.txt" });
     defer stall.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = gpa,
-        .host = .{ .io = stall.io() },
-        .deadline = .start(stall.io(), search.timeout_ms),
-    };
+    var context = testing.toolContext(stall.io());
+    context.deadline = .start(stall.io(), search.timeout_ms);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hit\n" });
@@ -880,13 +801,8 @@ test "grep fails at the time limit when its single file never opens" {
     var stall: testing.StallIo = undefined;
     stall.init(gpa, .{ .open_file = "a.txt" });
     defer stall.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = gpa,
-        .host = .{ .io = stall.io() },
-        .deadline = .start(stall.io(), search.timeout_ms),
-    };
+    var context = testing.toolContext(stall.io());
+    context.deadline = .start(stall.io(), search.timeout_ms);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "hit\n" });
@@ -912,13 +828,8 @@ test "grep stops at the time limit when a directory never opens" {
     var stall: testing.StallIo = undefined;
     stall.init(gpa, .{ .open_directory = "stuck" });
     defer stall.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = gpa,
-        .host = .{ .io = stall.io() },
-        .deadline = .start(stall.io(), search.timeout_ms),
-    };
+    var context = testing.toolContext(stall.io());
+    context.deadline = .start(stall.io(), search.timeout_ms);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(io, "stuck", .default_dir);
@@ -937,7 +848,6 @@ test "grep stops at the time limit when a directory never opens" {
 }
 
 test "grep canceled while reading a file propagates" {
-    const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "hit\n" });
@@ -946,10 +856,6 @@ test "grep canceled while reading a file propagates" {
         \\{{"pattern":"hit","path":".zig-cache/tmp/{s}"}}
     , .{tmp.sub_path});
     var cancel: testing.CancelIo = .init(.file_open);
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = cancel.io() },
-    };
+    const context = testing.toolContext(cancel.io());
     try std.testing.expectError(error.Canceled, run(&context, input));
 }
