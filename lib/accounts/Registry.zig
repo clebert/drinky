@@ -1467,16 +1467,11 @@ test "a malformed store leaves its accounts signed out, and the other accounts s
 test "a client opens for an authenticated account and not for a signed-out one" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
 
     var timeouts = timeouts_default;
     timeouts.set(.xai, .{ .idle_ms = 4 });
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{
-        .home = home,
         .timeouts = timeouts,
         .keys = &.{.{ "xai", "xai-key" }},
     });
@@ -1581,16 +1576,11 @@ test "new timeouts limit the token requests of a sign-in store" {
     clock.init(gpa);
     defer clock.deinit();
     const io = clock.io();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
-    try testing.writeStore(io, &tmp, "{ \"openai-codex\": { \"access\": \"a\"," ++
-        " \"refresh\": \"r\", \"expires_ms\": 0, \"account_id\": \"account-1\" } }");
     var stall: providers.testing.FakeTransport.Stall = .{ .io = io };
     var rig: testing.Rig = undefined;
     try rig.init(gpa, io, &.{
-        .home = home,
+        .store = "{ \"openai-codex\": { \"access\": \"a\"," ++
+            " \"refresh\": \"r\", \"expires_ms\": 0, \"account_id\": \"account-1\" } }",
         .replies = &.{.{ .stall = &stall }},
     });
     defer rig.deinit();
@@ -1661,18 +1651,14 @@ test "the model list of a Responses account is the models sibling of its base" {
 test "a logout removes the store entry and the model list" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
-    try testing.writeStore(io, &tmp,
+    var rig: testing.Rig = undefined;
+    try rig.init(gpa, io, &.{
+        .store =
         \\{ "openrouter": { "api_key": "sk-or-v1-x" },
         \\  "deepseek": { "api_key": "sk-deepseek" },
         \\  "anthropic-console": { "api_key": "sk-ant-api03-x" } }
-    );
-
-    var rig: testing.Rig = undefined;
-    try rig.init(gpa, io, &.{ .home = home });
+        ,
+    });
     defer rig.deinit();
     try std.testing.expect(rig.registry.isAuthenticated(testing.openrouter));
     try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_console));
@@ -1688,7 +1674,7 @@ test "a logout removes the store entry and the model list" {
     try std.testing.expect(!rig.registry.offersModel(testing.deepseek));
     try std.testing.expect(rig.registry.isAuthenticated(testing.openrouter));
     var path_buffer: [160]u8 = undefined;
-    const store_path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
+    const store_path = try testing.tmpPath(&path_buffer, &rig.tmp.?, ".drinky/auth.json");
     var file = (try json_store.open(gpa, io, store_path)).?;
     defer file.deinit();
     try std.testing.expect(file.entry("anthropic-console") == null);
