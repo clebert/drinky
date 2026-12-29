@@ -379,6 +379,7 @@ fn render(
         },
         .timed_out, .stopped, .held_after_stop, .oversized => true,
     };
+    const lines = format.lines(text);
     const window = if (details.maybe_cut) |cut| text[cut.omitted_index_last + 1 ..] else text;
 
     var result_writer: std.Io.Writer.Allocating = .init(gpa);
@@ -388,7 +389,7 @@ fn render(
         if (text[cut.omitted_index_last] == '\n') {
             try result_writer.writer.print(
                 "Drinky shows the last {d} of {d} lines.",
-                .{ format.lines(window), format.lines(text) },
+                .{ format.lines(window), lines },
             );
         } else {
             try result_writer.writer.print(
@@ -464,7 +465,6 @@ fn render(
         .stopped, .held_after_stop => result.conditions.insert(.stopped),
         .oversized => result.conditions.insert(.overflowed),
     }
-    const lines = format.lines(text);
     if (lines > 0) result.measures.put(.lines, lines);
     if (details.maybe_cut != null) result.conditions.insert(.output_truncated);
     return result;
