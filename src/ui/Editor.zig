@@ -473,7 +473,7 @@ test "caret movement and backspace" {
 }
 
 fn moveCaretTo(editor: *Editor, offset: usize) !void {
-    for (0..editor.visible().len) |_| editor.moveLeft();
+    editor.moveHome();
     for (0..editor.visible().len) |_| {
         if (editor.caret == offset) return;
         editor.moveRight();
