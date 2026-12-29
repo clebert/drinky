@@ -18,6 +18,8 @@ const Subscription = struct {
     route: union(enum) { codex: ?[]const u8, chatgpt: []const u8 },
 };
 
+const RouteTag = std.meta.Tag(@FieldType(Subscription, "route"));
+
 pub fn fetchSubscription(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -62,10 +64,7 @@ fn requestSubscription(
     const body = try net.getBody(gpa, io, transport, &list, body_bytes_max);
     defer gpa.free(body);
 
-    return switch (subscription.route) {
-        .codex => parseSubscription(gpa, body, decodeSubscription),
-        .chatgpt => parseSubscription(gpa, body, decodeListed),
-    };
+    return parseSubscription(gpa, body, subscription.route);
 }
 
 fn releaseSubscription(
@@ -87,25 +86,26 @@ fn validSubscriptionCredentials(subscription: *const Subscription) bool {
 fn parseSubscription(
     gpa: std.mem.Allocator,
     body: []const u8,
-    comptime decode: fn (*const std.json.Value) ?Model,
+    route: RouteTag,
 ) error{ OutOfMemory, BadModelList }![]Model {
     const envelope = try json.envelope(gpa, body, &.{
         .field = "models",
         .entries_max = paging.entries_max,
     });
     defer envelope.deinit();
-    return json.models(gpa, envelope.entries, decode);
+    return json.modelsWithContext(gpa, envelope.entries, RouteTag, route, decodeSubscription);
 }
 
-fn decodeListed(value: *const std.json.Value) ?Model {
+fn decodeSubscription(value: *const std.json.Value, route: RouteTag) ?Model {
     const object = providers.json.object(value) orelse return null;
-    if (providers.json.string(object.getPtr("visibility")) == null) return null;
-    return decodeSubscription(value);
-}
+    const listed = if (providers.json.string(object.getPtr("visibility"))) |visibility|
+        std.mem.eql(u8, visibility, "list")
+    else switch (route) {
+        .codex => true,
+        .chatgpt => false,
+    };
+    if (!listed) return null;
 
-fn decodeSubscription(value: *const std.json.Value) ?Model {
-    const object = providers.json.object(value) orelse return null;
-    if (hidden(object.getPtr("visibility"))) return null;
     const slug = providers.json.string(object.getPtr("slug")) orelse return null;
     var model = Model.init(slug) catch return null;
 
@@ -120,11 +120,6 @@ fn decodeSubscription(value: *const std.json.Value) ?Model {
         model.addEffort(std.meta.stringToEnum(core.Provider.Effort, name) orelse continue);
     }
     return model;
-}
-
-fn hidden(value: ?*const std.json.Value) bool {
-    const visibility = providers.json.string(value) orelse return false;
-    return !std.mem.eql(u8, visibility, "list");
 }
 
 test "an expired deadline refuses the list without a request" {
@@ -218,7 +213,7 @@ test "the Codex guard accepts an absent account ID but rejects an empty header v
 
 test "the Codex list prefers the maximum context window and keeps supported efforts" {
     const gpa = std.testing.allocator;
-    const models = try parseSubscription(gpa, codex_sample, decodeSubscription);
+    const models = try parseSubscription(gpa, codex_sample, .codex);
     defer gpa.free(models);
 
     try std.testing.expectEqual(@as(usize, 3), models.len);
@@ -245,22 +240,30 @@ test "a malformed entry is skipped" {
     const gpa = std.testing.allocator;
     const models = try parseSubscription(gpa,
         \\{ "models": [ { "slug": "kept" }, { "display_name": "no slug" }, 7 ] }
-    , decodeSubscription);
+    , .codex);
     defer gpa.free(models);
     try std.testing.expectEqual(@as(usize, 1), models.len);
     try std.testing.expectEqualStrings("kept", models[0].name());
     try std.testing.expectEqual(@as(?u64, null), models[0].context_window);
 }
 
-test "a row that the Codex picker hides stays out of the list" {
+test "only Codex accepts a missing or non-string visibility" {
     const gpa = std.testing.allocator;
-    const models = try parseSubscription(gpa,
+    const body =
         \\{ "models": [ { "slug": "listed", "visibility": "list" },
         \\  { "slug": "unlisted", "visibility": "none" },
-        \\  { "slug": "hidden", "visibility": "hide" }, { "slug": "unstated" } ] }
-    , decodeSubscription);
-    defer gpa.free(models);
-    try std.testing.expectEqual(@as(usize, 2), models.len);
-    try std.testing.expectEqualStrings("listed", models[0].name());
-    try std.testing.expectEqualStrings("unstated", models[1].name());
+        \\  { "slug": "hidden", "visibility": "hide" }, { "slug": "unstated" },
+        \\  { "slug": "non-string", "visibility": false } ] }
+    ;
+    const codex = try parseSubscription(gpa, body, .codex);
+    defer gpa.free(codex);
+    try std.testing.expectEqual(3, codex.len);
+    try std.testing.expectEqualStrings("listed", codex[0].name());
+    try std.testing.expectEqualStrings("unstated", codex[1].name());
+    try std.testing.expectEqualStrings("non-string", codex[2].name());
+
+    const chatgpt = try parseSubscription(gpa, body, .chatgpt);
+    defer gpa.free(chatgpt);
+    try std.testing.expectEqual(1, chatgpt.len);
+    try std.testing.expectEqualStrings("listed", chatgpt[0].name());
 }
