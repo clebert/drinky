@@ -1126,8 +1126,7 @@ test render {
     defer gpa.free(painted);
     try testing.expectShows(painted, &.{"hi"});
     try testing.expectShows(painted, &.{"─"});
-    for ([_][]const u8{ "┌", "┐", "│", "└", "┘" }) |glyph|
-        try testing.expectHides(painted, &.{glyph});
+    try testing.expectHides(painted, &.{ "┌", "┐", "│", "└", "┘" });
     try testing.expectHides(painted, &.{"━"});
     try testing.expectShows(painted, &.{terminal.escape.cursor_show});
 }
@@ -1219,8 +1218,7 @@ test "an open input preserves a wide grapheme without side glyphs" {
     const painted = try rendered(gpa, &editor, size);
     defer gpa.free(painted);
     try testing.expectShows(painted, &.{"你"});
-    for ([_][]const u8{ "┌", "┐", "│", "└", "┘" }) |glyph|
-        try testing.expectHides(painted, &.{glyph});
+    try testing.expectHides(painted, &.{ "┌", "┐", "│", "└", "┘" });
 }
 
 test "a copy of the draft keeps spaces and explicit breaks across native wraps and resizes" {
@@ -1282,8 +1280,7 @@ test "activity crosses the frame edges without changing the editor height" {
     defer gpa.free(second);
 
     try testing.expectShows(first, &.{"━"});
-    for ([_][]const u8{ "┌", "┐", "│", "└", "┘", "┃" }) |glyph|
-        try testing.expectHides(first, &.{glyph});
+    try testing.expectHides(first, &.{ "┌", "┐", "│", "└", "┘", "┃" });
     try std.testing.expect(!std.mem.eql(u8, first, second));
     try std.testing.expectEqual(
         std.mem.count(u8, first, "\r\n"),
