@@ -723,18 +723,20 @@ pub fn storedKey(
 
 pub fn reloadKey(self: *Registry, target: *const Target) error{OutOfMemory}!bool {
     const index = target.account;
-    const key = self.keyOf(index, serverText(target)) orelse return false;
-    if (!try key.reload()) return false;
     switch (self.slots[index]) {
         .servers => {
-            const entry = self.servers.find(serverText(target).?).?;
+            const name = serverText(target) orelse return false;
+            const entry = self.servers.find(name) orelse return false;
+            if (!try entry.key().reload()) return false;
             entry.load_error = null;
             self.catalog.dropServer(entry.server.name, .local);
         },
-        .key, .login => {
+        .key => |*key| {
+            if (!try key.reload()) return false;
             self.load_errors[index] = null;
             self.catalog.dropAccount(index, .local);
         },
+        .login => return false,
     }
     return true;
 }
