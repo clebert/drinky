@@ -45,8 +45,7 @@ turns: Turns,
 working_directory: []const u8,
 home_directory: []const u8,
 branch_root: ?[]const u8 = null,
-branch_buffer: [project.head_bytes_max]u8 = undefined,
-branch_length: ?usize = null,
+branch_head: ?project.Head = null,
 notice: ?Record.Event = null,
 notice_id: u64 = 0,
 revision: u64 = 0,
@@ -831,26 +830,22 @@ fn homeDirectory(
 fn refreshBranch(self: *Controller) error{OutOfMemory}!void {
     const root = self.branch_root orelse return self.setBranch(null);
     var maybe_head = try project.head(self.gpa, self.io, root);
-    self.setBranch(if (maybe_head) |*head| head.name() else null);
+    self.setBranch(if (maybe_head) |*head| head else null);
 }
 
-fn setBranch(self: *Controller, maybe_name: ?[]const u8) void {
-    const unchanged = if (self.branch()) |shown|
-        if (maybe_name) |name| std.mem.eql(u8, shown, name) else false
-    else
-        maybe_name == null;
-    if (unchanged) return;
-    self.branch_length = if (maybe_name) |name| length: {
-        std.debug.assert(name.len <= self.branch_buffer.len);
-        @memcpy(self.branch_buffer[0..name.len], name);
-        break :length name.len;
-    } else null;
+fn setBranch(self: *Controller, maybe_head: ?*const project.Head) void {
+    if (maybe_head) |head| {
+        if (self.branch()) |shown| if (std.mem.eql(u8, shown, head.name())) return;
+        self.branch_head = head.*;
+    } else {
+        if (self.branch_head == null) return;
+        self.branch_head = null;
+    }
     self.changed();
 }
 
 fn branch(self: *const Controller) ?[]const u8 {
-    const length = self.branch_length orelse return null;
-    return self.branch_buffer[0..length];
+    return if (self.branch_head) |*head| head.name() else null;
 }
 
 fn reportStart(self: *Controller) !void {

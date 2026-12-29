@@ -18,7 +18,7 @@ pub const Boundary = struct {
     };
 };
 
-const Head = struct {
+pub const Head = struct {
     buffer: [head_bytes_max]u8,
     length: usize,
 
