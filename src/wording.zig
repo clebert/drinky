@@ -265,12 +265,11 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         => .failure,
         .signed_out => |*signed_out| switch (signed_out.local) {
             .released_stale => .warning,
-            .removed => |removed| if (removed.models_remove_error != null)
+            .removed => |removed| if (removed.models_remove_error != null or
+                revocationWarning(signed_out.revocation) != null)
                 .warning
-            else switch (signed_out.revocation orelse return .information) {
-                .not_targeted, .confirmed => .information,
-                .unconfirmed, .unavailable => .warning,
-            },
+            else
+                .information,
         },
         .sign_in_failed => |sign_in| if (sign_in.reason == .canceled) .information else .failure,
         .key_rejected => |rejection| switch (rejection.key) {
@@ -435,8 +434,8 @@ fn writeEvent(
                 );
                 if (registration.revocation == .confirmed)
                     try writer.writeAll("\nDrinky confirmed revocation.")
-                else
-                    try writeRevocationWarning(writer, registration.revocation);
+                else if (revocationWarning(registration.revocation)) |warning|
+                    try writer.writeAll(warning);
             },
         },
         .signed_out => |*signed_out| try writeSignedOut(writer, signed_out),
@@ -701,21 +700,18 @@ fn writeSignedOut(
         "\nDrinky could not remove the saved model list of {f} because of error {s}.",
         .{ target, cause },
     );
-    try writeRevocationWarning(writer, signed_out.revocation);
+    if (revocationWarning(signed_out.revocation)) |warning| try writer.writeAll(warning);
 }
 
-fn writeRevocationWarning(
-    writer: *std.Io.Writer,
+fn revocationWarning(
     revocation: @FieldType(application.Record.Event.SignedOut, "revocation"),
-) std.Io.Writer.Error!void {
+) ?[]const u8 {
     const disconnect = " You can disconnect in ChatGPT Settings.";
-    switch (revocation orelse return) {
-        .not_targeted, .confirmed => {},
-        .unconfirmed => try writer.writeAll("\nDrinky cannot confirm revocation." ++ disconnect),
-        .unavailable => try writer.writeAll(
-            "\nDrinky could not start a task for revocation." ++ disconnect,
-        ),
-    }
+    return switch (revocation orelse return null) {
+        .not_targeted, .confirmed => null,
+        .unconfirmed => "\nDrinky cannot confirm revocation." ++ disconnect,
+        .unavailable => "\nDrinky could not start a task for revocation." ++ disconnect,
+    };
 }
 
 fn writeSignInFailure(
@@ -1237,6 +1233,31 @@ test "logout distinguishes a missing target from a revocation task that could no
         "Drinky could not remove the local registration for openai-chatgpt " ++
             "because of error BadCredentials.",
     );
+}
+
+test "revocation changes sign-out severity but a local failure stays a failure" {
+    const account = accounts.testing.openai_chatgpt;
+    var success: application.Record.Event = .{ .signed_out = .{
+        .account = account,
+        .revocation = .confirmed,
+        .next = .unchanged,
+    } };
+    var failure: application.Record.Event = .{ .sign_out_failed = .{ .registration = .{
+        .account = account,
+        .cause = "AccessDenied",
+        .revocation = .confirmed,
+    } } };
+    const removed = "Drinky signed out of openai-chatgpt.";
+    const retained = "Drinky could not remove the local registration for openai-chatgpt " ++
+        "because of error AccessDenied.";
+    try expectEvent(&success, .information, removed);
+    try expectEvent(&failure, .failure, retained ++ "\nDrinky confirmed revocation.");
+
+    success.signed_out.revocation = .unconfirmed;
+    failure.sign_out_failed.registration.revocation = .unconfirmed;
+    const warning = "\nDrinky cannot confirm revocation. You can disconnect in ChatGPT Settings.";
+    try expectEvent(&success, .warning, removed ++ warning);
+    try expectEvent(&failure, .failure, retained ++ warning);
 }
 
 test "a server event names the server after its account" {
