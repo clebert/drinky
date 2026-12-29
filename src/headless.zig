@@ -956,6 +956,25 @@ test "a truncated final reply reaches stdout, and its event reaches stderr as a 
     );
 }
 
+test "the tool round limit fails with empty stdout unless the final round has text" {
+    const cases = [_][2][]const u8{ .{ "", "" }, .{ "partial", "partial\n" } };
+    for (cases) |case| {
+        var rig: Rig = undefined;
+        try rig.init(&.{ .keys = &.{}, .seeds = &.{} });
+        defer rig.deinit();
+        var listener: Listener = undefined;
+        listener.init(std.testing.allocator, std.testing.io, null);
+        defer listener.deinit();
+        Listener.emit(&listener, &.{ .turn_ended = .{ .outcome = .exhausted, .answer = case[0] } });
+        try std.testing.expect(!try listener.report(&rig.setup()));
+        try std.testing.expectEqualStrings(case[1], rig.stdout.written());
+        try std.testing.expectEqualStrings(
+            "The turn reached the limit for tool rounds.\n",
+            rig.stderr.written(),
+        );
+    }
+}
+
 test "a failed turn writes its failure to stderr and nothing to stdout" {
     const down: providers.testing.FakeTransport.Reply = .{
         .status = .internal_server_error,

@@ -198,8 +198,9 @@ const command_line_section = std.fmt.comptimePrint(
     \\A run reads the prompt from stdin and writes the text of its final reply to stdout. The
     \\`--effort` flag takes {[levels]s}.
     \\Drinky uses the nearest level that the model takes. A failure goes to stderr, and the exit
-    \\code is then 1. A run that stops at a limit also fails, but its last reply text still
-    \\reaches stdout. {[stop_signal]s} stops the running `bash` command of a standalone run.
+    \\code is then 1. A run that stops at a limit also fails. Only text from the final round
+    \\reaches stdout. If that round has no text, stdout stays empty.
+    \\{[stop_signal]s} stops the running `bash` command of a standalone run.
     \\Drinky reserves `{[report_pipe]s}` and `{[stop_pipe]s}` for subagent reports and command
     \\stops. Do not set these variables.
     \\

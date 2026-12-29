@@ -230,6 +230,7 @@ fn settleCall(
 fn discardTail(self: *Surface, turn: *Surface.Turn, count: usize) !void {
     self.transcript.endMessage();
     const kept = turn.blocks.items.len -| count;
+    if (kept == 0) self.answer.clearRetainingCapacity();
     var first: ?usize = null;
     for (turn.blocks.items[kept..]) |block| {
         const index = block.transcript_index orelse continue;
@@ -479,6 +480,36 @@ test "a joined message stays in the transcript when a later attempt fails" {
         if (entry.record.content == .user and index > 0) break index;
     } else unreachable;
     try std.testing.expect(entries[joined - 1].record.work.?.end != null);
+}
+
+test "a turn at the round limit reports only text retained from the final reply" {
+    const time: Surface.Time = .{ .awake_ms = 1, .boot_ms = 1 };
+    const call: core.Tool.Call = .{ .id = "c1", .name = "read", .arguments = "{}" };
+    for ([_][]const u8{ "", "partial" }) |final| {
+        var reduction: testing.Reduction = undefined;
+        reduction.init(std.testing.allocator, .{ .effort = .high });
+        defer reduction.deinit();
+        try reduction.start("prompt");
+        const previous = [_]core.Session.Event{
+            .text_started,
+            .{ .text = "progress" },
+            .{ .tool_call_started = call.name },
+            .{ .tool_started = call },
+            .{ .tool_result = .{ .call = call, .output = .{ .content = "ok" } } },
+            .committed,
+        };
+        for (&previous) |*event| _ = try reduction.apply(event, time);
+        if (final.len > 0) {
+            _ = try reduction.apply(&.text_started, time);
+            _ = try reduction.apply(&.{ .text = final }, time);
+        }
+        _ = try reduction.apply(&.{ .tool_call_started = call.name }, time);
+        _ = try reduction.apply(&.{ .tail_discarded = 1 }, time);
+        if (final.len > 0) _ = try reduction.apply(&.committed, time);
+        _ = try reduction.apply(&.{ .turn_ended = .exhausted }, time);
+        const ended = reduction.events.getLast().turn_ended;
+        try std.testing.expectEqualStrings(final, ended.answer);
+    }
 }
 
 test "the answer and one model substitution survive a discard of trailing thinking" {
