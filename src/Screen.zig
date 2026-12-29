@@ -18,7 +18,6 @@ const wording = @import("wording.zig");
 const Screen = @This();
 
 pub const editor_caption_rows_max: usize = 3;
-const picker_positions_max = 8;
 const retry_note = "Drinky asked the model to continue from the committed work.";
 
 gpa: std.mem.Allocator,
@@ -46,8 +45,6 @@ repaint_transcript: bool = false,
 confirmation: ?ui.status.Confirmation = null,
 notice_id: u64 = 0,
 notice_shown_ms: ?i64 = null,
-picker_depth: usize = 0,
-picker_positions: [picker_positions_max]ui.Picker.Position = undefined,
 
 pub const Time = struct {
     awake_ms: i64,
@@ -59,8 +56,8 @@ pub const PickerOptions = struct {
     options: []const ui.Picker.Option,
     current: ?usize = null,
     preselected: ?usize = null,
-    cursor: ?usize = null,
-    depth: usize = 0,
+    position: ?ui.Picker.Position = null,
+    can_step_back: bool = false,
 };
 
 pub const Change = union(enum) {
@@ -522,32 +519,14 @@ pub fn setDraft(self: *Screen, text: []const u8) !void {
 }
 
 pub fn openPicker(self: *Screen, options: *const PickerOptions) !void {
-    const step = self.stepPosition(options.depth);
     const picker = try ui.Picker.init(self.gpa, options.title, options.options, &.{
         .current = options.current,
         .preselected = options.preselected,
-        .position = if (options.cursor) |cursor| .{
-            .cursor = cursor,
-            .scroll = step.scroll,
-            .rotation = step.rotation,
-        } else null,
-        .can_step_back = options.depth > 0,
+        .position = options.position,
+        .can_step_back = options.can_step_back,
     });
     self.leaveWidget();
     self.widget = .{ .picking = picker };
-    self.picker_depth = options.depth;
-}
-
-fn stepPosition(self: *Screen, depth: usize) ui.Picker.Position {
-    const previous = self.activePicker() orelse return .{};
-    if (depth > self.picker_depth) {
-        if (self.picker_depth < picker_positions_max)
-            self.picker_positions[self.picker_depth] = previous.position();
-        return .{};
-    }
-    if (depth < self.picker_depth and depth < picker_positions_max)
-        return self.picker_positions[depth];
-    return .{};
 }
 
 pub fn closePicker(self: *Screen) void {
@@ -622,8 +601,6 @@ pub fn restore(self: *Screen, snapshot: *const application.Snapshot) !void {
     };
     restored.directory_shown = self.directory_shown;
     restored.statistics = snapshot.statistics;
-    restored.picker_positions = self.picker_positions;
-    restored.picker_depth = self.picker_depth;
     try restored.appendIntro();
     try restored.transcript.block_list.ensureUnusedCapacity(self.gpa, snapshot.records.len);
     for (snapshot.records) |*record|
@@ -4018,7 +3995,7 @@ test "a picker displays public options and waits with animation" {
     rig.init();
     defer rig.deinit();
     const options = [_]ui.Picker.Option{.{ .name = "row" }};
-    try rig.screen.openPicker(&.{ .title = "Step", .options = &options, .depth = 1 });
+    try rig.screen.openPicker(&.{ .title = "Step", .options = &options, .can_step_back = true });
     try std.testing.expect(!rig.screen.animating());
     try rig.screen.beginPickerWait(Flow.fetch_wait_text);
     try std.testing.expect(rig.screen.animating());
@@ -4208,7 +4185,11 @@ fn checkPickerOpening(gpa: std.mem.Allocator) !void {
         .{ .name = "second" },
     };
     try rig.screen.openPicker(&.{ .title = "Step", .options = &options, .current = 0 });
-    try rig.screen.openPicker(&.{ .title = "Child", .options = options[1..], .depth = 1 });
+    try rig.screen.openPicker(&.{
+        .title = "Child",
+        .options = options[1..],
+        .can_step_back = true,
+    });
 }
 
 test "a picker wait keeps its text after the event text is gone and the next paint composes it" {
@@ -4227,7 +4208,7 @@ test "a picker wait keeps its text after the event text is gone and the next pai
     try testing.expectContains(painted, Flow.fetch_wait_text);
 }
 
-test "a step back restores the scroll row and the rotation of the parent picker" {
+test "a saved picker position restores the scroll row and rotation when the picker reopens" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -4242,15 +4223,19 @@ test "a step back restores the scroll row and the rotation of the parent picker"
     for (0..10) |_| try rig.screen.activePicker().?.moveUp();
     for (0..5) |_| try rig.screen.activePicker().?.rotateDown();
     gpa.free(try rig.paintPlain(80));
-    const parent = rig.screen.activePicker().?;
-    const scroll = parent.window.scroll;
-    const cursor = parent.cursor().?;
-    try std.testing.expect(scroll > 0);
-    try rig.screen.openPicker(&.{ .title = "Child", .options = options[0..2], .depth = 1 });
-    try rig.screen.openPicker(&.{ .title = "Parent", .options = &options, .cursor = cursor });
+    const parent = rig.screen.activePicker().?.position();
+    try std.testing.expect(parent.scroll > 0);
+    try rig.screen.openPicker(&.{
+        .title = "Child",
+        .options = options[0..2],
+        .can_step_back = true,
+    });
+    try rig.screen.openPicker(&.{ .title = "Parent", .options = &options, .position = parent });
     gpa.free(try rig.paintPlain(80));
-    try std.testing.expectEqual(scroll, rig.screen.activePicker().?.window.scroll);
-    try std.testing.expectEqual(@as(usize, 5), rig.screen.activePicker().?.position().rotation);
+    const restored = rig.screen.activePicker().?.position();
+    try std.testing.expectEqual(parent.cursor, restored.cursor);
+    try std.testing.expectEqual(parent.scroll, restored.scroll);
+    try std.testing.expectEqual(@as(usize, 5), restored.rotation);
 }
 
 test "a picker position restores the selected row" {
@@ -4263,7 +4248,11 @@ test "a picker position restores the selected row" {
         .{ .name = "second" },
         .{ .name = "third" },
     };
-    try rig.screen.openPicker(&.{ .title = "Step", .options = &options, .cursor = 2 });
+    try rig.screen.openPicker(&.{
+        .title = "Step",
+        .options = &options,
+        .position = .{ .cursor = 2 },
+    });
     const painted = try rig.paintPlain(80);
     defer gpa.free(painted);
     try testing.expectContains(painted, "> third");

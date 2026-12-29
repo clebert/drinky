@@ -1064,10 +1064,10 @@ fn finishFetch(self: *App, ended: *const application.Event.FetchEnd) !void {
     if (fetch.operation != ended.operation) return;
     flow.fetch = null;
     if (!fetch.canceled) {
-        if (ended.listed) return self.showStep(flow.step, .{});
+        if (ended.listed) return self.showStep(flow.step, &.{});
         return self.closeFlow();
     }
-    try self.showStep(flow.step, .{});
+    try self.showStep(flow.step, &.{});
     try self.reportNotice(.information, fetch_cancel_notice, .{});
 }
 fn applySnapshot(self: *App, snapshot: *const application.Snapshot) !void {
@@ -1400,15 +1400,19 @@ fn toggleVerbose(self: *App) !void {
 fn startFlow(self: *App, step: Flow.Step) !void {
     self.closeFlow();
     self.flow = .init(self.gpa);
-    try self.showStep(Flow.resolve(self.controller, step), .{});
+    try self.showStep(Flow.resolve(self.controller, step), &.{});
 }
 fn openStep(self: *App, step: Flow.Step) !void {
     const flow = &self.flow.?;
     const resolved = Flow.resolve(self.controller, step);
-    if (!std.meta.eql(flow.step, resolved)) flow.push(self.screen.activePicker().?.cursor().?);
-    try self.showStep(resolved, .{});
+    if (!std.meta.eql(flow.step, resolved)) flow.push(self.screen.activePicker().?.position());
+    try self.showStep(resolved, &.{});
 }
-fn showStep(self: *App, step: Flow.Step, options: struct { cursor: ?usize = null }) !void {
+fn showStep(
+    self: *App,
+    step: Flow.Step,
+    options: *const struct { position: ?ui.Picker.Position = null },
+) !void {
     const flow = &self.flow.?;
     const shown = try flow.show(self.controller, &self.screen.choice, step);
     if (shown.options.len == 0) return self.closeFlow();
@@ -1417,8 +1421,8 @@ fn showStep(self: *App, step: Flow.Step, options: struct { cursor: ?usize = null
         .options = shown.options,
         .current = shown.current,
         .preselected = shown.preselected,
-        .cursor = options.cursor,
-        .depth = flow.depth,
+        .position = options.position,
+        .can_step_back = flow.depth > 0,
     });
 }
 fn closeFlow(self: *App) void {
@@ -1434,7 +1438,7 @@ fn cancelFlow(self: *App) !void {
 }
 fn backFlow(self: *App) !void {
     const entry = self.flow.?.back() orelse return self.cancelFlow();
-    try self.showStep(Flow.resolve(self.controller, entry.step), .{ .cursor = entry.cursor });
+    try self.showStep(Flow.resolve(self.controller, entry.step), &.{ .position = entry.position });
 }
 fn selectRow(self: *App) !void {
     const flow = &self.flow.?;
@@ -4743,6 +4747,33 @@ test "each exit ends a model fetch at its step, and an exit at the first step cl
         .{ .absent = "Model: openai · " },
         .{ .status = "You canceled the model selection." },
     });
+}
+
+test "a step back after a snapshot restores the scrolled and rotated command list" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "key" }},
+        .window = .{ .columns = 80, .rows = 24 },
+    });
+    defer rig.deinit();
+    const app = &rig.app;
+    _ = try app.applyBatch(&.{try app.keyEvent("/help\r\x1b[A")});
+    try app.refresh();
+    const to_login = "\x1b[A" ++ core.text.repeat("\x1b[<65;1;1M", 3);
+    _ = try app.applyBatch(&.{try app.keyEvent(to_login)});
+    try app.refresh();
+    try rig.expectSees(&.{.{ .text = " > /login" }});
+    const parent = app.screen.activePicker().?.position();
+    try std.testing.expect(parent.scroll > 0 and parent.rotation > 0);
+
+    _ = try app.applyBatch(&.{try app.keyEvent("\r")});
+    try std.testing.expect(app.controller.submit(&.snapshot).accepted());
+    try app.refresh();
+    try rig.expectSees(&.{.{ .text = "Sign in · ↑/↓" }});
+    _ = try app.applyBatch(&.{try app.keyEvent("\x03")});
+    try app.refresh();
+    try std.testing.expectEqual(parent, app.screen.activePicker().?.position());
 }
 
 test "help keeps its command position across nested steps and fetch cancellations" {

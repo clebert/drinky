@@ -111,7 +111,7 @@ const Target = union(enum) {
 
 pub const Fetch = struct { operation: u64, canceled: bool = false };
 
-const Entry = struct { step: Step, cursor: usize };
+const Entry = struct { step: Step, position: ui.Picker.Position };
 
 const Shown = struct {
     title: []const u8,
@@ -161,9 +161,9 @@ pub fn target(self: *const Flow, row: usize) Target {
     return self.targets.items[row];
 }
 
-pub fn push(self: *Flow, cursor: usize) void {
+pub fn push(self: *Flow, position: ui.Picker.Position) void {
     std.debug.assert(self.step.reopens() and self.depth < trail_max);
-    self.trail[self.depth] = .{ .step = self.step, .cursor = cursor };
+    self.trail[self.depth] = .{ .step = self.step, .position = position };
     self.depth += 1;
 }
 
