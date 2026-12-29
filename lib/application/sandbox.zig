@@ -379,9 +379,7 @@ test "the sandbox of a worktree holds its root, its Git directory, caches, and D
         try tree.path("home/.drinky/models.json"),
         try tree.path("home/.drinky/models.json.lock"),
     };
-    try std.testing.expectEqual(expected_files.len, sandbox.files.len);
-    for (expected_files, sandbox.files) |expected, file|
-        try std.testing.expectEqualStrings(expected, file);
+    try expectEqualPaths(&.{ .expected = &expected_files, .actual = sandbox.files });
     const runs = sandbox.run_files.?;
     try std.testing.expectEqualStrings(try tree.path("home/.drinky/sessions"), runs.directory);
     try std.testing.expectEqual(8, runs.id_bytes);
@@ -389,6 +387,15 @@ test "the sandbox of a worktree holds its root, its Git directory, caches, and D
         @as([]const []const u8, &.{ ".json", ".json.lock", ".json.tmp" }),
         runs.suffixes,
     );
+}
+
+fn expectEqualPaths(paths: *const struct {
+    expected: []const []const u8,
+    actual: []const []const u8,
+}) !void {
+    try std.testing.expectEqual(paths.expected.len, paths.actual.len);
+    for (paths.expected, paths.actual) |expected, actual|
+        try std.testing.expectEqualStrings(expected, actual);
 }
 
 test "an empty TMPDIR adds no writable directory" {
@@ -411,9 +418,7 @@ test "an empty TMPDIR adds no writable directory" {
         list.* = sandbox.directories;
     }
 
-    try std.testing.expectEqual(lists[1].len, lists[0].len);
-    for (lists[1], lists[0]) |expected, directory|
-        try std.testing.expectEqualStrings(expected, directory);
+    try expectEqualPaths(&.{ .expected = lists[1], .actual = lists[0] });
 }
 
 test "linked directories of the home become real paths, and a linked store file stays put" {
@@ -492,9 +497,7 @@ test "the sandbox file adds directories after the built-in ones, and the policy 
         try tree.path("home/.drinky/sandbox.json"),
         try tree.path("dotfiles/sandbox.json"),
     };
-    try std.testing.expectEqual(expected_protected.len, sandbox.protected.len);
-    for (expected_protected, sandbox.protected) |expected, file|
-        try std.testing.expectEqualStrings(expected, file);
+    try expectEqualPaths(&.{ .expected = &expected_protected, .actual = sandbox.protected });
 }
 
 test "a protected link chain holds each link and the missing target" {
@@ -520,9 +523,7 @@ test "a protected link chain holds each link and the missing target" {
         try tree.path("dotfiles/current.json"),
         try tree.path("dotfiles/absent.json"),
     };
-    try std.testing.expectEqual(expected_chain.len, chain.items.len);
-    for (expected_chain, chain.items) |expected, item|
-        try std.testing.expectEqualStrings(expected, item);
+    try expectEqualPaths(&.{ .expected = &expected_chain, .actual = chain.items });
 }
 
 test "a sandbox file link without its target reports the missing file" {
@@ -576,9 +577,7 @@ test "each sandbox file entry becomes one physical directory or a report" {
         try tree.path("home/later/deeper"),
         "/absent",
     };
-    try std.testing.expectEqual(expected_directories.len, directories.items.len);
-    for (expected_directories, directories.items) |expected, directory|
-        try std.testing.expectEqualStrings(expected, directory);
+    try expectEqualPaths(&.{ .expected = &expected_directories, .actual = directories.items });
     const invalid = [_]struct { entry: []const u8, reason: Record.Event.SandboxReport.Reason }{
         .{ .entry = "relative", .reason = .relative },
         .{ .entry = "~", .reason = .relative },
