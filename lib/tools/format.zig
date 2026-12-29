@@ -29,9 +29,17 @@ pub fn isText(bytes: []const u8) bool {
 }
 
 pub fn truncate(text: []const u8, bytes_max: usize) []const u8 {
-    var end = @min(text.len, bytes_max);
-    while (end > 0 and end < text.len and text[end] & 0xC0 == 0x80) end -= 1;
-    return text[0..end];
+    if (text.len <= bytes_max) return text;
+    const prefix = text[0..bytes_max];
+    var start = bytes_max;
+    while (start > bytes_max -| 3 and text[start] & 0xC0 == 0x80) start -= 1;
+    if (start == bytes_max) return prefix;
+
+    const tail = text[start..];
+    const length = std.unicode.utf8ByteSequenceLength(tail[0]) catch return prefix;
+    if (length <= bytes_max - start or length > tail.len) return prefix;
+    if (!std.unicode.utf8ValidateSlice(tail[0..length])) return prefix;
+    return text[0..start];
 }
 
 pub fn lines(text: []const u8) usize {

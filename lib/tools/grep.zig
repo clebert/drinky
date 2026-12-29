@@ -705,23 +705,34 @@ test "grep caps the reported line length" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const line = "hit" ++ core.text.repeat("a", 397);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "long.txt", .data = line ++ "\n" });
+    const match = core.text.repeat("a", 297) ++ "hit";
+    const prefix = line[0..297];
+    const cases = [_]struct { data: []const u8, shown: []const u8 }{
+        .{ .data = line ++ "\n", .shown = line[0..line_bytes_max] },
+        .{ .data = prefix ++ "😀\n", .shown = prefix },
+        .{ .data = match ++ "\xA0\n", .shown = match },
+        .{ .data = prefix ++ "€\xA0\n", .shown = prefix ++ "€" },
+        .{ .data = line[0..299] ++ "\xED\xA0\x80\n", .shown = line[0..299] ++ "\u{FFFD}" },
+    };
     var input_buffer: [128]u8 = undefined;
     const input = try std.mem.print(&input_buffer,
         \\{{"pattern":"hit","path":".zig-cache/tmp/{s}"}}
     , .{tmp.sub_path});
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
-    try std.testing.expect(!result.hasFailure());
-    var expected_buffer: [512]u8 = undefined;
-    const expected = try std.mem.print(
-        &expected_buffer,
-        ".zig-cache/tmp/{s}/long.txt:1:{s}",
-        .{ tmp.sub_path, line[0..line_bytes_max] },
-    );
-    try std.testing.expectEqualStrings(expected, result.content);
-    try expectMatches(&result, 1);
-    try testing.expectConditions(&result, &.{.lines_truncated});
+    for (&cases) |*case| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "long.txt", .data = case.data });
+        const result = try run(&context, input);
+        defer result.deinit(gpa);
+        try std.testing.expect(!result.hasFailure());
+        var expected_buffer: [512]u8 = undefined;
+        const expected = try std.mem.print(
+            &expected_buffer,
+            ".zig-cache/tmp/{s}/long.txt:1:{s}",
+            .{ tmp.sub_path, case.shown },
+        );
+        try std.testing.expectEqualStrings(expected, result.content);
+        try expectMatches(&result, 1);
+        try testing.expectConditions(&result, &.{.lines_truncated});
+    }
 }
 
 test "grep refuses a zero limit" {
