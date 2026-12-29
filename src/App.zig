@@ -1598,18 +1598,14 @@ fn handleExit(self: *App, exit: Exit, notice_shown: bool) !void {
         if (current == .prompt) self.clearOrQuit() else self.clearDraft();
         return;
     }
-    if (exit == .escape) switch (current) {
-        .turn => |operation| {
-            if (notice_shown and !self.armed(.cancel)) return;
-            if (!self.draftEmpty() and !self.armed(.cancel)) {
-                try self.reportNotice(.warning, turn_cancel_notice, .{});
-                self.confirmation = .cancel;
-                return;
-            }
-            return self.cancelWork(operation);
-        },
-        .prompt, .picker, .picker_fetch, .page, .sign_in, .sign_out, .key => {},
-    };
+    if (exit == .escape and current == .turn and !self.armed(.cancel)) {
+        if (notice_shown) return;
+        if (!self.draftEmpty()) {
+            try self.reportNotice(.warning, turn_cancel_notice, .{});
+            self.confirmation = .cancel;
+            return;
+        }
+    }
     switch (current) {
         .prompt => switch (exit) {
             .escape => _ = try self.send(&.dismiss_offer),
