@@ -1108,16 +1108,10 @@ test "load reads the interface section" {
     defer config.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 3), config.window_pages);
     try std.testing.expect(config.window_pages_dropped == null);
-
-    var empty = try loadDataForTest("{}");
-    defer empty.deinit(std.testing.allocator);
-    try std.testing.expectEqual(Settings.window_pages_default, empty.window_pages);
-    try std.testing.expect(empty.window_pages_dropped == null);
 }
 
 test "verbosity and raw text default to off and accept both boolean values" {
     const cases = [_]struct { data: []const u8, verbose: bool = false, raw: bool = false }{
-        .{ .data = "{}" },
         .{ .data = "{\"interface\":{}}" },
         .{ .data = "{\"interface\":{\"window_pages\":3}}" },
         .{ .data = "{\"interface\":{\"verbose\":true}}", .verbose = true },
@@ -1158,7 +1152,7 @@ test "verbosity rejects nonboolean values through the existing config error" {
     try expectLoadError(error.UnexpectedToken, "{\"interface\":{\"verbose\":\"false\"}}");
 }
 
-test "load reads the session section, and resume and retain stay off without their keys" {
+test "load reads the session section" {
     var config = try loadDataForTest(
         \\{ "session": { "resume": true, "retain": true, "retention_days": 30 } }
     );
@@ -1166,12 +1160,6 @@ test "load reads the session section, and resume and retain stay off without the
     try std.testing.expect(config.session_resume);
     try std.testing.expect(config.session_retain);
     try std.testing.expectEqual(@as(usize, 30), config.session_retention_days);
-
-    var empty = try loadDataForTest("{}");
-    defer empty.deinit(std.testing.allocator);
-    try std.testing.expect(!empty.session_resume);
-    try std.testing.expect(!empty.session_retain);
-    try std.testing.expectEqual(session_retention_days_default, empty.session_retention_days);
 }
 
 test "a session retention outside its range keeps the default and is reported" {
@@ -1315,7 +1303,18 @@ test "load fills missing fields and sections from defaults" {
         );
     }
     try std.testing.expectEqual(retry_default.attempts_max, empty.retry.attempts_max);
+    try std.testing.expectEqual(Settings.window_pages_default, empty.window_pages);
+    try std.testing.expect(empty.window_pages_dropped == null);
+    try std.testing.expect(!empty.verbose);
+    try std.testing.expect(!empty.raw);
+    try std.testing.expect(!empty.session_resume);
+    try std.testing.expect(!empty.session_retain);
+    try std.testing.expectEqual(session_retention_days_default, empty.session_retention_days);
+    try std.testing.expect(empty.effort_default == null);
+    try std.testing.expect(empty.effort_dropped == null);
     try std.testing.expectEqual(@as(usize, 0), empty.user_instructions.files().len);
+    try std.testing.expectEqual(@as(usize, 0), empty.required_skills.len);
+    try std.testing.expectEqual(@as(usize, 0), empty.unknown_keys.len);
 }
 
 test "load reads the required skills in file order" {
@@ -1336,10 +1335,6 @@ test "load reads the required skills in file order" {
     try expectLoadError(error.UnexpectedToken,
         \\{ "required_skills": [{ "glob": "**/*.zig", "skill": ["zig-style"] }] }
     );
-
-    var empty = try loadDataForTest("{}");
-    defer empty.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), empty.required_skills.len);
 }
 
 test "load resolves default_effort, dropping an unknown level" {
@@ -1356,11 +1351,6 @@ test "load resolves default_effort, dropping an unknown level" {
     defer dropped.deinit(std.testing.allocator);
     try std.testing.expect(dropped.effort_default == null);
     try std.testing.expectEqualStrings("enormous", dropped.effort_dropped.?);
-
-    var empty = try loadDataForTest("{}");
-    defer empty.deinit(std.testing.allocator);
-    try std.testing.expect(empty.effort_default == null);
-    try std.testing.expect(empty.effort_dropped == null);
 }
 
 test "a configured name must be a JSON string" {
