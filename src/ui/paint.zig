@@ -622,8 +622,9 @@ pub fn notice(placement: *const Placement, style: *const NoticeStyle, text: []co
 }
 
 pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void {
+    const edge: BoxRow = .{ .content = "", .role = name };
     var line = placement.base;
-    if (body.padded) try boxEdge(placement, &line, name);
+    if (body.padded) try boxRow(placement, &line, &edge);
     const plain = body.metadata != null;
     const base_role: role.Name = if (plain) .muted else name;
     const has_input = body.input != null;
@@ -654,16 +655,7 @@ pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void
             });
         }
     }
-    if (body.padded) try boxEdge(placement, &line, name);
-}
-
-fn boxEdge(placement: *const Placement, line: *usize, name: role.Name) !void {
-    defer line.* += 1;
-    if (!placement.begin(line.*)) return;
-    try role.apply(placement.sink, name);
-    try placement.sink.spaces(placement.columns);
-    try attribute.apply(placement.sink, .reset);
-    placement.end(line.*);
+    if (body.padded) try boxRow(placement, &line, &edge);
 }
 
 fn boxRow(placement: *const Placement, line: *usize, row: *const BoxRow) !void {
