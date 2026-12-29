@@ -249,54 +249,37 @@ pub fn show(
                 try self.addRow(.{ .account = index }, &.{ .name = fact.id });
             }
         },
-        .models => |account| {
-            try self.setTitle("Model: {s}", .{facts[account].id});
-            const remembered = try application.Record.dupeData(
-                self.gpa,
-                if (facts[account].remembered) |saved| saved.model else null,
-            );
-            defer application.Record.freeData(self.gpa, &remembered);
-            const models = controller.listModels(account);
-            try self.addFetchRow(account, null, models.len);
-            for (models) |*model| {
-                if (choice.usesModel(account, model.name)) shown.current = self.targets.items.len;
-                if (same(remembered, model.name)) shown.preselected = self.targets.items.len;
-                try self.addModelRow(account, model);
-            }
-        },
         .author => |account| try self.showAuthors(controller, choice, &facts, account, &shown),
         .servers => |servers| try self.showServers(controller, choice, &facts, servers, &shown),
-        .server_models => |account| {
-            try self.setTitle("Model: {s}/{s}", .{ facts[account].id, self.server.items });
+        .models, .server_models, .author_models => |account| {
+            const by_server = step == .server_models;
+            const by_author = step == .author_models;
+            if (by_server) {
+                try self.setTitle("Model: {s}/{s}", .{ facts[account].id, self.server.items });
+            } else {
+                try self.setTitle("Model: {s}", .{facts[account].id});
+            }
             const remembered = try application.Record.dupeData(
                 self.gpa,
                 if (facts[account].remembered) |saved| saved.model else null,
             );
             defer application.Record.freeData(self.gpa, &remembered);
             const models = controller.listModels(account);
-            var count: usize = 0;
-            for (models) |*model| {
-                if (same(model.server, self.server.items)) count += 1;
+            if (step == .models) {
+                try self.addFetchRow(account, null, models.len);
+            } else if (by_server) {
+                var count: usize = 0;
+                for (models) |*model| {
+                    if (same(model.server, self.server.items)) count += 1;
+                }
+                try self.addFetchRow(account, self.server.items, count);
             }
-            try self.addFetchRow(account, self.server.items, count);
             for (models) |*model| {
-                if (!same(model.server, self.server.items)) continue;
-                if (choice.usesModel(account, model.name)) shown.current = self.targets.items.len;
-                if (same(remembered, model.name)) shown.preselected = self.targets.items.len;
-                try self.addModelRow(account, model);
-            }
-        },
-        .author_models => |account| {
-            try self.setTitle("Model: {s}", .{facts[account].id});
-            const remembered = try application.Record.dupeData(
-                self.gpa,
-                if (facts[account].remembered) |saved| saved.model else null,
-            );
-            defer application.Record.freeData(self.gpa, &remembered);
-            for (controller.listModels(account)) |*model| {
-                if (!std.mem.eql(u8, model.author, self.author.items)) continue;
-                if (choice.usesModel(account, model.name)) shown.current = self.targets.items.len;
-                if (same(remembered, model.name)) shown.preselected = self.targets.items.len;
+                if (by_server and !same(model.server, self.server.items)) continue;
+                if (by_author and !std.mem.eql(u8, model.author, self.author.items)) continue;
+                const index = self.targets.items.len;
+                if (choice.usesModel(account, model.name)) shown.current = index;
+                if (same(remembered, model.name)) shown.preselected = index;
                 try self.addModelRow(account, model);
             }
         },
@@ -739,6 +722,7 @@ test "the author step ranks authors and preselects a remembered author absent fr
     try std.testing.expectEqual(@as(?usize, 3), marked.current);
     const models = try flow.show(rig.controller, &choice, .{ .author_models = account });
     try std.testing.expectEqual(@as(?usize, 1), models.current);
+    try std.testing.expectEqual(@as(?usize, 1), models.preselected);
     const effort = try flow.show(rig.controller, &choice, .effort);
     for (effort.options) |option| {
         try std.testing.expectEqualStrings(drop_extra, option.extra.?);
@@ -1017,6 +1001,9 @@ fn checkServerRows(
     try std.testing.expectEqualStrings("llama/gemma", flow.target(2).model.name);
     try flow.setServer("mlx");
     try std.testing.expectEqualStrings("llama", flow.target(0).fetch.server.?);
+    const empty = try flow.show(controller, choice, .{ .server_models = pick.account });
+    try expectRows(&empty, "Model: server/mlx", &.{"Fetch the model list"});
+    try std.testing.expectEqualStrings("mlx", flow.target(0).fetch.server.?);
 
     const sign_in = try flow.show(controller, choice, .{ .servers = .{
         .account = accounts.testing.server,
@@ -1080,6 +1067,8 @@ test "the picker starts on the selected server with or without a model and offer
         try flow.setServer(flow.target(picker.cursor().?).server.name);
         const models = try flow.show(rig.controller, selected, .{ .server_models = account });
         try expectRows(&models, "Model: server/b", &.{ "Refresh the model list", "b/m" });
+        try std.testing.expect(models.current == null);
+        try std.testing.expectEqual(@as(?usize, 1), models.preselected);
     }
 
     const sign_in = try flow.show(rig.controller, &choice, .{ .servers = .{
