@@ -36,26 +36,20 @@ pub fn findBoundary(
     for (0..std.Io.Dir.max_path_bytes) |_| {
         const marker_path = try std.Io.Dir.path.join(gpa, &.{ current, marker_name });
         defer gpa.free(marker_path);
-        const stat = std.Io.Dir.cwd().statFile(io, marker_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => {
-                const parent = std.Io.Dir.path.dirname(current) orelse
-                    return .{ .path = working_directory, .has_root = false };
-                current = parent;
-                continue;
-            },
+        if (std.Io.Dir.cwd().statFile(io, marker_path, .{})) |stat| {
+            if (stat.kind == .directory or stat.kind == .file) {
+                return .{ .path = current, .has_root = true };
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
             error.Canceled => return error.Canceled,
             else => return .{
                 .path = current,
                 .has_root = false,
                 .unreadable_marker = .{ .directory = current, .err = err },
             },
-        };
-        if (stat.kind == .directory or stat.kind == .file) {
-            return .{ .path = current, .has_root = true };
         }
-        const parent = std.Io.Dir.path.dirname(current) orelse
-            return .{ .path = working_directory, .has_root = false };
-        current = parent;
+        current = std.Io.Dir.path.dirname(current) orelse break;
     }
     return .{ .path = working_directory, .has_root = false };
 }
