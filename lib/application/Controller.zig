@@ -2117,14 +2117,7 @@ fn saveReplacement(self: *Controller, replacement: Replacement, retain: bool) !b
         }
         return false;
     }
-    const turns = switch (replacement) {
-        .clear => 0,
-        .rewind => |target| switch (target.*) {
-            .turn => |index| index,
-            .joined => self.turns.all().len,
-        },
-    };
-    const bytes = if (self.holdsWork(turns))
+    const bytes = if (replacement == .rewind or self.hasDraftOrReturnedText())
         try self.settledSession(.{ .replacement = replacement }) orelse unreachable
     else
         null;
@@ -2409,12 +2402,8 @@ fn callOf(items: []const core.Conversation.Item, id: []const u8) ?*const core.To
     return null;
 }
 
-fn holdsWork(self: *const Controller, turns: usize) bool {
-    const waiting = switch (self.work) {
-        .turn => |turn| turn.waiting,
-        .idle, .sign_in, .sign_out, .fetch => 0,
-    };
-    return turns > 0 or self.kept.draft.items.len > 0 or self.returned.items.len > 0 or waiting > 0;
+fn hasDraftOrReturnedText(self: *const Controller) bool {
+    return self.kept.draft.items.len > 0 or self.returned.items.len > 0;
 }
 
 fn persist(self: *Controller) error{OutOfMemory}!void {
@@ -2423,7 +2412,7 @@ fn persist(self: *Controller) error{OutOfMemory}!void {
         self.persist_pending = false;
         return;
     };
-    const bytes = if (self.holdsWork(self.turns.all().len))
+    const bytes = if (self.turns.all().len > 0 or self.hasDraftOrReturnedText())
         try self.settledSession(.session) orelse return
     else
         null;
