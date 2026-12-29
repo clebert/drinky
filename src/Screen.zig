@@ -60,17 +60,6 @@ pub const PickerOptions = struct {
     can_step_back: bool = false,
 };
 
-pub const Change = union(enum) {
-    append_record: *const application.Record,
-    record_text: application.Event.RecordText,
-    replace_record: *const application.Record,
-    remove_records: []const u64,
-    live: *const application.Live,
-    statistics: application.Statistics,
-    display: application.Settings.Display,
-    clear_conversation,
-};
-
 pub const Widget = union(enum) {
     prompt,
     turn: Turn,
@@ -255,16 +244,29 @@ fn deinitWidget(self: *Screen) void {
     }
 }
 
-pub fn changeOf(event: *const application.Event) ?Change {
-    return switch (event.*) {
-        .append_record => |*record| .{ .append_record = record },
-        .record_text => |text| .{ .record_text = text },
-        .replace_record => |*record| .{ .replace_record = record },
-        .remove_records => |ids| .{ .remove_records = ids },
-        .live => |*live| .{ .live = live },
-        .statistics => |statistics| .{ .statistics = statistics },
-        .display => |display| .{ .display = display },
-        .clear_conversation => .clear_conversation,
+pub fn applyEvent(self: *Screen, event: *const application.Event) !void {
+    switch (event.*) {
+        .append_record => |*record| {
+            var block = try self.blockFrom(record);
+            errdefer block.deinit(self.gpa);
+            try self.transcript.block_list.append(self.gpa, block);
+        },
+        .record_text => |*value| {
+            const block = &self.transcript.block_list.items[self.transcript.find(value.id).?];
+            try block.appendText(self.gpa, value.text);
+        },
+        .replace_record => |*record| {
+            const index = self.transcript.find(record.id).?;
+            self.transcript.replace(index, try self.blockFrom(record));
+        },
+        .remove_records => |ids| {
+            self.transcript.remove(ids);
+            if (self.widget != .turn) self.view.resetScreen();
+        },
+        .live => |*live| try self.showLive(live),
+        .statistics => |statistics| self.statistics = statistics,
+        .display => |*display| self.adoptDisplay(display),
+        .clear_conversation => try self.clearConversation(),
         .snapshot,
         .state,
         .paste_replayed,
@@ -275,33 +277,7 @@ pub fn changeOf(event: *const application.Event) ?Change {
         .no_account,
         .startup_refused,
         .session_moved,
-        => null,
-    };
-}
-
-pub fn applyChange(self: *Screen, change: *const Change) !void {
-    switch (change.*) {
-        .append_record => |record| {
-            var block = try self.blockFrom(record);
-            errdefer block.deinit(self.gpa);
-            try self.transcript.block_list.append(self.gpa, block);
-        },
-        .record_text => |value| {
-            const block = &self.transcript.block_list.items[self.transcript.find(value.id).?];
-            try block.appendText(self.gpa, value.text);
-        },
-        .replace_record => |record| {
-            const index = self.transcript.find(record.id).?;
-            self.transcript.replace(index, try self.blockFrom(record));
-        },
-        .remove_records => |ids| {
-            self.transcript.remove(ids);
-            if (self.widget != .turn) self.view.resetScreen();
-        },
-        .live => |live| try self.showLive(live),
-        .statistics => |statistics| self.statistics = statistics,
-        .display => |*display| self.adoptDisplay(display),
-        .clear_conversation => try self.clearConversation(),
+        => return,
     }
     if (self.activeTurn() != null) self.animation.markProgress();
 }
@@ -882,7 +858,7 @@ const Rig = struct {
     }
 
     fn mirror(self: *Rig, event: *const application.Event) !void {
-        if (changeOf(event)) |*change| try self.screen.applyChange(change);
+        try self.screen.applyEvent(event);
         if (event.* == .state) try self.screen.applyState(&self.shown(&event.state));
     }
 
@@ -3065,7 +3041,7 @@ test "the resume command keeps the path as one shell argument in both scrollback
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
-        try rig.screen.applyChange(&.{ .append_record = &.{
+        try rig.screen.applyEvent(&.{ .append_record = .{
             .id = 7,
             .content = .{ .event = .{ .session_file = case.path } },
         } });
@@ -3099,7 +3075,7 @@ test "the authorization record renders its URL with a device code or a callback 
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
-        try rig.screen.applyChange(&.{ .append_record = &.{
+        try rig.screen.applyEvent(&.{ .append_record = .{
             .id = 7,
             .content = .{ .authorization = .{
                 .account = accounts.testing.openai_codex,
@@ -3121,7 +3097,7 @@ test "the authorization URL links its complete address on each wrapped row" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
-    try rig.screen.applyChange(&.{ .append_record = &.{
+    try rig.screen.applyEvent(&.{ .append_record = .{
         .id = 7,
         .content = .{ .authorization = .{
             .account = accounts.testing.anthropic_claude,
@@ -3393,6 +3369,10 @@ test "a turn segment grows without an update and an update returns it to its bas
     try std.testing.expectEqual(@as(usize, 6), activityCells(&emulator));
 
     for (0..37) |_| _ = rig.screen.advanceFrame();
+    try rig.paintInto(&emulator, size);
+    try std.testing.expectEqual(@as(usize, 8), activityCells(&emulator));
+
+    try rig.screen.applyEvent(&.{ .messages_returned = &.{"Follow up."} });
     try rig.paintInto(&emulator, size);
     try std.testing.expectEqual(@as(usize, 8), activityCells(&emulator));
 
@@ -4298,7 +4278,7 @@ test "a display change adopts the window pages" {
     rig.init();
     defer rig.deinit();
     const screen = &rig.screen;
-    try screen.applyChange(&.{ .display = .{ .window_pages = 12 } });
+    try screen.applyEvent(&.{ .display = .{ .window_pages = 12 } });
     try std.testing.expectEqual(@as(usize, 12), screen.window_pages);
 }
 

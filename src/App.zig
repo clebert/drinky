@@ -994,7 +994,7 @@ fn applyBatch(self: *App, events: []const UiEvent) !Batch {
     return result;
 }
 fn applyEvent(self: *App, event: *const application.Event) !void {
-    if (Screen.changeOf(event)) |*change| try self.screen.applyChange(change);
+    try self.screen.applyEvent(event);
     switch (event.*) {
         .snapshot => |*snapshot| try self.applySnapshot(snapshot),
         .state => |*value| {
