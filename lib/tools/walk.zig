@@ -593,24 +593,6 @@ test "collect reports an unreadable directory and keeps walking" {
     try std.testing.expectEqual(@as(usize, 0), faulty.open_handles);
 }
 
-test "collect propagates an allocation failure from the walker" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "one.txt", .data = "hit\n" });
-    var base_buffer: [128]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-
-    var failing: std.testing.FailingAllocator =
-        .init(std.testing.allocator, .{ .fail_index = 1 });
-    try std.testing.expectError(error.OutOfMemory, collect(
-        io,
-        failing.allocator(),
-        &.{ .base = base, .pattern = "**", .retain = 1000, .entries_max = entries_max },
-    ));
-    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-}
-
 fn collectUnderAllocationFailure(
     gpa: std.mem.Allocator,
     io: std.Io,
