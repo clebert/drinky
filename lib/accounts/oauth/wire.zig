@@ -82,16 +82,7 @@ const FetchError = RegistrationError || std.Io.Reader.ShortError;
 
 const TimedError = FetchError || error{ Timeout, Canceled, ConcurrencyUnavailable };
 
-const Fetch = struct {
-    method: std.http.Method = .POST,
-    url: []const u8,
-    content_type: ?[]const u8 = null,
-    body: []const u8 = "",
-    authorization: ?[]const u8 = null,
-    error_body: ErrorBody = .generic,
-
-    const ErrorBody = enum { generic, oauth, registration, device };
-};
+const ErrorBody = enum { generic, oauth, registration, device };
 
 const Code = enum {
     invalid_grant,
@@ -228,7 +219,7 @@ pub fn get(
     link: *const Link,
     url: []const u8,
 ) Error![]u8 {
-    return send(gpa, io, link, &.{ .method = .GET, .url = url });
+    return send(gpa, io, link, .generic, &.{ .method = .GET, .url = url, .content_type = null });
 }
 
 pub fn post(
@@ -237,13 +228,11 @@ pub fn post(
     link: *const Link,
     options: *const PostOptions,
 ) Error![]u8 {
-    const fetch: Fetch = .{
+    return send(gpa, io, link, .oauth, &.{
         .url = options.url,
         .content_type = options.content_type,
         .body = options.body,
-        .error_body = .oauth,
-    };
-    return send(gpa, io, link, &fetch);
+    });
 }
 
 pub fn postRegistration(
@@ -252,11 +241,10 @@ pub fn postRegistration(
     link: *const Link,
     options: *const FormOptions,
 ) RegistrationError![]u8 {
-    return sendWithGrant(gpa, io, link, &.{
+    return sendWithGrant(gpa, io, link, .registration, &.{
         .url = options.url,
         .content_type = form_content_type,
         .body = options.body,
-        .error_body = .registration,
     });
 }
 
@@ -266,13 +254,11 @@ pub fn postDevice(
     link: *const Link,
     options: *const FormOptions,
 ) Error![]u8 {
-    const fetch: Fetch = .{
+    return send(gpa, io, link, .device, &.{
         .url = options.url,
         .content_type = form_content_type,
         .body = options.body,
-        .error_body = .device,
-    };
-    return send(gpa, io, link, &fetch);
+    });
 }
 
 pub fn postBearer(
@@ -282,12 +268,21 @@ pub fn postBearer(
     options: *const BearerOptions,
 ) Error![]u8 {
     if (!providers.Transport.validHeaderValue(options.authorization)) return error.BadCredentials;
-    const fetch: Fetch = .{ .url = options.url, .authorization = options.authorization };
-    return send(gpa, io, link, &fetch);
+    return send(gpa, io, link, .generic, &.{
+        .url = options.url,
+        .content_type = null,
+        .authorization = options.authorization,
+    });
 }
 
-fn send(gpa: std.mem.Allocator, io: std.Io, link: *const Link, fetch: *const Fetch) Error![]u8 {
-    return sendWithGrant(gpa, io, link, fetch) catch |err| switch (err) {
+fn send(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    link: *const Link,
+    error_body: ErrorBody,
+    request: *const providers.Transport.Request,
+) Error![]u8 {
+    return sendWithGrant(gpa, io, link, error_body, request) catch |err| switch (err) {
         error.InvalidGrant => error.TokenGrantRejected,
         else => |other| other,
     };
@@ -297,11 +292,12 @@ fn sendWithGrant(
     gpa: std.mem.Allocator,
     io: std.Io,
     link: *const Link,
-    fetch: *const Fetch,
+    error_body: ErrorBody,
+    request: *const providers.Transport.Request,
 ) RegistrationError![]u8 {
     const timeout_ms = if (link.timeouts) |timeouts| timeouts.connect_ms else 0;
     var body: ?[]u8 = null;
-    const args = .{ gpa, io, link.transport, fetch, &body };
+    const args = .{ gpa, io, link.transport, error_body, request, &body };
     core.timeout.run(io, timeout_ms, fetchBody, args, null) catch |err| {
         if (body) |received| {
             if (link.timeouts == null and err == error.Canceled) {
@@ -330,21 +326,22 @@ fn fetchBody(
     gpa: std.mem.Allocator,
     io: std.Io,
     transport: ?providers.Transport,
-    fetch: *const Fetch,
+    error_body: ErrorBody,
+    request: *const providers.Transport.Request,
     body: *?[]u8,
 ) FetchError!void {
-    const response = providers.Http.fetch(gpa, io, transport, &.{
-        .method = fetch.method,
-        .url = fetch.url,
-        .content_type = fetch.content_type,
-        .authorization = fetch.authorization,
-        .body = fetch.body,
-    }, token_response_bytes_max) catch |err| return switch (err) {
+    const response = providers.Http.fetch(
+        gpa,
+        io,
+        transport,
+        request,
+        token_response_bytes_max,
+    ) catch |err| return switch (err) {
         error.StreamTooLong => error.TokenResponseTooLarge,
         else => |other| other,
     };
     errdefer gpa.free(response.body);
-    try checkResponse(gpa, response.status, response.body, fetch.error_body);
+    try checkResponse(gpa, response.status, response.body, error_body);
     body.* = response.body;
 }
 
@@ -352,7 +349,7 @@ fn checkResponse(
     gpa: std.mem.Allocator,
     status: std.http.Status,
     body: []const u8,
-    error_body: Fetch.ErrorBody,
+    error_body: ErrorBody,
 ) RegistrationError!void {
     if (status == .ok) return;
     const readable = switch (error_body) {
