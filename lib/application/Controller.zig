@@ -4262,36 +4262,51 @@ test "a run refuses an empty prompt at its start, then refuses a snapshot, and s
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
 
+test "a new interactive session preserves an existing session on a random name collision" {
+    try expectSessionCollision(&.session);
+}
+
 test "a standalone run preserves an existing session on a random name collision" {
+    try expectSessionCollision(&.{ .run = .{
+        .prompt = "New task.",
+        .model = "openai/gpt-5.6-sol",
+        .effort = .high,
+    } });
+}
+
+fn expectSessionCollision(startup: *const Startup) !void {
     const collision = struct {
         fn random(_: ?*anyopaque, bytes: []u8) void {
             if (bytes.len == 8) @memset(bytes, 0xab) else std.testing.io.random(bytes);
         }
     };
-    var vtable = std.testing.io.vtable.*;
+    const io = std.testing.io;
+    var vtable = io.vtable.*;
     vtable.random = collision.random;
     const path = ".drinky/sessions/abababababababab.json";
     var rig: testing.Rig = undefined;
     try rig.init(&.{
-        .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable },
+        .io = .{ .userdata = io.userdata, .vtable = &vtable },
         .config = testing.config_retain,
         .files = &.{.{ path, "earlier session" }},
-        .startup = .{ .run = .{
-            .prompt = "New task.",
-            .model = "openai/gpt-5.6-sol",
-            .effort = .high,
-        } },
+        .startup = startup.*,
         .replies = &.{.{ .body = providers.testing.reply_stream }},
     });
     defer rig.deinit();
-    try rig.expectTurn(.stopped);
+    if (startup.* == .run) try rig.expectTurn(.stopped);
     const gpa = std.testing.allocator;
-    const original = try rig.tree.tmp.dir.readFileAlloc(std.testing.io, path, gpa, .unlimited);
+    const dir = rig.tree.tmp.dir;
+    const original = try dir.readFileAlloc(io, path, gpa, .unlimited);
     defer gpa.free(original);
     try std.testing.expectEqualStrings("earlier session", original);
+    try std.testing.expectError(error.FileNotFound, dir.access(io, path ++ ".lock", .{}));
+    try std.testing.expect(rig.controller.sessionFile() == null);
     const snapshot = try rig.snapshot();
     defer snapshot.deinit(gpa);
-    try std.testing.expect(testing.eventOf(snapshot.records, .session_unsaved) != null);
+    const failure = testing.eventOf(snapshot.records, .session_unsaved) orelse
+        return error.TestExpectedRecord;
+    try std.testing.expectEqualStrings(try rig.tree.path(".drinky/sessions"), failure.path);
+    try std.testing.expectEqualStrings("PathAlreadyExists", failure.cause);
 }
 
 test "a retained run saves a tool result before the next reply and resumes as a session" {

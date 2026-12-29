@@ -116,10 +116,8 @@ pub fn create(
     defer gpa.free(path);
     var file = try claim(gpa, io, path) orelse return error.WouldBlock;
     errdefer file.close(io, .release);
-    if (run_id != null) {
-        if (try exists(cwd, io, path)) return error.PathAlreadyExists;
-        file.temporary = .reserved;
-    }
+    if (try exists(cwd, io, path)) return error.PathAlreadyExists;
+    if (run_id != null) file.temporary = .reserved;
     return file;
 }
 
