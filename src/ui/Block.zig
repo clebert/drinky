@@ -23,17 +23,11 @@ resets_work_clock: bool = false,
 pub const Mode = struct { verbose: bool, raw: bool = false };
 
 pub const Work = struct {
-    started_ms: i64,
-    end: ?End = null,
+    timing: application.Record.Work,
     hidden: bool = false,
     summary: Row = .{},
 
     const identity_prefix = "Work: ";
-
-    pub const End = struct {
-        time_ms: i64,
-        status: application.Record.Work.Status,
-    };
 
     pub const Counts = struct {
         tool_calls: usize = 0,
@@ -342,8 +336,8 @@ const Cache = struct {
 pub fn init(gpa: std.mem.Allocator, source: *const Source) !Block {
     return .{
         .work = switch (source.*) {
-            .thinking => .{ .started_ms = 0 },
-            .tool_result => |*result| .{ .started_ms = result.started_ms },
+            .thinking => .{ .timing = .{ .started_ms = 0 } },
+            .tool_result => |*result| .{ .timing = .{ .started_ms = result.started_ms } },
             .intro, .user, .user_note, .model, .event => null,
         },
         .content = switch (source.*) {

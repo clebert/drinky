@@ -316,10 +316,7 @@ fn blockFrom(self: *Screen, record: *const application.Record) !ui.Block {
         .event => |*event| event.* == .conversation_resent,
         .model, .thinking, .tool_result, .authorization => false,
     };
-    if (record.work) |work| block.work = .{
-        .started_ms = work.started_ms,
-        .end = if (work.end) |end| .{ .time_ms = end.time_ms, .status = end.status } else null,
-    };
+    if (record.work) |timing| block.work = .{ .timing = timing };
     return block;
 }
 

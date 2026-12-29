@@ -56,14 +56,9 @@ pub fn replace(self: *Transcript, index: usize, block: ui.Block) void {
     if (previous.sameContent(&replacement)) {
         defer replacement.deinit(self.gpa);
         previous.resets_work_clock = replacement.resets_work_clock;
-        const work = replacement.work orelse {
-            previous.work = null;
-            return;
-        };
-        if (previous.work) |*kept| {
-            kept.started_ms = work.started_ms;
-            kept.end = work.end;
-        } else previous.work = work;
+        if (previous.work != null and replacement.work != null) {
+            previous.work.?.timing = replacement.work.?.timing;
+        } else previous.work = replacement.work;
         return;
     }
     replacement.adoptCache(previous);
@@ -131,11 +126,11 @@ pub fn present(self: *Transcript, mode: ui.Block.Mode) Run {
         const first = index;
         while (index < items.len and items[index].work != null) : (index += 1) {
             const block = &items[index];
-            run.include(block.work.?.started_ms);
+            run.include(block.work.?.timing.started_ms);
             if (block.content == .tool_result) run.counts.add(block.content.tool_result.subagent);
             if (index != first) block.presentWork(null);
         }
-        if (items[index - 1].work.?.end) |closed| {
+        if (items[index - 1].work.?.timing.end) |closed| {
             items[first].presentWork(&.{
                 .elapsed_ms = closed.time_ms - run.started_ms.?,
                 .counts = run.counts,
