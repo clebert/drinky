@@ -96,7 +96,7 @@ const Listener = struct {
                 self.final.appendSlice(self.gpa, turn.answer) catch
                     application.support.outOfMemory();
             },
-            .live => |*live| {
+            .live => |*live| if (self.reporter != null) {
                 self.activity.observeLive(self.gpa, live);
                 self.reportPhase();
             },
