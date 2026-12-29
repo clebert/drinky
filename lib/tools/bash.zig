@@ -466,7 +466,6 @@ fn render(
 }
 
 fn tailStart(text: []const u8, limits: *const Context.Bash) usize {
-    if (text.len == 0) return 0;
     if (limits.lines_max == 0 or limits.bytes_max == 0) return text.len;
 
     var start = text.len -| limits.bytes_max;
@@ -477,19 +476,13 @@ fn tailStart(text: []const u8, limits: *const Context.Bash) usize {
         }
     }
 
-    var scan = text.len;
-    if (text[scan - 1] == '\n') scan -= 1;
-    var kept: usize = 0;
-    while (scan > start) {
-        const newline = std.mem.findScalarLast(u8, text[0..scan], '\n') orelse break;
-        kept += 1;
-        if (kept >= limits.lines_max) {
-            if (newline + 1 > start) start = newline + 1;
-            break;
-        }
-        scan = newline;
+    const window = text[start..];
+    var scan = window.len;
+    if (std.mem.endsWith(u8, window, "\n")) scan -= 1;
+    for (0..limits.lines_max) |_| {
+        scan = std.mem.findScalarLast(u8, window[0..scan], '\n') orelse return start;
     }
-    return start;
+    return start + scan + 1;
 }
 
 test "bash runs a command without a description and returns its output" {
