@@ -377,94 +377,90 @@ test "browser launch cancellation closes listener without warning" {
 
 fn expectPolled(
     fake: *Fake,
-    clock: *core.testing.ClockIo,
-    interval_ms: u64,
-    lifetime_ms: u64,
+    options: *const struct {
+        interval_ms: u64 = 5_000,
+        lifetime_ms: u64 = 60_000,
+        expected_error: ?wire.Error = null,
+        sleeps_ms: []const u64,
+    },
 ) !void {
-    try poll(void, clock.io(), &fake.context(), &fake.device(interval_ms, lifetime_ms));
-}
-
-test "a device grant waits one interval between polls and returns the grant" {
     var clock: core.testing.ClockIo = undefined;
     clock.init(std.testing.allocator);
     defer clock.deinit();
+
+    const device = fake.device(options.interval_ms, options.lifetime_ms);
+    const result = poll(void, clock.io(), &fake.context(), &device);
+    if (options.expected_error) |err| {
+        try std.testing.expectError(err, result);
+    } else try result;
+    try std.testing.expectEqualSlices(u64, options.sleeps_ms, clock.slept());
+}
+
+test "a device grant waits one interval between polls and returns the grant" {
     var fake: Fake = .{ .answers = &.{ .pending, .pending, .{ .granted = {} } } };
-    try expectPolled(&fake, &clock, 5_000, 60_000);
+    try expectPolled(&fake, &.{ .sleeps_ms = &.{ 5_000, 5_000, 5_000 } });
     try std.testing.expectEqualStrings("ABCD-EFGH", fake.code_shown);
     try std.testing.expectEqualStrings(
         "https://example.test/activate?user_code=ABCD-EFGH",
         fake.url_shown,
     );
     try std.testing.expectEqual(@as(usize, 3), fake.polled);
-    try std.testing.expectEqualSlices(u64, &.{ 5_000, 5_000, 5_000 }, clock.slept());
     try std.testing.expect(fake.browser_reaped);
     try std.testing.expectEqual(@as(usize, 0), fake.warning_count);
 }
 
 test "a slow_down answer lengthens the poll interval" {
-    var clock: core.testing.ClockIo = undefined;
-    clock.init(std.testing.allocator);
-    defer clock.deinit();
     var fake: Fake = .{ .answers = &.{ .slow_down, .pending, .{ .granted = {} } } };
-    try expectPolled(&fake, &clock, 5_000, 60_000);
-    try std.testing.expectEqualSlices(u64, &.{ 5_000, 10_000, 10_000 }, clock.slept());
+    try expectPolled(&fake, &.{ .sleeps_ms = &.{ 5_000, 10_000, 10_000 } });
 }
 
 test "a device grant that never arrives expires with its window" {
-    var clock: core.testing.ClockIo = undefined;
-    clock.init(std.testing.allocator);
-    defer clock.deinit();
     var fake: Fake = .{ .answers = &.{ .pending, .pending, .pending } };
-    const expired = expectPolled(&fake, &clock, 5_000, 12_000);
-    try std.testing.expectError(error.DeviceCodeExpired, expired);
+    try expectPolled(&fake, &.{
+        .lifetime_ms = 12_000,
+        .expected_error = error.DeviceCodeExpired,
+        .sleeps_ms = &.{ 5_000, 5_000, 2_000 },
+    });
     try std.testing.expectEqual(@as(usize, 3), fake.polled);
-    try std.testing.expectEqualSlices(u64, &.{ 5_000, 5_000, 2_000 }, clock.slept());
     try std.testing.expect(fake.browser_reaped);
 }
 
 test "a long grant lifetime ends at the ceiling" {
-    var clock: core.testing.ClockIo = undefined;
-    clock.init(std.testing.allocator);
-    defer clock.deinit();
     var fake: Fake = .{ .answers = &.{ .pending, .pending, .pending } };
-    try std.testing.expectError(
-        error.DeviceCodeExpired,
-        expectPolled(&fake, &clock, 2 * std.time.ms_per_min, std.time.ms_per_hour),
-    );
-    try std.testing.expectEqual(@as(usize, 3), fake.polled);
     const minute = std.time.ms_per_min;
-    try std.testing.expectEqualSlices(u64, &.{ 2 * minute, 2 * minute, minute }, clock.slept());
+    try expectPolled(&fake, &.{
+        .interval_ms = 2 * minute,
+        .lifetime_ms = std.time.ms_per_hour,
+        .expected_error = error.DeviceCodeExpired,
+        .sleeps_ms = &.{ 2 * minute, 2 * minute, minute },
+    });
+    try std.testing.expectEqual(@as(usize, 3), fake.polled);
 }
 
 test "a zero interval takes the floor" {
-    var clock: core.testing.ClockIo = undefined;
-    clock.init(std.testing.allocator);
-    defer clock.deinit();
     var fake: Fake = .{ .answers = &.{ .pending, .pending } };
-    try std.testing.expectError(error.DeviceCodeExpired, expectPolled(&fake, &clock, 0, 2_000));
+    try expectPolled(&fake, &.{
+        .interval_ms = 0,
+        .lifetime_ms = 2_000,
+        .expected_error = error.DeviceCodeExpired,
+        .sleeps_ms = &.{ 1_000, 1_000 },
+    });
     try std.testing.expectEqual(@as(usize, 2), fake.polled);
-    try std.testing.expectEqualSlices(u64, &.{ 1_000, 1_000 }, clock.slept());
 }
 
 test "a device poll failure ends the wait and reaps the browser" {
-    var clock: core.testing.ClockIo = undefined;
-    clock.init(std.testing.allocator);
-    defer clock.deinit();
     var fake: Fake = .{};
-    try std.testing.expectError(
-        error.TokenRequestFailed,
-        expectPolled(&fake, &clock, 5_000, 60_000),
-    );
+    try expectPolled(&fake, &.{
+        .expected_error = error.TokenRequestFailed,
+        .sleeps_ms = &.{5_000},
+    });
     try std.testing.expect(fake.browser_reaped);
     try std.testing.expect(!fake.browser_running);
 }
 
 test "a device login without a browser warns and keeps polling" {
-    var clock: core.testing.ClockIo = undefined;
-    clock.init(std.testing.allocator);
-    defer clock.deinit();
     var fake: Fake = .{ .launch_result = .unavailable, .answers = &.{.{ .granted = {} }} };
-    try expectPolled(&fake, &clock, 5_000, 60_000);
+    try expectPolled(&fake, &.{ .sleeps_ms = &.{5_000} });
     try std.testing.expectEqual(@as(usize, 1), fake.warning_count);
     try std.testing.expect(!fake.browser_reaped);
     try std.testing.expectEqual(@as(usize, 1), fake.polled);
