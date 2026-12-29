@@ -6,6 +6,7 @@ const providers = @import("providers");
 const Account = @import("Account.zig");
 const Key = @import("Key.zig");
 const store = @import("oauth/store.zig");
+const testing = @import("testing.zig");
 
 const Servers = @This();
 
@@ -13,7 +14,7 @@ gpa: std.mem.Allocator,
 io: std.Io,
 auth_path: []const u8,
 entries: std.ArrayList(Entry),
-retired: std.ArrayList(*Held),
+holders: std.ArrayList(*Held),
 
 pub const name_bytes_max = 32;
 pub const id_bytes_max = account_id.len + "/".len + name_bytes_max;
@@ -81,11 +82,6 @@ pub const Entry = struct {
     pub fn key(self: *const Entry) *Key {
         return &self.held.key;
     }
-
-    fn deinit(self: *Entry, gpa: std.mem.Allocator) void {
-        self.held.destroy(gpa);
-        self.arena.deinit();
-    }
 };
 
 const Held = struct {
@@ -139,27 +135,30 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, auth_path: []const u8) Servers {
         .io = io,
         .auth_path = auth_path,
         .entries = .empty,
-        .retired = .empty,
+        .holders = .empty,
     };
 }
 
 pub fn deinit(self: *Servers) void {
-    for (self.entries.items) |*entry| entry.deinit(self.gpa);
+    for (self.entries.items) |*entry| entry.arena.deinit();
     self.entries.deinit(self.gpa);
-    for (self.retired.items) |held| held.destroy(self.gpa);
-    self.retired.deinit(self.gpa);
+    self.destroyHoldersFrom(0);
+    self.holders.deinit(self.gpa);
+}
+
+fn destroyHoldersFrom(self: *Servers, first: usize) void {
+    for (self.holders.items[first..]) |held| held.destroy(self.gpa);
+    self.holders.shrinkRetainingCapacity(first);
 }
 
 pub fn set(self: *Servers, servers: []const Server) error{OutOfMemory}!void {
     var next: std.ArrayList(Entry) = try .initCapacity(self.gpa, servers.len);
     defer next.deinit(self.gpa);
-    var created: std.ArrayList(*Held) = .empty;
-    defer created.deinit(self.gpa);
+    const first_new = self.holders.items.len;
     errdefer {
         for (next.items) |*entry| entry.arena.deinit();
-        for (created.items) |held| held.destroy(self.gpa);
+        self.destroyHoldersFrom(first_new);
     }
-    try created.ensureTotalCapacity(self.gpa, servers.len);
     for (servers) |*server| {
         std.debug.assert(validName(server.name));
         for (next.items) |*earlier|
@@ -173,11 +172,12 @@ pub fn set(self: *Servers, servers: []const Server) error{OutOfMemory}!void {
             .held = kept.held,
             .load_error = kept.load_error,
         } else created: {
+            try self.holders.ensureUnusedCapacity(self.gpa, 1);
             const held = try Held.create(self.gpa, self.io, &.{
                 .auth_path = self.auth_path,
                 .name = server.name,
             });
-            created.appendAssumeCapacity(held);
+            self.holders.appendAssumeCapacity(held);
             var load_error: ?store.Error = null;
             held.key.load() catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -193,14 +193,7 @@ pub fn set(self: *Servers, servers: []const Server) error{OutOfMemory}!void {
         next.appendAssumeCapacity(entry);
     }
     try self.entries.ensureTotalCapacity(self.gpa, next.items.len);
-    try self.retired.ensureUnusedCapacity(self.gpa, self.entries.items.len);
-    for (self.entries.items) |*entry| {
-        const kept = for (next.items) |*fresh| {
-            if (fresh.held == entry.held) break true;
-        } else false;
-        if (!kept) self.retired.appendAssumeCapacity(entry.held);
-        entry.arena.deinit();
-    }
+    for (self.entries.items) |*entry| entry.arena.deinit();
     self.entries.clearRetainingCapacity();
     self.entries.appendSliceAssumeCapacity(next.items);
 }
@@ -256,33 +249,41 @@ test "a server without effort words offers every level, and one with words only 
 }
 
 test "a set keeps the key of a remaining server and loads the key of a new one" {
-    const gpa = std.testing.allocator;
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkServerUpdate,
+        .{},
+    );
+}
+
+fn checkServerUpdate(gpa: std.mem.Allocator) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "auth.json",
-        .data = "{\"server/mlx\":{\"api_key\":\"sk-mlx\"}}",
-    });
+    try testing.writeStore(io, &tmp, "{\"server/mlx\":{\"api_key\":\"sk-mlx\"}}");
     var path_buffer: [128]u8 = undefined;
-    const auth_path = try std.mem.print(
-        &path_buffer,
-        ".zig-cache/tmp/{s}/auth.json",
-        .{tmp.sub_path},
-    );
+    const auth_path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
     var servers = Servers.init(gpa, io, auth_path);
     defer servers.deinit();
 
-    try servers.set(&.{.{ .name = "llama", .base_url = "http://a/v1" }});
-    const llama = servers.find("llama").?.held;
+    const initial: Server = .{ .name = "llama", .base_url = "http://a/v1" };
+    try servers.set(&.{initial});
+    const llama = servers.find("llama").?.key();
     try std.testing.expect(!servers.signedIn());
-    _ = try llama.key.commit("none");
+    _ = try llama.commit("none");
 
-    try servers.set(&.{
+    servers.set(&.{
         .{ .name = "mlx", .base_url = "http://b/v1" },
         .{ .name = "llama", .base_url = "http://c/v1" },
-    });
-    try std.testing.expectEqual(llama, servers.find("llama").?.held);
+    }) catch |err| {
+        const kept = servers.find("llama").?;
+        try std.testing.expectEqual(llama, kept.key());
+        try std.testing.expectEqualStrings(initial.base_url, kept.server.base_url);
+        try std.testing.expect(llama.holds("none"));
+        try std.testing.expect(servers.find("mlx") == null);
+        return err;
+    };
+    try std.testing.expectEqual(llama, servers.find("llama").?.key());
     try std.testing.expectEqualStrings("http://c/v1", servers.find("llama").?.server.base_url);
     try std.testing.expect(servers.find("mlx").?.key().holds("sk-mlx"));
     try std.testing.expectEqualStrings("mlx", servers.entries.items[0].server.name);
@@ -290,4 +291,7 @@ test "a set keeps the key of a remaining server and loads the key of a new one" 
     try servers.set(&.{});
     try std.testing.expect(servers.find("llama") == null);
     try std.testing.expect(!servers.signedIn());
+    try servers.set(&.{initial});
+    try std.testing.expect(servers.find("llama").?.key() != llama);
+    try std.testing.expect(llama.holds("none"));
 }
