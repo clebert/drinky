@@ -31,7 +31,6 @@ const Device = struct {
     device_code: []const u8,
     user_code: []const u8,
     verification_uri: []const u8,
-    verification_uri_complete: ?[]const u8,
     interval_ms: u64,
     lifetime_ms: u64,
 
@@ -39,11 +38,10 @@ const Device = struct {
         gpa.free(self.device_code);
         gpa.free(self.user_code);
         gpa.free(self.verification_uri);
-        if (self.verification_uri_complete) |complete| gpa.free(complete);
     }
 
     pub fn url(self: *const Device) []const u8 {
-        return self.verification_uri_complete orelse self.verification_uri;
+        return self.verification_uri;
     }
 };
 
@@ -155,18 +153,10 @@ fn parseDevice(gpa: std.mem.Allocator, body: []const u8) !Device {
     errdefer gpa.free(device_code_owned);
     const user_code_owned = try gpa.dupe(u8, user_code);
     errdefer gpa.free(user_code_owned);
-    const verification_uri_owned = try gpa.dupe(u8, verification_uri);
-    errdefer gpa.free(verification_uri_owned);
-    const complete_owned: ?[]const u8 = if (maybe_complete) |complete|
-        try gpa.dupe(u8, complete)
-    else
-        null;
-
     return .{
         .device_code = device_code_owned,
         .user_code = user_code_owned,
-        .verification_uri = verification_uri_owned,
-        .verification_uri_complete = complete_owned,
+        .verification_uri = try gpa.dupe(u8, maybe_complete orelse verification_uri),
         .interval_ms = interval_ms,
         .lifetime_ms = lifetime_ms,
     };
