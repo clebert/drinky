@@ -156,10 +156,8 @@ test "an absent file remembers nothing and an empty model alone does not create 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
 
-    var state = try openForTest(gpa, io, home);
+    var state = try openForTest(gpa, io, &tmp);
     defer state.deinit();
     try std.testing.expect(state.start.account == null);
     try std.testing.expect(state.start.effort == null);
@@ -174,13 +172,15 @@ test "an absent file remembers nothing and an empty model alone does not create 
     try state.record(testing.openai, null, .high);
     try std.testing.expect(state.start.account == null);
     try std.testing.expect(state.start.effort == null);
-    var restarted = try openForTest(gpa, io, home);
+    var restarted = try openForTest(gpa, io, &tmp);
     defer restarted.deinit();
     try std.testing.expectEqual(testing.openai, restarted.start.account.?);
     try std.testing.expectEqualStrings("", restarted.model_names[testing.anthropic].?);
 }
 
-fn openForTest(gpa: std.mem.Allocator, io: std.Io, home: []const u8) !State {
+fn openForTest(gpa: std.mem.Allocator, io: std.Io, tmp: *const std.testing.TmpDir) !State {
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
     const working_directory = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(working_directory);
     return open(gpa, io, &.{
@@ -200,8 +200,6 @@ test "a stored entry reads back the account, the effort level, and one model per
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
     try writeForTest(io, &tmp,
         \\{ "/elsewhere": { "account": "openai", "effort": "low",
         \\    "models": { "openai": "gpt-5.6-luna" } },
@@ -210,7 +208,7 @@ test "a stored entry reads back the account, the effort level, and one model per
         \\      "openai": "gpt-5.6-luna" } } }
     );
 
-    var state = try openForTest(gpa, io, home);
+    var state = try openForTest(gpa, io, &tmp);
     defer state.deinit();
     try std.testing.expectEqual(testing.anthropic_claude, state.start.account.?);
     try std.testing.expectEqual(core.Provider.Effort.max, state.start.effort.?);
@@ -230,15 +228,13 @@ fn checkState(gpa: std.mem.Allocator) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(home);
     try writeForTest(io, &tmp,
         \\{ "/work": { "account": "anthropic-claude", "effort": "max",
         \\    "models": { "anthropic-claude": "claude-opus-5",
         \\      "openai": "gpt-5.6-luna" } } }
     );
 
-    var state = try openForTest(gpa, io, home);
+    var state = try openForTest(gpa, io, &tmp);
     defer state.deinit();
     const name = state.model_names[testing.openai] orelse return error.TestExpectedModel;
     try std.testing.expectEqualStrings("gpt-5.6-luna", name);
@@ -269,11 +265,9 @@ test "an unusable value reads as nothing remembered" {
     for (cases) |data| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-        defer gpa.free(home);
         try writeForTest(io, &tmp, data);
 
-        var state = try openForTest(gpa, io, home);
+        var state = try openForTest(gpa, io, &tmp);
         defer state.deinit();
         try std.testing.expect(state.start.account == null);
         for (state.model_names) |maybe_name| try std.testing.expect(maybe_name == null);
@@ -281,13 +275,11 @@ test "an unusable value reads as nothing remembered" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
     try writeForTest(io, &tmp,
         \\{ "/work": { "account": "anthropic", "effort": "nope",
         \\    "models": { "anthropic": "claude-opus-5" } } }
     );
-    var state = try openForTest(gpa, io, home);
+    var state = try openForTest(gpa, io, &tmp);
     defer state.deinit();
     try std.testing.expect(state.start.account != null);
     try std.testing.expect(state.model_names[testing.anthropic] != null);
@@ -299,14 +291,12 @@ test "only a change writes the file, and it keeps another project" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
     try writeForTest(io, &tmp,
         \\{ "/elsewhere": { "account": "openai", "effort": "low",
         \\    "models": { "openai": "gpt-5.6-luna" } } }
     );
 
-    var state = try openForTest(gpa, io, home);
+    var state = try openForTest(gpa, io, &tmp);
     defer state.deinit();
     try state.seed(testing.anthropic, "claude-opus-5", .xhigh);
 
@@ -332,7 +322,7 @@ test "only a change writes the file, and it keeps another project" {
         after.entry("/elsewhere").?.get("models").?.object.get("openai").?.string,
     );
 
-    var restarted = try openForTest(gpa, io, home);
+    var restarted = try openForTest(gpa, io, &tmp);
     defer restarted.deinit();
     try std.testing.expectEqual(testing.anthropic, restarted.start.account.?);
     try std.testing.expectEqualStrings(
@@ -347,10 +337,8 @@ test "each account keeps its own model across a switch and a restart" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
 
-    var state = try openForTest(gpa, io, home);
+    var state = try openForTest(gpa, io, &tmp);
     defer state.deinit();
     try state.seed(testing.anthropic, "claude-opus-5", .high);
     try state.record(testing.openai, "gpt-5.6-luna", .high);
@@ -360,7 +348,7 @@ test "each account keeps its own model across a switch and a restart" {
     );
     try std.testing.expectEqualStrings("gpt-5.6-luna", state.model_names[testing.openai].?);
 
-    var restarted = try openForTest(gpa, io, home);
+    var restarted = try openForTest(gpa, io, &tmp);
     defer restarted.deinit();
     try std.testing.expectEqual(testing.openai, restarted.start.account.?);
     try std.testing.expectEqualStrings(
@@ -378,14 +366,12 @@ test "the state keeps the model name that a command recorded" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
     try writeForTest(io, &tmp,
         \\{ "/work": { "account": "anthropic", "effort": "low",
         \\    "models": { "anthropic": "claude-opus-5" } } }
     );
 
-    var state = try openForTest(gpa, io, home);
+    var state = try openForTest(gpa, io, &tmp);
     defer state.deinit();
     try std.testing.expect(state.model_names[testing.anthropic] != null);
     try state.seed(testing.anthropic, null, .low);
@@ -395,7 +381,7 @@ test "the state keeps the model name that a command recorded" {
         "claude-opus-6",
         state.model_names[testing.anthropic].?,
     );
-    var changed = try openForTest(gpa, io, home);
+    var changed = try openForTest(gpa, io, &tmp);
     defer changed.deinit();
     try std.testing.expectEqualStrings("claude-opus-6", changed.model_names[testing.anthropic].?);
 
@@ -416,7 +402,7 @@ test "the state keeps the model name that a command recorded" {
     try std.testing.expectEqual(@as(usize, 1), listed.count());
     try std.testing.expectEqualStrings("claude-opus-6", listed.get("anthropic").?.string);
 
-    var restarted = try openForTest(gpa, io, home);
+    var restarted = try openForTest(gpa, io, &tmp);
     defer restarted.deinit();
     try std.testing.expectEqual(testing.anthropic, restarted.start.account.?);
     try std.testing.expectEqualStrings(
@@ -431,14 +417,12 @@ test "temporary store contention leaves project-state saving enabled" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
     try writeForTest(io, &tmp, "{}");
 
     var clock: core.testing.ClockIo = undefined;
     clock.init(gpa);
     defer clock.deinit();
-    var state = try openForTest(gpa, clock.io(), home);
+    var state = try openForTest(gpa, clock.io(), &tmp);
     defer state.deinit();
     try state.seed(testing.anthropic, "claude-opus-5", .low);
     const lock_path = try json_store.lockPath(gpa, state.path);
@@ -472,8 +456,6 @@ test "a save beyond the project cap drops the oldest project" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
     var projects: std.Io.Writer.Allocating = .init(gpa);
     defer projects.deinit();
     try projects.writer.writeByte('{');
@@ -484,7 +466,7 @@ test "a save beyond the project cap drops the oldest project" {
     try projects.writer.writeByte('}');
     try writeForTest(io, &tmp, projects.written());
 
-    var state = try openForTest(gpa, io, home);
+    var state = try openForTest(gpa, io, &tmp);
     defer state.deinit();
     try state.record(testing.anthropic, "claude-opus-5", .high);
     var file = (try json_store.open(gpa, io, state.path)).?;
@@ -500,11 +482,9 @@ test "a corrupt file survives a refused write" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
     try writeForTest(io, &tmp, "{ not json");
 
-    var state = try openForTest(gpa, io, home);
+    var state = try openForTest(gpa, io, &tmp);
     defer state.deinit();
     try std.testing.expectError(
         error.CorruptStore,
