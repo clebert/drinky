@@ -16,7 +16,8 @@ pub const spec: core.Tool = .{
     .description = "Find files by glob pattern. The pattern matches the whole path below the " ++
         "search directory. The wildcards * and ? never cross '/', so use a '**/' prefix to " ++
         "recurse. The output holds one path per line, and each path starts with the search " ++
-        "directory. " ++ walk.noise_note ++ " " ++ search.timeoutNote("pattern"),
+        "directory. " ++ search.path_note ++ " " ++ walk.noise_note ++ " " ++
+        search.timeoutNote("pattern"),
     .parameters = &.{
         .{
             .name = "pattern",
@@ -87,7 +88,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     errdefer out.deinit();
     for (matches.paths, 0..) |path, index| {
         if (index > 0) try out.writer.writeAll("\n");
-        try out.writer.print("{f}", .{std.unicode.fmtUtf8(path)});
+        try search.writePath(&out.writer, path);
     }
     const entries_unread = matches.entries_unread;
     if (matches.matched == 0) {

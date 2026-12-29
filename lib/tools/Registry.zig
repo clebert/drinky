@@ -572,6 +572,30 @@ test "the runner hands a call to its tool with the state of the host" {
     });
 }
 
+test "find and grep distinguish line breaks from literal escapes in result paths" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a\nb\rc\\n.zig", .data = "hit\\n\n" });
+    const context = testing.toolContext(io);
+    var buffer: [128]u8 = undefined;
+    const found = try find.run(&context, try std.mem.print(&buffer,
+        \\{{"path":".zig-cache/tmp/{s}","pattern":"*.zig"}}
+    , .{tmp.sub_path}));
+    defer found.deinit(std.testing.allocator);
+    const matched = try grep.run(&context, try std.mem.print(&buffer,
+        \\{{"path":".zig-cache/tmp/{s}","pattern":"hit"}}
+    , .{tmp.sub_path}));
+    defer matched.deinit(std.testing.allocator);
+    const path = ".zig-cache/tmp/{s}/a\\nb\\rc\\\\n.zig";
+    const file = try std.mem.print(&buffer, path, .{tmp.sub_path});
+    try std.testing.expectEqualStrings(file, found.content);
+    const line = try std.mem.print(&buffer, path ++ ":1:hit\\n", .{tmp.sub_path});
+    try std.testing.expectEqualStrings(line, matched.content);
+    try testing.expectTimed(&found, &.{.{ .matches, 1 }});
+    try testing.expectTimed(&matched, &.{.{ .matches, 1 }});
+}
+
 test "a command gets the variables of its call in place of the same names of the host" {
     const gpa = std.testing.allocator;
     const host_entries = [_:null]?[*:0]const u8{

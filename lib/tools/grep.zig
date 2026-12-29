@@ -19,8 +19,8 @@ pub const spec: core.Tool = .{
     .name = "grep",
     .description = "Search file contents for a literal substring, not a regular expression. " ++
         "The output shows each line that matches as 'path:line:text'. " ++
-        "Each path starts with the search path. " ++ walk.noise_note ++ " " ++
-        search.timeoutNote("glob"),
+        "Each path starts with the search path. " ++ search.path_note ++ " " ++
+        walk.noise_note ++ " " ++ search.timeoutNote("glob"),
     .parameters = &.{
         .{
             .name = "pattern",
@@ -284,11 +284,8 @@ const Search = struct {
             const shown = format.truncate(line, line_bytes_max);
             if (shown.len < line.len) self.lines_truncated = true;
             if (self.count > 0) try writer.writeAll("\n");
-            try writer.print("{f}:{d}:{f}", .{
-                std.unicode.fmtUtf8(path),
-                line_number,
-                std.unicode.fmtUtf8(shown),
-            });
+            try search.writePath(writer, path);
+            try writer.print(":{d}:{f}", .{ line_number, std.unicode.fmtUtf8(shown) });
             self.count += 1;
         }
     }

@@ -5,6 +5,24 @@ const core = @import("core");
 const output = @import("output.zig");
 
 pub const timeout_ms = 10 * std.time.ms_per_s;
+pub const path_note = "In result paths, \\n means a newline, \\r a carriage return and " ++
+    "\\\\ a backslash.";
+
+pub fn writePath(writer: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    for (path, 0..) |byte, index| {
+        const escaped: []const u8 = switch (byte) {
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\\' => "\\\\",
+            else => continue,
+        };
+        try writer.print("{f}", .{std.unicode.fmtUtf8(path[start..index])});
+        try writer.writeAll(escaped);
+        start = index + 1;
+    }
+    try writer.print("{f}", .{std.unicode.fmtUtf8(path[start..])});
+}
 
 pub const Timer = struct {
     io: std.Io,
