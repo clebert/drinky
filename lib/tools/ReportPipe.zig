@@ -115,13 +115,8 @@ pub const Decoder = struct {
     pub const Decoded = struct { consumed: usize, report: ?Report };
 
     pub fn decode(self: *Decoder, data: []const u8) Error!Decoded {
-        return self.take(data) catch |err| {
-            self.length = 0;
-            return err;
-        };
-    }
+        errdefer self.length = 0;
 
-    fn take(self: *Decoder, data: []const u8) Error!Decoded {
         var consumed: usize = 0;
         for (0..2) |_| {
             const payload_bytes = if (self.length < prefix_bytes) 0 else self.payloadLength();
