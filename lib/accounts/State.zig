@@ -32,7 +32,6 @@ const OpenOptions = struct {
 
 const Saved = struct {
     account: usize,
-    model_name: []const u8,
     effort: core.Provider.Effort,
 };
 
@@ -59,7 +58,6 @@ const Entry = struct {
 };
 
 pub fn deinit(self: *State) void {
-    if (self.saved) |saved| self.gpa.free(saved.model_name);
     for (self.model_names) |maybe_name| {
         if (maybe_name) |name| self.gpa.free(name);
     }
@@ -95,9 +93,9 @@ pub fn seed(
     model_name: ?[]const u8,
     effort: core.Provider.Effort,
 ) json_store.SaveError!void {
-    const kept = try self.keep(account, model_name);
+    _ = try self.keep(account, model_name);
     if (self.saving == .disabled) return;
-    try self.remember(account, kept, effort);
+    self.saved = .{ .account = account, .effort = effort };
 }
 
 pub fn record(
@@ -106,21 +104,13 @@ pub fn record(
     model_name: ?[]const u8,
     effort: core.Provider.Effort,
 ) json_store.SaveError!void {
-    const kept = try self.keep(account, model_name);
+    const model_changed = try self.keep(account, model_name);
+    const choice: Saved = .{ .account = account, .effort = effort };
     switch (self.saving) {
-        .enabled => if (self.unchanged(account, kept, effort)) return,
+        .enabled => if (!model_changed and std.meta.eql(self.saved, choice)) return,
         .pending => {},
         .disabled => return,
     }
-    try self.save(account, effort);
-    self.remember(account, kept, effort) catch |err| {
-        self.saving = .disabled;
-        return err;
-    };
-    self.saving = .enabled;
-}
-
-fn save(self: *State, account: usize, effort: core.Provider.Effort) json_store.SaveError!void {
     json_store.save(self.gpa, self.io, &.{ .path = self.path, .key = self.project }, Entry{
         .account = Account.table[account].id,
         .effort = @tagName(effort),
@@ -129,6 +119,8 @@ fn save(self: *State, account: usize, effort: core.Provider.Effort) json_store.S
         self.saving = if (err == error.StoreBusy) .pending else .disabled;
         return err;
     };
+    self.saved = choice;
+    self.saving = .enabled;
 }
 
 fn read(self: *State) error{OutOfMemory}!void {
@@ -148,38 +140,18 @@ fn read(self: *State) error{OutOfMemory}!void {
     }
 }
 
-fn keep(self: *State, account: usize, maybe_name: ?[]const u8) error{OutOfMemory}!?[]const u8 {
-    const name = maybe_name orelse return self.model_names[account];
-    const owned = try self.gpa.dupe(u8, name);
-    if (self.model_names[account]) |old| self.gpa.free(old);
-    self.model_names[account] = owned;
-    return owned;
+fn keep(self: *State, account: usize, maybe_name: ?[]const u8) error{OutOfMemory}!bool {
+    const name = maybe_name orelse return false;
+    const previous = self.model_names[account];
+    const changed = !std.mem.eql(u8, previous orelse "", name);
+    if (previous == null or changed) {
+        self.model_names[account] = try self.gpa.dupe(u8, name);
+        if (previous) |old| self.gpa.free(old);
+    }
+    return changed;
 }
 
-fn unchanged(
-    self: *const State,
-    account: usize,
-    maybe_name: ?[]const u8,
-    effort: core.Provider.Effort,
-) bool {
-    const saved = self.saved orelse return false;
-    if (saved.account != account or saved.effort != effort) return false;
-    const name = maybe_name orelse return saved.model_name.len == 0;
-    return std.mem.eql(u8, name, saved.model_name);
-}
-
-fn remember(
-    self: *State,
-    account: usize,
-    maybe_name: ?[]const u8,
-    effort: core.Provider.Effort,
-) error{OutOfMemory}!void {
-    const name = try self.gpa.dupe(u8, maybe_name orelse "");
-    if (self.saved) |saved| self.gpa.free(saved.model_name);
-    self.saved = .{ .account = account, .model_name = name, .effort = effort };
-}
-
-test "an absent file remembers nothing" {
+test "an absent file remembers nothing and an empty model alone does not create it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -193,6 +165,19 @@ test "an absent file remembers nothing" {
     try std.testing.expect(state.start.effort == null);
     for (state.model_names) |maybe_name| try std.testing.expect(maybe_name == null);
     try std.testing.expect(std.mem.endsWith(u8, state.path, "/.drinky/state.json"));
+
+    try state.seed(testing.anthropic, null, .high);
+    try state.record(testing.anthropic, "", .high);
+    try std.testing.expectEqualStrings("", state.model_names[testing.anthropic].?);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, state.path, .{}));
+
+    try state.record(testing.openai, null, .high);
+    try std.testing.expect(state.start.account == null);
+    try std.testing.expect(state.start.effort == null);
+    var restarted = try openForTest(gpa, io, home);
+    defer restarted.deinit();
+    try std.testing.expectEqual(testing.openai, restarted.start.account.?);
+    try std.testing.expectEqualStrings("", restarted.model_names[testing.anthropic].?);
 }
 
 fn openForTest(gpa: std.mem.Allocator, io: std.Io, home: []const u8) !State {
@@ -237,30 +222,28 @@ test "a stored entry reads back the account, the effort level, and one model per
     try std.testing.expect(state.model_names[testing.anthropic] == null);
 }
 
-test "a read returns every allocation failure and releases every partial allocation" {
-    const gpa = std.testing.allocator;
+test "a read, seed or record returns every allocation failure and releases partial state" {
+    try std.testing.checkAllAllocationFailures(core.testing.no_resize_allocator, checkState, .{});
+}
+
+fn checkState(gpa: std.mem.Allocator) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(home);
+    const home = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
     try writeForTest(io, &tmp,
         \\{ "/work": { "account": "anthropic-claude", "effort": "max",
         \\    "models": { "anthropic-claude": "claude-opus-5",
         \\      "openai": "gpt-5.6-luna" } } }
     );
-    try std.testing.checkAllAllocationFailures(
-        core.testing.no_resize_allocator,
-        checkRead,
-        .{home},
-    );
-}
 
-fn checkRead(gpa: std.mem.Allocator, home: []const u8) !void {
-    var state = try openForTest(gpa, std.testing.io, home);
+    var state = try openForTest(gpa, io, home);
     defer state.deinit();
     const name = state.model_names[testing.openai] orelse return error.TestExpectedModel;
     try std.testing.expectEqualStrings("gpt-5.6-luna", name);
+    try state.seed(testing.openai, "gpt-5.6-sol", .high);
+    try state.record(testing.openai, "gpt-5.6-luna", .high);
 }
 
 test "an unusable value reads as nothing remembered" {
@@ -328,6 +311,7 @@ test "only a change writes the file, and it keeps another project" {
     try state.seed(testing.anthropic, "claude-opus-5", .xhigh);
 
     try state.record(testing.anthropic, "claude-opus-5", .xhigh);
+    try state.record(testing.anthropic, null, .xhigh);
     var before = (try json_store.open(gpa, io, state.path)).?;
     defer before.deinit();
     try std.testing.expect(before.entry("/work") == null);
@@ -404,12 +388,16 @@ test "the state keeps the model name that a command recorded" {
     var state = try openForTest(gpa, io, home);
     defer state.deinit();
     try std.testing.expect(state.model_names[testing.anthropic] != null);
+    try state.seed(testing.anthropic, null, .low);
 
     try state.record(testing.anthropic, "claude-opus-6", .low);
     try std.testing.expectEqualStrings(
         "claude-opus-6",
         state.model_names[testing.anthropic].?,
     );
+    var changed = try openForTest(gpa, io, home);
+    defer changed.deinit();
+    try std.testing.expectEqualStrings("claude-opus-6", changed.model_names[testing.anthropic].?);
 
     try state.record(testing.openai, null, .low);
     try std.testing.expect(state.model_names[testing.openai] == null);
@@ -523,6 +511,8 @@ test "a corrupt file survives a refused write" {
         state.record(testing.anthropic, "claude-opus-5", .high),
     );
     try state.record(testing.anthropic, "claude-opus-5", .low);
+    try state.record(testing.anthropic, "claude-opus-6", .low);
+    try std.testing.expectEqualStrings("claude-opus-6", state.model_names[testing.anthropic].?);
     const data = try std.Io.Dir.cwd().readFileAlloc(io, state.path, gpa, .unlimited);
     defer gpa.free(data);
     try std.testing.expectEqualStrings("{ not json", data);
