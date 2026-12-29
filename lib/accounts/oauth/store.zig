@@ -90,11 +90,8 @@ fn credentialError(failure: TokenError) providers.Credential.Error {
     };
 }
 
-fn openStore(gpa: std.mem.Allocator, io: std.Io, path: []const u8) Error!?json_store.File {
-    return json_store.open(gpa, io, path) catch |err| switch (err) {
-        error.CorruptStore => return error.BadCredentials,
-        else => |other| return other,
-    };
+fn mapCorruptStore(err: json_store.SaveError) Error {
+    return if (err == error.CorruptStore) error.BadCredentials else err;
 }
 
 fn beforeGrantError(err: Error) TokenError {
@@ -169,10 +166,7 @@ pub fn removeLocked(
         .key = location.account,
     }, .{});
     errdefer transaction.deinit();
-    transaction.write(null, .{}) catch |err| switch (err) {
-        error.CorruptStore => return error.BadCredentials,
-        else => |other| return other,
-    };
+    transaction.write(null, .{}) catch |err| return mapCorruptStore(err);
     return transaction;
 }
 
@@ -287,7 +281,9 @@ pub fn Store(comptime Flow: type) type {
         }
 
         pub fn load(self: *Self) Error!bool {
-            var file = (try openStore(self.gpa, self.io, self.path)) orelse return false;
+            const maybe_file = json_store.open(self.gpa, self.io, self.path) catch |err|
+                return mapCorruptStore(err);
+            var file = maybe_file orelse return false;
             defer file.deinit();
             const entry = file.checkedEntry(self.account) catch return error.BadCredentials;
             return self.loadEntry(entry orelse return false);
@@ -501,11 +497,8 @@ pub fn Store(comptime Flow: type) type {
                         .path = self.path,
                         .key = self.account,
                     }, tokens, .{}) catch |err| {
-                        const save_error: Error = switch (err) {
-                            error.OutOfMemory => return err,
-                            error.CorruptStore => error.BadCredentials,
-                            else => |other| other,
-                        };
+                        if (err == error.OutOfMemory) return err;
+                        const save_error = mapCorruptStore(err);
                         self.status = .memory_only;
                         return .{ .memory_only = .{ .path = self.path, .save_error = save_error } };
                     };
