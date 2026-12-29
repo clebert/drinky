@@ -192,7 +192,7 @@ test parseDevice {
         \\{ "device_code": "dev-1", "user_code": "ABCD-EFGH",
         \\  "verification_uri": "https://auth.x.ai/activate",
         \\  "verification_uri_complete": "https://auth.x.ai/activate?user_code=ABCD-EFGH",
-        \\  "expires_in": 600, "interval": 5 }
+        \\  "expires_in": 600, "interval": 7 }
     );
     defer device.deinit(gpa);
     try std.testing.expectEqualStrings("dev-1", device.device_code);
@@ -202,7 +202,7 @@ test parseDevice {
         device.url(),
     );
     try std.testing.expectEqual(@as(u64, 600_000), device.lifetime_ms);
-    try std.testing.expectEqual(@as(u64, 5_000), device.interval_ms);
+    try std.testing.expectEqual(@as(u64, 7_000), device.interval_ms);
 
     const plain = try parseDevice(gpa,
         \\{ "device_code": "dev-2", "user_code": "WXYZ",
@@ -210,7 +210,7 @@ test parseDevice {
     );
     defer plain.deinit(gpa);
     try std.testing.expectEqualStrings("https://auth.x.ai/activate", plain.url());
-    try std.testing.expectEqual(@as(u64, interval_ms_default), plain.interval_ms);
+    try std.testing.expectEqual(@as(u64, 5_000), plain.interval_ms);
 }
 
 test "parseDevice rejects a grant it cannot poll or open" {
