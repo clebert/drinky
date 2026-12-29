@@ -164,30 +164,7 @@ const codex_sample =
     \\] }
 ;
 
-test "the Codex list asks as a client version above the minimum of every model" {
-    const gpa = std.testing.allocator;
-    var transport: providers.testing.FakeTransport = .{
-        .gpa = gpa,
-        .replies = &.{.{ .body = codex_sample }},
-    };
-    defer transport.deinit();
-
-    const models = try fetchSubscription(
-        gpa,
-        std.testing.io,
-        transport.transport(),
-        &.unbounded,
-        &.{ .token = "token", .route = .{ .codex = null } },
-    );
-    defer gpa.free(models);
-    var lines = std.mem.splitScalar(u8, transport.requests.items[0], '\n');
-    try std.testing.expectEqualStrings(
-        "GET https://chatgpt.com/backend-api/codex/models?client_version=99.0.0",
-        lines.first(),
-    );
-}
-
-test "the Codex list sends the Codex identity and omits the account headers without one" {
+test "the Codex list sends a high client version and adds account headers only with an ID" {
     const gpa = std.testing.allocator;
     var transport: providers.testing.FakeTransport = .{
         .gpa = gpa,
@@ -195,30 +172,25 @@ test "the Codex list sends the Codex identity and omits the account headers with
     };
     defer transport.deinit();
 
-    const named = try fetchSubscription(gpa, std.testing.io, transport.transport(), &.unbounded, &.{
-        .token = "token",
-        .route = .{ .codex = "account" },
-    });
-    defer gpa.free(named);
+    for ([_]?[]const u8{ "account", null }) |account_id| {
+        const models = try fetchSubscription(
+            gpa,
+            std.testing.io,
+            transport.transport(),
+            &.unbounded,
+            &.{ .token = "token", .route = .{ .codex = account_id } },
+        );
+        defer gpa.free(models);
+    }
+
+    const request_prefix =
+        "GET https://chatgpt.com/backend-api/codex/models?client_version=99.0.0\n" ++
+        "authorization: Bearer token\nuser-agent: drinky\naccept: application/json\n";
     try std.testing.expectEqualStrings(
-        "GET " ++ codex_endpoint ++ "\nauthorization: Bearer token\nuser-agent: drinky\n" ++
-            "accept: application/json\nchatgpt-account-id: account\noriginator: drinky\n\n",
+        request_prefix ++ "chatgpt-account-id: account\noriginator: drinky\n\n",
         transport.requests.items[0],
     );
-
-    const anonymous = try fetchSubscription(
-        gpa,
-        std.testing.io,
-        transport.transport(),
-        &.unbounded,
-        &.{ .token = "token", .route = .{ .codex = null } },
-    );
-    defer gpa.free(anonymous);
-    try std.testing.expectEqualStrings(
-        "GET " ++ codex_endpoint ++ "\nauthorization: Bearer token\nuser-agent: drinky\n" ++
-            "accept: application/json\n\n",
-        transport.requests.items[1],
-    );
+    try std.testing.expectEqualStrings(request_prefix ++ "\n", transport.requests.items[1]);
 }
 
 test "the Codex guard accepts an absent account ID but rejects an empty header value" {
