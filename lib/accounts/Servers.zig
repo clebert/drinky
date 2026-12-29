@@ -150,7 +150,7 @@ fn destroyHoldersFrom(self: *Servers, first: usize) void {
 
 pub fn set(self: *Servers, servers: []const Server) error{OutOfMemory}!void {
     var next: std.ArrayList(Entry) = try .initCapacity(self.gpa, servers.len);
-    defer next.deinit(self.gpa);
+    errdefer next.deinit(self.gpa);
     const first_new = self.holders.items.len;
     errdefer {
         for (next.items) |*entry| entry.arena.deinit();
@@ -189,10 +189,9 @@ pub fn set(self: *Servers, servers: []const Server) error{OutOfMemory}!void {
         };
         next.appendAssumeCapacity(entry);
     }
-    try self.entries.ensureTotalCapacity(self.gpa, next.items.len);
     for (self.entries.items) |*entry| entry.arena.deinit();
-    self.entries.clearRetainingCapacity();
-    self.entries.appendSliceAssumeCapacity(next.items);
+    self.entries.deinit(self.gpa);
+    self.entries = next;
 }
 
 pub fn find(self: *const Servers, name: []const u8) ?*Entry {
