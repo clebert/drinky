@@ -452,15 +452,21 @@ const leaves: []const Leaf = blk: {
     var list: []const Leaf = &.{};
     const file = @typeInfo(File).@"struct";
     for (file.field_names, file.field_types, 0..) |name, field_type, index| {
-        if (field_type == File.Servers) {
+        const section = isSection(field_type);
+        if (!section) {
             list = list ++ [_]Leaf{.{
                 .path = name,
                 .type_name = jsonTypeName(field_type),
                 .default_text = defaultText(File, index),
             }};
-            const entry = @typeInfo(File.Servers.Entry).@"struct";
-            for (entry.field_names, entry.field_types, 0..) |leaf, leaf_type, leaf_index| {
-                const path = name ++ ".<name>." ++ leaf;
+        }
+        const servers = field_type == File.Servers;
+        if (section or servers) {
+            const section_type = if (servers) File.Servers.Entry else field_type;
+            const prefix = if (servers) name ++ ".<name>." else name ++ ".";
+            const fields = @typeInfo(section_type).@"struct";
+            for (fields.field_names, fields.field_types, 0..) |leaf, leaf_type, leaf_index| {
+                const path = prefix ++ leaf;
                 if (isSection(leaf_type)) {
                     const nested = @typeInfo(leaf_type).@"struct";
                     for (nested.field_names, nested.field_types, 0..) |inner, inner_type, at| {
@@ -475,39 +481,13 @@ const leaves: []const Leaf = blk: {
                 list = list ++ [_]Leaf{.{
                     .path = path,
                     .type_name = jsonTypeName(leaf_type),
-                    .default_text = maybeDefaultText(File.Servers.Entry, leaf_index),
+                    .default_text = if (servers)
+                        maybeDefaultText(section_type, leaf_index)
+                    else
+                        defaultText(section_type, leaf_index),
                 }};
             }
-            continue;
-        }
-        if (isSection(field_type)) {
-            const section = @typeInfo(field_type).@"struct";
-            for (section.field_names, section.field_types, 0..) |leaf, leaf_type, leaf_index| {
-                if (isSection(leaf_type)) {
-                    const nested = @typeInfo(leaf_type).@"struct";
-                    for (nested.field_names, nested.field_types, 0..) |inner, inner_type, at| {
-                        list = list ++ [_]Leaf{.{
-                            .path = name ++ "." ++ leaf ++ "." ++ inner,
-                            .type_name = jsonTypeName(inner_type),
-                            .default_text = defaultText(leaf_type, at),
-                        }};
-                    }
-                    continue;
-                }
-                list = list ++ [_]Leaf{.{
-                    .path = name ++ "." ++ leaf,
-                    .type_name = jsonTypeName(leaf_type),
-                    .default_text = defaultText(field_type, leaf_index),
-                }};
-            }
-            continue;
-        }
-        list = list ++ [_]Leaf{.{
-            .path = name,
-            .type_name = jsonTypeName(field_type),
-            .default_text = defaultText(File, index),
-        }};
-        if (isObjectSlice(field_type)) {
+        } else if (isObjectSlice(field_type)) {
             const child = @typeInfo(field_type).pointer.child;
             const entry = @typeInfo(child).@"struct";
             for (entry.field_names, entry.field_types, 0..) |leaf, leaf_type, leaf_index| {
