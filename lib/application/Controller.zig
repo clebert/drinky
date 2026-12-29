@@ -1538,7 +1538,6 @@ fn applyTurnEnd(self: *Controller, event: *const core.Session.Event) !void {
     std.debug.assert(returned.len == self.activeTurn().waiting);
     const turn = self.activeTurn().*;
     self.work = .idle;
-    if (self.notice != null) self.clearNotice();
     const outcome = try self.surface.apply(event, self.surfaceTime()) orelse unreachable;
     try self.endTurn(&outcome, &turn);
     self.persist_pending = true;
@@ -1575,7 +1574,6 @@ fn changed(self: *Controller) void {
 
 fn endTurn(self: *Controller, outcome: *const core.Session.Outcome, turn: *const Work.Turn) !void {
     self.turns.end(self.surface.transcript.entries().len);
-    self.dropOffer();
     try self.refreshBranch();
     if (self.startup == .run and self.session_file == null) return;
     const turns = self.turns.all();
