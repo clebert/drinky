@@ -107,7 +107,8 @@ Rex functions below.
 
 - **Status.** Rex shows when Drinky works, waits for you, or has a result. Drinky reports its state
   through the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)
-  (OSC 7501). [Herdr](https://herdr.dev) gets the same status.
+  (OSC 7501). [Herdr](https://herdr.dev) reports work and sign-in waits like Rex. Herdr shows a
+  retry offer as blocked. It shows other finished turns as idle.
 - **Resume.** After a reboot, Rex can start Drinky again, and the conversation continues. Drinky
   uses the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume)
   (OSC 7577). Resume is off by default. To turn it on, set the `session.resume` config key to

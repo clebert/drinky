@@ -472,6 +472,11 @@ fn keepInterface(self: *App, timing: KeepTiming) !void {
 
 fn reportProgramStatus(self: *App) !void {
     const status = self.programStatus();
+    self.herdr.sync(switch (status) {
+        .working => .working,
+        .sign_in => .blocked,
+        .idle, .done, .failed => if (self.offer == .retry) .blocked else .idle,
+    });
     if (self.program_status == status) return;
     const writer = self.device.writer();
     try writer.writeAll(status.sequence());
@@ -534,9 +539,6 @@ fn runLoop(self: *App) !void {
         const result = try self.applyBatch(batch[0..count]);
         if (result == .disconnected) return;
         if (!self.quitting) try self.flushEscape();
-        self.herdr.sync(if (self.working())
-            .working
-        else if (self.offer == .retry) .blocked else .idle);
         try self.reportProgramStatus();
         if (self.quitting) return;
         try self.keepInterface(.{ .after_typing = self.nowMs() });
@@ -567,10 +569,6 @@ fn expireNotice(self: *App) void {
     if (self.confirmation == null)
         _ = self.controller.submit(&.{ .dismiss_notice = self.screen.notice_id });
     self.dirty = true;
-}
-
-fn working(self: *const App) bool {
-    return self.work == .turn;
 }
 
 fn armTick(self: *App) !void {
@@ -5223,38 +5221,55 @@ test "the terminal hears error after a failed turn and idle after a key or a can
     });
 }
 
-test "the terminal hears a block on auth while a sign-in waits" {
+test "Rex and Herdr report blocked while a sign-in waits" {
     const anthropic_plan = accounts.Account.index("anthropic-claude").?;
+    var herdr: testing.FakeHerdr = undefined;
+    try herdr.init(std.testing.allocator, std.testing.io);
+    defer herdr.deinit();
+    var serving = try std.testing.io.concurrent(testing.FakeHerdr.serve, .{ &herdr, 8 });
+    defer _ = serving.cancel(std.testing.io) catch {};
     var rig: Rig = undefined;
-    try rig.init(&.{});
+    try rig.init(&.{ .herdr = herdr.endpoint() });
     defer rig.deinit();
 
+    try expectHerdrState(&herdr, "idle");
     try rig.startLoginOf(anthropic_plan);
     try rig.waitFor(&.{.{ .text = anthropic_plan_caption }});
+    try expectHerdrState(&herdr, "blocked");
     try rig.keys("\x1b");
     try rig.waitFor(&.{.{ .absent = anthropic_plan_caption }});
+    try expectHerdrState(&herdr, "idle");
     try expectProgramStatuses(
         &rig,
         &.{ idle_status, "state=blocked:kind=auth:app=drinky", idle_status },
     );
 }
 
-test "the terminal hears working while a model fetch runs" {
+test "Rex and Herdr report working while a model fetch runs" {
+    var herdr: testing.FakeHerdr = undefined;
+    try herdr.init(std.testing.allocator, std.testing.io);
+    defer herdr.deinit();
+    var serving = try std.testing.io.concurrent(testing.FakeHerdr.serve, .{ &herdr, 8 });
+    defer _ = serving.cancel(std.testing.io) catch {};
     var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
     var rig: Rig = undefined;
     try rig.init(&.{
         .keys = &.{.{ "openai", "sk-openai" }},
         .replies = &.{.{ .stall = &stall }},
+        .herdr = herdr.endpoint(),
     });
     defer rig.deinit();
 
+    try expectHerdrState(&herdr, "idle");
     try rig.keys("/model\r");
     try rig.waitFor(&.{.{ .text = model_picker }});
     try rig.keys("\r");
     try stall.reached.wait(std.testing.io);
     try rig.waitFor(&.{.{ .text = Flow.fetch_wait_text }});
+    try expectHerdrState(&herdr, "working");
     try rig.keys("\x1b");
     try rig.waitFor(&.{.{ .status = "You canceled the model fetch." }});
+    try expectHerdrState(&herdr, "idle");
     try expectProgramStatuses(&rig, &.{ idle_status, working_status, idle_status });
 }
 
