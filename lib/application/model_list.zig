@@ -43,17 +43,17 @@ pub fn compose(gpa: std.mem.Allocator, io: std.Io, options: *const Options) ![]u
 }
 
 test "model listing names the saved models and starts no request" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{ .config = "not JSON" });
-    defer rig.deinit();
-    const list = try compose(std.testing.allocator, std.testing.io, &.{
-        .directories = .{ .working_directory = rig.tree.root, .home = rig.tree.root },
-        .environment = &rig.environment,
-        .transport = rig.transport.transport(),
+    var tree: testing.Tree = try .init();
+    defer tree.deinit();
+    try tree.write(".drinky/config.json", "not JSON");
+    var rig: accounts.testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{
+        .home = tree.root,
+        .keys = &.{openai_key},
     });
-    defer std.testing.allocator.free(list);
-    try std.testing.expectEqualStrings("openai/gpt-5.6-sol\n", list);
-    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
+    defer rig.deinit();
+    try rig.seed(accounts.testing.openai, &.{"gpt-5.6-sol"});
+    try checkComposition(std.testing.allocator, &tree, &rig, "openai/gpt-5.6-sol\n");
 }
 
 test "model listing returns every allocation failure and releases every partial allocation" {
@@ -68,37 +68,34 @@ test "model listing returns every allocation failure and releases every partial 
         "{\"server/llama\":{\"base_url\":\"http://a/v1\"," ++
             "\"models\":[{\"name\":\"llama/qwen4\"}]}}",
     );
-    var catalog: accounts.testing.Rig = undefined;
-    try catalog.init(std.testing.allocator, std.testing.io, &.{ .home = tree.root });
-    try catalog.seed(accounts.testing.openai, &.{ "gpt-5.6-sol", "gpt-5.6-luna" });
-    catalog.deinit();
-    try accounts.testing.saveKeys(
-        std.testing.allocator,
-        std.testing.io,
-        tree.root,
-        &.{ .{ "openai", "key" }, .{ "server/llama", "none" } },
-    );
-    var environment: std.process.Environ.Map = .init(std.testing.allocator);
-    defer environment.deinit();
+    var rig: accounts.testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{
+        .home = tree.root,
+        .keys = &.{ openai_key, .{ "server/llama", "none" } },
+    });
+    defer rig.deinit();
+    try rig.seed(accounts.testing.openai, &.{ "gpt-5.6-sol", "gpt-5.6-luna" });
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
         checkComposition,
-        .{ tree.root, &environment },
+        .{ &tree, &rig, "openai/gpt-5.6-sol\nopenai/gpt-5.6-luna\nserver/llama/qwen4\n" },
     );
 }
 
+const openai_key: [2][]const u8 = .{ "openai", "key" };
+
 fn checkComposition(
     gpa: std.mem.Allocator,
-    directory: []const u8,
-    environment: *const std.process.Environ.Map,
+    tree: *const testing.Tree,
+    rig: *accounts.testing.Rig,
+    expected: []const u8,
 ) !void {
     const list = try compose(gpa, std.testing.io, &.{
-        .directories = .{ .working_directory = directory, .home = directory },
-        .environment = environment,
+        .directories = .{ .working_directory = tree.root, .home = tree.root },
+        .environment = &rig.environment,
+        .transport = rig.transport.transport(),
     });
     defer gpa.free(list);
-    try std.testing.expectEqualStrings(
-        "openai/gpt-5.6-sol\nopenai/gpt-5.6-luna\nserver/llama/qwen4\n",
-        list,
-    );
+    try std.testing.expectEqualStrings(expected, list);
+    try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 }
