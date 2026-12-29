@@ -459,12 +459,6 @@ fn beginTurn(self: *Screen) void {
     self.animation.restart();
 }
 
-fn endTurn(self: *Screen) void {
-    if (self.activeTurn()) |turn| turn.deinit(self.gpa);
-    self.clearNotice();
-    self.widget = .prompt;
-}
-
 pub fn applyState(self: *Screen, value: *const application.State) !void {
     self.choice = value.choice;
     self.setBranch(value.branch);
@@ -474,7 +468,7 @@ pub fn applyState(self: *Screen, value: *const application.State) !void {
             self.beginTurn();
         }
         self.widget.turn.context_paused = value.work.turn.context_paused;
-    } else if (self.widget == .turn) self.endTurn();
+    } else if (self.widget == .turn) self.leaveWidget();
     if (value.notice_id != self.notice_id) {
         const notice = if (value.notice) |*event| try wording.event(self.gpa, event) else null;
         self.notice_id = value.notice_id;
@@ -483,12 +477,10 @@ pub fn applyState(self: *Screen, value: *const application.State) !void {
 }
 
 fn leaveWidget(self: *Screen) void {
-    switch (self.widget) {
-        .prompt => {},
-        .turn => self.endTurn(),
-        .picking => self.closePicker(),
-        .page => self.closePage(),
-    }
+    const was_turn = self.widget == .turn;
+    self.deinitWidget();
+    if (was_turn) self.clearNotice();
+    self.widget = .prompt;
 }
 
 pub fn setDraft(self: *Screen, text: []const u8) !void {
@@ -511,13 +503,7 @@ pub fn openPicker(self: *Screen, options: *const PickerOptions) !void {
 }
 
 pub fn closePicker(self: *Screen) void {
-    switch (self.widget) {
-        .picking => |*picker| {
-            picker.deinit();
-            self.widget = .prompt;
-        },
-        .prompt, .turn, .page => {},
-    }
+    if (self.widget == .picking) self.leaveWidget();
 }
 
 pub fn beginPickerWait(self: *Screen, text: []const u8) !void {
@@ -535,13 +521,7 @@ pub fn openPage(self: *Screen, options: *const ui.Page.Options) !void {
 }
 
 pub fn closePage(self: *Screen) void {
-    switch (self.widget) {
-        .page => |*page| {
-            page.deinit();
-            self.widget = .prompt;
-        },
-        .prompt, .turn, .picking => {},
-    }
+    if (self.widget == .page) self.leaveWidget();
 }
 
 fn setBranch(self: *Screen, maybe_name: ?[]const u8) void {
