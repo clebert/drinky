@@ -60,7 +60,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     return result;
 }
 
-test "write creates a file with the given contents" {
+test "write creates a file and reports its byte and line counts" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const context = testing.toolContext(io);
@@ -68,15 +68,17 @@ test "write creates a file with the given contents" {
     defer tmp.cleanup();
     var input_buffer: [128]u8 = undefined;
     const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/new.txt","content":"hello\nworld\n"}}
+        \\{{"path":".zig-cache/tmp/{s}/new.txt","content":"a\nred\napple\n"}}
     , .{tmp.sub_path});
     const result = try run(&context, input);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expect(std.mem.find(u8, result.content, "wrote 12 bytes") != null);
+    try testing.expectMeasures(&result, &.{.{ .lines, 3 }});
+    try testing.expectConditions(&result, &.{});
     const data = try tmp.dir.readFileAlloc(io, "new.txt", gpa, .limited(64));
     defer gpa.free(data);
-    try std.testing.expectEqualStrings("hello\nworld\n", data);
+    try std.testing.expectEqualStrings("a\nred\napple\n", data);
 }
 
 const SwapIo = struct {
@@ -426,22 +428,4 @@ test "a directory that becomes a link after the sandbox check keeps the write in
     const data = try tmp.dir.readFileAlloc(io, "inside/moved/new.txt", gpa, .limited(64));
     defer gpa.free(data);
     try std.testing.expectEqualStrings("x", data);
-}
-
-test "write measures the lines of what it wrote" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const context = testing.toolContext(io);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var input_buffer: [160]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"path":".zig-cache/tmp/{s}/sample.txt","content":"one\ntwo\nthree\n"}}
-    , .{tmp.sub_path});
-
-    const result = try run(&context, input);
-    defer result.deinit(gpa);
-    try std.testing.expect(!result.hasFailure());
-    try testing.expectMeasures(&result, &.{.{ .lines, 3 }});
-    try testing.expectConditions(&result, &.{});
 }
