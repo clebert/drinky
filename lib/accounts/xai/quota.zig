@@ -15,35 +15,29 @@ pub fn parse(
     const percent = providers.json.number(config.getPtr("creditUsagePercent")) orelse return null;
     const used = core.Provider.Quota.Window.usedPercent(percent) orelse return null;
     var window: core.Provider.Quota.Window = .{ .used_percent = used };
-    const maybe_period = providers.json.object(config.getPtr("currentPeriod"));
-    if (maybe_period) |period| {
-        const maybe_start = providers.json.string(period.getPtr("start"));
-        const maybe_end = providers.json.string(period.getPtr("end"));
-        const start_seconds = if (maybe_start) |start| parseRfc3339(start) else null;
-        const end_seconds = if (maybe_end) |end| parseRfc3339(end) else null;
-        window.window_minutes = windowMinutes(&.{
-            .start_seconds = start_seconds,
-            .end_seconds = end_seconds,
-        });
-        window.reset_seconds = resetSeconds(end_seconds, now_ms);
+    timing: {
+        const period = providers.json.object(config.getPtr("currentPeriod")) orelse break :timing;
+        const end = providers.json.string(period.getPtr("end")) orelse break :timing;
+        const end_seconds = parseRfc3339(end) orelse break :timing;
+        window.reset_seconds = resetSeconds(.{ .end_seconds = end_seconds, .now_ms = now_ms });
+        window.window_minutes = windowMinutes(period, end_seconds);
     }
     return .{ .primary = window };
 }
 
-fn windowMinutes(period: *const struct { start_seconds: ?i64, end_seconds: ?i64 }) ?u32 {
-    const start = period.start_seconds orelse return null;
-    const end = period.end_seconds orelse return null;
-    const duration = std.math.sub(i64, end, start) catch return null;
+fn windowMinutes(period: *const std.json.ObjectMap, end_seconds: i64) ?u32 {
+    const start = providers.json.string(period.getPtr("start")) orelse return null;
+    const start_seconds = parseRfc3339(start) orelse return null;
+    const duration = std.math.sub(i64, end_seconds, start_seconds) catch return null;
     if (duration <= 0) return null;
     const minutes = @divFloor(duration, std.time.s_per_min);
     if (minutes > std.math.maxInt(u32)) return null;
     return @intCast(minutes);
 }
 
-fn resetSeconds(end_seconds: ?i64, now_ms: i64) ?u64 {
-    const end = end_seconds orelse return null;
-    const end_ms = std.math.mul(i64, end, std.time.ms_per_s) catch return null;
-    const remaining_ms = std.math.sub(i64, end_ms, now_ms) catch return null;
+fn resetSeconds(timing: struct { end_seconds: i64, now_ms: i64 }) ?u64 {
+    const end_ms = std.math.mul(i64, timing.end_seconds, std.time.ms_per_s) catch return null;
+    const remaining_ms = std.math.sub(i64, end_ms, timing.now_ms) catch return null;
     if (remaining_ms <= 0) return null;
     return @intCast(@divFloor(remaining_ms, std.time.ms_per_s));
 }
