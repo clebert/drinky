@@ -214,17 +214,14 @@ test "a restored turn keeps its prompt, joined messages, and end, and a failed c
 fn checkRestore(gpa: std.mem.Allocator) !void {
     var turns: Turns = .init(gpa);
     defer turns.deinit();
-    try turns.restore(&.{
+    const saved: Saved = .{
         .id = 3,
         .range = .{ .start = 1, .end = 4 },
         .prompt = "Fix it.",
         .mutated = true,
         .joined = &.{ "Also.", "Then." },
         .ended = true,
-    });
-    const turn = turns.all()[0];
-    try std.testing.expectEqualStrings("Fix it.", turn.prompt.?);
-    try std.testing.expectEqual(@as(usize, 4), turn.range.end);
-    try std.testing.expectEqualStrings("Then.", turn.joined.items[1]);
-    try std.testing.expect(turn.ended);
+    };
+    try turns.restore(&saved);
+    try std.testing.expectEqualDeep(saved, turns.all()[0].saved());
 }
