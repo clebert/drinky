@@ -126,7 +126,7 @@ const linux = struct {
             if (std.os.linux.errno(read) != .SUCCESS or read == 0) break;
             var offset: usize = 0;
             for (0..read) |_| {
-                if (offset >= read or count == entries_max) break;
+                if (offset >= read) break;
                 const record: *align(1) const std.os.linux.dirent64 = @ptrCast(&records[offset]);
                 if (record.reclen == 0) break;
                 const name_start = offset + @offsetOf(std.os.linux.dirent64, "name");
@@ -135,6 +135,7 @@ const linux = struct {
                 const process = std.fmt.parseInt(std.posix.pid_t, name, 10) catch continue;
                 buffer[count] = readEntry(directory, name, process) orelse continue;
                 count += 1;
+                if (count == entries_max) return count;
             }
         }
         return count;
