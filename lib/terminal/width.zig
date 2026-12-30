@@ -321,9 +321,7 @@ pub fn nextWord(text: []const u8, columns_max: usize) Word {
 
 pub fn boundaryAfter(text: []const u8, offset: usize) usize {
     if (offset >= text.len) return text.len;
-    const rest = text[offset..];
-    const length = NativeRows.LineBreaks.unicode.length(rest) orelse displayUnit(rest).bytes;
-    return offset + length;
+    return offset + grapheme.stepAt(text[offset..]).bytes;
 }
 
 pub fn boundaryBefore(text: []const u8, offset: usize) usize {
