@@ -8,17 +8,13 @@ const Choice = @import("Choice.zig");
 const Clients = @This();
 
 gpa: std.mem.Allocator,
-leases: std.ArrayList(Lease),
-current: ?Current,
+leases: std.ArrayList(*Lease),
+current: ?*Lease,
 configured: ?Choice,
 
-const Current = struct {
-    client: *accounts.Client,
-    account: usize,
-};
-
 const Lease = struct {
-    client: *accounts.Client,
+    client: accounts.Client,
+    account: usize,
     references: usize,
 };
 
@@ -27,7 +23,7 @@ pub fn init(gpa: std.mem.Allocator) Clients {
 }
 
 pub fn deinit(self: *Clients) void {
-    for (self.leases.items) |lease| self.destroy(lease.client);
+    for (self.leases.items) |lease| self.destroy(lease);
     self.leases.deinit(self.gpa);
     self.* = undefined;
 }
@@ -42,11 +38,12 @@ pub fn select(
     self.close();
     const account = maybe_account orelse return;
     try self.leases.ensureUnusedCapacity(self.gpa, 1);
-    const client = try self.gpa.create(accounts.Client);
-    errdefer self.gpa.destroy(client);
-    try registry.open(client, account);
-    self.leases.appendAssumeCapacity(.{ .client = client, .references = 1 });
-    self.current = .{ .client = client, .account = account };
+    const lease = try self.gpa.create(Lease);
+    errdefer self.gpa.destroy(lease);
+    lease.* = .{ .client = undefined, .account = account, .references = 1 };
+    try registry.open(&lease.client, account);
+    self.leases.appendAssumeCapacity(lease);
+    self.current = lease;
 }
 
 pub fn close(self: *Clients) void {
@@ -57,27 +54,21 @@ pub fn close(self: *Clients) void {
 }
 
 pub fn addSetup(self: *Clients, choice: *const Choice) void {
-    const current = self.current.?;
+    self.current.?.references += 1;
     self.configured = choice.*;
-    for (self.leases.items) |*lease| {
-        if (lease.client != current.client) continue;
-        lease.references += 1;
-        return;
-    }
-    unreachable;
 }
 
 pub fn release(self: *Clients, provider: core.Provider) void {
-    for (self.leases.items, 0..) |*lease, index| {
+    for (self.leases.items, 0..) |lease, index| {
         if (lease.client.provider().ptr != provider.ptr) continue;
         lease.references -= 1;
-        if (lease.references == 0) self.destroy(self.leases.swapRemove(index).client);
+        if (lease.references == 0) self.destroy(self.leases.swapRemove(index));
         return;
     }
     unreachable;
 }
 
-fn destroy(self: *Clients, client: *accounts.Client) void {
-    client.deinit();
-    self.gpa.destroy(client);
+fn destroy(self: *Clients, lease: *Lease) void {
+    lease.client.deinit();
+    self.gpa.destroy(lease);
 }
