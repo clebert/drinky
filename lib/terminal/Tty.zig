@@ -380,6 +380,11 @@ const TestWriter = struct {
         restore,
     };
 
+    fn expectOperations(self: *const TestWriter, expected: []const Operation) !void {
+        const recorded = self.operations[0..self.operations_len];
+        try std.testing.expectEqualSlices(Operation, expected, recorded);
+    }
+
     fn record(self: *TestWriter, item: Operation) void {
         std.debug.assert(self.operations_len < self.operations.len);
         self.operations[self.operations_len] = item;
@@ -446,11 +451,7 @@ fn expectSetupFailure(
     try std.testing.expectEqual(@as(usize, 1), control.set_count);
     try std.testing.expectEqual(@as(usize, 1), control.restore_count);
     try std.testing.expectEqual(RawState{}, state);
-    try std.testing.expectEqualSlices(
-        TestWriter.Operation,
-        expected,
-        output.operations[0..output.operations_len],
-    );
+    try output.expectOperations(expected);
 }
 
 test "a restore reverses each pending mode once, and a restore after deinit writes nothing" {
@@ -513,22 +514,18 @@ test "each alternate screen transition pairs its own keyboard and scroll modes" 
             try setAlternateScreenWith(&state, &output.interface, enabled);
         }
         try std.testing.expectEqual(RawState{}, state);
-        try std.testing.expectEqualSlices(
-            TestWriter.Operation,
-            &.{
-                .screen_alternate_set,
-                .scroll_alternate_set,
-                .keyboard_set,
-                .cursor_hide,
-                .flush,
-                .keyboard_reset,
-                .scroll_alternate_reset,
-                .screen_alternate_reset,
-                .cursor_show,
-                .flush,
-            },
-            output.operations[0..output.operations_len],
-        );
+        try output.expectOperations(&.{
+            .screen_alternate_set,
+            .scroll_alternate_set,
+            .keyboard_set,
+            .cursor_hide,
+            .flush,
+            .keyboard_reset,
+            .scroll_alternate_reset,
+            .screen_alternate_reset,
+            .cursor_show,
+            .flush,
+        });
     }
     {
         var output: TestWriter = .{};
@@ -538,23 +535,19 @@ test "each alternate screen transition pairs its own keyboard and scroll modes" 
         cleanupWith(&state, &output.interface, control.termios());
         cleanupWith(&state, &output.interface, control.termios());
         try std.testing.expectEqual(RawState{}, state);
-        try std.testing.expectEqualSlices(
-            TestWriter.Operation,
-            &.{
-                .screen_alternate_set,
-                .scroll_alternate_set,
-                .keyboard_set,
-                .cursor_hide,
-                .flush,
-                .keyboard_reset,
-                .scroll_alternate_reset,
-                .screen_alternate_reset,
-                .cursor_show,
-                .keyboard_reset,
-                .flush,
-            },
-            output.operations[0..output.operations_len],
-        );
+        try output.expectOperations(&.{
+            .screen_alternate_set,
+            .scroll_alternate_set,
+            .keyboard_set,
+            .cursor_hide,
+            .flush,
+            .keyboard_reset,
+            .scroll_alternate_reset,
+            .screen_alternate_reset,
+            .cursor_show,
+            .keyboard_reset,
+            .flush,
+        });
     }
     {
         var output: TestWriter = .{ .failures = .initOne(.scroll_alternate_set) };
@@ -567,19 +560,15 @@ test "each alternate screen transition pairs its own keyboard and scroll modes" 
         cleanupWith(&state, &output.interface, control.termios());
         cleanupWith(&state, &output.interface, control.termios());
         try std.testing.expectEqual(RawState{}, state);
-        try std.testing.expectEqualSlices(
-            TestWriter.Operation,
-            &.{
-                .screen_alternate_set,
-                .scroll_alternate_set,
-                .scroll_alternate_reset,
-                .screen_alternate_reset,
-                .cursor_show,
-                .keyboard_reset,
-                .flush,
-            },
-            output.operations[0..output.operations_len],
-        );
+        try output.expectOperations(&.{
+            .screen_alternate_set,
+            .scroll_alternate_set,
+            .scroll_alternate_reset,
+            .screen_alternate_reset,
+            .cursor_show,
+            .keyboard_reset,
+            .flush,
+        });
     }
 }
 
@@ -593,20 +582,16 @@ test "a mouse report changes once per transition, and cleanup ends a report that
     cleanupWith(&state, &output.interface, control.termios());
     cleanupWith(&state, &output.interface, control.termios());
     try std.testing.expectEqual(RawState{}, state);
-    try std.testing.expectEqualSlices(
-        TestWriter.Operation,
-        &.{
-            .mouse_report_set,
-            .flush,
-            .mouse_report_reset,
-            .flush,
-            .mouse_report_set,
-            .flush,
-            .mouse_report_reset,
-            .flush,
-        },
-        output.operations[0..output.operations_len],
-    );
+    try output.expectOperations(&.{
+        .mouse_report_set,
+        .flush,
+        .mouse_report_reset,
+        .flush,
+        .mouse_report_set,
+        .flush,
+        .mouse_report_reset,
+        .flush,
+    });
 }
 
 test "setup failure restores cooked mode and only reverses attempted terminal modes" {
@@ -680,11 +665,7 @@ test "setup rollback preserves the setup error when termios restoration fails" {
     try std.testing.expect(!control.raw);
     try std.testing.expectEqual(@as(usize, 2), control.restore_count);
     try std.testing.expectEqual(RawState{}, state);
-    try std.testing.expectEqualSlices(
-        TestWriter.Operation,
-        &.{ .paste_set, .paste_reset, .flush },
-        output.operations[0..output.operations_len],
-    );
+    try output.expectOperations(&.{ .paste_set, .paste_reset, .flush });
 }
 
 test "after setup, cleanup restores cooked mode once before potentially blocking output" {
@@ -703,11 +684,7 @@ test "after setup, cleanup restores cooked mode once before potentially blocking
     try std.testing.expect(control.raw);
     try std.testing.expectEqual(@as(usize, 1), control.set_count);
     try std.testing.expectEqual(@as(usize, 0), control.restore_count);
-    try std.testing.expectEqualSlices(
-        TestWriter.Operation,
-        &expected_setup,
-        output.operations[0..output.operations_len],
-    );
+    try output.expectOperations(&expected_setup);
 
     const expected_lifecycle = expected_setup ++ [_]TestWriter.Operation{
         .restore,
@@ -724,11 +701,7 @@ test "after setup, cleanup restores cooked mode once before potentially blocking
         try std.testing.expectEqual(@as(usize, 1), control.set_count);
         try std.testing.expectEqual(@as(usize, 1), control.restore_count);
         try std.testing.expectEqual(RawState{}, state);
-        try std.testing.expectEqualSlices(
-            TestWriter.Operation,
-            &expected_lifecycle,
-            output.operations[0..output.operations_len],
-        );
+        try output.expectOperations(&expected_lifecycle);
     }
 }
 
