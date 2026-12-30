@@ -28,14 +28,6 @@ pub const File = struct {
     }
 };
 
-const Rejection = enum { empty, too_large, not_text };
-
-const Content = union(enum) {
-    loaded: []u8,
-    rejected: Rejection,
-    failed: std.Io.File.Reader.Error,
-};
-
 pub const Result = struct {
     gpa: std.mem.Allocator,
     scope: Record.Event.InstructionReport.Scope,
@@ -78,38 +70,53 @@ pub const Result = struct {
     }
 
     fn take(self: *Result, io: std.Io, options: *const TakeOptions) !void {
-        if (self.holds(options.identity))
-            return self.report(&.{ .duplicate = options.path });
-        const content = switch (try readContent(self.gpa, io, options.file)) {
-            .loaded => |loaded| loaded,
-            .rejected => |rejection| return self.report(&switch (rejection) {
-                .empty => .{ .empty = options.path },
-                .too_large => .{ .too_large = .{
-                    .path = options.path,
-                    .limit = file_kibibytes_max,
-                } },
-                .not_text => .{ .not_text = options.path },
-            }),
-            .failed => |err| return self.report(&.{ .unread = .{
-                .path = options.path,
-                .cause = @errorName(err),
+        const path = options.path;
+        if (self.holds(options.identity)) return self.report(&.{ .duplicate = path });
+
+        var file_reader = options.file.reader(io, &.{});
+        const content = file_reader.interface.allocRemaining(
+            self.gpa,
+            .limited(file_bytes_max),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return self.report(&.{ .too_large = .{
+                .path = path,
+                .limit = file_kibibytes_max,
             } }),
+            error.ReadFailed => {
+                const read_error = file_reader.err.?;
+                if (read_error == error.Canceled) return error.Canceled;
+                return self.report(&.{ .unread = .{
+                    .path = path,
+                    .cause = @errorName(read_error),
+                } });
+            },
         };
+        if (content.len == 0) {
+            self.gpa.free(content);
+            return self.report(&.{ .empty = path });
+        }
+        if (!tools.format.isText(content)) {
+            self.gpa.free(content);
+            return self.report(&.{ .not_text = path });
+        }
+
         errdefer self.gpa.free(content);
         if (self.file_items.items.len == files_max) {
-            try self.report(&.{ .count_capped = .{ .path = options.path, .limit = files_max } });
+            try self.report(&.{ .count_capped = .{ .path = path, .limit = files_max } });
             self.gpa.free(content);
             return;
         }
         if (content.len > source_bytes_max - self.bytes_total) {
             try self.report(&.{ .total_capped = .{
-                .path = options.path,
+                .path = path,
                 .limit = source_kibibytes_max,
             } });
             self.gpa.free(content);
             return;
         }
-        const owned_path = try self.gpa.dupe(u8, options.path);
+
+        const owned_path = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(owned_path);
         const owned_identity = try self.gpa.dupe(u8, options.identity);
         errdefer self.gpa.free(owned_identity);
@@ -304,37 +311,6 @@ const LoadOptions = struct {
     directory: []const u8,
     paths: []const []const u8,
 };
-
-fn readContent(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    file: std.Io.File,
-) error{ OutOfMemory, Canceled }!Content {
-    var file_reader = file.reader(io, &.{});
-    const content = file_reader.interface.allocRemaining(
-        gpa,
-        .limited(file_bytes_max),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.StreamTooLong => return .{ .rejected = .too_large },
-        error.ReadFailed => {
-            const read_error = file_reader.err.?;
-            if (read_error == error.Canceled) return error.Canceled;
-            return .{ .failed = read_error };
-        },
-    };
-    if (checkContent(content)) |rejection| {
-        gpa.free(content);
-        return .{ .rejected = rejection };
-    }
-    return .{ .loaded = content };
-}
-
-fn checkContent(content: []const u8) ?Rejection {
-    if (content.len == 0) return .empty;
-    if (!tools.format.isText(content)) return .not_text;
-    return null;
-}
 
 pub fn discover(
     gpa: std.mem.Allocator,
