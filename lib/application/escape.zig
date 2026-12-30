@@ -20,26 +20,27 @@ fn escaped(
 ) error{OutOfMemory}![]u8 {
     var output: std.Io.Writer.Allocating = .init(gpa);
     errdefer output.deinit();
+    const input = text[0..@min(text.len, input_bytes_max)];
     var index: usize = 0;
-    while (index < text.len and index < input_bytes_max) {
-        const length = std.unicode.utf8ByteSequenceLength(text[index]) catch 0;
-        const sequence_valid = length >= 1 and index + length <= text.len and
-            index + length <= input_bytes_max and
-            std.unicode.utf8ValidateSlice(text[index..][0..length]);
-        const codepoint = if (sequence_valid)
-            std.unicode.utf8Decode(text[index..][0..length]) catch unreachable
-        else
-            0;
-        if (sequence_valid and codepointPrintable(codepoint)) {
-            output.writer.writeAll(text[index..][0..length]) catch return error.OutOfMemory;
-            index += length;
+    while (index < input.len) {
+        if (printableSequence(input[index..])) |sequence| {
+            output.writer.writeAll(sequence) catch return error.OutOfMemory;
+            index += sequence.len;
         } else {
-            output.writer.print("\\x{x:0>2}", .{text[index]}) catch return error.OutOfMemory;
+            output.writer.print("\\x{x:0>2}", .{input[index]}) catch return error.OutOfMemory;
             index += 1;
         }
     }
-    if (index < text.len) output.writer.writeAll("…") catch return error.OutOfMemory;
+    if (input.len < text.len) output.writer.writeAll("…") catch return error.OutOfMemory;
     return output.toOwnedSlice();
+}
+
+fn printableSequence(input: []const u8) ?[]const u8 {
+    const length = std.unicode.utf8ByteSequenceLength(input[0]) catch return null;
+    if (length > input.len) return null;
+    const sequence = input[0..length];
+    const codepoint = std.unicode.utf8Decode(sequence) catch return null;
+    return if (codepointPrintable(codepoint)) sequence else null;
 }
 
 fn codepointPrintable(codepoint: u21) bool {
