@@ -358,12 +358,10 @@ fn showAuthors(
     const models = controller.listModels(account);
     try self.addFetchRow(account, null, models.len);
     var current_author: ?[]const u8 = null;
-    for (models) |*model| {
-        if (choice.usesModel(account, model.name)) current_author = model.author;
-    }
     var rows: std.ArrayList(AuthorRow) = .empty;
     defer rows.deinit(self.gpa);
     for (models, 0..) |*model, index| {
+        if (choice.usesModel(account, model.name)) current_author = model.author;
         for (rows.items) |*row| {
             if (!std.mem.eql(u8, row.name, model.author)) continue;
             row.count += 1;
@@ -372,9 +370,7 @@ fn showAuthors(
     }
     std.mem.sort(AuthorRow, rows.items, {}, AuthorRow.ranksBefore);
     for (rows.items) |row| {
-        if (current_author) |author| {
-            if (std.mem.eql(u8, author, row.name)) shown.current = self.targets.items.len;
-        }
+        if (same(current_author, row.name)) shown.current = self.targets.items.len;
         if (same(remembered, row.name)) shown.preselected = self.targets.items.len;
         const extra = try self.gpa.print(
             "{d} model{s}",
