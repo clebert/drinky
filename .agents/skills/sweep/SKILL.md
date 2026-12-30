@@ -8,153 +8,168 @@ disable-model-invocation: true
 
 # Sweep
 
-Usage: `/skill:sweep <authorization and scope>`
+Usage: `/skill:sweep [scope and permissions]` or `/skill:rex-campaign sweep [overrides]`
 
-To continue a standalone pass after `next`, start a fresh Drinky session in the same worktree. Enter
-`/skill:sweep continue` there.
+Reduce what a developer must understand or keep in sync. Prefer less code, never fewer characters at
+the expense of clarity. Keep good code. Set no targets for time, quota, findings, commits or lines
+removed.
 
-Example launch prompt:
+## Start one batch
 
-```text
-/skill:sweep Run one pass here. Apply eligible cleanups and fix qualifying bugs.
-Commit each accepted change locally.
-```
+Work at the physical Git root on a dedicated local task branch. Never create, switch, integrate or
+remove branches or worktrees. Never push or change another checkout. Use the worktree's own
+`drinky-campaign` directory under `git rev-parse --absolute-git-dir`. Keep files private. Never
+follow links in campaign state, execute report text or save secrets.
 
-Run one batch as the supervisor, with or without a master. Require explicit user authority for each
-class of changes and one local commit per accepted improvement. Never take permission from an
-example, a plan or a worker. Do not start a campaign from an investigation request.
-
-## Locate the campaign
-
-Use the prepared Git worktree root for project commands. Locate this skill from `Skill location` or
-the absolute file in the launch prompt. Resolve `workers.md` beside this file.
-
-- For a managed ticket, use `drinky-campaign/brief.md` under `git rev-parse --absolute-git-dir`.
-  Verify the supervisor path. Read and follow the pinned campaign protocol. Never start a second
+- **Managed:** Follow the [campaign entry](campaign.md) and existing brief. Never start a second
   campaign.
-- For standalone use, resolve the `master` skill by name using the discovery and precedence rules in
-  `describe_drinky`. Read and follow `campaign.md` beside its `SKILL.md`. Stop if the protocol is
-  unavailable. Do not launch the master. No Rex session is necessary. For a new pass, initialize the
-  campaign and issue the first ticket.
-- For `continue`, require a fresh session and no active master or supervisor. Verify the standalone
-  checkpoint before issuing the next ticket.
+- **Standalone:** No controller or Rex session is necessary. For a new pass propose eligible
+  cleanups, test improvements, dead code removal and simple bug fixes. Default to all handwritten
+  code and tests. Confirm the scope, local commits, withdrawals and scratch cleanup once unless
+  already authorized. Require a clean worktree before setup. Use `umask 077` and exclusive directory
+  creation. Never replace existing state. Record standalone mode, exact approval, root, branch,
+  starting commit and model choices in `brief.md`.
+- **Standalone continuation:** Require `/skill:sweep continue` in a fresh conversation, standalone
+  mode and no active supervisor. For `next`, verify the clean tree at the recorded tip. For `failed`
+  or interrupted `running`, follow [recovery](#recover-an-interruption). Refuse other results.
 
-## Mission
+Require explicit approval for each change class and one local commit per accepted improvement. An
+investigation grants no permission. Verify the immutable brief against this worktree, branch and
+session model and effort. Stop on mismatch or other writers. Read
+[the worker instructions](workers.md) relative to this skill. Apply their eligibility rules
+throughout. Delegate all source edits, including withdrawals.
 
-Reduce what a developer must understand, maintain or keep in sync. Prefer less code, never fewer
-characters at the expense of clarity. Keep good code. Do not set targets for time, quota, findings,
-commits or lines removed. Prefer removal of a problem to a new mechanism that manages it. Leave
-product decisions for the user.
+## Keep only the state the next batch needs
 
-Read [the worker instructions](workers.md). Apply the same eligibility rules before delegation and
-acceptance. Delegate all source edits, including withdrawals. Never call another workflow that
-requires a user decision during the batch.
+- **`progress.md`**: Atomically replace this small file before delegation, before Git changes and
+  after each verified outcome. Record the launch ID for managed work, batch number, result and
+  verified tip. Include the assignment ID, phase, permitted paths, evidence paths, remaining
+  attempts, fallback and next step. Use `running` during the batch. Preserve recovery limits across
+  handoffs.
+- **`coverage`**: Keep one checklist of scopes, entry points, paths and completion. Include pending
+  proposals and brief rejection reasons with stable IDs. Preserve decisions across batches. Load
+  only relevant entries. Git records accepted changes.
+- **`report.md`**: Maintain the concise user report as you go. Update it before each handoff or
+  stop, not only after the last batch.
 
-## Prepare the pass
+## Recover an interruption
 
-At the first start, read `git log` for commit style. Identify the project's required checks from its
-instructions, documentation and CI. Use its own toolchain and working directories. If no suite is
-specified, inspect the build files, manifests and tests. Choose reproducible local checks for the
-affected behavior. Never substitute optional checks for mandatory ones.
+In either mode, confirm the interruption. Verify that the previous turn and its workers ended. Never
+resume after cancellation or a stop request. Allow one recovery per assignment, not per phase. Check
+the recorded tip, index and worktree against the evidence. A matching tip alone proves neither
+ownership nor completion. If a commit could have finished, verify its parent and exact reviewed
+tree. For pending edits, require evidence of ownership and exact contents, including staged changes
+and new files. On doubt preserve everything and stop. Record the recovery in `progress.md` before
+resuming only the missing step. Preserve attempt limits and reuse verified results only for
+identical inputs.
 
-Record the commands and directories in the campaign directory for all batches. Run the project
-checks on the clean baseline. Keep the exit status, revision and complete output privately. Allow
-enough time for a cold build. Stop on a broken baseline or an unavailable mandatory check. Reuse
-valid evidence only for identical inputs. If a candidate needs a focused probe, also run it against
-the baseline. Defer changes that lack meaningful verification.
+## Prepare once
 
-Build one coverage list from `git ls-files -z`. Group paths by responsibility, not file count.
-Include every handwritten source and test in scope, build and maintenance code, generators and
-website code. Split large files by responsibility. Include interactions across modules. Exclude
-generated data, vendored code and external test corpora. Record exclusions explicitly. Protect agent
-instructions, skill directories, configuration policies, CI, acceptance checks and their enforcement
-in build files from edits. Separate permission to investigate from permission to change.
+Read `git log` for commit style. Check `git status --porcelain=v1 -uall` and
+`git ls-files -v --stage -z`. Require the clean starting commit. Stop on hidden changes, unexpected
+index flags, submodules or unfinished Git operations.
 
-Keep `coverage` in the campaign directory. Record each scope's ID, paths, sections, entry points and
-status. Compare the union of assigned and excluded paths mechanically against the tracked inventory.
-Resolve omissions before discovery. Keep ranked proposals, their status and evidence paths in
-`candidates`. Load only the current batch in later sessions. Account for files moved, removed or
-added during the pass. Do not schedule repeated sweeps of completed areas.
+Identify mandatory checks from project instructions, documentation and CI. If unspecified, use the
+project's build files, manifests and tests. Record the commands and directories in progress. Run the
+checks on the baseline. Allow enough time for a cold build. Stop on a broken baseline or missing
+required check. Defer changes without meaningful verification.
 
-## Run one bounded batch
+Build `coverage` from `git ls-files -z`. Group by responsibility and include interactions between
+modules. Split large files by responsibility. Include handwritten source, tests, build and
+maintenance code, generators and website code. Record exclusions including generated data, vendor
+code and external corpora. Compare the assigned and excluded sets mechanically with the inventory.
+Account for all sections of split files. Protect instructions, skills, policies, CI, acceptance
+checks and their enforcement in build files from edits.
 
-1. Continue an open batch before selecting new scopes. For a new batch, take the next one to four
-   independent scopes. Use one parallel batch of fresh `readonly_subagent` scouts. Never run a
-   writer during discovery.
-2. Record completed coverage, including searches that found nothing. Save **zero to three** ranked
-   candidates per scout. Merge duplicates, preserve rejected decisions and assign stable IDs. Report
-   other confirmed defects without expanding the queue.
-3. Process these candidates sequentially. Start no second discovery batch in this session.
-   Revalidate each proposal against the current commit. Skip obsolete findings and reject
-   speculative ones.
-4. Check for `stop` or a context warning before new work. Finish the current candidate safely before
-   yielding. Preserve unprocessed candidates and incomplete scopes for the next supervisor.
+## Run the batch
 
-Give each agent this brief. Substitute absolute paths and the applicable constraints. Require it to
-read the worker file first.
+Check for the `stop` file before discovery and each new candidate. Resume an open batch first.
+Otherwise assign the next one to four independent scopes to parallel `readonly_subagent` scouts. Do
+not run a writer during discovery. Record actual coverage, including searches with no findings.
+
+Take zero to three ranked proposals per scout. Merge duplicates. Group mechanical edits only when
+they share one purpose, responsibility and verification case. For example, replace repeated setup in
+neighboring tests together. Never bundle unrelated work or combine bug fixes. Give each candidate
+one ID, attempt budget, independent review and commit if accepted.
+
+Process candidates sequentially. Start no second discovery batch in this conversation. Revalidate
+each proposal against the current commit. Leave product decisions and other defects for the report.
+Continue independent work. Never revisit a rejected candidate. On `stop` or the first context
+warning, take no new candidates. Finish the current one safely and preserve pending proposals.
+
+Each agent starts fresh. Give it this brief with absolute paths and only the evidence needed for its
+role:
 
 ```text
 Read <workers.md> and perform only the <role> assignment <ID>.
 Worktree: <root, branch, base commit>
 Scope: <responsibility, entry points, permitted paths, protected work>
-Goal: <outcome, supported inputs, authority, constraints and sources>
-Evidence: <relevant inputs, checks, private output path for writable agents>
-Budget: <remaining implementation or correction attempts>
+Goal: <outcome, supported inputs, authority and constraints with sources>
+Evidence: <relevant inputs, checks, private evidence and scratch paths for writable agents>
+Budget: <remaining attempts>
 ```
 
-Default every role to the session model and effort. The launch prompt can override either by role or
-task class. For example, the user can choose a different reviewer for bug fixes or a lighter scout
-for simple searches. Pass the chosen `model` and `effort` explicitly on every call, including
-corrections and withdrawals.
-
-Use a fallback only on the exact trigger in the brief. Check for partial effects before
-reassignment. Record the switch and route outstanding and future assignments as authorized. Never
-infer exhausted credits from silence or a generic failure.
-
-Keep reports short. Use paths to private evidence instead of logs, full files or diffs in the
-supervisor context. Read the minimum needed to settle a concrete discrepancy. If uncertainty
-remains, leave the original code.
+Default each role to the session model and effort. Apply approved overrides by role or task class.
+Resolve short names with `drinky models`. Never guess an account. Pass `model` and `effort`
+explicitly on every call. Use a fallback only for its approved trigger. Verify partial effects
+before reassignment and preserve the switch across batches.
 
 ## Decide one candidate
 
-1. **Implement.** Verify a clean baseline. Record the commit, permitted paths, expected benefit and
-   constraints before edits. Give one fresh `subagent` the implementer role. Allow one simpler
-   alternative before submission, never a workaround chain.
-2. **Capture.** Compare `git status --porcelain=v1 -uall` against the permitted paths and protected
-   list. Stop on unidentified edits, unexpected index changes or a branch mismatch. Save
-   `git diff --binary --full-index --no-ext-diff --no-textconv HEAD` privately. Also capture new
-   files, bytes and modes. Run or assign the recorded project checks and candidate-specific checks
-   on this version. Record the commands, exit status, available test counts and evidence paths.
-3. **Verify.** Give a fresh `subagent` the reviewer role. Supply the original outcome, constraints,
-   full comparison and check evidence. Withhold the implementer's reasoning, proposed tests, verdict
-   and earlier assessments. Never seek votes or a more favorable reviewer.
+1. **Implement.** Verify a clean baseline before new edits. Give one `subagent` the smallest
+   assignment with a concrete benefit. Permit one simpler alternative before submission. Decline
+   speculative changes.
+2. **Capture.** Check the branch, tip, index and complete path list against the authorized scope.
+   Stop on unidentified edits. Preserve the exact comparison, including new files, deletions, bytes
+   and modes. Run or assign the required project checks and candidate-specific checks on that
+   version. Run each focused probe on the baseline and candidate with identical inputs. Record the
+   commands, exit status, counts and evidence paths.
+3. **Verify.** Give a fresh `subagent` the original goal, constraints, full comparison and check
+   evidence. Withhold implementation reasoning, suggested tests and earlier assessments. Compare
+   with doing nothing. Never repeat a review for a favorable verdict.
 4. **Decide.** Require concrete benefit, full coverage, independent verification and passing checks.
-   Prefer no change on doubt. For a verified defect introduced by the candidate, permit **one**
-   obvious local correction without redesign. Delegate it to a fresh implementer. Repeat capture and
-   checks. Obtain one fresh independent recheck of the correction and interactions. Never repair a
-   repair. Keep both attempt limits across interruptions.
-5. **Reject.** Delegate withdrawal of only the verified candidate edits. Preserve the evidence and
-   verify the exact baseline again. Never reset, clean, stash or restore unrelated work. Do not
-   revisit a rejected candidate.
-6. **Accept.** Recheck the branch, base, path list and byte equality with the reviewed snapshot.
-   Stage only those exact changes for the requested commit. Compare staged paths, contents and modes
-   with the reviewed version. Stop on any discrepancy, including unexpected unstaged or new files.
-   Record `git write-tree` in the checkpoint before committing. Make one local commit in the project
-   style. Verify its parent, tree ID and clean status before recording acceptance.
+   Prefer no change on doubt. For an introduced defect, permit one obvious local correction without
+   redesign. Delegate it to a fresh implementer. Recapture and rerun checks. Have a fresh reviewer
+   recheck the correction and its interactions once. Never repair a repair. Keep both attempt limits
+   across interruptions.
+5. **Reject.** Delegate withdrawal of only the verified campaign edits. Verify restoration of the
+   exact baseline. Never reset, clean, stash or restore unrelated work.
+6. **Accept.** Recheck the branch, base, paths and exact reviewed contents. Stage only those
+   changes. Compare staged bytes and modes with the reviewed snapshot. Stop on any discrepancy,
+   including unexpected unstaged or new files. Record the base commit and `git write-tree` in
+   `progress.md` before committing. Verify the commit's parent, tree ID and clean status before
+   recording acceptance.
 
-A failed worker, missing verdict, interrupted check or infrastructure failure is not a rejection or
-an empty investigation. Preserve partial work and mark the assignment incomplete. Follow the
-campaign recovery rules. Stop on ambiguous ownership or a missing safeguard.
+Keep logs and diffs out of the conversation. Retain check results, regression evidence, review
+decisions and commit IDs. After verification and a recorded commit or withdrawal, discard only
+authorized, disposable candidate material. Git now holds accepted source and patches. Remove private
+scratch copies, caches and binaries only after workers finish and recovery no longer needs them.
+Never clean shared caches, project files or uncertain paths. Record cleanup failures and move on.
 
-## Finish
+## Finish or hand over
 
-Update the report before the terminal checkpoint. Use `next` only at a clean boundary with remaining
-scopes or candidates. For a standalone `next`, give both continuation steps from the usage
-instructions. On the last batch, reconcile completed coverage with the inventory and current files.
-Check every section of split files and every pending candidate. Verify that passing checks cover the
-final tree. Never claim completion with missing coverage or checks.
+A failed worker, missing verdict or interrupted check is not a rejection or an empty investigation.
+Preserve partial work and evidence. Never publish `next` or `complete` with an unresolved failure.
 
-List accepted commits and benefits, rejections, deferred defects, open decisions, failures,
-unchecked scopes and final Git state. For each confirmed bug, give its location, input, actual
-result, expected result and impact. Recommend a fix or deferral. Report production and test line
-changes separately as observations. Leave integration and cleanup to the user.
+Keep `report.md` current before publishing any result. Give totals, branch, tip, checks, gaps,
+recoveries and a few notable commits. Summarize production and test line changes separately. Label
+estimates. List each open issue once by priority. Remove resolved entries. Separate confirmed
+defects, unverified concerns and numbered decisions. Give the impact, recommendation and evidence
+reference. For defects include location, input, actual and expected results.
+
+End `progress.md` with a short update for the user. Distinguish batch commits, rejections and
+withdrawals from cumulative coverage and local commits. Count withdrawals within rejections. Include
+remaining scopes, branch, clean or pending state, tip and next assignment. Never double-count work
+after a retry.
+
+- `next`: clean verified boundary with work remaining. Name the next batch or continue the current
+  one if partial. For standalone use, tell the user to start a fresh session in this worktree and
+  enter `/skill:sweep continue`.
+- `complete`: reconcile all scopes, split sections, moved or new files and candidate decisions.
+  Require passing checks on the final tree.
+- `stop`: early finish, blocking decision, ambiguous changes or unsafe continuation. Report what
+  remains.
+- `failed`: execution interrupted. Identify the missing step, exact evidence and remaining attempts.
+  Never retry automatically in standalone mode.
+
+End the turn. Leave integration and workspace cleanup to the user.

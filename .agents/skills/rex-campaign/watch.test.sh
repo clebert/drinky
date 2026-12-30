@@ -1,6 +1,6 @@
 set -u
 cd "$(dirname "$0")" || exit 1
-REX_BLOCK=master
+REX_BLOCK=controller
 
 rex() {
     case $* in
@@ -15,6 +15,9 @@ rex() {
             printf '{"rows":6,"columns":%s}\n' "${columns:-80}"
             ;;
         '--autostart=false capture -s session -b supervisor --trim') printf '%s\n' "$screen" ;;
+        '--autostart=false window inspect -s session window --json') printf '%s\n' "$layout" ;;
+        '--autostart=false send-key -s session -b supervisor ctrl+d') echo quit ;;
+        '--autostart=false wait -s session window --for 1s') return "${wait_status:-0}" ;;
         *) return 1 ;;
     esac
 }
@@ -25,7 +28,7 @@ sleep() {
 
 check() {
     local expected=$1 reported=$2 screen=${3:-} owner=${4:-42} output status
-    output=$(source ./watch.sh session "${5:-supervisor}" "${6:-42}")
+    output=$(source ./watch.sh session "${5:-supervisor}" "${6:-42}" "${@:7}")
     status=$?
     if [[ $expected == refuse ]]; then
         [[ $status != 0 && -z $output ]] && return 0
@@ -56,5 +59,35 @@ check error error
 check blocked blocked
 check refuse working "$pause" 43
 check refuse done '' 42 supervisor 43
-check refuse done '' 42 master
+REX_BLOCK=supervisor check refuse done
 check refuse unknown
+
+layout='{"session_id":"session","window_id":"window",
+    "layers":[{"blocks":[{"block_id":"supervisor"}]}]}'
+footer='──────────────────────────
+
+──────────────────────────
+Model: server/local/worker'
+
+finish() {
+    check "$1" "$2" "$3" "${4:-42}" supervisor 42 --finish window
+}
+
+finish $'quit\nclosed' done "$footer"
+wait_status=3 finish $'quit\nclosed' done "$footer"
+wait_status=1 finish $'quit\nunconfirmed' done "$footer"
+finish kept done "${footer/$'\n\n'/$'\ndraft\n'}"
+finish kept done "$footer"$'\nPress Ctrl+D again to quit.'
+finish kept done ''
+finish refuse done "$footer" 43
+finish busy working "$footer"
+finish busy blocked "$footer"
+finish kept idle "$footer"
+finish kept error "$footer"
+REX_BLOCK=supervisor finish refuse done "$footer"
+layout=${layout/supervisor/other} finish kept done "$footer"
+layout=$(jq '.window_id = "other"' <<< "$layout") finish kept done "$footer"
+layout=$(jq '.session_id = "other"' <<< "$layout") finish kept done "$footer"
+layout=$(jq '.layers[0].blocks += [{block_id:"extra"}]' <<< "$layout")
+finish kept done "$footer"
+finish busy working "$footer"
