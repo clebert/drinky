@@ -24,11 +24,13 @@ pub const Deadline = struct {
         args: std.meta.ArgsTuple(@TypeOf(function)),
         comptime release: ?Release(@TypeOf(function)),
     ) Timed(@TypeOf(function)) {
-        const at = self.at orelse return race(io, 0, function, args, release);
-        const remaining_ns = std.Io.Clock.awake.now(io).durationTo(at).nanoseconds;
-        if (remaining_ns <= 0) return error.Timeout;
-        const remaining_ms: u64 = @intCast(@divFloor(remaining_ns, std.time.ns_per_ms) + 1);
-        return race(io, remaining_ms, function, args, release);
+        var timeout_ms: u64 = 0;
+        if (self.at) |at| {
+            const remaining_ns = std.Io.Clock.awake.now(io).durationTo(at).nanoseconds;
+            if (remaining_ns <= 0) return error.Timeout;
+            timeout_ms = @intCast(@divFloor(remaining_ns, std.time.ns_per_ms) + 1);
+        }
+        return @import("timeout.zig").run(io, timeout_ms, function, args, release);
     }
 };
 
@@ -83,16 +85,6 @@ fn Release(comptime Function: type) type {
 }
 
 pub fn run(
-    io: std.Io,
-    timeout_ms: u64,
-    comptime function: anytype,
-    args: std.meta.ArgsTuple(@TypeOf(function)),
-    comptime release: ?Release(@TypeOf(function)),
-) Timed(@TypeOf(function)) {
-    return race(io, timeout_ms, function, args, release);
-}
-
-fn race(
     io: std.Io,
     timeout_ms: u64,
     comptime function: anytype,
