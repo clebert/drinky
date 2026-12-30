@@ -64,7 +64,6 @@ const Delimiter = struct {
     end: usize,
     can_open: bool,
     can_close: bool,
-    removed: bool = false,
 };
 
 const Bracket = struct {
@@ -143,7 +142,7 @@ fn emphasize(self: *Parser, bottom: usize) void {
     var closer_index = bottom;
     while (closer_index < self.delimiters_len) {
         const closer = &self.delimiters[closer_index];
-        if (closer.removed or !closer.can_close) {
+        if (!closer.can_close) {
             closer_index += 1;
             continue;
         }
@@ -158,12 +157,11 @@ fn emphasize(self: *Parser, bottom: usize) void {
         if (self.openerFor(&.{ .closer = closer_index, .lowest = lowest.* })) |opener_index| {
             if (!self.pair(&.{ .opener = opener_index, .closer = closer_index })) break;
             if (closer.start == closer.end) {
-                closer.removed = true;
+                closer.can_open = false;
                 closer_index += 1;
             }
         } else {
             lowest.* = closer_index;
-            if (!closer.can_open) closer.removed = true;
             closer_index += 1;
         }
     }
@@ -179,7 +177,7 @@ fn openerFor(
     while (index > search.lowest) {
         index -= 1;
         const opener = &self.delimiters[index];
-        if (opener.removed or !opener.can_open or opener.byte != closer.byte) continue;
+        if (!opener.can_open or opener.byte != closer.byte) continue;
         const both = closer.can_open or opener.can_close;
         const multiple = closer.count % 3 != 0 and (opener.count + closer.count) % 3 == 0;
         if (!(both and multiple)) return index;
@@ -205,9 +203,9 @@ fn pair(self: *Parser, indices: *const struct { opener: usize, closer: usize }) 
     opener.end -= width;
     closer.start += width;
     for (self.delimiters[indices.opener + 1 .. indices.closer]) |*between| {
-        between.removed = true;
+        between.can_open = false;
     }
-    if (opener.start == opener.end) opener.removed = true;
+    if (opener.start == opener.end) opener.can_open = false;
     return true;
 }
 
