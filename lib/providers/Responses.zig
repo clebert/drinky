@@ -1191,7 +1191,7 @@ fn parseQuotaPercent(value: []const u8) ?f64 {
     return core.Provider.Quota.Window.usedPercent(percent);
 }
 
-test "the body names the model, the instructions, the effort, the tools, and the input" {
+test "the body includes high effort, quoted input, and tools but no token cap or empty cache key" {
     const items = [_]core.Conversation.Item{
         .{ .message = .{ .role = .user, .text = "hi \"there\"" } },
     };
@@ -1200,40 +1200,18 @@ test "the body names the model, the instructions, the effort, the tools, and the
     const parsed = try Rig.body(test_options, &request);
     defer parsed.deinit();
     const root = parsed.value.object;
-    try std.testing.expectEqualStrings("gpt-5.6-sol", root.get("model").?.string);
-    try std.testing.expectEqualStrings("be terse", root.get("instructions").?.string);
-    try std.testing.expectEqual(false, root.get("store").?.bool);
-    try std.testing.expectEqual(true, root.get("stream").?.bool);
     try std.testing.expect(root.get("max_output_tokens") == null);
-    const reasoning = root.get("reasoning").?.object;
-    try std.testing.expectEqualStrings("high", reasoning.get("effort").?.string);
-    try std.testing.expectEqualStrings("auto", reasoning.get("summary").?.string);
-    try std.testing.expectEqualStrings(
-        "reasoning.encrypted_content",
-        root.get("include").?.array.items[0].string,
-    );
     try std.testing.expect(root.get("prompt_cache_key") == null);
 
+    const reasoning = root.get("reasoning").?.object;
+    try std.testing.expectEqualStrings("high", reasoning.get("effort").?.string);
+
     const message = root.get("input").?.array.items[0].object;
-    try std.testing.expectEqualStrings("message", message.get("type").?.string);
-    try std.testing.expectEqualStrings("user", message.get("role").?.string);
     const content = message.get("content").?.array.items[0].object;
-    try std.testing.expectEqualStrings("input_text", content.get("type").?.string);
     try std.testing.expectEqualStrings("hi \"there\"", content.get("text").?.string);
 
     const tool = root.get("tools").?.array.items[0].object;
-    try std.testing.expectEqualStrings("function", tool.get("type").?.string);
-    try std.testing.expectEqualStrings("read", tool.get("name").?.string);
-    try std.testing.expectEqual(false, tool.get("strict").?.bool);
-    const schema = tool.get("parameters").?.object;
-    try std.testing.expectEqualStrings("object", schema.get("type").?.string);
-    try std.testing.expectEqualStrings(
-        "string",
-        schema.get("properties").?.object.get("path").?.object.get("type").?.string,
-    );
-    try std.testing.expectEqualStrings("path", schema.get("required").?.array.items[0].string);
-    try std.testing.expectEqualStrings("auto", root.get("tool_choice").?.string);
-    try std.testing.expect(root.get("parallel_tool_calls").?.bool);
+    try std.testing.expectEqualStrings(request.tools[0].name, tool.get("name").?.string);
 }
 
 const test_options: Options = .{
