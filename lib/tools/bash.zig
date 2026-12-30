@@ -1085,11 +1085,7 @@ test "a timed-out command keeps its output and states the stop" {
     var clock: OutputClock = undefined;
     clock.init(gpa, &.{ .marker = "started\n" });
     defer clock.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = clock.io() },
-    };
+    const context = testing.toolContext(clock.io());
     const result = try runWithTimeout(&context, "echo started; sleep 5", test_timeout_ms);
     defer result.deinit(gpa);
     try std.testing.expect(result.hasFailure());
@@ -1108,11 +1104,7 @@ test "a stop for the user stays the stop when the time limit ends the wait for t
     var clock: OutputClock = undefined;
     clock.init(gpa, &.{ .marker = "armed\n", .fire_at = .stop_at_marker });
     defer clock.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = clock.io() },
-    };
+    const context = testing.toolContext(clock.io());
     const result = try runWithTimeout(&context, "echo armed; exec sleep 600", test_timeout_ms);
     defer result.deinit(gpa);
     try std.testing.expect(clock.canceled.load(.acquire));
@@ -1141,11 +1133,7 @@ test "bash timeout reaps a command after output closes" {
     var clock: OutputClock = undefined;
     clock.init(gpa, &.{ .marker = "closing\n", .fire_at = .end_after_marker });
     defer clock.deinit();
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = clock.io() },
-    };
+    const context = testing.toolContext(clock.io());
     const result = try runWithTimeout(&context, command, test_timeout_ms);
     defer result.deinit(gpa);
     try std.testing.expect(result.hasFailure());
