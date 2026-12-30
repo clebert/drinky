@@ -392,7 +392,7 @@ fn refuseStartup(
     return false;
 }
 
-test "a run uses concise stdout instructions and tool variables and writes only the final reply" {
+test "a run folds effort for the model but not tools and writes only the final reply to stdout" {
     var rig: Rig = undefined;
     try rig.init(&.{ .replies = &.{
         .{ .body = marker_call_stream },
@@ -415,6 +415,8 @@ test "a run uses concise stdout instructions and tool variables and writes only 
         "## Frontend\\n\\nDrinky writes your final answer to stdout without a terminal.",
     );
     try std.testing.expect(std.mem.find(u8, requests[0], "terminal coding-agent harness") == null);
+
+    try testing.expectContains(requests[0], "\"effort\":\"high\"");
     try testing.expectContains(requests[1], "marker:1:openai/gpt-5.6-sol:max");
 }
 
@@ -932,15 +934,6 @@ test "a run respects drinky-run and ignores user-invocable in its system prompt"
     const request = rig.transport.requests.items[0];
     try testing.expectContains(request, "the listed skill");
     try std.testing.expect(std.mem.find(u8, request, "the review skill") == null);
-}
-
-test "a run asks for the effort level of the model that is nearest to the requested level" {
-    var rig: Rig = undefined;
-    try rig.init(&.{ .replies = &.{.{ .body = providers.testing.reply_stream }} });
-    defer rig.deinit();
-
-    try std.testing.expect(try rig.ask(.max, "openai/gpt-5.6-sol", "check"));
-    try testing.expectContains(rig.transport.requests.items[0], "\"effort\":\"high\"");
 }
 
 test "a truncated final reply reaches stdout, and its event reaches stderr as a failure" {
