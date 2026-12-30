@@ -731,13 +731,32 @@ fn installFakeRun(dir: std.Io.Dir, script: []const u8) ![:0]u8 {
     return dir.realPathFileAlloc(io, "drinky", std.testing.allocator);
 }
 
-test "a subagent without a description uses the session values and reports its phases" {
+test "a subagent without a description uses the session values and reports its phases and context" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const writing: ReportPipe.Report = .{ .phase = .writing };
-    try testing.writeReadings(&tmp, &.{ writing, writing, .{ .phase = .thinking } });
+    const reading: core.Tool.Progress.Context = .{ .tokens = 45_000, .window = 128_000 };
+    try testing.writeReadings(&tmp, &.{
+        writing,
+        writing,
+        .{ .phase = .thinking },
+        .{ .context = reading },
+        writing,
+    });
+    const expected = [_]struct {
+        phase: std.meta.Tag(core.Tool.Progress.Phase),
+        reports: u64,
+        context: ?core.Tool.Progress.Context,
+    }{
+        .{ .phase = .starting, .reports = 0, .context = null },
+        .{ .phase = .writing, .reports = 1, .context = null },
+        .{ .phase = .writing, .reports = 2, .context = null },
+        .{ .phase = .thinking, .reports = 3, .context = null },
+        .{ .phase = .thinking, .reports = 3, .context = reading },
+        .{ .phase = .writing, .reports = 4, .context = reading },
+    };
     const executable = try installFakeRun(tmp.dir, record_inputs_script);
     defer gpa.free(executable);
     const inherited = [_:null]?[*:0]const u8{ "PATH=/bin:/usr/bin", "DRINKY_BASH=1" };
@@ -745,6 +764,7 @@ test "a subagent without a description uses the session values and reports its p
     const arguments = "run --model openai/gpt-5.6-sol --effort max";
     const flags = .{ "", " --readonly", " --isolated" };
     inline for (.{ run, runReadOnly, runIsolated }, flags) |tool, flag| {
+        errdefer std.debug.print("Command: {s}{s}\n", .{ arguments, flag });
         var events: testing.Events = .{};
         defer events.deinit();
         const context: Context = .{
@@ -766,17 +786,16 @@ test "a subagent without a description uses the session values and reports its p
         try expectFile(&tmp, "arguments", arguments ++ flag ++ "\n");
         try expectFile(&tmp, "prompt", "Review the change.");
         try expectFile(&tmp, "marker", "unset");
-        const expected = [_]std.meta.Tag(core.Tool.Progress.Phase){
-            .starting, .writing, .writing, .thinking,
-        };
         const recorded = events.recorded();
         try std.testing.expectEqual(expected.len, recorded.len);
-        for (recorded, expected, 0..) |*event, phase, index| {
+        for (recorded, expected, 1..) |*event, want, number| {
+            errdefer std.debug.print("Progress event: {d}\n", .{number});
             const subagent = &event.progress.subagent;
             try std.testing.expectEqualStrings("openai/gpt-5.6-sol", subagent.agent.model);
             try std.testing.expectEqual(core.Provider.Effort.max, subagent.agent.effort);
-            try std.testing.expectEqual(@as(u64, index), subagent.reports);
-            try std.testing.expectEqual(phase, std.meta.activeTag(subagent.phase));
+            try std.testing.expectEqual(want.phase, std.meta.activeTag(subagent.phase));
+            try std.testing.expectEqual(want.reports, subagent.reports);
+            try std.testing.expectEqual(want.context, subagent.agent.context);
         }
     }
 }
@@ -915,39 +934,6 @@ test "the subagent forwards the quota and the credits of a run on the session ac
             try std.testing.expectEqualDeep(quota, recorded[1].quota);
             try std.testing.expectEqual(credits, recorded[2].credits);
         }
-    }
-}
-
-test "the subagent progress shows the last context reading of its run across phases" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const executable = try installFakeRun(tmp.dir, report_only_script);
-    defer gpa.free(executable);
-    const reading: core.Tool.Progress.Context = .{ .tokens = 45_000, .window = 128_000 };
-    try testing.writeReadings(&tmp, &.{
-        .{ .phase = .thinking },
-        .{ .context = reading },
-        .{ .phase = .writing },
-    });
-    var events: testing.Events = .{};
-    defer events.deinit();
-    const variables = Context.sessionVariables("openai/gpt-5.6-sol", .high);
-    const context: Context = .{
-        .gpa = gpa,
-        .host = .{ .io = io, .executable = executable },
-        .sink = events.sink(),
-        .variables = &variables,
-    };
-    const result = try run(&context, "{\"description\":\"Review\",\"prompt\":\"Review.\"}");
-    defer result.deinit(gpa);
-    try std.testing.expectEqualStrings("Done.", result.content);
-    const expected = [_]?core.Tool.Progress.Context{ null, null, reading, reading };
-    const recorded = events.recorded();
-    try std.testing.expectEqual(expected.len, recorded.len);
-    for (recorded, expected) |*event, value| {
-        try std.testing.expectEqual(value, event.progress.subagent.agent.context);
     }
 }
 
