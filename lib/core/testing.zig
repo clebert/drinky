@@ -118,7 +118,6 @@ const FakeRunner = struct {
     skill_index: usize = 0,
     running: std.atomic.Value(u32) = .init(0),
     arrived: std.atomic.Value(u32) = .init(0),
-    started: u32 = 0,
     peak: u32 = 0,
     rendezvous: u32 = 0,
     overlap: bool = false,
@@ -144,7 +143,7 @@ const FakeRunner = struct {
     };
 
     const Recorded = struct {
-        sequence: u32,
+        sequence: usize,
         fired: ?Hook,
     };
 
@@ -216,6 +215,7 @@ const FakeRunner = struct {
         }
         const text = try rendered.toOwnedSlice();
         errdefer self.gpa.free(text);
+        const sequence = self.calls.items.len;
         try self.calls.append(self.gpa, text);
         var fired: ?Hook = null;
         if (self.hook) |hook| {
@@ -225,8 +225,7 @@ const FakeRunner = struct {
                 hook.session.send(&hook.command) catch {};
             }
         }
-        defer self.started += 1;
-        return .{ .sequence = self.started, .fired = fired };
+        return .{ .sequence = sequence, .fired = fired };
     }
 
     fn awaitCancel(self: *FakeRunner, after_cancel: Hook.AfterCancel) Runner.Error!void {
@@ -241,7 +240,7 @@ const FakeRunner = struct {
         unreachable;
     }
 
-    fn enter(self: *FakeRunner, sequence: u32) void {
+    fn enter(self: *FakeRunner, sequence: usize) void {
         const running = self.running.fetchAdd(1, .acq_rel) + 1;
         {
             self.mutex.lockUncancelable(self.io);
