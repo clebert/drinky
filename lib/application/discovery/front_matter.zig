@@ -469,103 +469,85 @@ test "handles inline comments and quoted escapes" {
 }
 
 test "preserves block scalar content" {
-    var literal = try parse(std.testing.allocator, "---\n" ++
-        "name: literal\n" ++
-        "description: |-\n" ++
-        "  # literal heading\n" ++
-        "  Use \"quotes\" # literally\n" ++
-        "---\n");
-    defer literal.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings(
-        "# literal heading\nUse \"quotes\" # literally",
-        literal.description.?,
-    );
+    try expectDescription(&.{
+        .input = "---\nname: literal\n" ++
+            "description: |-\n" ++
+            "  # literal heading\n" ++
+            "  Use \"quotes\" # literally\n---\n",
+        .expected = "# literal heading\nUse \"quotes\" # literally",
+    });
+    try expectDescription(&.{
+        .input = "---\nname: folded\n" ++
+            "description: >-\n" ++
+            "  First # literally\n" ++
+            "  \"second\"\n---\n",
+        .expected = "First # literally \"second\"",
+    });
+}
 
-    var folded = try parse(std.testing.allocator, "---\n" ++
-        "name: folded\n" ++
-        "description: >-\n" ++
-        "  First # literally\n" ++
-        "  \"second\"\n" ++
-        "---\n");
-    defer folded.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("First # literally \"second\"", folded.description.?);
+fn expectDescription(case: *const struct { input: []const u8, expected: []const u8 }) !void {
+    var parsed = try parse(std.testing.allocator, case.input);
+    defer parsed.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(case.expected, parsed.description.?);
 }
 
 test "decodes valid escapes, keeps invalid ones, and reads indented block headers" {
-    var quoted = try parse(std.testing.allocator, "---\n" ++
-        "name: escapes\n" ++
-        "description: \"em\\u2014dash, tab\\tstop, and \\x41\"\n" ++
-        "---\n");
-    defer quoted.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("em\u{2014}dash, tab\tstop, and A", quoted.description.?);
-
-    var invalid = try parse(std.testing.allocator, "---\n" ++
-        "name: invalid\n" ++
-        "description: \"half \\uD800, short \\x4, and odd \\xZZ\"\n" ++
-        "---\n");
-    defer invalid.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings(
-        "half \\uD800, short \\x4, and odd \\xZZ",
-        invalid.description.?,
-    );
-
-    var folded = try parse(std.testing.allocator, "---\n" ++
-        "name: folded\n" ++
-        "description: >2-\n" ++
-        "  first\n" ++
-        "  second\n" ++
-        "---\n");
-    defer folded.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("first second", folded.description.?);
+    try expectDescription(&.{
+        .input = "---\nname: escapes\n" ++
+            "description: \"em\\u2014dash, tab\\tstop, and \\x41\"\n---\n",
+        .expected = "em\u{2014}dash, tab\tstop, and A",
+    });
+    try expectDescription(&.{
+        .input = "---\nname: invalid\n" ++
+            "description: \"half \\uD800, short \\x4, and odd \\xZZ\"\n---\n",
+        .expected = "half \\uD800, short \\x4, and odd \\xZZ",
+    });
+    try expectDescription(&.{
+        .input = "---\nname: folded\n" ++
+            "description: >2-\n" ++
+            "  first\n" ++
+            "  second\n---\n",
+        .expected = "first second",
+    });
 }
 
 test "folds multi-line flow scalars and never reads a quote as a block header" {
-    const gpa = std.testing.allocator;
-
-    var wrapped = try parse(gpa, "---\n" ++
-        "name: wrapped\n" ++
-        "description: \"Extract PDFs and\n" ++
-        "  use when forms are mentioned.\"\n" ++
-        "---\n");
-    defer wrapped.deinit(gpa);
-    try std.testing.expectEqualStrings(
-        "Extract PDFs and use when forms are mentioned.",
-        wrapped.description.?,
-    );
-
-    var pipe = try parse(gpa, "---\nname: pipe\ndescription: \"|\"\n---\n");
-    defer pipe.deinit(gpa);
-    try std.testing.expectEqualStrings("|", pipe.description.?);
-
-    var single = try parse(gpa, "---\n" ++
-        "name: single\n" ++
-        "description: 'it''s a\n" ++
-        "  multi-line value'\n" ++
-        "---\n");
-    defer single.deinit(gpa);
-    try std.testing.expectEqualStrings("it's a multi-line value", single.description.?);
+    try expectDescription(&.{
+        .input = "---\nname: wrapped\n" ++
+            "description: \"Extract PDFs and\n" ++
+            "  use when forms are mentioned.\"\n---\n",
+        .expected = "Extract PDFs and use when forms are mentioned.",
+    });
+    try expectDescription(&.{
+        .input = "---\nname: pipe\ndescription: \"|\"\n---\n",
+        .expected = "|",
+    });
+    try expectDescription(&.{
+        .input = "---\nname: single\n" ++
+            "description: 'it''s a\n" ++
+            "  multi-line value'\n---\n",
+        .expected = "it's a multi-line value",
+    });
 }
 
 test "literal block scalars preserve relative indentation" {
-    var parsed = try parse(std.testing.allocator, "---\n" ++
-        "name: literal\n" ++
-        "description: |-\n" ++
-        "  line one\n" ++
-        "    indented\n" ++
-        "  line three\n" ++
-        "---\n");
-    defer parsed.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("line one\n  indented\nline three", parsed.description.?);
+    try expectDescription(&.{
+        .input = "---\nname: literal\n" ++
+            "description: |-\n" ++
+            "  line one\n" ++
+            "    indented\n" ++
+            "  line three\n---\n",
+        .expected = "line one\n  indented\nline three",
+    });
 }
 
 test "block headers tolerate a trailing comment" {
-    var parsed = try parse(std.testing.allocator, "---\n" ++
-        "name: commented\n" ++
-        "description: |- # header comment\n" ++
-        "  body line\n" ++
-        "---\n");
-    defer parsed.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("body line", parsed.description.?);
+    try expectDescription(&.{
+        .input = "---\nname: commented\n" ++
+            "description: |- # header comment\n" ++
+            "  body line\n---\n",
+        .expected = "body line",
+    });
 }
 
 test "only a block metadata map can hide a skill from a run, and an inline value is flagged" {
