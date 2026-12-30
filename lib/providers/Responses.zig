@@ -1574,10 +1574,7 @@ test "prepare sends the bearer token, the event-stream accept, and the Codex ide
 }
 
 test "an empty terminal output snapshot does not reject the streamed reply" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.done","item":{"id":"msg_1","type":"message",
         \\"status":"completed","content":[{"type":"output_text","text":"Hello!"}],
         \\"role":"assistant"}}
@@ -1585,13 +1582,20 @@ test "an empty terminal output snapshot does not reject the streamed reply" {
         \\{"type":"response.completed","response":{"status":"completed","output":[],
         \\"usage":{"input_tokens":5,"output_tokens":2}}}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\message:Hello!
         \\usage:5/2/0/0
         \\stopped:complete|
         \\
     );
+}
+
+fn expectStream(options: *const Options, frames: []const []const u8, expected: []const u8) !void {
+    var rig: Rig = undefined;
+    rig.init(options.*);
+    defer rig.deinit();
+    try rig.frames.feed(frames);
+    try rig.frames.expect(expected);
 }
 
 test "the terminal response names the model that served the reply" {
@@ -1606,31 +1610,20 @@ test "the terminal response names the model that served the reply" {
     });
     try rig.frames.expect("stopped:complete|gpt-5.6-luna\n");
 
-    var renamed: Rig = undefined;
-    renamed.init(test_options);
-    defer renamed.deinit();
-    try renamed.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.created","response":{"model":"gpt-5.6-sol"}}
         ,
         \\{"type":"response.completed","response":{"status":"completed","model":"gpt-5.6-terra"}}
         ,
-    });
-    try renamed.frames.expect("stopped:complete|gpt-5.6-terra\n");
+    }, "stopped:complete|gpt-5.6-terra\n");
 
-    var unnamed: Rig = undefined;
-    unnamed.init(test_options);
-    defer unnamed.deinit();
-    try unnamed.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.completed","response":{"status":"completed"}}
-    });
-    try unnamed.frames.expect("stopped:complete|\n");
+    }, "stopped:complete|\n");
 }
 
 test "display deltas and completed messages stay separate, and parts join without a separator" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_text.delta","item_id":"msg_1","delta":"hello "}
         ,
         \\{"type":"response.output_text.delta","item_id":"msg_1","delta":""}
@@ -1639,8 +1632,7 @@ test "display deltas and completed messages stay separate, and parts join withou
         \\"role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello "},
         \\{"type":"output_text","text":"world"}]}}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\text:hello 
         \\message:hello world
         \\
@@ -1648,35 +1640,27 @@ test "display deltas and completed messages stay separate, and parts join withou
 }
 
 test "an incomplete message survives only an incomplete terminal response" {
-    var truncated: Rig = undefined;
-    truncated.init(test_options);
-    defer truncated.deinit();
-    try truncated.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.done","item":{"type":"message","id":"msg_1",
         \\"role":"assistant","status":"incomplete","content":[{"type":"output_text",
         \\"text":"partial"}]}}
         ,
         \\{"type":"response.incomplete","response":{"status":"incomplete"}}
         ,
-    });
-    try truncated.frames.expect(
+    },
         \\message:partial
         \\stopped:truncated|
         \\
     );
 
-    var completed: Rig = undefined;
-    completed.init(test_options);
-    defer completed.deinit();
-    try completed.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.done","item":{"type":"message","id":"msg_2",
         \\"role":"assistant","status":"incomplete","content":[{"type":"output_text",
         \\"text":"partial"}]}}
         ,
         \\{"type":"response.completed","response":{"status":"completed"}}
         ,
-    });
-    try completed.frames.expect(
+    },
         \\message:partial
         \\failed:invalid_reply|-|
         \\
@@ -1684,10 +1668,7 @@ test "an incomplete message survives only an incomplete terminal response" {
 }
 
 test "done items are authoritative and a duplicate id latches invalid" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.added","output_index":0,"item":{"type":"message",
         \\"id":"provisional"}}
         ,
@@ -1700,8 +1681,7 @@ test "done items are authoritative and a duplicate id latches invalid" {
         ,
         \\{"type":"response.completed","response":{"status":"completed"}}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\message:done
         \\failed:invalid_reply|-|
         \\
@@ -1709,10 +1689,7 @@ test "done items are authoritative and a duplicate id latches invalid" {
 }
 
 test "an unsupported completed item rejects the whole reply with its usage" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.done","item":{"type":"message","id":"msg_1",
         \\"role":"assistant","content":[{"type":"output_text","text":"recognized"}]}}
         ,
@@ -1722,8 +1699,7 @@ test "an unsupported completed item rejects the whole reply with its usage" {
         \\{"type":"response.completed","response":{"status":"completed",
         \\"usage":{"output_tokens":4}}}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\message:recognized
         \\usage:0/4/0/0
         \\failed:unsupported_reply|-|The reply holds content that Drinky cannot keep.
@@ -1732,10 +1708,7 @@ test "an unsupported completed item rejects the whole reply with its usage" {
 }
 
 test "the terminal output snapshot must match the done-item set" {
-    var missing: Rig = undefined;
-    missing.init(test_options);
-    defer missing.deinit();
-    try missing.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.done","item":{"type":"message","id":"msg_1",
         \\"role":"assistant","content":[{"type":"output_text","text":"one"}]}}
         ,
@@ -1744,31 +1717,23 @@ test "the terminal output snapshot must match the done-item set" {
         \\{"type":"message","id":"msg_2","role":"assistant","content":[{"type":"output_text",
         \\"text":"two"}]}]}}
         ,
-    });
-    try missing.frames.expect(
+    },
         \\message:one
         \\failed:invalid_reply|-|
         \\
     );
 
-    var unsupported: Rig = undefined;
-    unsupported.init(test_options);
-    defer unsupported.deinit();
-    try unsupported.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.completed","response":{"status":"completed",
         \\"output":[{"type":"web_search_call","id":"search_1","status":"completed"}]}}
-    });
-    try unsupported.frames.expect(
+    },
         \\failed:unsupported_reply|-|The reply holds content that Drinky cannot keep.
         \\
     );
 }
 
 test "reasoning parts stream with a start each, and the done item carries the proof" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,
         \\"delta":"a"}
         ,
@@ -1785,8 +1750,7 @@ test "reasoning parts stream with a start each, and the done item carries the pr
         \\"status":"completed","summary":[{"type":"summary_text","text":"x"},
         \\{"type":"summary_text","text":"y"}],"encrypted_content":"enc"}}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\reasoning_started
         \\reasoning:a
         \\reasoning_started
@@ -1798,10 +1762,7 @@ test "reasoning parts stream with a start each, and the done item carries the pr
 }
 
 test "raw reasoning text deltas stream like summary deltas" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.reasoning_text.delta","item_id":"rs_1","output_index":0,
         \\"content_index":0,"delta":"think"}
         ,
@@ -1816,8 +1777,7 @@ test "raw reasoning text deltas stream like summary deltas" {
         ,
         \\{"type":"response.output_text.delta","item_id":"msg_1","delta":"hi"}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\reasoning_started
         \\reasoning:think
         \\reasoning: more
@@ -1829,10 +1789,7 @@ test "raw reasoning text deltas stream like summary deltas" {
 }
 
 test "a new reasoning item, a rising index, and answer text each start a new part" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,
         \\"delta":"**a**"}
         ,
@@ -1864,8 +1821,7 @@ test "a new reasoning item, a rising index, and answer text each start a new par
         \\{"type":"response.reasoning_summary_text.delta","item_id":"rs_3","summary_index":1,
         \\"delta":"f"}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\reasoning_started
         \\reasoning:**a**
         \\proof:xai:{"id":"rs_1","text":"**a**","encrypted_content":"enc","raw_text":""}
@@ -1894,14 +1850,11 @@ test "empty reasoning without encryption keeps the answer of a plain account" {
         ,
     };
     for (payloads) |payload| {
-        var rig: Rig = undefined;
-        rig.init(.{
+        try expectStream(&.{
             .account = "openrouter",
             .endpoint = "e",
             .switches = .{ .plain_reasoning = true },
-        });
-        defer rig.deinit();
-        try rig.frames.feed(&.{
+        }, &.{
             payload,
             \\{"type":"response.output_item.done","item":{"type":"message","id":"msg_1",
             \\"content":[{"type":"output_text","text":"answer"}]}}
@@ -1910,8 +1863,7 @@ test "empty reasoning without encryption keeps the answer of a plain account" {
             \\"summary":[]},{"type":"message","id":"msg_1","content":[{"type":"output_text",
             \\"text":"answer"}]}],"usage":{"input_tokens":7,"output_tokens":3}}}
             ,
-        });
-        try rig.frames.expect(
+        },
             \\message:answer
             \\usage:7/3/0/0
             \\stopped:complete|
@@ -1921,19 +1873,15 @@ test "empty reasoning without encryption keeps the answer of a plain account" {
 }
 
 test "a plain account keeps the reasoning text of an item without encryption" {
-    var rig: Rig = undefined;
-    rig.init(.{
+    try expectStream(&.{
         .account = "deepseek",
         .endpoint = "e",
         .switches = .{ .plain_reasoning = true },
-    });
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    }, &.{
         \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1",
         \\"summary":[{"type":"summary_text","text":"sum"}],"content":[{"type":"reasoning_text",
         \\"text":"raw"}]}}
-    });
-    try rig.frames.expect(
+    },
         \\proof:deepseek:{"id":"rs_1","text":"sum","encrypted_content":"","raw_text":"raw"}
         \\
     );
@@ -1969,16 +1917,12 @@ test "an invalid completed reasoning item latches through the terminal usage" {
         ,
     };
     for (invalid) |payload| {
-        var rig: Rig = undefined;
-        rig.init(test_options);
-        defer rig.deinit();
-        try rig.frames.feed(&.{
+        try expectStream(&test_options, &.{
             payload,
             \\{"type":"response.completed","response":{"usage":{"input_tokens":7,
             \\"output_tokens":3}}}
             ,
-        });
-        try rig.frames.expect(
+        },
             \\usage:7/3/0/0
             \\failed:invalid_reply|-|
             \\
@@ -1987,10 +1931,7 @@ test "an invalid completed reasoning item latches through the terminal usage" {
 }
 
 test "a refusal and an invalid function call latch until the terminal usage" {
-    var refused: Rig = undefined;
-    refused.init(test_options);
-    defer refused.deinit();
-    try refused.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.refusal.delta","delta":"cannot help"}
         ,
         \\{"type":"response.refusal.done","refusal":"cannot help"}
@@ -1998,17 +1939,13 @@ test "a refusal and an invalid function call latch until the terminal usage" {
         \\{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":9,
         \\"output_tokens":4}}}
         ,
-    });
-    try refused.frames.expect(
+    },
         \\usage:9/4/0/0
         \\failed:unsupported_reply|-|The reply holds content that Drinky cannot keep.
         \\
     );
 
-    var calls: Rig = undefined;
-    calls.init(test_options);
-    defer calls.deinit();
-    try calls.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1",
         \\"status":"incomplete","call_id":"call_1","name":"read","arguments":"{}"}}
         ,
@@ -2024,8 +1961,7 @@ test "a refusal and an invalid function call latch until the terminal usage" {
         \\{"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":8,
         \\"output_tokens":2}}}
         ,
-    });
-    try calls.frames.expect(
+    },
         \\usage:8/2/0/0
         \\failed:invalid_reply|-|
         \\
@@ -2084,11 +2020,7 @@ test "overlapping function calls keep separate arguments and complete in order" 
         \\"name":"read","arguments":"{\"path\":\"b\"}"}]}}
     };
     try Rig.checkDecodeAllocationFailures(options, &frames);
-    var rig: Rig = undefined;
-    rig.init(options);
-    defer rig.deinit();
-    try rig.frames.feed(&frames);
-    try rig.frames.expect(
+    try expectStream(&options, &frames,
         \\reasoning_started
         \\reasoning:think
         \\tool_call_started:read
@@ -2103,10 +2035,7 @@ test "overlapping function calls keep separate arguments and complete in order" 
 }
 
 test "a streamed function call shows its name and arguments before its done item" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1",
         \\"type":"function_call","call_id":"call_1","name":"read"}}
         ,
@@ -2119,8 +2048,7 @@ test "a streamed function call shows its name and arguments before its done item
         ,
         \\{"type":"response.completed","response":{"status":"completed"}}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\tool_call_started:read
         \\tool_call_arguments:{}
         \\tool_call:call_1|read|{}
@@ -2130,10 +2058,7 @@ test "a streamed function call shows its name and arguments before its done item
 }
 
 test "an id-less function call streams through its output index" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.added","output_index":4,"item":{"type":"function_call",
         \\"call_id":"call_1","name":"write"}}
         ,
@@ -2142,8 +2067,7 @@ test "an id-less function call streams through its output index" {
         ,
         \\{"type":"response.completed","response":{"status":"completed"}}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\tool_call_started:write
         \\tool_call_arguments:{
         \\stopped:complete|
@@ -2152,10 +2076,7 @@ test "an id-less function call streams through its output index" {
 }
 
 test "an argument fragment that names another item rejects the reply" {
-    var named: Rig = undefined;
-    named.init(test_options);
-    defer named.deinit();
-    try named.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1",
         \\"type":"function_call","call_id":"call_1","name":"read"}}
         ,
@@ -2163,17 +2084,13 @@ test "an argument fragment that names another item rejects the reply" {
         ,
         \\{"type":"response.completed","response":{"status":"completed"}}
         ,
-    });
-    try named.frames.expect(
+    },
         \\tool_call_started:read
         \\failed:unsupported_reply|-|The stream named a block other than the open one.
         \\
     );
 
-    var unnamed: Rig = undefined;
-    unnamed.init(test_options);
-    defer unnamed.deinit();
-    try unnamed.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1",
         \\"type":"function_call","call_id":"call_1"}}
         ,
@@ -2181,18 +2098,14 @@ test "an argument fragment that names another item rejects the reply" {
         ,
         \\{"type":"response.completed","response":{"status":"completed"}}
         ,
-    });
-    try unnamed.frames.expect(
+    },
         \\failed:unsupported_reply|-|The stream named a block other than the open one.
         \\
     );
 }
 
 test "a fragment with no open call or an unnamed call paints nothing and keeps the reply" {
-    var early: Rig = undefined;
-    early.init(test_options);
-    defer early.deinit();
-    try early.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{}"}
         ,
         \\{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1",
@@ -2200,17 +2113,13 @@ test "a fragment with no open call or an unnamed call paints nothing and keeps t
         ,
         \\{"type":"response.completed","response":{"status":"completed"}}
         ,
-    });
-    try early.frames.expect(
+    },
         \\tool_call:call_1|read|{}
         \\stopped:complete|
         \\
     );
 
-    var unnamed: Rig = undefined;
-    unnamed.init(test_options);
-    defer unnamed.deinit();
-    try unnamed.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1",
         \\"type":"function_call","call_id":"call_1"}}
         ,
@@ -2221,8 +2130,7 @@ test "a fragment with no open call or an unnamed call paints nothing and keeps t
         ,
         \\{"type":"response.completed","response":{"status":"completed"}}
         ,
-    });
-    try unnamed.frames.expect(
+    },
         \\tool_call:call_1|read|{}
         \\stopped:complete|
         \\
@@ -2230,10 +2138,7 @@ test "a fragment with no open call or an unnamed call paints nothing and keeps t
 }
 
 test "a fragment after the done item of the open call keeps the reply" {
-    var rig: Rig = undefined;
-    rig.init(test_options);
-    defer rig.deinit();
-    try rig.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1",
         \\"type":"function_call","call_id":"call_1","name":"read"}}
         ,
@@ -2251,8 +2156,7 @@ test "a fragment after the done item of the open call keeps the reply" {
         ,
         \\{"type":"response.completed","response":{"status":"completed"}}
         ,
-    });
-    try rig.frames.expect(
+    },
         \\tool_call_started:read
         \\tool_call_arguments:{}
         \\tool_call:call_1|read|{}
@@ -2263,24 +2167,16 @@ test "a fragment after the done item of the open call keeps the reply" {
 }
 
 test "a terminal event needs a response object, and an incomplete one carries its usage" {
-    var malformed: Rig = undefined;
-    malformed.init(test_options);
-    defer malformed.deinit();
-    try malformed.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.completed"}
-    });
-    try malformed.frames.expect("failed:invalid_reply|-|\n");
+    }, "failed:invalid_reply|-|\n");
 
-    var truncated: Rig = undefined;
-    truncated.init(test_options);
-    defer truncated.deinit();
-    try truncated.frames.feed(&.{
+    try expectStream(&test_options, &.{
         \\{"type":"response.incomplete","response":{"status":"incomplete",
         \\"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":50,
         \\"input_tokens_details":{"cached_tokens":10,"cache_write_tokens":5},
         \\"output_tokens":128000}}}
-    });
-    try truncated.frames.expect(
+    },
         \\usage:35/128000/10/5
         \\stopped:truncated|
         \\
