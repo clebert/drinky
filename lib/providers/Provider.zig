@@ -28,7 +28,6 @@ frame_arena: std.heap.ArenaAllocator,
 events: Dialect.Events,
 event_index: usize,
 sse: ?Sse,
-transport_open: bool,
 ended: bool,
 
 const Options = struct {
@@ -55,7 +54,6 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, options: *const Options) Provide
         .events = .empty,
         .event_index = 0,
         .sse = null,
-        .transport_open = false,
         .ended = false,
     };
 }
@@ -164,26 +162,26 @@ fn attempt(
             return null;
         },
     };
-    self.transport_open = true;
-    errdefer self.closeTransport();
-    if (try self.dialect.readHead(&reply, self.nowSeconds())) |quota| {
-        try self.push(.{ .quota = quota });
-    }
-    if (reply.status == .ok) {
-        self.dialect.reset();
-        self.sse = .init(self.gpa, self.io, reply.body, .{
-            .idle_ms = self.timeouts.idle_ms,
-            .bytes_max = self.bytes_max,
-        });
-        return null;
-    }
-    const failed: Dialect.Failed = .{
-        .status = reply.status,
-        .retry_after_ms = reply.retryAfterMs(),
-        .body = try self.errorBody(reply.body),
+    const failed: Dialect.Failed = failed: {
+        defer if (self.sse == null) self.transport.close();
+        if (try self.dialect.readHead(&reply, self.nowSeconds())) |quota| {
+            try self.push(.{ .quota = quota });
+        }
+        if (reply.status == .ok) {
+            self.dialect.reset();
+            self.sse = .init(self.gpa, self.io, reply.body, .{
+                .idle_ms = self.timeouts.idle_ms,
+                .bytes_max = self.bytes_max,
+            });
+            return null;
+        }
+        break :failed .{
+            .status = reply.status,
+            .retry_after_ms = reply.retryAfterMs(),
+            .body = try self.errorBody(reply.body),
+        };
     };
-    self.closeTransport();
-    if (reply.status == .unauthorized) return failed;
+    if (failed.status == .unauthorized) return failed;
     try self.fail(try self.dialect.failure(arena, &failed));
     return null;
 }
@@ -284,15 +282,12 @@ fn clearFrame(self: *Provider) void {
     self.event_index = 0;
 }
 
-fn closeTransport(self: *Provider) void {
-    if (self.transport_open) self.transport.close();
-    self.transport_open = false;
-}
-
 fn release(self: *Provider) void {
-    if (self.sse) |*sse| sse.deinit();
-    self.sse = null;
-    self.closeTransport();
+    if (self.sse) |*sse| {
+        sse.deinit();
+        self.sse = null;
+        self.transport.close();
+    }
     self.attempted = null;
     _ = self.arena.reset(.retain_capacity);
     self.clearFrame();
