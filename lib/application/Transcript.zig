@@ -1,6 +1,7 @@
 const std = @import("std");
 const Controller = @import("Controller.zig");
 const Record = @import("Record.zig");
+const Surface = @import("Surface.zig");
 const reference = @import("reference.zig");
 const testing = @import("testing.zig");
 
@@ -213,43 +214,45 @@ pub fn clear(self: *Transcript) void {
     self.dirty_from = 0;
 }
 
-pub fn takeThinking(
+pub fn discard(
     self: *Transcript,
     count: usize,
+    kept_blocks: []const Surface.Block,
     held: *std.ArrayList(Entry),
 ) error{OutOfMemory}!void {
+    std.debug.assert(count <= self.list.items.len);
+    self.endMessage();
     const tail = self.list.items[count..];
     var thinking: usize = 0;
     for (tail) |*entry| thinking += @intFromBool(entry.record.content == .thinking);
     try held.ensureUnusedCapacity(self.gpa, thinking);
-    self.retained += thinking;
-    self.dirty_from = @min(self.dirty_from, count);
-    for (tail) |*entry| {
-        if (entry.record.content != .thinking) continue;
-        self.unpublish(entry);
-        held.appendAssumeCapacity(entry.*);
-        entry.* = .{ .record = .{ .id = 0, .content = .{ .thinking = .empty } } };
+
+    for (kept_blocks) |*block| {
+        if (block.kind != .call) continue;
+        const index = block.transcript_index orelse continue;
+        if (index >= count) self.list.items[index].survives_discard = true;
     }
+    for (tail) |*entry| {
+        if (entry.record.content == .thinking) self.unpublish(entry);
+    }
+    var kept = count;
+    for (tail) |*entry| {
+        if (entry.record.content == .thinking) {
+            held.appendAssumeCapacity(entry.*);
+        } else if (entry.survives_discard) {
+            self.list.items[kept] = entry.*;
+            kept += 1;
+        } else self.drop(entry);
+    }
+    self.retained += thinking;
+    self.list.shrinkRetainingCapacity(kept);
+    self.dirty_from = @min(self.dirty_from, count);
 }
 
 pub fn restoreThinking(self: *Transcript, held: *std.ArrayList(Entry)) void {
     self.list.appendSliceAssumeCapacity(held.items);
     self.retained -= held.items.len;
     held.clearRetainingCapacity();
-}
-
-pub fn discard(self: *Transcript, count: usize) void {
-    std.debug.assert(count <= self.list.items.len);
-    self.endMessage();
-    var kept = count;
-    for (self.list.items[count..]) |*entry| {
-        if (entry.survives_discard) {
-            self.list.items[kept] = entry.*;
-            kept += 1;
-        } else self.drop(entry);
-    }
-    self.list.shrinkRetainingCapacity(kept);
-    self.dirty_from = @min(self.dirty_from, count);
 }
 
 fn drop(self: *Transcript, entry: *Entry) void {
@@ -433,13 +436,15 @@ test "a discard preserves only marked events after its checkpoint" {
     const gpa = std.testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
+    var held: std.ArrayList(Entry) = .empty;
+    defer held.deinit(gpa);
 
     try transcript.append(&textEvent("keep before checkpoint"), .{});
     try transcript.append(&.{ .user = "drop user prompt" }, .{});
     try transcript.append(&textEvent("keep retry"), .{ .survives_discard = true });
     try transcript.append(&textEvent("drop ordinary event"), .{});
     try transcript.appendStream(.model, "drop partial reply");
-    transcript.discard(1);
+    try transcript.discard(1, &.{}, &held);
 
     try std.testing.expectEqual(@as(usize, 2), transcript.entries().len);
     try std.testing.expectEqualStrings("keep before checkpoint", textAt(&transcript, 0));
@@ -492,7 +497,7 @@ test "a flush sends new records, added text, replacements, and removals by id on
     try changes.expect(&.{ "remove 2 3", "append 4 later" });
 }
 
-test "discarded thinking leaves the published records and returns with its id" {
+test "a discard removes thinking before interleaved text and restores it with the same ids" {
     const gpa = std.testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
@@ -508,17 +513,25 @@ test "discarded thinking leaves the published records and returns with its id" {
     _ = try transcript.beginThinking(1);
     try transcript.appendStream(.thinking, "weigh");
     try transcript.appendStream(.model, "partial");
+    _ = try transcript.beginThinking(2);
+    try transcript.appendStream(.thinking, "rethink");
+    try transcript.appendStream(.model, "more");
     transcript.flush(changes.sink(), std.testing.io);
-    try changes.expect(&.{ "append 1 prompt", "append 2 weigh", "append 3 partial" });
+    try changes.expect(&.{
+        "append 1 prompt",
+        "append 2 weigh",
+        "append 3 partial",
+        "append 4 rethink",
+        "append 5 more",
+    });
 
-    try transcript.takeThinking(1, &held);
-    transcript.discard(1);
+    try transcript.discard(1, &.{}, &held);
     transcript.flush(changes.sink(), std.testing.io);
-    try changes.expect(&.{"remove 2 3"});
+    try changes.expect(&.{"remove 2 4 3 5"});
 
     transcript.restoreThinking(&held);
     transcript.flush(changes.sink(), std.testing.io);
-    try changes.expect(&.{"append 2 weigh"});
+    try changes.expect(&.{ "append 2 weigh", "append 4 rethink" });
 }
 
 test "a cleared transcript sends no removal, and a synced transcript sends nothing" {

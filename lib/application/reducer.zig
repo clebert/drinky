@@ -228,25 +228,19 @@ fn settleCall(
 }
 
 fn discardTail(self: *Surface, turn: *Surface.Turn, count: usize) !void {
-    self.transcript.endMessage();
-    const kept = turn.blocks.items.len -| count;
+    const blocks = turn.blocks.items;
+    const kept = blocks.len -| count;
     if (kept == 0) self.answer.clearRetainingCapacity();
     var first: ?usize = null;
-    for (turn.blocks.items[kept..]) |block| {
+    for (blocks[kept..]) |*block| {
         const index = block.transcript_index orelse continue;
         first = if (first) |found| @min(found, index) else index;
     }
     if (first) |index| {
         const discarded = @max(index, turn.committed);
-        try self.transcript.takeThinking(discarded, &turn.thinking_discarded);
-        for (turn.blocks.items[0..kept]) |block| {
-            if (block.kind != .call) continue;
-            const retained = block.transcript_index orelse continue;
-            if (retained >= discarded) self.transcript.list.items[retained].survives_discard = true;
-        }
+        try self.transcript.discard(discarded, blocks[0..kept], &turn.thinking_discarded);
         if (self.thinking_active) |active| if (active >= discarded) finishThinking(self);
-        self.transcript.discard(discarded);
-    }
+    } else self.transcript.endMessage();
     turn.releaseBlocks(self.gpa, kept);
 }
 
