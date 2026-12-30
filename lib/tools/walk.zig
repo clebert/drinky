@@ -245,11 +245,12 @@ const Visited = struct {
         dir: std.Io.Dir,
         sub_path: []const u8,
     ) !bool {
-        const canonical = dir.realPathFileAlloc(io, sub_path, gpa) catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory => |known| return known,
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const length = dir.realPathFile(io, sub_path, &buffer) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
             else => return false,
         };
-        defer gpa.free(canonical);
+        const canonical = buffer[0..length];
         if (self.paths.contains(canonical)) return true;
         const owned = try gpa.dupe(u8, canonical);
         errdefer gpa.free(owned);
