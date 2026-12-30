@@ -1625,22 +1625,17 @@ fn adopt(self: *Controller, maybe_account: ?usize) void {
 
 fn applyAccountsEvent(self: *Controller, event: *const accounts.Registry.Event) !void {
     switch (event.*) {
-        .paste_replayed, .paste_refused => self.paste_pending = false,
-        .refused,
-        .authorization,
-        .browser_launch_failed,
-        .login_ended,
-        .logout_ended,
-        .fetch_ended,
-        .key_checked,
-        => {},
-    }
-    switch (event.*) {
         .refused => unreachable,
         .authorization => |*authorization| try self.recordAuthorization(authorization),
         .browser_launch_failed => |account| try self.setNotice(&.{ .browser_unopened = account }),
-        .paste_replayed => self.emit(&.paste_replayed),
-        .paste_refused => |refusal| try self.reportPasteRefusal(refusal),
+        .paste_replayed => {
+            self.paste_pending = false;
+            self.emit(&.paste_replayed);
+        },
+        .paste_refused => |refusal| {
+            self.paste_pending = false;
+            try self.reportPasteRefusal(refusal);
+        },
         .login_ended => |*ended| try self.finishLogin(ended),
         .logout_ended => |*ended| try self.finishLogout(ended),
         .fetch_ended => |*ended| try self.finishFetch(ended),
