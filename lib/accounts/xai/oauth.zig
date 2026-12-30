@@ -137,17 +137,17 @@ fn parseDevice(gpa: std.mem.Allocator, body: []const u8) !Device {
     if (maybe_complete) |complete| {
         if (!isHttps(complete)) return error.BadDeviceResponse;
     }
-    const expires_in = providers.json.integer(object.getPtr("expires_in")) orelse
-        return error.BadDeviceResponse;
-    if (expires_in <= 0) return error.BadDeviceResponse;
-    const lifetime_ms = std.math.mul(u64, @intCast(expires_in), 1000) catch
-        return error.BadDeviceResponse;
-    const interval_ms: u64 = interval: {
-        const interval = providers.json.integer(object.getPtr("interval")) orelse
-            break :interval interval_ms_default;
-        if (interval <= 0) break :interval interval_ms_default;
-        break :interval std.math.mul(u64, @intCast(interval), 1000) catch interval_ms_default;
+    const Seconds = struct {
+        fn toMilliseconds(value: ?*const std.json.Value) ?u64 {
+            const seconds = providers.json.unsigned(value) orelse return null;
+            if (seconds == 0) return null;
+            return std.math.mul(u64, seconds, std.time.ms_per_s) catch null;
+        }
     };
+    const lifetime_ms = Seconds.toMilliseconds(object.getPtr("expires_in")) orelse
+        return error.BadDeviceResponse;
+    const interval_ms = Seconds.toMilliseconds(object.getPtr("interval")) orelse
+        interval_ms_default;
 
     const device_code_owned = try gpa.dupe(u8, device_code);
     errdefer gpa.free(device_code_owned);
