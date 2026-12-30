@@ -276,19 +276,13 @@ fn collectBlock(
         const indent = leadingWhitespace(line);
         const blank = indent == line.len;
         if (!blank) {
-            if (indent == 0) {
+            if (indent < (base_indent orelse 1)) {
                 lines.index = resume_index;
                 break;
             }
-            if (base_indent) |base| {
-                if (indent < base) {
-                    lines.index = resume_index;
-                    break;
-                }
-            } else base_indent = indent;
+            if (base_indent == null) base_indent = indent;
         } else if (!started) continue;
-        const strip = if (base_indent) |base| @min(base, indent) else 0;
-        const content = if (blank) "" else line[strip..];
+        const content = if (blank) "" else line[base_indent.?..];
         if (started) switch (header.mode) {
             .literal => try out.writeByte('\n'),
             .folded => if (content.len == 0) {
