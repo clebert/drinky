@@ -933,16 +933,6 @@ const golden_none = testing.oneLine(
     \\"text":"all set","cache_control":{"type":"ephemeral"}}]}]}
 );
 
-test "the golden bytes keep the cached prefix stable with and without thinking" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const messages: Messages = .init(std.testing.allocator, test_options);
-    const on = try messages.body(arena.allocator(), &testRequest(&golden_items, .xhigh));
-    try std.testing.expectEqualStrings(golden_on, on);
-    const none = try messages.body(arena.allocator(), &testRequest(&golden_items, null));
-    try std.testing.expectEqualStrings(golden_none, none);
-}
-
 const golden_api = testing.oneLine(
     \\{"model":"claude-opus-4-8","max_tokens":8192,"stream":true,"thinking":{"type":"adaptive",
     \\"display":"summarized"},"output_config":{"effort":"xhigh"},"system":[{"type":"text",
@@ -1023,34 +1013,43 @@ test "a reasoning run of another account writes no block and opens no empty enve
     try std.testing.expect(content[1].object.get("cache_control") != null);
 }
 
-test "prepare posts to its endpoint, forks the headers by identity, and streams tool input" {
+test "prepare posts the golden bytes with and without thinking and sets headers by identity" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const empty = testRequest(&.{}, null);
 
     var subscription: Messages = .init(std.testing.allocator, test_options);
-    const plan = try subscription.dialect().prepare(arena.allocator(), &empty, &.{
-        .value = "tok",
-    });
-    try std.testing.expectEqualStrings(test_endpoint, plan.url);
-    try std.testing.expectEqualStrings("Bearer tok", plan.authorization.?);
-    try std.testing.expectEqualStrings("claude-cli/2.1.280", plan.user_agent.?);
-    try std.testing.expectEqual(@as(usize, 3), plan.headers.len);
-    try std.testing.expectEqualStrings("anthropic-version", plan.headers[0].name);
-    try std.testing.expectEqualStrings(anthropic_version, plan.headers[0].value);
-    try std.testing.expectEqualStrings("anthropic-beta", plan.headers[1].name);
-    try std.testing.expectEqualStrings(
-        subscription_beta ++ "," ++ streaming_beta,
-        plan.headers[1].value,
-    );
-    try std.testing.expectEqualStrings("x-app", plan.headers[2].name);
-    try std.testing.expectEqualStrings("cli", plan.headers[2].value);
+    const cases = [_]struct { effort: ?core.Provider.Effort, body: []const u8 }{
+        .{ .effort = .xhigh, .body = golden_on },
+        .{ .effort = null, .body = golden_none },
+    };
+    for (cases) |case| {
+        const request = testRequest(&golden_items, case.effort);
+        const plan = try subscription.dialect().prepare(arena.allocator(), &request, &.{
+            .value = "tok",
+        });
+        try std.testing.expectEqual(std.http.Method.POST, plan.method);
+        try std.testing.expectEqualStrings(case.body, plan.body);
+        try std.testing.expectEqualStrings(test_endpoint, plan.url);
+        try std.testing.expectEqualStrings("Bearer tok", plan.authorization.?);
+        try std.testing.expectEqualStrings("claude-cli/2.1.280", plan.user_agent.?);
+        try std.testing.expectEqual(@as(usize, 3), plan.headers.len);
+        try std.testing.expectEqualStrings("anthropic-version", plan.headers[0].name);
+        try std.testing.expectEqualStrings(anthropic_version, plan.headers[0].value);
+        try std.testing.expectEqualStrings("anthropic-beta", plan.headers[1].name);
+        try std.testing.expectEqualStrings(
+            subscription_beta ++ "," ++ streaming_beta,
+            plan.headers[1].value,
+        );
+        try std.testing.expectEqualStrings("x-app", plan.headers[2].name);
+        try std.testing.expectEqualStrings("cli", plan.headers[2].value);
+    }
 
     var keyed: Messages = .init(std.testing.allocator, .{
         .account = "anthropic",
         .endpoint = "https://messages.example/v1/messages",
         .identity = .api_key,
     });
+    const empty = testRequest(&.{}, null);
     const key = try keyed.dialect().prepare(arena.allocator(), &empty, &.{ .value = "sk-key" });
     try std.testing.expectEqualStrings("https://messages.example/v1/messages", key.url);
     try std.testing.expectEqual(@as(?[]const u8, null), key.authorization);
