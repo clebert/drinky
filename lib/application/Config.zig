@@ -905,7 +905,7 @@ fn collectUnknownSection(
                 if (std.mem.eql(u8, field_name, field)) {
                     const path = try gpa.print("{s}.{s}", .{ name, field });
                     defer gpa.free(path);
-                    if (try collectUnknownLeaves(field_type, gpa, value, path, out)) return true;
+                    if (try collectUnknownSection(field_type, gpa, value, path, out)) return true;
                 }
             }
         }
@@ -928,21 +928,6 @@ fn collectUnknownServers(
         const path = try gpa.print("{s}.{s}", .{ name, server });
         defer gpa.free(path);
         if (try collectUnknownSection(File.Servers.Entry, gpa, value, path, out)) return true;
-    }
-    return false;
-}
-
-fn collectUnknownLeaves(
-    comptime T: type,
-    gpa: std.mem.Allocator,
-    source: *const std.json.Value,
-    name: []const u8,
-    out: *std.ArrayList([]const u8),
-) !bool {
-    std.debug.assert(source.* == .object);
-    for (source.object.keys()) |field| {
-        if (hasField(T, field)) continue;
-        if (try appendUnknownKey(gpa, out, "{s}.{s}", .{ name, field })) return true;
     }
     return false;
 }
