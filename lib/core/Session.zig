@@ -612,18 +612,14 @@ pub fn restore(self: *Session, durable: *const Durable) RestoreError!void {
 }
 
 fn run(self: *Session) void {
-    self.serve() catch {};
-    self.mailbox.cancel(self.io);
-    self.mailbox.reap(self.io);
-}
-
-fn serve(self: *Session) actor.Mailbox(Mail, mail_capacity).Error!void {
     while (true) {
-        switch (try self.mailbox.receive(self.io)) {
+        switch (self.mailbox.receive(self.io) catch break) {
             .command => |command| self.handle(command),
             .ended => |ended| self.end(ended),
         }
     }
+    self.mailbox.cancel(self.io);
+    self.mailbox.reap(self.io);
 }
 
 fn handle(self: *Session, command: Command) void {
