@@ -159,9 +159,8 @@ fn read(self: *Key, gpa: std.mem.Allocator) store.Error!?[]u8 {
     defer file.deinit();
     const maybe_entry = file.checkedEntry(self.account) catch return error.BadCredentials;
     const entry = maybe_entry orelse return null;
-    const value = providers.json.string(entry.getPtr("api_key")) orelse
-        return error.BadCredentials;
-    return try gpa.dupe(u8, value);
+    const saved = try store.borrowEntry(store.ApiKey, entry);
+    return try gpa.dupe(u8, saved.api_key);
 }
 
 fn token(
