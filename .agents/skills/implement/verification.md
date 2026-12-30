@@ -15,7 +15,7 @@ decisions but grants no permission.
 
 ## Before edits
 
-Change instructions only on explicit request. This workflow grants no authority to change Git state,
+Change instructions only on explicit request. Verification grants no authority to change Git state,
 create checkpoints or clean the working tree.
 
 Record the revision, status and scoped index entries. Preserve the exact baseline, including staged,
@@ -88,6 +88,8 @@ of these conditions:
 - Required coverage or evidence is missing.
 - A blocker remains unresolved, even at the repair limit.
 
-A deferred nonblocking finding alone does not prevent completion. Report results, open findings,
-decisions, remaining risks, evidence, Git state and recommended next steps. Name the model and
-effort of each role.
+A deferred nonblocking finding alone does not prevent completion. In `implement`, follow the
+[local commit rules](SKILL.md#local-commit) before the report.
+
+Report results, open findings, decisions, remaining risks, evidence, Git state and recommended next
+steps. Name the model and effort of each role.
