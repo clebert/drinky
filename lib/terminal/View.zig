@@ -847,6 +847,14 @@ const Harness = struct {
         self.consumed = bytes.len;
     }
 
+    fn expectDocument(self: *const Harness, expected: []const Line) !void {
+        const document = self.emulator.document.items;
+        try std.testing.expectEqual(expected.len, document.len);
+        for (expected, document) |item, row| {
+            try std.testing.expectEqualStrings(item.bytes, row.items);
+        }
+    }
+
     fn lastBytes(self: *Harness) []const u8 {
         return self.out.written()[self.last_from..self.consumed];
     }
@@ -1249,13 +1257,7 @@ test "a one-row editor shrink preserves clipped session scrollback" {
     try harness.emulator.expectScreen(&.{ "edit", "status", "" });
     try harness.emulator.expectCaret(&.{ .frame_len = 5, .row = 3, .column = 4 });
     try std.testing.expectEqual(screen_top, harness.emulator.screen_top);
-    const document_shrunk = [_][]const u8{
-        "history 0", "history 1", "body 0", "body 1", "edit", "status",
-    };
-    try std.testing.expectEqual(document_shrunk.len, harness.emulator.document.items.len);
-    for (document_shrunk, harness.emulator.document.items) |expected, actual| {
-        try std.testing.expectEqualStrings(expected, actual.items);
-    }
+    try harness.expectDocument(&shrunk);
     const shrink_bytes = harness.lastBytes();
     try std.testing.expect(std.mem.find(u8, shrink_bytes, escape.screen_repaint) == null);
     try std.testing.expect(std.mem.find(u8, shrink_bytes, "\x1b[3J") == null);
@@ -1264,13 +1266,7 @@ test "a one-row editor shrink preserves clipped session scrollback" {
     try harness.render(&expanded, .{ .columns = 20, .rows = 3 }, 2);
     try harness.emulator.expectScreen(&.{ "edit", "wrap", "status" });
     try std.testing.expectEqual(screen_top, harness.emulator.screen_top);
-    const document_expanded = [_][]const u8{
-        "history 0", "history 1", "body 0", "body 1", "edit", "wrap", "status",
-    };
-    try std.testing.expectEqual(document_expanded.len, harness.emulator.document.items.len);
-    for (document_expanded, harness.emulator.document.items) |expected, actual| {
-        try std.testing.expectEqualStrings(expected, actual.items);
-    }
+    try harness.expectDocument(&expanded);
     try std.testing.expect(!harness.lastResets());
 }
 
@@ -1412,14 +1408,7 @@ test "a height resize preserves scrollback and leaves blank rows below" {
     try harness.render(&extended, .{ .columns = 20, .rows = 4 }, 2);
     try harness.emulator.expectScreen(&.{ "editor", "status", "", "" });
     try std.testing.expectEqual(screen_top, harness.emulator.screen_top);
-    const expected = [_][]const u8{
-        "history",  "thinking", "answer 0", "answer 1", "answer 2", "answer 3",
-        "answer 4", "answer 5", "answer 6", "answer 7", "editor",   "status",
-    };
-    try std.testing.expectEqual(expected.len, harness.emulator.document.items.len);
-    for (expected, harness.emulator.document.items) |text, row| {
-        try std.testing.expectEqualStrings(text, row.items);
-    }
+    try harness.expectDocument(&extended);
     const growth = harness.lastBytes();
     try std.testing.expect(std.mem.find(u8, growth, escape.screen_repaint) == null);
     try std.testing.expect(std.mem.find(u8, growth, "thinking") == null);
