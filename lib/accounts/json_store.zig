@@ -168,15 +168,7 @@ pub const Transaction = struct {
 
     pub fn write(self: *const Transaction, entry: anytype, options: SaveOptions) SaveError!void {
         if (self.existing == null and @TypeOf(entry) == @TypeOf(null)) return;
-        const key = self.location.key;
-        const serialized = serialize(self.gpa, self.existing, key, entry, options);
-        const body = serialized catch |err| switch (err) {
-            error.CorruptStore => if (options.overwrite_corrupt)
-                try serialize(self.gpa, null, key, entry, options)
-            else
-                return err,
-            error.OutOfMemory => return err,
-        };
+        const body = try serialize(self.gpa, self.existing, self.location.key, entry, options);
         defer self.gpa.free(body);
         try replaceFile(self.io, self.location.path, body);
     }
@@ -261,8 +253,11 @@ fn writeObject(
     var stringify: std.json.Stringify = .{ .writer = writer };
 
     try stringify.beginObject();
-    if (existing) |data| {
-        var file = try parse(gpa, data);
+    if (existing) |data| merge: {
+        var file = parse(gpa, data) catch |err| {
+            if (err == error.CorruptStore and options.overwrite_corrupt) break :merge;
+            return err;
+        };
         defer file.deinit();
         const object = &file.parsed.value.object;
         var dropped = dropCount(object, key, writes_key, options);
