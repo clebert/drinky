@@ -83,13 +83,6 @@ const Terminal = enum { none, complete, truncated, unsupported };
 
 const CacheControl = struct { type: []const u8 = "ephemeral" };
 
-const AdaptiveThinking = struct {
-    type: []const u8 = "adaptive",
-    display: []const u8 = "summarized",
-};
-
-const OutputConfig = struct { effort: []const u8 };
-
 const ThinkingBlock = struct {
     type: []const u8 = "thinking",
     thinking: []const u8,
@@ -104,22 +97,6 @@ const RedactedThinkingBlock = struct {
 const TextBlock = struct {
     type: []const u8 = "text",
     text: []const u8,
-    cache_control: ?CacheControl = null,
-};
-
-const ToolUseBlock = struct {
-    type: []const u8 = "tool_use",
-    id: []const u8,
-    name: []const u8,
-    input: json.Raw,
-    cache_control: ?CacheControl = null,
-};
-
-const ToolResultBlock = struct {
-    type: []const u8 = "tool_result",
-    tool_use_id: []const u8,
-    is_error: bool,
-    content: []const u8,
     cache_control: ?CacheControl = null,
 };
 
@@ -146,13 +123,15 @@ const HistoryBlock = union(enum) {
                 .cache_control = control,
             }),
             inline .thinking, .redacted_thinking => |*thinking| try stringify.write(thinking),
-            .tool_use => |call| try stringify.write(ToolUseBlock{
+            .tool_use => |call| try stringify.write(.{
+                .type = @as([]const u8, "tool_use"),
                 .id = call.id,
                 .name = call.name,
-                .input = .{ .bytes = call.argumentsJson() },
+                .input = json.Raw{ .bytes = call.argumentsJson() },
                 .cache_control = control,
             }),
-            .tool_result => |result| try stringify.write(ToolResultBlock{
+            .tool_result => |result| try stringify.write(.{
+                .type = @as([]const u8, "tool_result"),
                 .tool_use_id = result.call_id,
                 .is_error = result.output.hasFailure(),
                 .content = result.output.content,
@@ -278,9 +257,12 @@ fn writeBody(
 
     if (request.effort) |effort| {
         try stringify.objectField("thinking");
-        try stringify.write(AdaptiveThinking{});
+        try stringify.write(.{
+            .type = @as([]const u8, "adaptive"),
+            .display = @as([]const u8, "summarized"),
+        });
         try stringify.objectField("output_config");
-        try stringify.write(OutputConfig{ .effort = @tagName(effort) });
+        try stringify.write(.{ .effort = @as([]const u8, @tagName(effort)) });
     }
 
     try stringify.objectField("system");
