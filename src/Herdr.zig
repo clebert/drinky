@@ -254,27 +254,16 @@ test "the reporter numbers its lines from the clock, forwards each change once, 
 }
 
 test "a hostile pane id stays inside its JSON string" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var fake: testing.FakeHerdr = undefined;
-    try fake.init(gpa, io);
-    defer fake.deinit();
-    var serving = try io.concurrent(testing.FakeHerdr.serve, .{ &fake, 2 });
-    defer _ = serving.cancel(io) catch {};
-
-    var endpoint = fake.endpoint();
-    endpoint.pane_id = "w1\",\"x\":\"";
-    var herdr: Herdr = .init(io);
-    try herdr.start(endpoint);
-    herdr.deinit();
-    for (0..2) |_| {
-        const line = try fake.take();
-        defer gpa.free(line);
+    const endpoint: Endpoint = .{ .socket_path = "/unused", .pane_id = "w1\",\"x\":\"" };
+    for ([_]Request{ .{ .report = .idle }, .release }, 1..) |request, sequence_number| {
+        var line_buffer: [line_bytes_max]u8 = undefined;
+        var line_writer: std.Io.Writer = .fixed(&line_buffer);
+        try writeRequest(&line_writer, &endpoint, request, sequence_number);
+        const line = line_writer.buffered();
         try std.testing.expect(
             std.mem.find(u8, line, "\"pane_id\":\"w1\\\",\\\"x\\\":\\\"\",") != null,
         );
     }
-    try serving.await(io);
 }
 
 test "the exit skips a state that still waits and sends the release alone" {
