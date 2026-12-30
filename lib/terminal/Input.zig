@@ -197,8 +197,7 @@ fn mapControlSequence(parameters: []const u8, final: u8) ?Key {
 
 fn mapMouseReport(parameters: []const u8, final: u8) ?Key {
     if (final != 'M') return null;
-    const button_end = std.mem.findScalar(u8, parameters, ';') orelse parameters.len;
-    const button = std.fmt.parseInt(u8, parameters[0..button_end], 10) catch return null;
+    const button = std.fmt.parseInt(u8, std.mem.sliceTo(parameters, ';'), 10) catch return null;
     return switch (button) {
         wheel_up_button => .wheel_up,
         wheel_down_button => .wheel_down,
@@ -207,14 +206,9 @@ fn mapMouseReport(parameters: []const u8, final: u8) ?Key {
 }
 
 fn mapCsiU(parameters: []const u8) Key {
-    var codepoint_field = parameters;
-    var modifier_field: []const u8 = "1";
-    if (std.mem.findScalar(u8, parameters, ';')) |semicolon| {
-        codepoint_field = parameters[0..semicolon];
-        modifier_field = parameters[semicolon + 1 ..];
-    }
-    const codepoint = std.fmt.parseInt(u21, beforeColon(codepoint_field), 10) catch return .unknown;
-    const modifiers = (std.fmt.parseInt(u21, beforeColon(modifier_field), 10) catch 1) -| 1;
+    const key, const modifier = std.mem.cutScalar(u8, parameters, ';') orelse .{ parameters, "1" };
+    const codepoint = std.fmt.parseInt(u21, std.mem.sliceTo(key, ':'), 10) catch return .unknown;
+    const modifiers = (std.fmt.parseInt(u21, std.mem.sliceTo(modifier, ':'), 10) catch 1) -| 1;
     const shift = modifiers & shift_bit != 0;
     const ctrl = modifiers & ctrl_bit != 0;
     if (codepoint == enter_key and shift) return .shift_enter;
@@ -225,11 +219,6 @@ fn mapCsiU(parameters: []const u8) Key {
         return .{ .ctrl = letter };
     }
     return .unknown;
-}
-
-fn beforeColon(field: []const u8) []const u8 {
-    const colon = std.mem.findScalar(u8, field, ':') orelse return field;
-    return field[0..colon];
 }
 
 fn asciiLetter(codepoint: u21) ?u8 {
