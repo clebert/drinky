@@ -317,7 +317,8 @@ fn scanArgument(
     return result;
 }
 
-test "the registry limits restricted subagents to four and keeps mutating tools exclusive" {
+test "the registry offers tools with their execution rules and refuses the rest" {
+    const gpa = std.testing.allocator;
     const expected = [_]struct { name: []const u8, execution: core.Tool.Execution }{
         .{ .name = "read", .execution = .read_only },
         .{ .name = "find", .execution = .read_only },
@@ -330,39 +331,26 @@ test "the registry limits restricted subagents to four and keeps mutating tools 
         .{ .name = "readonly_subagent", .execution = .{ .limited_read_only = 4 } },
         .{ .name = "isolated_subagent", .execution = .{ .limited_read_only = 4 } },
     };
-    const registry: Registry = .{ .host = .{ .io = std.testing.io, .executable = "/drinky" } };
-    try std.testing.expectEqual(expected.len, registry.offered().len);
-    for (expected, registry.offered()) |want, spec| {
-        try std.testing.expectEqualStrings(want.name, spec.name);
-        try std.testing.expectEqualDeep(want.execution, spec.execution);
-    }
-}
-
-test "the registry refuses unoffered tools and gives them no live purpose" {
-    const gpa = std.testing.allocator;
-    const names = [_][]const u8{ "read", "find", "grep", "describe_drinky" };
-    const cases = [_]struct { mode: subagent.Mode, count: usize }{
-        .{ .mode = .normal, .count = 7 },
-        .{ .mode = .read_only, .count = names.len },
-        .{ .mode = .isolated, .count = 0 },
+    const host: Context.Host = .{ .io = std.testing.io, .executable = "/drinky" };
+    const no_executable: Context.Host = .{ .io = std.testing.io, .executable = null };
+    var cases = [_]struct { registry: Registry, count: usize }{
+        .{ .registry = .{ .host = host }, .count = expected.len },
+        .{ .registry = .{ .host = no_executable, .mode = .normal }, .count = 7 },
+        .{ .registry = .{ .host = host, .mode = .read_only }, .count = 4 },
+        .{ .registry = .{ .host = host, .mode = .isolated }, .count = 0 },
     };
-    for (cases) |case| {
-        var registry: Registry = .{
-            .host = .{
-                .io = std.testing.io,
-                .executable = if (case.mode == .normal) null else "/drinky",
-            },
-            .mode = case.mode,
-        };
+    for (&cases) |*case| {
+        const registry = &case.registry;
         const available = registry.offered();
         try std.testing.expectEqual(case.count, available.len);
-        if (case.mode == .read_only) {
-            for (names, available) |name, spec| try std.testing.expectEqualStrings(name, spec.name);
+        for (expected[0..case.count], available) |want, spec| {
+            try std.testing.expectEqualStrings(want.name, spec.name);
+            try std.testing.expectEqualDeep(want.execution, spec.execution);
         }
-        for (specs[available.len..]) |spec| {
+        for (expected[case.count..]) |tool| {
             const call: core.Tool.Call = .{
                 .id = "1",
-                .name = spec.name,
+                .name = tool.name,
                 .arguments = "{\"description\":\"Review the change\"}",
             };
             const shown = try registry.purpose(gpa, &call);
