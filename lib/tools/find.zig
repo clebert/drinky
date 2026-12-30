@@ -84,6 +84,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     var elapsed_buffer: [24]u8 = undefined;
     const elapsed = core.text.duration(&elapsed_buffer, elapsed_ms);
     const shown = matches.paths.len;
+    const omitted = matches.matched - shown;
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     for (matches.paths, 0..) |path, index| {
@@ -115,33 +116,28 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
             try walk.writeUnread(&out.writer, entries_unread);
         }
         try matches.skipped_noise.writeNotice(&out.writer);
-    } else if (matches.stop == .entries) {
-        if (shown > 0) try out.writer.writeAll("\n");
-        try out.writer.print(
-            "[Drinky stopped the search because the file tree is too large. Drinky shows " ++
-                "the first {d} {s} in path order. Use a narrower path or pattern.]",
-            .{ shown, search.matchNoun(shown) },
-        );
-    } else if (matches.stop == .time) {
-        if (shown > 0) try out.writer.writeAll("\n");
-        try out.writer.print(
-            "[Drinky stopped the search after {s}. Drinky shows the first {d} {s} in path " ++
-                "order. Use a narrower path or pattern.]",
-            .{ elapsed, shown, search.matchNoun(shown) },
-        );
-    } else if (matches.matched > shown) {
-        if (shown > 0) try out.writer.writeAll("\n");
-        const omitted = matches.matched - shown;
-        try out.writer.print("[Drinky omitted {d} {s}. Increase limit to see {s}.]", .{
-            omitted,
-            search.matchNoun(omitted),
-            if (omitted == 1) "it" else "them",
-        });
-    }
-    if (matches.matched > 0 and entries_unread > 0) {
-        try out.writer.writeAll("\n[");
-        try walk.writeUnread(&out.writer, entries_unread);
-        try out.writer.writeAll("]");
+    } else {
+        switch (matches.stop) {
+            .none => if (omitted > 0) try out.writer.print(
+                "\n[Drinky omitted {d} {s}. Increase limit to see {s}.]",
+                .{ omitted, search.matchNoun(omitted), if (omitted == 1) "it" else "them" },
+            ),
+            .entries => try out.writer.print(
+                "\n[Drinky stopped the search because the file tree is too large. Drinky shows " ++
+                    "the first {d} {s} in path order. Use a narrower path or pattern.]",
+                .{ shown, search.matchNoun(shown) },
+            ),
+            .time => try out.writer.print(
+                "\n[Drinky stopped the search after {s}. Drinky shows the first {d} {s} in path " ++
+                    "order. Use a narrower path or pattern.]",
+                .{ elapsed, shown, search.matchNoun(shown) },
+            ),
+        }
+        if (entries_unread > 0) {
+            try out.writer.writeAll("\n[");
+            try walk.writeUnread(&out.writer, entries_unread);
+            try out.writer.writeAll("]");
+        }
     }
 
     var result: core.Tool.Output = .{ .content = try out.toOwnedSlice() };
@@ -156,7 +152,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
         result.conditions.insert(.incomplete);
         result.measures.put(.entries_unread, entries_unread);
     }
-    if (matches.matched > shown) result.measures.put(.matches_omitted, matches.matched - shown);
+    if (omitted > 0) result.measures.put(.matches_omitted, omitted);
     return result;
 }
 
