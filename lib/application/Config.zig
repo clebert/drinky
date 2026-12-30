@@ -60,13 +60,12 @@ const File = struct {
         value: []const u8,
 
         pub fn jsonParseFromValue(
-            allocator: std.mem.Allocator,
+            _: std.mem.Allocator,
             source: std.json.Value,
-            options: std.json.ParseOptions,
-        ) !JsonString {
-            _ = options;
+            _: std.json.ParseOptions,
+        ) error{UnexpectedToken}!JsonString {
             return switch (source) {
-                .string => |value| .{ .value = try allocator.dupe(u8, value) },
+                .string => |value| .{ .value = value },
                 else => error.UnexpectedToken,
             };
         }
@@ -115,7 +114,7 @@ const File = struct {
             allocator: std.mem.Allocator,
             source: std.json.Value,
             options: std.json.ParseOptions,
-        ) !Servers {
+        ) std.json.ParseFromValueError!Servers {
             const object = switch (source) {
                 .object => |object| object,
                 else => return error.UnexpectedToken,
@@ -126,10 +125,7 @@ const File = struct {
                 const entry = try std.json.innerParseFromValue(Entry, allocator, value, options);
                 if (std.mem.trimEnd(u8, entry.base_url.value, "/").len == 0)
                     return error.MissingField;
-                try named.append(allocator, .{
-                    .name = try allocator.dupe(u8, name),
-                    .entry = entry,
-                });
+                try named.append(allocator, .{ .name = name, .entry = entry });
             }
             return .{ .entries = try named.toOwnedSlice(allocator) };
         }
