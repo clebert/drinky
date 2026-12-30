@@ -34,21 +34,27 @@ Use these points as a checklist, not a template:
 
 Start with ordinary text, not a slash command. Prefer short paragraphs. Add headings only when they
 help. Omit the conversation history, obsolete proposals and instructions that Drinky loads at
-startup. Exclude secrets and unnecessary private details.
+startup. Exclude secrets and unnecessary private details from the draft and the tab title.
 
 Check that the user can send the draft unchanged without authorizing more work than they requested.
 
 ## Open the tab
 
+Give the tab a short title that names the topic, such as `Context Management`. Use the user's focus
+or, if the user gave no focus, the main topic of the draft. Keep the title on one line and do not
+start it with `-`.
+
 Use the Rex session that contains this pane. Follow the `rex` skill to resolve an unclear target.
-Replace the placeholder with the draft. Keep the quotes after `<<` so the shell treats the text
-literally. Choose a different delimiter if it occurs on a line by itself in the draft.
+Replace both placeholders. Keep the quotes after `<<` so the shell treats the text literally. Choose
+a different delimiter if it matches the title or a line of the draft.
 
 ```sh
 {
+  IFS= read -r title || exit 1
   draft=$(cat) || exit 1
-  rex run -c "$PWD" --json -- drinky --draft "$draft"
+  rex window new "$title" -c "$PWD" --json -- drinky --draft "$draft"
 } <<'DRINKY_HANDOFF'
+<title>
 <next prompt>
 DRINKY_HANDOFF
 ```
