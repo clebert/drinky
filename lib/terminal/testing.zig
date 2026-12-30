@@ -550,7 +550,6 @@ pub const Emulator = struct {
             try self.lineFeed(true);
             self.cursor_column = 0;
         }
-        try self.ensureRow(self.cursor_row);
         try self.document.items[self.cursor_row].appendSlice(self.gpa, bytes);
         self.cursor_column += shown;
     }
