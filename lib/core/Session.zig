@@ -227,24 +227,15 @@ pub const Setup = struct {
     retry: Retry,
 
     fn dupe(self: *const Setup, gpa: std.mem.Allocator) error{OutOfMemory}!Setup {
-        const account = try gpa.dupe(u8, self.account);
-        errdefer gpa.free(account);
-        const model = try gpa.dupe(u8, self.model);
-        errdefer gpa.free(model);
-        const system = try gpa.dupe(u8, self.system);
-        errdefer gpa.free(system);
-        return .{
-            .provider = self.provider,
-            .account = account,
-            .model = model,
-            .effort = self.effort,
-            .tokens_max = self.tokens_max,
-            .context_window = self.context_window,
-            .pause_on_pressure = self.pause_on_pressure,
-            .system = system,
-            .variables = try Runner.Variable.dupeAll(gpa, self.variables),
-            .retry = self.retry,
-        };
+        var copy = self.*;
+        copy.account = try gpa.dupe(u8, self.account);
+        errdefer gpa.free(copy.account);
+        copy.model = try gpa.dupe(u8, self.model);
+        errdefer gpa.free(copy.model);
+        copy.system = try gpa.dupe(u8, self.system);
+        errdefer gpa.free(copy.system);
+        copy.variables = try Runner.Variable.dupeAll(gpa, self.variables);
+        return copy;
     }
 
     fn deinit(self: *const Setup, gpa: std.mem.Allocator) void {
