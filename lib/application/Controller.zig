@@ -1456,9 +1456,8 @@ fn cancelWork(self: *Controller, id: u64) !void {
 }
 
 fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void {
-    if (event.* == .setup_dropped) return self.clients.release(event.setup_dropped);
     switch (event.*) {
-        .setup_dropped => unreachable,
+        .setup_dropped => |provider| return self.clients.release(provider),
         .tool_started => |*call| {
             const offered = self.harness.tool_registry.offered();
             if (core.Tool.executionOf(offered, call.name).mutates()) {
