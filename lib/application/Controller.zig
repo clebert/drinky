@@ -2453,9 +2453,12 @@ fn encodeSession(
         .conversation => .{ &.{}, "" },
     };
     var waiting = try self.session.copyWaiting();
-    defer core.Session.Waiting.release(gpa, &waiting);
-    try waiting.ensureUnusedCapacity(gpa, returned.len);
-    for (returned) |text| waiting.appendAssumeCapacity(try gpa.dupe(u8, text));
+    const owned_count = waiting.items.len;
+    defer {
+        waiting.shrinkRetainingCapacity(owned_count);
+        core.Session.Waiting.release(gpa, &waiting);
+    }
+    try waiting.appendSlice(gpa, returned);
     const account, const server, const model_name = if (self.unloaded_choice) |*choice| .{
         query.accountId(choice.target.account),
         nameText(&choice.target.server),
