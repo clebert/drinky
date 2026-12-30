@@ -89,13 +89,15 @@ pub fn allocateId(self: *Transcript) u64 {
 
 pub fn append(self: *Transcript, source: *const Record.Source, options: Options) !void {
     self.endMessage();
+    return self.appendEntry(source, &options);
+}
+
+fn appendEntry(self: *Transcript, source: *const Record.Source, options: *const Options) !void {
     try self.reserve();
-    var entry: Entry = .{
+    self.list.appendAssumeCapacity(.{
         .record = try .init(self.gpa, options.id orelse self.allocateId(), source),
         .survives_discard = options.survives_discard,
-    };
-    errdefer entry.deinit(self.gpa);
-    self.list.appendAssumeCapacity(entry);
+    });
 }
 
 pub fn restore(self: *Transcript, saved: *const Saved) error{OutOfMemory}!void {
@@ -178,10 +180,7 @@ fn openRun(self: *Transcript, kind: Stream.Kind) !usize {
         .thinking => .{ .thinking = self.held.items },
         .model => .{ .model = self.held.items },
     };
-    try self.reserve();
-    var entry: Entry = .{ .record = try .init(self.gpa, self.allocateId(), &source) };
-    errdefer entry.deinit(self.gpa);
-    self.list.appendAssumeCapacity(entry);
+    try self.appendEntry(&source, &.{});
     self.held.clearRetainingCapacity();
     return self.list.items.len - 1;
 }
