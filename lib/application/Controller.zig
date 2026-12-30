@@ -2135,17 +2135,10 @@ fn releaseSession(self: *Controller) void {
 }
 
 fn openSessionFile(self: *Controller, request: SessionFile.Request) !void {
-    const resume_configured = self.harness.loaded.config.session_resume;
+    self.resume_file = self.harness.loaded.config.session_resume and request != .unresumable;
     switch (request) {
-        .unresumable => try self.createSessionFile(null),
-        .resumable => {
-            self.resume_file = resume_configured;
-            try self.createSessionFile(null);
-        },
-        .@"resume" => |path| {
-            self.resume_file = resume_configured;
-            return self.resumeSessionFile(path);
-        },
+        .unresumable, .resumable => try self.createSessionFile(null),
+        .@"resume" => |path| return self.resumeSessionFile(path),
     }
     const now_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
     try SessionFile.sweep(
