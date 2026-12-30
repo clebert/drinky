@@ -1789,22 +1789,23 @@ test "a frame below the capacity that loses its first row removes it from the sc
     try std.testing.expect(harness.lastResets());
 }
 
+const initial_history = [_]Line{
+    line("r0", 0),
+    line("r1", 1),
+    line("r2", 2),
+    line("r3", 3),
+    caretLine("P", .{ .id = 100, .column = 1 }),
+    line("status", 101),
+};
+
 test "a complete repaint restores history beyond the frame limit and keeps it on the next frame" {
     const gpa = std.testing.allocator;
     const harness = try Harness.create(gpa, 20);
     defer harness.destroy();
-    const history = [_]Line{
-        line("r0", 0),
-        line("r1", 1),
-        line("r2", 2),
-        line("r3", 3),
-        caretLine("P", .{ .id = 100, .column = 1 }),
-        line("status", 101),
-    };
     const size: Size = .{ .columns = 20, .rows = 2 };
     harness.emulator.resize(size.rows);
-    const sink = try harness.view.beginRepaint(size, .{ .pages = 1, .rows = history.len });
-    for (history) |item| {
+    const sink = try harness.view.beginRepaint(size, .{ .pages = 1, .rows = initial_history.len });
+    for (initial_history) |item| {
         sink.begin();
         try sink.text(item.bytes);
         if (item.caret) |column| sink.setCaret(column);
@@ -1814,11 +1815,11 @@ test "a complete repaint restores history beyond the frame limit and keeps it on
     try harness.emulator.expectVisible(&.{ "r0", "r1", "r2", "r3", "P", "status" });
     try harness.emulator.expectCaret(&.{ .frame_len = 6, .row = 4, .column = 1 });
 
-    try harness.render(&history, size, 1);
+    try harness.render(&initial_history, size, 1);
     try harness.emulator.expectVisible(&.{ "r0", "r1", "r2", "r3", "P", "status" });
     try std.testing.expect(!harness.lastResets());
     try harness.emulator.expectCaret(&.{ .frame_len = 6, .row = 4, .column = 1 });
-    const next = [_]Line{ history[4], line("updated", 101) };
+    const next = [_]Line{ initial_history[4], line("updated", 101) };
     try harness.render(&next, size, 1);
     try harness.emulator.expectVisible(&.{ "r0", "r1", "r2", "r3", "P", "updated" });
     try std.testing.expect(!harness.lastResets());
@@ -1842,15 +1843,7 @@ test "a screen reset drops the scrollback and keeps the cursor visible" {
     const gpa = std.testing.allocator;
     const harness = try Harness.create(gpa, 10);
     defer harness.destroy();
-    const tall = [_]Line{
-        line("r0", 0),
-        line("r1", 1),
-        line("r2", 2),
-        line("r3", 3),
-        caretLine("P", .{ .id = 100, .column = 1 }),
-        line("status", 101),
-    };
-    try harness.render(&tall, .{ .columns = 10, .rows = 2 }, 4);
+    try harness.render(&initial_history, .{ .columns = 10, .rows = 2 }, 4);
     try harness.emulator.expectScreen(&.{ "P", "status" });
     try std.testing.expectEqual(@as(usize, 6), harness.emulator.document.items.len);
     try std.testing.expect(harness.emulator.cursor_visible);
@@ -1876,15 +1869,7 @@ test "a view that preserves the scrollback resets the screen alone and paints fr
     const harness = try Harness.create(gpa, 10);
     defer harness.destroy();
     harness.view.preserveScrollback();
-    const tall = [_]Line{
-        line("r0", 0),
-        line("r1", 1),
-        line("r2", 2),
-        line("r3", 3),
-        caretLine("P", .{ .id = 100, .column = 1 }),
-        line("status", 101),
-    };
-    try harness.render(&tall, .{ .columns = 10, .rows = 2 }, 4);
+    try harness.render(&initial_history, .{ .columns = 10, .rows = 2 }, 4);
     try std.testing.expectEqual(@as(usize, 4), harness.emulator.screen_top);
 
     harness.view.resetScreen();
