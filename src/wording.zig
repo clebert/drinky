@@ -1027,6 +1027,7 @@ fn failureSentence(reason: application.Failure.Reason) []const u8 {
         .usage_unavailable => "Usage information is temporarily unavailable.",
         .overloaded => "The provider is overloaded.",
         .invalid_request => "The request is invalid.",
+        .cyber_policy => "The provider blocked the request under its cybersecurity policy.",
         .context_overflow => "The conversation does not fit the context window of the model.",
         .network => "Drinky could not reach the provider.",
         .invalid_reply => "Drinky did not receive the complete reply of the model.",
@@ -1447,6 +1448,11 @@ test "a failure and an attempt keep the reason sentence and add their details" {
         &.{ .request_failed = .{ .reason = .usage_limit_reached, .details = "App limit." } },
         .failure,
         "The request reached a usage limit. Details: App limit.",
+    );
+    try expectEvent(
+        &.{ .request_failed = .{ .reason = .cyber_policy, .details = "Possible risk." } },
+        .failure,
+        "The provider blocked the request under its cybersecurity policy. Details: Possible risk.",
     );
     try expectEvent(
         &.{ .request_failed = .{ .reason = .network, .details = "Connection closed." } },

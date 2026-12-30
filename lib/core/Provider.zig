@@ -123,6 +123,7 @@ pub const Failure = struct {
         usage_unavailable,
         overloaded,
         invalid_request,
+        cyber_policy,
         context_overflow,
         network,
         invalid_reply,

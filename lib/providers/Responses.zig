@@ -981,6 +981,7 @@ fn errorReason(
     if (std.mem.eql(u8, code, "server_error")) return .overloaded;
     if (std.mem.eql(u8, code, "rate_limit_exceeded")) return .rate_limited;
     if (std.mem.eql(u8, code, "insufficient_quota")) return .quota_exhausted;
+    if (std.mem.eql(u8, code, "cyber_policy")) return .cyber_policy;
     if (std.mem.eql(u8, code, "context_length_exceeded")) return .context_overflow;
     return null;
 }
@@ -2343,6 +2344,26 @@ test "a streamed error frame fails with its reason and message" {
         },
         .{
             .payload =
+            \\{"type":"error","message":"This content was flagged for possible cybersecurity risk."}
+            ,
+            .expected = "failed:invalid_request|-|This content was flagged for possible " ++
+                "cybersecurity risk.\n",
+        },
+        .{
+            .payload =
+            \\{"type":"error","error":{"code":"cyber_policy","message":"Blocked."}}
+            ,
+            .expected = "failed:cyber_policy|-|Blocked.\n",
+        },
+        .{
+            .payload =
+            \\{"type":"response.failed","response":{"error":{"code":"cyber_policy",
+            \\"message":"Request stopped."}}}
+            ,
+            .expected = "failed:cyber_policy|-|Request stopped.\n",
+        },
+        .{
+            .payload =
             \\{"type":"error","error":{"code":"insufficient_quota","message":"no funds"}}
             ,
             .expected = "failed:quota_exhausted|-|no funds\n",
@@ -2406,6 +2427,13 @@ test "a failed head reports its status with the message of its body" {
         \\{"error":{"type":"invalid_request_error","message":"bad request"}}
         ,
     }, "failed:invalid_request|-|400 Bad Request: bad request");
+    try Rig.expectFailure(test_options, &.{
+        .status = .bad_request,
+        .retry_after_ms = null,
+        .body =
+        \\{"error":{"code":"cyber_policy","message":"Blocked."}}
+        ,
+    }, "failed:cyber_policy|-|400 Bad Request: Blocked.");
     try Rig.expectFailure(test_options, &.{
         .status = .unauthorized,
         .retry_after_ms = null,

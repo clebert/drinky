@@ -35,6 +35,7 @@ pub fn delay(self: *const Retry, attempt: u32, failure: *const Provider.Failure)
         .quota_exhausted,
         .usage_limit_reached,
         .invalid_request,
+        .cyber_policy,
         .context_overflow,
         .unsupported_reply,
         .too_many_tool_calls,
@@ -106,6 +107,7 @@ test "a failure that a repeat cannot fix stops at once" {
         .quota_exhausted,
         .usage_limit_reached,
         .invalid_request,
+        .cyber_policy,
         .context_overflow,
     }) |reason| {
         try std.testing.expectEqual(@as(?u64, null), delayOf(reason, 1));

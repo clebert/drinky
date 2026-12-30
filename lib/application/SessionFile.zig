@@ -52,6 +52,7 @@ const format_without_agent_context: u64 = 4291891260485325583;
 const format_without_mistral: u64 = 12454414431020231092;
 const format_without_context_notes: u64 = 2863142956749780022;
 const format_before_handoff_rename: u64 = 15352198524711318779;
+const format_without_cyber_policy: u64 = 6787702964016103874;
 const format: u64 = fingerprint: {
     @setEvalBranchQuota(200_000);
     var text: []const u8 = shape(Header) ++ shape(Content) ++ shape(core.Tool.Condition) ++
@@ -279,6 +280,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Load
     defer header.deinit();
     switch (header.value.format) {
         format,
+        format_without_cyber_policy,
         format_before_handoff_rename,
         format_without_context_notes,
         format_without_mistral,
@@ -518,7 +520,12 @@ test "earlier session formats keep the subagent model and effort and the server 
         \\"turns":[],"account":null,"model":null,"effort":"high","context_tokens":null,
         \\"offer":null,"waiting":[],"draft":"","verbose":true,"raw":false}
     ;
-    const versions = [_]u64{ 4291891260485325583, 12454414431020231092, 2863142956749780022 };
+    const versions = [_]u64{
+        4291891260485325583,
+        12454414431020231092,
+        2863142956749780022,
+        6787702964016103874,
+    };
     for (versions) |version| {
         const bytes = try gpa.print("{{\"format\":{d},\"checksum\":{d}}}\n{s}", .{
             version, checksumOf(body), body,
