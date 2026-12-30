@@ -431,28 +431,19 @@ test "without a Git root the project scan covers only the working directory" {
 }
 
 test "a skill file above the window of one read call is skipped" {
-    const gpa = std.testing.allocator;
     var tree: testing.Tree = try .init();
     defer tree.deinit();
 
-    const head = "---\nname: {s}\ndescription: a long skill\n---\n";
-    const wide = try gpa.print(head ++ "{s}\n", .{
-        "wide",
-        core.text.repeat("x", tools.read.bytes_max + 1),
-    });
-    defer gpa.free(wide);
-    try tree.write("user/wide/SKILL.md", wide);
-    var tall: std.Io.Writer.Allocating = .init(gpa);
-    defer tall.deinit();
-    try tall.writer.print(head, .{"tall"});
-    for (0..tools.read.lines_max) |_| try tall.writer.writeAll("body\n");
-    try tree.write("user/tall/SKILL.md", tall.written());
-    var edge: std.Io.Writer.Allocating = .init(gpa);
-    defer edge.deinit();
-    try edge.writer.print(head, .{"edge"});
-    while (tools.format.lines(edge.written()) < tools.read.lines_max)
-        try edge.writer.writeAll("body\n");
-    try tree.write("user/edge/SKILL.md", edge.written());
+    const header = "---\nname: {s}\ndescription: a long skill\n---\n";
+    const wide_header = std.fmt.comptimePrint(header, .{"wide"});
+    const tall_header = std.fmt.comptimePrint(header, .{"tall"});
+    const edge_header = std.fmt.comptimePrint(header, .{"edge"});
+    try tree.write("user/wide/SKILL.md", wide_header ++
+        core.text.repeat("x", tools.read.bytes_max + 1) ++ "\n");
+    try tree.write("user/tall/SKILL.md", tall_header ++
+        core.text.repeat("body\n", tools.read.lines_max));
+    try tree.write("user/edge/SKILL.md", edge_header ++
+        core.text.repeat("body\n", tools.read.lines_max - tools.format.lines(edge_header)));
 
     var registry = try discoverUserSkills(&tree);
     defer registry.deinit();
