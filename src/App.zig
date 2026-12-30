@@ -304,11 +304,9 @@ pub fn init(self: *App, gpa: std.mem.Allocator, io: std.Io, options: *const Opti
     self.queue = .init(&self.queue_buffer);
     errdefer self.screen.deinit();
     errdefer self.input.deinit();
-    const document = try describe.compose(gpa);
-    defer gpa.free(document);
     const frontend: application.Frontend = .{
         .instructions = describe.terminal_instructions,
-        .reference = document,
+        .reference = describe.document,
         .context_warning = wording.contextWarning,
     };
     self.controller = try application.Controller.create(gpa, io, &.{

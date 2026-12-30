@@ -1,6 +1,5 @@
 const std = @import("std");
 const application = @import("application");
-const core = @import("core");
 const command_line = @import("command_line.zig");
 const program_resume = @import("program_resume.zig");
 const reference = @import("reference.zig");
@@ -278,78 +277,55 @@ const program_resume_section = std.fmt.comptimePrint(
     .resume_flag = command_line.resume_flag,
 });
 
-pub fn compose(gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    errdefer output.deinit();
-    write(&output.writer) catch return error.OutOfMemory;
-    return output.toOwnedSlice();
-}
-
-fn write(writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    try writer.writeAll(head);
+pub const document: []const u8 = blk: {
+    var text: []const u8 = head;
     for (reference.summaries) |summary| {
-        try writer.print("- `/{s}` \u{2014} {s}.", .{ summary.name, summary.summary });
+        text = text ++ "- `/" ++ summary.name ++ "` \u{2014} " ++ summary.summary ++ ".";
         if (summary.alias.len > 0)
-            try writer.print(" The line `{s}` runs it too.", .{summary.alias});
+            text = text ++ " The line `" ++ summary.alias ++ "` runs it too.";
         if (summary.tail.len > 0)
-            try writer.print(" It takes {s} as trailing text.", .{summary.tail});
-        try writer.writeByte('\n');
+            text = text ++ " It takes " ++ summary.tail ++ " as trailing text.";
+        text = text ++ "\n";
     }
-    try writer.writeAll(commands_tail);
-    try writer.writeAll(keys_head);
-    for (reference.key_hints) |hint| try writer.print("- {s}\n", .{hint});
-    try writer.writeAll(keys_tail);
-    try writer.writeAll(sign_in);
-    try writer.writeAll(subagents);
-    try writer.writeAll(command_line_section);
-    try writer.writeAll(program_resume_section);
-}
+    text = text ++ commands_tail ++ keys_head;
+    for (reference.key_hints) |hint| text = text ++ "- " ++ hint ++ "\n";
+    break :blk text ++ keys_tail ++ sign_in ++ subagents ++ command_line_section ++
+        program_resume_section;
+};
 
 test "the native reference lists each command and each intro key hint" {
-    try std.testing.checkAllAllocationFailures(
-        core.testing.no_resize_allocator,
-        checkReference,
-        .{},
-    );
-}
-
-fn checkReference(gpa: std.mem.Allocator) !void {
-    const text = try compose(gpa);
-    defer gpa.free(text);
-    const keys = std.mem.find(u8, text, "## Key bindings").?;
-    for (reference.summaries) |summary| {
-        const row = try gpa.print("- `/{s}` — {s}.", .{ summary.name, summary.summary });
-        defer gpa.free(row);
-        try std.testing.expect(std.mem.find(u8, text[0..keys], row) != null);
+    const keys = std.mem.find(u8, document, "## Key bindings").?;
+    inline for (reference.summaries) |summary| {
+        const row = std.fmt.comptimePrint("- `/{s}` — {s}.", .{ summary.name, summary.summary });
+        try std.testing.expect(std.mem.find(u8, document[0..keys], row) != null);
     }
-    for (reference.key_hints) |hint| {
-        const row = try gpa.print("- {s}\n", .{hint});
-        defer gpa.free(row);
-        try std.testing.expect(std.mem.find(u8, text[keys..], row) != null);
+    inline for (reference.key_hints) |hint| {
+        const row = std.fmt.comptimePrint("- {s}\n", .{hint});
+        try std.testing.expect(std.mem.find(u8, document[keys..], row) != null);
     }
     try std.testing.expect(std.mem.find(
         u8,
-        text,
+        document,
         "Tab completes a unique command prefix. It adds no space and does not run the command.",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
-        text,
+        document,
         "Exact commands, aliases, and `/skill:name`",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
-        text,
+        document,
         "Tab can complete `/new`, but Enter requires the full name.",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
-        text,
+        document,
         "Drinky refuses unknown and ambiguous prefixes as unknown commands.",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
-        text,
+        document,
         "Prefix matching includes only commands available during a turn.",
     ) != null);
 }

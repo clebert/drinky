@@ -284,14 +284,12 @@ pub fn run(
     var listener: Listener = undefined;
     listener.init(gpa, io, reporter);
     defer listener.deinit();
-    const document = try describe.compose(gpa);
-    defer gpa.free(document);
     const frontend: application.Frontend = .{
         .instructions = switch (request.run.mode) {
             .normal, .read_only => describe.run_instructions,
             .isolated => describe.isolated_instructions,
         },
-        .reference = document,
+        .reference = describe.document,
         .context_warning = wording.contextWarning,
     };
     const controller = application.Controller.create(gpa, io, &.{
