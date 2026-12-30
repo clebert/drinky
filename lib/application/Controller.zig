@@ -399,7 +399,6 @@ const Work = union(enum) {
         id: u64,
         account: usize,
         server: ?accounts.Servers.Name = null,
-        callback: bool,
         record_index: ?usize = null,
         canceled: bool = false,
     };
@@ -422,7 +421,7 @@ const Work = union(enum) {
                 .operation = sign_in.id,
                 .account = sign_in.account,
                 .server = sign_in.server,
-                .callback = sign_in.callback,
+                .callback = accounts.Registry.takesPaste(&accounts.Account.table[sign_in.account]),
             } },
             .sign_out => |sign_out| .{ .sign_out = .{
                 .operation = sign_out.id,
@@ -1295,7 +1294,6 @@ fn submitKey(self: *Controller, entry: *const Command.Key) !void {
         .id = id,
         .account = entry.account,
         .server = target.server,
-        .callback = false,
     } };
     self.response.operation = id;
 }
@@ -1694,7 +1692,6 @@ fn startLogin(self: *Controller, account: usize) !void {
     self.work = .{ .sign_in = .{
         .id = id,
         .account = account,
-        .callback = accounts.Registry.takesPaste(&accounts.Account.table[account]),
     } };
     self.response.operation = id;
 }
