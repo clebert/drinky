@@ -657,7 +657,7 @@ fn makeTree(
     }
 }
 
-test "collect retains only the smallest matches and counts the rest" {
+test "collect retains the smallest matches and stops at the entry cap" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -665,40 +665,35 @@ test "collect retains only the smallest matches and counts the rest" {
     var base_buffer: [128]u8 = undefined;
     const base = try std.mem.print(&base_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
 
-    var matches = try collect(io, std.testing.allocator, &.{
-        .base = base,
-        .pattern = "**",
-        .retain = 5,
-        .entries_max = entries_max,
-    });
-    defer matches.deinit(std.testing.allocator);
+    {
+        var matches = try collect(io, std.testing.allocator, &.{
+            .base = base,
+            .pattern = "**",
+            .retain = 5,
+            .entries_max = entries_max,
+        });
+        defer matches.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(usize, 200), matches.matched);
-    try std.testing.expectEqual(@as(usize, 5), matches.paths.len);
-    try std.testing.expectEqual(Match.Stop.none, matches.stop);
-    try std.testing.expect(std.mem.endsWith(u8, matches.paths[0], "/d000/f000.txt"));
-    try std.testing.expect(std.mem.endsWith(u8, matches.paths[4], "/d000/f004.txt"));
-}
+        try std.testing.expectEqual(@as(usize, 200), matches.matched);
+        try std.testing.expectEqual(@as(usize, 5), matches.paths.len);
+        try std.testing.expectEqual(Match.Stop.none, matches.stop);
+        try std.testing.expect(std.mem.endsWith(u8, matches.paths[0], "/d000/f000.txt"));
+        try std.testing.expect(std.mem.endsWith(u8, matches.paths[4], "/d000/f004.txt"));
+    }
 
-test "collect stops at the entry-visit work cap" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try makeTree(io, tmp.dir, .{ .directories = 20, .files = 10 });
-    var base_buffer: [128]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    {
+        var matches = try collect(io, std.testing.allocator, &.{
+            .base = base,
+            .pattern = "**",
+            .retain = 1000,
+            .entries_max = 10,
+        });
+        defer matches.deinit(std.testing.allocator);
 
-    var matches = try collect(io, std.testing.allocator, &.{
-        .base = base,
-        .pattern = "**",
-        .retain = 1000,
-        .entries_max = 10,
-    });
-    defer matches.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(Match.Stop.entries, matches.stop);
-    try std.testing.expect(matches.matched < 200);
-    try std.testing.expect(matches.paths.len <= 10);
+        try std.testing.expectEqual(Match.Stop.entries, matches.stop);
+        try std.testing.expect(matches.matched < 200);
+        try std.testing.expect(matches.paths.len <= 10);
+    }
 }
 
 test "collect reports no stop for a tree it read whole" {
