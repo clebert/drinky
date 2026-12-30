@@ -1376,6 +1376,10 @@ test "stop_reason folds to a terminal status and the last non-null delta wins" {
         .{ .reasons = &.{"surprise_reason"}, .expected = unsupported },
     };
     for (cases) |case| {
+        errdefer {
+            for (case.reasons) |reason| std.debug.print("stop_reason: {s}\n", .{reason});
+            std.debug.print("Expected terminal event: {s}", .{case.expected});
+        }
         var rig: Rig = undefined;
         rig.init(test_options);
         defer rig.deinit();
@@ -1391,16 +1395,12 @@ test "stop_reason folds to a terminal status and the last non-null delta wins" {
         }
         try rig.frames.feed(&.{
             \\{"type":"message_delta","delta":{},"usage":{"output_tokens":7}}
-            ,
+        });
+        try rig.frames.expect("usage:0/7/0/0\n");
+        try rig.frames.feed(&.{
             \\{"type":"message_stop"}
-            ,
         });
-        const expected = try std.mem.concat(std.testing.allocator, u8, &.{
-            "usage:0/7/0/0\n",
-            case.expected,
-        });
-        defer std.testing.allocator.free(expected);
-        try rig.frames.expect(expected);
+        try rig.frames.expect(case.expected);
     }
 }
 
