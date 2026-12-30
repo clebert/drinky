@@ -11,6 +11,12 @@ const paging = @import("../paging.zig");
 const endpoint = "https://api.anthropic.com/v1/models";
 const body_bytes_max = 2 * 1024 * 1024;
 const page_size = 100;
+const pages_max = 8;
+
+const Page = struct {
+    models: []Model,
+    has_more: bool,
+};
 
 pub fn fetch(
     gpa: std.mem.Allocator,
@@ -19,15 +25,28 @@ pub fn fetch(
     deadline: *const core.timeout.Deadline,
     access: *const providers.Messages.IdentifyOptions,
 ) paging.Error![]Model {
-    return paging.collect(
-        providers.Messages.IdentifyOptions,
-        gpa,
-        io,
-        transport,
-        deadline,
-        access,
-        request,
-    );
+    var collected: std.ArrayList(Model) = .empty;
+    errdefer collected.deinit(gpa);
+    var cursor: ?[]const u8 = null;
+    for (0..pages_max) |_| {
+        const page = try deadline.run(
+            io,
+            request,
+            .{ gpa, io, transport, access, cursor },
+            release,
+        );
+        defer gpa.free(page.models);
+        const start = collected.items.len;
+        if (start + page.models.len > paging.entries_max) return error.BadModelList;
+        try collected.appendSlice(gpa, page.models);
+        cursor = nextCursor(collected.items[start..], page.has_more) orelse break;
+    }
+    return collected.toOwnedSlice(gpa);
+}
+
+fn nextCursor(models: []const Model, has_more: bool) ?[]const u8 {
+    if (!has_more or models.len == 0) return null;
+    return models[models.len - 1].name();
 }
 
 fn request(
@@ -36,7 +55,7 @@ fn request(
     transport: ?providers.Transport,
     access: *const providers.Messages.IdentifyOptions,
     cursor: ?[]const u8,
-) paging.Error!paging.Page {
+) paging.Error!Page {
     if (!providers.Transport.validHeaderValue(access.token)) return error.BadModelListCredentials;
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -57,18 +76,17 @@ fn request(
     return parse(gpa, body);
 }
 
-fn parse(gpa: std.mem.Allocator, body: []const u8) error{ OutOfMemory, BadModelList }!paging.Page {
+fn release(page: *const Page, args: *const std.meta.ArgsTuple(@TypeOf(request))) void {
+    args[0].free(page.models);
+}
+
+fn parse(gpa: std.mem.Allocator, body: []const u8) error{ OutOfMemory, BadModelList }!Page {
     const envelope = try json.envelope(gpa, body, .{ .field = "data" });
     defer envelope.deinit();
-
-    const models = try json.models(gpa, envelope.entries, decode);
-    errdefer gpa.free(models);
-    const has_more = providers.json.boolean(envelope.object.getPtr("has_more")) orelse false;
-    const cursor = if (has_more and models.len != 0)
-        try gpa.dupe(u8, models[models.len - 1].name())
-    else
-        null;
-    return .{ .models = models, .cursor = cursor };
+    return .{
+        .models = try json.models(gpa, envelope.entries, decode),
+        .has_more = providers.json.boolean(envelope.object.getPtr("has_more")) orelse false,
+    };
 }
 
 fn decode(value: *const std.json.Value) ?Model {
@@ -163,6 +181,78 @@ const sample =
     \\], "has_more": false, "first_id": "claude-opus-4-8", "last_id": "claude-haiku-4-5-20251001" }
 ;
 
+test "the pages follow the cursor of each page to the last page" {
+    const gpa = std.testing.allocator;
+    var transport: providers.testing.FakeTransport = .{
+        .gpa = gpa,
+        .replies = &.{
+            .{ .body = "{\"data\":[{\"id\":\"second\"}],\"has_more\":true}" },
+            .{ .body = "{\"data\":[{\"id\":\"middle\"},{\"id\":\"third\"}],\"has_more\":true}" },
+            .{ .body = "{\"data\":[{\"id\":\"last\"}],\"has_more\":false}" },
+        },
+    };
+    defer transport.deinit();
+    const models = try fetchWithKey(&transport);
+    defer gpa.free(models);
+
+    const names = [_][]const u8{ "second", "middle", "third", "last" };
+    try std.testing.expectEqual(names.len, models.len);
+    for (names, models) |name, *model| try std.testing.expectEqualStrings(name, model.name());
+
+    const list = "GET https://api.anthropic.com/v1/models?limit=100";
+    const requests = [_][]const u8{
+        list ++ "\n",
+        list ++ "&after_id=second\n",
+        list ++ "&after_id=third\n",
+    };
+    try std.testing.expectEqual(requests.len, transport.requests.items.len);
+    for (requests, transport.requests.items) |prefix, sent|
+        try std.testing.expect(std.mem.startsWith(u8, sent, prefix));
+}
+
+fn fetchWithKey(transport: *providers.testing.FakeTransport) paging.Error![]Model {
+    return fetch(transport.gpa, std.testing.io, transport.transport(), &.unbounded, &.{
+        .identity = .api_key,
+        .token = "sk-ant-key",
+    });
+}
+
+test "the pages stop at the page cap" {
+    const gpa = std.testing.allocator;
+    const replies: [pages_max + 1]providers.testing.FakeTransport.Reply = @splat(.{
+        .body = "{\"data\":[{\"id\":\"again\"}],\"has_more\":true}",
+    });
+    var transport: providers.testing.FakeTransport = .{ .gpa = gpa, .replies = &replies };
+    defer transport.deinit();
+    const models = try fetchWithKey(&transport);
+    defer gpa.free(models);
+
+    try std.testing.expectEqual(@as(usize, pages_max), transport.requests.items.len);
+    try std.testing.expectEqual(@as(usize, pages_max), models.len);
+}
+
+test "the entries of every page count against one bound" {
+    const gpa = std.testing.allocator;
+    const first_page = "{\"data\":[" ++
+        core.text.repeat("{\"id\":\"a\"},", paging.entries_max - 2) ++
+        "{\"id\":\"last\"}],\"has_more\":true}";
+    var transport: providers.testing.FakeTransport = .{
+        .gpa = gpa,
+        .replies = &.{
+            .{ .body = first_page },
+            .{ .body = "{\"data\":[{\"id\":\"b\"}]}" },
+            .{ .body = first_page },
+            .{ .body = "{\"data\":[{\"id\":\"b\"},{\"id\":\"c\"}]}" },
+        },
+    };
+    defer transport.deinit();
+    const models = try fetchWithKey(&transport);
+    defer gpa.free(models);
+    try std.testing.expectEqual(@as(usize, paging.entries_max), models.len);
+    try std.testing.expectError(error.BadModelList, fetchWithKey(&transport));
+    try std.testing.expectEqual(@as(usize, 4), transport.requests.items.len);
+}
+
 test "the list follows the last id to the next page and bounds the entries of every page" {
     const gpa = std.testing.allocator;
     const first_page = "{\"data\":[" ++ core.text.repeat("{\"id\":\"claude-a\"},", 999) ++
@@ -175,13 +265,7 @@ test "the list follows the last id to the next page and bounds the entries of ev
     };
     defer transport.deinit();
 
-    try std.testing.expectError(
-        error.BadModelList,
-        fetch(gpa, std.testing.io, transport.transport(), &.unbounded, &.{
-            .identity = .api_key,
-            .token = "sk-ant-key",
-        }),
-    );
+    try std.testing.expectError(error.BadModelList, fetchWithKey(&transport));
     try std.testing.expect(std.mem.startsWith(
         u8,
         transport.requests.items[1],
@@ -225,10 +309,10 @@ test "an expired deadline refuses the list without a request" {
 test parse {
     const gpa = std.testing.allocator;
     const page = try parse(gpa, sample);
-    defer page.deinit(gpa);
+    defer gpa.free(page.models);
 
     try std.testing.expectEqual(@as(usize, 3), page.models.len);
-    try std.testing.expect(page.cursor == null);
+    try std.testing.expect(nextCursor(page.models, page.has_more) == null);
 
     const opus = page.models[0];
     try std.testing.expectEqualStrings("claude-opus-4-8", opus.name());
@@ -261,10 +345,10 @@ test "a malformed entry is skipped" {
         \\  "not-an-object"
         \\], "has_more": true }
     );
-    defer page.deinit(gpa);
+    defer gpa.free(page.models);
     try std.testing.expectEqual(@as(usize, 1), page.models.len);
     try std.testing.expectEqualStrings("kept", page.models[0].name());
-    try std.testing.expectEqualStrings("kept", page.cursor.?);
+    try std.testing.expectEqualStrings("kept", nextCursor(page.models, page.has_more).?);
     try std.testing.expectEqual(@as(?u32, null), page.models[0].tokens_max);
 }
 
@@ -278,10 +362,10 @@ test "an id that a request line cannot carry never becomes a cursor" {
         \\  { "id": "claude&limit=1", "max_input_tokens": 10 }
         \\], "has_more": true }
     );
-    defer page.deinit(gpa);
+    defer gpa.free(page.models);
 
     try std.testing.expectEqual(@as(usize, 1), page.models.len);
-    const cursor = page.cursor.?;
+    const cursor = nextCursor(page.models, page.has_more).?;
     try std.testing.expectEqualStrings("claude-opus-4-8", cursor);
     try std.testing.expect(std.mem.findAny(u8, cursor, "\r\n&?# ") == null);
 }
