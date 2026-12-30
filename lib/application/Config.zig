@@ -44,9 +44,7 @@ pub const ReportOptions = struct {
     required_capped: bool,
 };
 
-const LoadError = std.Io.Dir.ReadFileAllocError || std.json.ParseError(std.json.Scanner) ||
-    @typeInfo(@typeInfo(@TypeOf(discovery.instructions.load)).@"fn".return_type.?)
-        .error_union.error_set;
+const LoadError = std.Io.Dir.ReadFileAllocError || std.json.ParseError(std.json.Scanner);
 
 const File = struct {
     user_instructions: []const File.UserInstruction = &.{},
