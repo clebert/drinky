@@ -121,13 +121,6 @@ const AuthorRow = struct {
     }
 };
 
-const ServerRow = struct {
-    name: []u8,
-    authenticated: bool,
-    load_failed: bool,
-    count: usize = 0,
-};
-
 const SignInState = struct {
     active: bool,
     signed_in: bool,
@@ -405,60 +398,44 @@ fn showServers(
 ) error{OutOfMemory}!void {
     const account = servers.account;
     try self.setTitle("Server: {s}", .{facts[account].id});
-    const remembered = try application.Record.dupeData(
-        self.gpa,
-        if (facts[account].remembered) |saved| saved.server else null,
-    );
+    const saved = if (facts[account].remembered) |model| model.server else null;
+    const remembered = if (servers.purpose == .models)
+        try application.Record.dupeData(self.gpa, saved)
+    else
+        null;
     defer application.Record.freeData(self.gpa, &remembered);
-    var rows: std.ArrayList(ServerRow) = .empty;
-    defer {
-        for (rows.items) |row| self.gpa.free(row.name);
-        rows.deinit(self.gpa);
-    }
     const selected = if (choice.server) |*name| name.text() else null;
     const mark_active = servers.purpose != .sign_out and choice.isActive(account);
     for (controller.listServers()) |*server| {
-        const listed = switch (servers.purpose) {
-            .models, .sign_out => server.authenticated,
-            .sign_in => true,
-        };
-        if (!listed) continue;
-        if (mark_active and same(selected, server.name)) shown.current = rows.items.len;
-        try rows.ensureUnusedCapacity(self.gpa, 1);
-        rows.appendAssumeCapacity(.{
-            .name = try self.gpa.dupe(u8, server.name),
-            .authenticated = server.authenticated,
-            .load_failed = server.load_failed,
-        });
-    }
-    for (controller.listModels(account)) |*model| {
-        for (rows.items) |*row| {
-            if (same(model.server, row.name)) row.count += 1;
-        }
-    }
-    for (rows.items, 0..) |*row, index| {
+        if (!server.authenticated and servers.purpose != .sign_in) continue;
+        const active = mark_active and same(selected, server.name);
+        if (active) shown.current = self.targets.items.len;
         const item: Target = .{ .server = .{
             .account = account,
-            .name = row.name,
+            .name = server.name,
             .purpose = servers.purpose,
         } };
         switch (servers.purpose) {
-            .models => {
-                if (shown.current == null and same(remembered, row.name)) shown.preselected = index;
-                const extra = try self.gpa.print(
-                    "{d} model{s}",
-                    .{ row.count, application.support.pluralSuffix(row.count) },
-                );
-                defer self.gpa.free(extra);
-                try self.addRow(item, &.{ .name = row.name, .extra = extra });
-            },
-            .sign_in => try self.addSignInRow(item, row.name, &.{
-                .active = shown.current == index,
-                .signed_in = row.authenticated,
-                .load_failed = row.load_failed,
+            .models, .sign_out => try self.addRow(item, &.{ .name = server.name }),
+            .sign_in => try self.addSignInRow(item, server.name, &.{
+                .active = active,
+                .signed_in = server.authenticated,
+                .load_failed = server.load_failed,
             }),
-            .sign_out => try self.addRow(item, &.{ .name = row.name }),
         }
+    }
+    const models = controller.listModels(account);
+    if (servers.purpose != .models) return;
+    for (self.options.items, 0..) |*option, index| {
+        if (shown.current == null and same(remembered, option.name)) shown.preselected = index;
+        var count: usize = 0;
+        for (models) |*model| {
+            if (same(model.server, option.name)) count += 1;
+        }
+        option.extra = try self.gpa.print(
+            "{d} model{s}",
+            .{ count, application.support.pluralSuffix(count) },
+        );
     }
 }
 
@@ -1010,6 +987,19 @@ fn checkServerRows(
     try expectRows(&sign_in, "Server: server", &.{ "llama", "mlx", "vllm" });
     try std.testing.expectEqualStrings("Signed in", sign_in.options[0].tag.?);
     try std.testing.expect(sign_in.options[2].tag == null);
+
+    var active = choice.*;
+    active.selectModel(accounts.testing.server, &try accounts.Model.init("llama/gemma"));
+    const sign_out = try flow.show(controller, &active, .{ .servers = .{
+        .account = accounts.testing.server,
+        .purpose = .sign_out,
+    } });
+    try expectRows(&sign_out, "Server: server", &.{ "llama", "mlx" });
+    try std.testing.expect(sign_out.current == null and sign_out.preselected == null);
+    for (sign_out.options, 0..) |*option, index| {
+        try std.testing.expect(option.tag == null and option.extra == null);
+        try std.testing.expectEqual(Purpose.sign_out, flow.target(index).server.purpose);
+    }
 }
 
 test "the picker starts on the selected server with or without a model and offers its sibling" {
