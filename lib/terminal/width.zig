@@ -277,23 +277,16 @@ pub fn rows(text: []const u8, columns_max: usize) usize {
 }
 
 pub fn caret(text: []const u8, options: Caret.Options) Caret {
-    const target = @min(options.offset, text.len);
     var iterator = wrapper(text, options.columns_max);
-    var result: Caret = .{ .row = 0, .column = 0 };
     var row: usize = 0;
-    while (iterator.nextSpan()) |span| : (row += 1) {
-        if (span.start > target) break;
-        const line = text[span.start..@min(span.end, target)];
-        result = .{
-            .row = row,
-            .column = @min(fittedWidth(line, options.columns_max), options.columns_max),
-        };
-    }
-    if (options.columns_max != 0 and result.column == options.columns_max) {
-        result.row += 1;
-        result.column = 0;
-    }
-    return result;
+    const span = while (iterator.nextSpan()) |span| : (row += 1) {
+        if (iterator.done or iterator.line_start > options.offset) break span;
+    } else unreachable;
+    const line = text[span.start..@min(span.end, options.offset)];
+    const column = fittedWidth(line, options.columns_max);
+    if (options.columns_max != 0 and column >= options.columns_max)
+        return .{ .row = row + 1, .column = 0 };
+    return .{ .row = row, .column = column };
 }
 
 pub fn nextWord(text: []const u8, columns_max: usize) Word {
