@@ -206,14 +206,6 @@ const TestMail = union(enum) {
 
 const TestMailbox = Mailbox(TestMail, 2);
 
-fn receiveOne(mailbox: *TestMailbox, io: std.Io) TestMailbox.Error!TestMail {
-    return mailbox.receive(io);
-}
-
-fn postOne(mailbox: *TestMailbox, io: std.Io) TestMailbox.Error!void {
-    return mailbox.post(io, .{ .number = 3 });
-}
-
 fn endAt(number: u32) TestMail {
     return .{ .ended = number };
 }
@@ -227,13 +219,13 @@ fn endAtCancel(io: std.Io) TestMail {
 test "a cancel ends a wait for a mail and a wait for room" {
     const io = std.testing.io;
     var empty: TestMailbox = .init;
-    var receiving = try io.concurrent(receiveOne, .{ &empty, io });
+    var receiving = try io.concurrent(TestMailbox.receive, .{ &empty, io });
     try std.testing.expectError(error.Canceled, receiving.cancel(io));
 
     var full: TestMailbox = .init;
     try full.send(io, .{ .number = 1 });
     try full.send(io, .{ .number = 2 });
-    var posting = try io.concurrent(postOne, .{ &full, io });
+    var posting = try io.concurrent(TestMailbox.post, .{ &full, io, .{ .number = 3 } });
     try std.testing.expectError(error.Canceled, posting.cancel(io));
     try std.testing.expectEqual(@as(u32, 1), (try full.receive(io)).number);
     try std.testing.expectEqual(@as(u32, 2), (try full.receive(io)).number);
