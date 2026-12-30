@@ -143,7 +143,6 @@ pub const Call = struct {
     phase: Phase,
     bytes: usize = 0,
     opened_ms: i64,
-    description: tools.Registry.Description = .{ .subject = null },
     purpose: ?tools.Registry.Purpose = null,
     progress: ?core.Tool.Progress = null,
 
@@ -172,7 +171,6 @@ pub const Call = struct {
     fn deinit(self: *Call, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         if (self.id) |id| gpa.free(id);
-        self.description.deinit(gpa);
         if (self.purpose) |*purpose| purpose.deinit(gpa);
         if (self.progress) |*progress| progress.deinit(gpa);
     }
@@ -353,13 +351,7 @@ pub fn chosenModel(self: *const Surface) ?*const accounts.Model {
 }
 
 pub fn describeCall(self: *Surface, call: *Call, tool_call: *const core.Tool.Call) !void {
-    const description = try tools.Registry.describe(self.gpa, tool_call);
-    const purpose = self.tool_registry.purpose(self.gpa, tool_call) catch |err| {
-        description.deinit(self.gpa);
-        return err;
-    };
-    call.description.deinit(self.gpa);
-    call.description = description;
+    const purpose = try self.tool_registry.purpose(self.gpa, tool_call);
     if (call.purpose) |*previous| previous.deinit(self.gpa);
     call.purpose = purpose;
     if (!std.mem.eql(u8, call.name, tool_call.name)) {
@@ -390,11 +382,13 @@ pub fn appendCallResult(
     result: *const core.Session.Event.ToolResult,
     options: *const struct { now_ms: i64, canceled: bool },
 ) !usize {
+    const description = try tools.Registry.describe(self.gpa, &result.call);
+    defer description.deinit(self.gpa);
     const index = self.transcript.entries().len;
     try self.transcript.append(&.{ .tool_result = .{
         .name = call.name,
         .arguments = result.call.argumentsJson(),
-        .description = call.description,
+        .description = description,
         .output = result.output,
         .elapsed_ms = switch (call.phase) {
             .running => |running| if (options.canceled)
