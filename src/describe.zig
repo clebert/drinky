@@ -181,8 +181,8 @@ const command_line_section = std.fmt.comptimePrint(
     \\## Command line
     \\
     \\- `drinky` starts Drinky in the terminal.
-    \\- `drinky {[resume_flag]s} <file>` resumes a session file, also while `{[resume_key]s}` is off
-    \\  or the terminal sets no `{[token]s}`.
+    \\- `drinky {[resume_flag]s} <file>` resumes an existing session file, even when
+    \\  `{[resume_key]s}` is off or the terminal sets no `{[token]s}`.
     \\- `drinky {[draft_flag]s} <text>` starts Drinky in the terminal with an unsent draft.
     \\  Drinky keeps the text editable and sends or interprets it only after submission.
     \\- `drinky models` lists the `account/model` values of each signed-in account with a saved

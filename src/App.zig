@@ -385,7 +385,7 @@ pub fn run(self: *App) !void {
 
     self.input_future = try self.io.concurrent(readInput, .{self});
     self.resize_future = try self.io.concurrent(readResize, .{self});
-
+    try self.armWake();
     try self.runLoop();
 }
 
@@ -5462,7 +5462,6 @@ test "a closed input keeps the session, its draft, and raw scrollback for a resu
     var rig: Rig = undefined;
     try rig.init(&.{
         .keys = &.{.{ "openai", "sk-openai" }},
-        .model = "gpt-5.6-sol",
         .history = "Shell history line.\r\n",
         .files = &.{.{ sub_path, saved }},
         .saving = .{ .@"resume" = sub_path },
@@ -5471,9 +5470,20 @@ test "a closed input keeps the session, its draft, and raw scrollback for a resu
     defer rig.deinit();
     try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
     try rig.expectSees(&.{
-        .{ .rows = &.{ "Task.", "done", "Drinky resumed the session." } },
+        .{ .rows = &.{ "Task.", "done" } },
+        .{ .status = "ℹ Drinky resumed the session." },
         .{ .editor = "Draft." },
         .{ .absent = "Shell history line." },
+    });
+    const expiry_ms = try rig.waitWake();
+    try std.testing.expectEqual(5_000, expiry_ms);
+    const painted = rig.device.frameCount();
+    rig.advanceTo(expiry_ms);
+    try rig.device.waitFrame(painted);
+    try rig.expectSees(&.{
+        .{ .absent = "Drinky resumed the session." },
+        .{ .status = "Model: openai/none" },
+        .{ .editor = "Draft." },
     });
     const output = try rig.device.outputBytes(gpa);
     defer gpa.free(output);
@@ -5483,6 +5493,32 @@ test "a closed input keeps the session, its draft, and raw scrollback for a resu
     const path = try reportedArgument(gpa, reports.items[0], 2);
     defer gpa.free(path);
     try std.testing.expect(std.mem.endsWith(u8, path, sub_path));
+}
+
+test "a failed restart warns over the sign-in picker until input and reports a fresh path" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .config = application.testing.config_resume,
+        .saving = .{ .@"resume" = ".drinky/sessions/0123456789abcdef.json" },
+        .resume_owner = test_owner,
+        .window = .{ .columns = 72, .rows = 30 },
+    });
+    defer rig.deinit();
+    const warning = "⚠ Resume failed: the file is missing. Drinky started a new session.";
+    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.expectSees(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .status = warning } });
+    rig.clock.advance(10_000);
+    try rig.device.resize(rig.device.window);
+    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.expectSees(&.{.{ .status = warning }});
+    try rig.keysUntilIdle("\x1b[B");
+    try rig.expectSees(&.{ .{ .absent = "Resume failed" }, .{ .text = "Sign in · ↑/↓" } });
+    var reports = try resumeReports(gpa, &rig);
+    defer releaseReports(gpa, &reports);
+    const path = try reportedArgument(gpa, reports.items[0], 2);
+    defer gpa.free(path);
+    try std.testing.expect(!std.mem.endsWith(u8, path, "0123456789abcdef.json"));
 }
 
 test "a startup draft stays editable and sends only after Enter" {

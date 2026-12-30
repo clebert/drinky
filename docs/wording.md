@@ -1,7 +1,8 @@
 # Documents and wording
 
-- Keep `README.md` concise. Explain the purpose, onboarding, main features and integrations. Ask
-  before documenting a new feature there.
+- Keep `README.md` concise and limited to the stable product. Explain why Drinky exists, onboarding,
+  main features and integrations. It is not a manual. Omit transient interface details, such as
+  notice wording, presentation and timings. Ask before documenting a new feature there.
 - Use `BACKLOG.md` for explicit backlog requests and unfinished work the user requested. Name a
   trigger only when an event must come first.
 - Use `Drinky` in prose and user-facing text. Format the machine name `drinky` as code. Never start

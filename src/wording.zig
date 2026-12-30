@@ -35,6 +35,34 @@ pub fn contextWarning(remaining: u64, buffer: *[80]u8) []const u8 {
     }) catch unreachable;
 }
 
+pub fn notice(
+    gpa: std.mem.Allocator,
+    value: *const application.State.Notice,
+) error{OutOfMemory}!ui.Message {
+    const failure = switch (value.*) {
+        .event => |*report| return event(gpa, report),
+        .resumed => return ui.Message.print(gpa, .information, "Drinky resumed the session.", .{}),
+        .resume_failed => |*failed| failed,
+    };
+    const reason: []const u8, const cause: ?[]const u8 = switch (failure.reason) {
+        .missing => .{ "the file is missing", null },
+        .lock_unavailable => |name| .{ "the lock is unavailable", name },
+        .unreadable => |name| .{ "the file is unreadable", name },
+        .damaged => |name| .{ "the file is damaged", name },
+        .incompatible => .{ "the file is incompatible", null },
+    };
+    const path = try application.support.display(gpa, failure.path);
+    defer gpa.free(path);
+    const warning = "Resume failed: {s}. Drinky started a new session.";
+    if (cause) |name| return ui.Message.print(
+        gpa,
+        .warning,
+        warning ++ " Drinky got error {s} for {s}.",
+        .{ reason, name, path },
+    );
+    return ui.Message.print(gpa, .warning, warning ++ " File: {s}", .{ reason, path });
+}
+
 pub fn event(
     gpa: std.mem.Allocator,
     value: *const application.Record.Event,
@@ -179,7 +207,6 @@ fn classify(value: *const application.Record.Event) Classification {
         .attempt_failed,
         .turn_canceled,
         .session_file,
-        .session_resumed,
         => .{ .file_report = false, .severity = .information },
         .browser_unopened,
         .callback_unexpected,
@@ -228,11 +255,7 @@ fn classify(value: *const application.Record.Event) Classification {
             else
                 .warning,
         },
-        .session_unread,
-        .session_foreign,
-        .session_locked,
-        .session_unsaved,
-        => .{ .file_report = true, .severity = .warning },
+        .session_unsaved => .{ .file_report = true, .severity = .warning },
         .effort_unknown,
         .bash_timeout_ignored,
         .window_pages_ignored,
@@ -478,21 +501,6 @@ fn writeEvent(
             try writeSessionCommand(gpa, writer, path)
         else
             try writer.writeAll("This session has no file."),
-        .session_resumed => try writer.writeAll("Drinky resumed the session."),
-        .session_unread => |unread| try writer.print(
-            "Drinky could not resume the session from {s} because of error {s}.",
-            .{ unread.path, unread.cause },
-        ),
-        .session_foreign => |path| try writer.print(
-            "Drinky could not resume the session from {s} because another version of Drinky " ++
-                "wrote it.",
-            .{path},
-        ),
-        .session_locked => |path| try writer.print(
-            "Drinky could not resume the session from {s} because another instance of Drinky " ++
-                "uses it.",
-            .{path},
-        ),
         .session_unsaved => |unsaved| try writer.print(
             "Drinky could not save the session to {s} because of error {s}.",
             .{ unsaved.path, unsaved.cause },
@@ -1650,6 +1658,41 @@ test "a file report escapes control bytes, and an invalid skill path shows its b
     );
 }
 
+test "resume warnings explain the failure and the new session before the file path" {
+    const cases = [_]struct {
+        failure: @FieldType(application.State.Notice, "resume_failed"),
+        reason: []const u8,
+    }{
+        .{ .failure = .{ .path = "typo.jso", .reason = .missing }, .reason = "missing" },
+        .{
+            .failure = .{ .path = "busy.json", .reason = .{ .lock_unavailable = null } },
+            .reason = "the lock is unavailable",
+        },
+        .{
+            .failure = .{ .path = "private.json", .reason = .{ .unreadable = "AccessDenied" } },
+            .reason = "unreadable",
+        },
+        .{
+            .failure = .{ .path = "broken.json", .reason = .{ .damaged = "ChecksumMismatch" } },
+            .reason = "damaged",
+        },
+        .{
+            .failure = .{ .path = "old.json", .reason = .incompatible },
+            .reason = "incompatible",
+        },
+    };
+    for (&cases) |*case| {
+        const gpa = std.testing.allocator;
+        const message = try notice(gpa, &.{ .resume_failed = case.failure });
+        defer message.deinit(gpa);
+        try std.testing.expectEqual(ui.Message.Severity.warning, message.severity);
+        const path = std.mem.find(u8, message.content, case.failure.path).?;
+        const summary = message.content[0..path];
+        try std.testing.expect(std.mem.find(u8, summary, case.reason) != null);
+        try std.testing.expect(std.mem.find(u8, summary, "Drinky started a new session.") != null);
+    }
+}
+
 test "an event text releases every partial allocation" {
     try std.testing.checkAllAllocationFailures(core.testing.no_resize_allocator, checkEvent, .{});
 }
@@ -1664,4 +1707,10 @@ fn checkEvent(gpa: std.mem.Allocator) !void {
     const session = try event(gpa, &.{ .session_file = "/tmp/a b.json" });
     defer session.deinit(gpa);
     try std.testing.expectEqual(ui.Message.Severity.information, session.severity);
+    const failed = try notice(gpa, &.{ .resume_failed = .{
+        .path = "a\x1b.json",
+        .reason = .{ .unreadable = "AccessDenied" },
+    } });
+    defer failed.deinit(gpa);
+    try std.testing.expect(std.mem.endsWith(u8, failed.content, "AccessDenied for a\\x1b.json."));
 }

@@ -124,6 +124,9 @@ loss of the terminal keeps the file. A new interactive session or a standalone r
 session files older than 7 days at startup. The `session.retention_days` config key sets that number
 of days.
 
+When a session has a file, `/session` shows the command `drinky --resume <file>`. If Drinky cannot
+resume, it starts a new session without creating or replacing the requested file.
+
 ## Sandbox and security
 
 On macOS, a sandbox lets the tools write only to the project, the temporary and cache directories,

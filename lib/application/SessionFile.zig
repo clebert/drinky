@@ -48,11 +48,6 @@ pub const Content = struct {
     pub const Offer = union(enum) { retry: []const u8, removal };
 };
 
-const format_without_agent_context: u64 = 4291891260485325583;
-const format_without_mistral: u64 = 12454414431020231092;
-const format_without_context_notes: u64 = 2863142956749780022;
-const format_before_handoff_rename: u64 = 15352198524711318779;
-const format_without_cyber_policy: u64 = 6787702964016103874;
 const format: u64 = fingerprint: {
     @setEvalBranchQuota(200_000);
     var text: []const u8 = shape(Header) ++ shape(Content) ++ shape(core.Tool.Condition) ++
@@ -61,10 +56,16 @@ const format: u64 = fingerprint: {
     break :fingerprint std.hash.Wyhash.hash(0, text);
 };
 
-pub const Loaded = union(enum) {
+pub const Failure = union(enum) {
     missing,
-    foreign,
+    lock_unavailable: ?[]const u8,
     unreadable: []const u8,
+    damaged: []const u8,
+    incompatible,
+};
+
+pub const Loaded = union(enum) {
+    failure: Failure,
     content: std.json.Parsed(Content),
 };
 
@@ -163,12 +164,15 @@ fn openLock(dir: std.Io.Dir, io: std.Io, path: []const u8) std.Io.Dir.StatFileEr
     }) catch |err| existing: {
         if (err != error.PathAlreadyExists) return err;
         created = false;
-        break :existing try dir.openFile(io, path, .{
+        break :existing dir.openFile(io, path, .{
             .mode = .read_write,
             .follow_symlinks = false,
             .lock = .exclusive,
             .lock_nonblocking = true,
-        });
+        }) catch |open_error| switch (open_error) {
+            error.FileNotFound => return error.WouldBlock,
+            else => return open_error,
+        };
     };
     errdefer file.close(io);
     if (!try sameFile(dir, io, path, file)) return error.WouldBlock;
@@ -210,9 +214,9 @@ pub fn load(self: *const SessionFile, gpa: std.mem.Allocator, io: std.Io) error{
 }!Loaded {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, self.path, gpa, .unlimited) catch |err|
         switch (err) {
-            error.FileNotFound => return .missing,
+            error.FileNotFound => return .{ .failure = .missing },
             error.OutOfMemory, error.Canceled => |known| return known,
-            else => |cause| return .{ .unreadable = @errorName(cause) },
+            else => |cause| return .{ .failure = .{ .unreadable = @errorName(cause) } },
         };
     defer gpa.free(bytes);
     return decode(gpa, bytes);
@@ -275,27 +279,18 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Load
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |cause| return .{ .unreadable = @errorName(cause) },
+        else => |cause| return .{ .failure = .{ .damaged = @errorName(cause) } },
     };
     defer header.deinit();
-    switch (header.value.format) {
-        format,
-        format_without_cyber_policy,
-        format_before_handoff_rename,
-        format_without_context_notes,
-        format_without_mistral,
-        format_without_agent_context,
-        => {},
-        else => return .foreign,
-    }
+    if (header.value.format != format) return .{ .failure = .incompatible };
     const body = bytes[@min(header_end + 1, bytes.len)..];
     if (header.value.checksum != checksumOf(body))
-        return .{ .unreadable = @errorName(error.ChecksumMismatch) };
+        return .{ .failure = .{ .damaged = @errorName(error.ChecksumMismatch) } };
     const parsed = std.json.parseFromSlice(Content, gpa, body, .{
         .allocate = .alloc_always,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |cause| return .{ .unreadable = @errorName(cause) },
+        else => |cause| return .{ .failure = .{ .damaged = @errorName(cause) } },
     };
     return .{ .content = parsed };
 }
@@ -438,7 +433,7 @@ test "a session file keeps its content through a write and a load" {
     try std.testing.expect(std.mem.startsWith(u8, file.path, tree.root));
 
     var loaded = try file.load(gpa, io);
-    try std.testing.expect(loaded == .missing);
+    try std.testing.expect(loaded.failure == .missing);
 
     const arguments = "{\"prompt\":\"Review.\"}";
     const agent: core.Tool.Agent = .{
@@ -490,6 +485,11 @@ test "a session file keeps its content through a write and a load" {
     };
     const bytes = try encode(gpa, &content);
     defer gpa.free(bytes);
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkDecode,
+        .{bytes},
+    );
     try file.write(io, bytes);
     loaded = try file.load(gpa, io);
     defer loaded.content.deinit();
@@ -506,66 +506,10 @@ test "a session file keeps its content through a write and a load" {
     try std.testing.expectEqual(@as(std.posix.mode_t, file_mode), mode);
 }
 
-test "earlier session formats keep the subagent model and effort and the server account" {
-    const gpa = std.testing.allocator;
-    const body =
-        \\{"awake_ms":0,"durable":{"items":[],"cache_key":"key","prompts":[],
-        \\"turn_count":0,"measured":null},"records":[{"id":1,"survives_discard":false,
-        \\"work":null,"source":{"tool_result":{"name":"subagent","description":{"subject":null},
-        \\"output":{"content":"Done.","conditions":[],"measures":{}},"started_ms":0,
-        \\"arguments":"{}","agent":{"model":"a/m","effort":"low"}}}},
-        \\{"id":2,"survives_discard":false,"work":null,"source":{"event":{"account_active":11}}}],
-        \\"turns":[],"account":null,"model":null,"effort":"high","context_tokens":null,
-        \\"offer":null,"waiting":[],"draft":"","verbose":true,"raw":false}
-    ;
-    const versions = [_]u64{
-        4291891260485325583,
-        12454414431020231092,
-        2863142956749780022,
-        6787702964016103874,
-    };
-    for (versions) |version| {
-        const bytes = try gpa.print("{{\"format\":{d},\"checksum\":{d}}}\n{s}", .{
-            version, checksumOf(body), body,
-        });
-        defer gpa.free(bytes);
-        const loaded = try decode(gpa, bytes);
-        try std.testing.expectEqual(.content, std.meta.activeTag(loaded));
-        defer loaded.content.deinit();
-        const records = loaded.content.value.records;
-        const agent = records[0].source.tool_result.agent.?;
-        try std.testing.expectEqualStrings("a/m", agent.model);
-        try std.testing.expectEqual(.low, agent.effort);
-        try std.testing.expect(agent.context == null);
-        const account = records[1].source.event.account_active;
-        try std.testing.expectEqualStrings("server", accounts.Account.table[account].id);
-    }
-}
-
-test "a session saved with the previous name keeps its handoff note" {
-    try std.testing.checkAllAllocationFailures(
-        core.testing.no_resize_allocator,
-        checkPreviousHandoff,
-        .{},
-    );
-}
-
-fn checkPreviousHandoff(gpa: std.mem.Allocator) !void {
-    const body =
-        \\{"awake_ms":0,"durable":{"items":[],"cache_key":"key","prompts":[],
-        \\"turn_count":0,"measured":null},"records":[{"id":1,"survives_discard":false,
-        \\"work":null,"source":{"user_note":{"context":{"handover":{}}}}}],
-        \\"turns":[],"account":null,"model":null,"effort":"high","context_tokens":null,
-        \\"offer":null,"waiting":[],"draft":"","verbose":true,"raw":false}
-    ;
-    const bytes = try gpa.print("{{\"format\":15352198524711318779,\"checksum\":{d}}}\n{s}", .{
-        checksumOf(body), body,
-    });
-    defer gpa.free(bytes);
+fn checkDecode(gpa: std.mem.Allocator, bytes: []const u8) !void {
     const loaded = try decode(gpa, bytes);
-    try std.testing.expectEqual(.content, std.meta.activeTag(loaded));
-    defer loaded.content.deinit();
-    try std.testing.expect(loaded.content.value.records[0].source.user_note.context == .handoff);
+    try std.testing.expect(loaded == .content);
+    loaded.content.deinit();
 }
 
 test "a run id cannot select a path or replace another session" {
@@ -718,19 +662,19 @@ test "a second claim of a session file finds the lock of the first" {
     try std.testing.expect(try claim(gpa, io, first.path) == null);
 }
 
-test "a file of another format or with broken JSON loads as foreign or unreadable" {
+test "a session file of another format is incompatible and invalid JSON means damage" {
     const gpa = std.testing.allocator;
     const foreign = try decode(gpa, "{\"format\":1,\"durable\":{}}");
-    try std.testing.expect(foreign == .foreign);
+    try std.testing.expect(foreign.failure == .incompatible);
     const broken = try decode(gpa, "{\"format\":");
-    try std.testing.expect(broken == .unreadable);
+    try std.testing.expect(broken.failure == .damaged);
     var bytes: [128]u8 = undefined;
     const partial = try decode(gpa, try std.fmt.bufPrint(
         &bytes,
         "{{\"format\":{d},\"checksum\":{d}}}\n{{}}",
         .{ format, checksumOf("{}") },
     ));
-    try std.testing.expectEqualStrings("MissingField", partial.unreadable);
+    try std.testing.expectEqualStrings("MissingField", partial.failure.damaged);
 }
 
 test "a sweep deletes the unlocked session files older than the retention" {

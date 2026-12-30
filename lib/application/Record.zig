@@ -111,10 +111,6 @@ pub const Event = union(enum) {
     sandbox_report: SandboxReport,
     reports_omitted: Subject,
     session_file: ?[]const u8,
-    session_resumed,
-    session_unread: PathCause,
-    session_foreign: []const u8,
-    session_locked: []const u8,
     session_unsaved: PathCause,
 
     pub const ModelChoice = struct { account: usize, model: []const u8 };

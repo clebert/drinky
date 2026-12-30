@@ -2,15 +2,30 @@ const std = @import("std");
 const accounts = @import("accounts");
 const Choice = @import("Choice.zig");
 const Record = @import("Record.zig");
+const SessionFile = @import("SessionFile.zig");
 
 const State = @This();
 
 work: Work = .idle,
 offer: Offer = .none,
-notice: ?Record.Event = null,
+notice: ?Notice = null,
 notice_id: u64 = 0,
 choice: Choice,
 branch: ?[]const u8 = null,
+
+pub const Notice = union(enum) {
+    event: Record.Event,
+    resumed,
+    resume_failed: struct { path: []const u8, reason: SessionFile.Failure },
+
+    pub fn dupe(self: *const Notice, gpa: std.mem.Allocator) error{OutOfMemory}!Notice {
+        return Record.dupeData(gpa, self.*);
+    }
+
+    pub fn deinit(self: *const Notice, gpa: std.mem.Allocator) void {
+        Record.freeData(gpa, self);
+    }
+};
 
 pub const Work = union(enum) {
     idle,

@@ -243,8 +243,10 @@ const session_files = std.fmt.comptimePrint(
     \\- An instance locks its file through a lock file with the suffix `.lock`. When it closes the
     \\  session, it removes only its own lock file. An interactive session uses a new random name
     \\  for the temporary file at each save. A run uses one random name for all its saves.
-    \\- Drinky does not resume a file that another instance uses, a damaged or edited file, or a
-    \\  file of an unsupported format version. It keeps such a file and starts a new session.
+    \\- Drinky keeps the result of a manual or automatic resume out of the transcript.
+    \\  If the file is missing, locked, unreadable, damaged, edited, or incompatible, Drinky
+    \\  starts a new session. It does not create or replace the requested file. If the config
+    \\  calls for a session file, Drinky uses a new path.
     \\- A resume uses the account, the model, and the effort of the session while they are still
     \\  available. It keeps the selected server even without a model. It does not change the saved
     \\  choices.

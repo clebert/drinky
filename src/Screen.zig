@@ -441,7 +441,7 @@ pub fn applyState(self: *Screen, value: *const application.State) !void {
         self.widget.turn.context_paused = value.work.turn.context_paused;
     } else if (self.widget == .turn) self.leaveWidget();
     if (value.notice_id != self.notice_id) {
-        const notice = if (value.notice) |*event| try wording.event(self.gpa, event) else null;
+        const notice = if (value.notice) |*fact| try wording.notice(self.gpa, fact) else null;
         self.notice_id = value.notice_id;
         if (notice) |message| self.setNotice(message) else self.clearNotice();
     }

@@ -45,7 +45,7 @@ turns: Turns,
 working_directory: []const u8,
 home_directory: []const u8,
 branch_head: ?project.Head = null,
-notice: ?Record.Event = null,
+notice: ?State.Notice = null,
 notice_id: u64 = 0,
 revision: u64 = 0,
 surface: Surface,
@@ -682,6 +682,7 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     self.kept.verbose = self.settings.verbose;
     self.kept.raw = self.settings.raw;
     errdefer self.releaseSession();
+    errdefer self.clearNotice();
     errdefer self.dropOffer();
     if (options.startup == .session) try self.openSessionFile(options.saving);
     try self.session.start();
@@ -813,7 +814,7 @@ fn branch(self: *const Controller) ?[]const u8 {
 fn reportStart(self: *Controller) !void {
     try self.reportLoad();
     if (self.choice.account == null) {
-        try self.setNotice(&.no_account);
+        if (self.notice == null) try self.setEventNotice(&.no_account);
         self.emit(&.{ .no_account = self.unloadedAccount() });
     }
 }
@@ -1217,7 +1218,7 @@ fn selectAccount(self: *Controller, target: *const accounts.Registry.Target) !vo
     if (account >= query.account_count) return self.refuse(.unknown_target);
     if (self.choice.isActive(account) and
         (target.server == null or sameServer(&target.server, &self.choice.server)))
-        return self.setNotice(&.{ .account_active = account });
+        return self.setEventNotice(&.{ .account_active = account });
     try self.account_registry.reloadRegistration(account);
     if (self.account_registry.isAuthenticated(account)) {
         self.adoptSignIn(target);
@@ -1260,7 +1261,7 @@ fn signOut(self: *Controller, target: *const Command.Target) !void {
         self.clients.close();
     const maybe_removal = self.account_registry.startLogout(&resolved) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        try self.setNotice(&.{ .sign_out_failed = .{ .local = @errorName(err) } });
+        try self.setEventNotice(&.{ .sign_out_failed = .{ .local = @errorName(err) } });
         return self.sync();
     };
     if (maybe_removal) |removal| return self.signedOut(&resolved, .{ .removed = removal }, null);
@@ -1327,7 +1328,7 @@ fn selectModel(self: *Controller, choice: *const Command.ModelChoice) !void {
         return self.refuse(.unknown_target);
     if (self.choice.model) |*active| {
         if (self.choice.isActive(choice.account) and active.eql(&model))
-            return self.setNotice(&.{ .model_active = .{
+            return self.setEventNotice(&.{ .model_active = .{
                 .account = choice.account,
                 .model = active.name(),
             } });
@@ -1340,7 +1341,7 @@ fn selectModel(self: *Controller, choice: *const Command.ModelChoice) !void {
 
 fn setEffort(self: *Controller, level: core.Provider.Effort) !void {
     if (self.refuseBusy()) return;
-    if (self.choice.effort == level) return self.setNotice(&.{ .effort_active = level });
+    if (self.choice.effort == level) return self.setEventNotice(&.{ .effort_active = level });
     self.choice.effort = level;
     self.resumed_choice = false;
     try self.recordEvent(&.{ .effort_changed = level });
@@ -1625,7 +1626,9 @@ fn applyAccountsEvent(self: *Controller, event: *const accounts.Registry.Event) 
     switch (event.*) {
         .refused => unreachable,
         .authorization => |*authorization| try self.recordAuthorization(authorization),
-        .browser_launch_failed => |account| try self.setNotice(&.{ .browser_unopened = account }),
+        .browser_launch_failed => |account| try self.setEventNotice(&.{
+            .browser_unopened = account,
+        }),
         .paste_replayed => {
             self.paste_pending = false;
             self.emit(&.paste_replayed);
@@ -1664,20 +1667,20 @@ fn recordAuthorization(
 fn reportPasteRefusal(self: *Controller, refusal: accounts.Registry.Event.Paste) !void {
     const account = (self.activeSignIn() orelse return).account;
     switch (refusal) {
-        .not_waiting => try self.setNotice(&.{ .callback_unexpected = account }),
-        .not_a_redirect => try self.setNotice(&.{ .callback_invalid = account }),
+        .not_waiting => try self.setEventNotice(&.{ .callback_unexpected = account }),
+        .not_a_redirect => try self.setEventNotice(&.{ .callback_invalid = account }),
         .replay_failed => |err| {
             switch (err) {
                 error.ConnectionRefused => {
                     self.emit(&.paste_replayed);
-                    return self.setNotice(&.{ .callback_received = account });
+                    return self.setEventNotice(&.{ .callback_received = account });
                 },
                 inline else => |cause| comptime core.error_set.requireMember(
                     accounts.oauth.login.NetworkError,
                     cause,
                 ),
             }
-            try self.setNotice(&.{ .callback_unreplayed = .{
+            try self.setEventNotice(&.{ .callback_unreplayed = .{
                 .account = account,
                 .cause = @errorName(err),
             } });
@@ -1708,7 +1711,7 @@ fn finishLogin(self: *Controller, ended: *const accounts.Registry.Event.LoginEnd
         };
         if (sign_in.record_index) |index| {
             try self.surface.replaceEvent(index, &failure);
-        } else try self.setNotice(&failure);
+        } else try self.setEventNotice(&failure);
         return self.emit(&.{ .sign_in_ended = .{
             .operation = sign_in.id,
             .account = account,
@@ -1801,7 +1804,7 @@ fn finishCheck(self: *Controller, ended: *const accounts.Registry.Event.KeyEnd) 
                 .cause = @errorName(err),
             } },
         };
-        try self.setNotice(&failure);
+        try self.setEventNotice(&failure);
         return self.emit(&.{ .sign_in_ended = .{
             .operation = sign_in.id,
             .account = account,
@@ -1903,8 +1906,12 @@ fn signedOut(
     }
 }
 
-fn setNotice(self: *Controller, event: *const Record.Event) !void {
-    const owned = try event.dupe(self.gpa);
+fn setEventNotice(self: *Controller, event: *const Record.Event) !void {
+    try self.setNotice(&.{ .event = event.* });
+}
+
+fn setNotice(self: *Controller, notice: *const State.Notice) !void {
+    const owned = try notice.dupe(self.gpa);
     if (self.notice) |*previous| previous.deinit(self.gpa);
     self.notice = owned;
     self.notice_id +%= 1;
@@ -2181,58 +2188,39 @@ fn newSessionFile(self: *Controller, run_id: ?[]const u8) !SessionFile {
 fn resumeSessionFile(self: *Controller, path: []const u8) !void {
     const absolute = try std.Io.Dir.path.resolve(self.gpa, &.{ self.working_directory, path });
     defer self.gpa.free(absolute);
-    const claimed = SessionFile.claim(self.gpa, self.io, absolute) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => |cause| {
-            try self.recordEvent(&.{ .session_unread = .{
-                .path = absolute,
-                .cause = @errorName(cause),
-            } });
-            return self.createSessionFile(null);
-        },
-    };
-    var file = claimed orelse {
-        try self.recordEvent(&.{ .session_locked = absolute });
+    if (try self.restoreFrom(absolute)) |reason| {
+        try self.setNotice(&.{ .resume_failed = .{ .path = path, .reason = reason } });
         return self.createSessionFile(null);
-    };
-    const rejection = (self.restoreFrom(&file, absolute) catch |err| {
-        file.close(self.io, .release);
-        return err;
-    }) orelse {
-        self.session_file = file;
-        self.resume_file = true;
-        if (self.resumed) try self.recordEvent(&.session_resumed);
-        return;
-    };
-    file.close(self.io, .release);
-    try self.recordEvent(&rejection);
-    try self.createSessionFile(null);
+    }
+    self.resume_file = true;
+    self.resumed = true;
+    try self.setNotice(&.resumed);
 }
 
 fn restoreFrom(
     self: *Controller,
-    file: *const SessionFile,
     path: []const u8,
-) error{ OutOfMemory, Canceled }!?Record.Event {
+) error{ OutOfMemory, Canceled }!?SessionFile.Failure {
+    const claimed = SessionFile.claim(self.gpa, self.io, path) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |known| return known,
+        error.FileNotFound => return .missing,
+        else => |cause| return .{ .lock_unavailable = @errorName(cause) },
+    };
+    var file = claimed orelse return .{ .lock_unavailable = null };
+    defer if (self.session_file == null) file.close(self.io, .release);
     var loaded = try file.load(self.gpa, self.io);
     switch (loaded) {
-        .missing => return null,
-        .foreign => return .{ .session_foreign = path },
-        .unreadable => |cause| return .{ .session_unread = .{ .path = path, .cause = cause } },
+        .failure => |reason| return reason,
         .content => |*parsed| {
             defer parsed.deinit();
             self.restoreSession(&parsed.value) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidSession => return .{ .session_unread = .{
-                    .path = path,
-                    .cause = @errorName(err),
-                } },
+                error.InvalidSession => return .{ .damaged = @errorName(err) },
             };
-            self.resumed = true;
-            return null;
         },
     }
+    self.session_file = file;
+    return null;
 }
 
 fn restoreSession(
@@ -3392,7 +3380,7 @@ test "only a successful sign-out of the unloaded server removes it from the sess
             try std.testing.expectEqualStrings("a", saved.server.?);
             try std.testing.expectEqualStrings("a/m", saved.model.?);
             if (logout == .failed) {
-                try std.testing.expect(after.state.notice.? == .sign_out_failed);
+                try std.testing.expect(after.state.notice.?.event == .sign_out_failed);
             } else {
                 const signed_out = testing.eventOf(after.records, .signed_out).?;
                 try std.testing.expect(signed_out.next == .unchanged);
@@ -4042,7 +4030,7 @@ test "unchanged selections give notices, not records, and a completed turn leave
         try std.testing.expect(rig.send(&case.command).accepted());
         const current = try rig.snapshot();
         defer current.deinit(std.testing.allocator);
-        try std.testing.expectEqualDeep(@as(?Record.Event, case.notice), current.state.notice);
+        try std.testing.expectEqualDeep(case.notice, current.state.notice.?.event);
         try std.testing.expectEqual(@as(usize, 0), current.records.len);
     }
 
@@ -4197,7 +4185,7 @@ test "a retained run saves a tool result before the next reply and resumes as a 
     try std.testing.expectEqual(.max, resumed.state.choice.effort);
     try std.testing.expectEqualStrings("done", resumed.records[2].content.model.items);
     try std.testing.expectEqual(@as(?u64, 12), resumed.statistics.context_tokens);
-    try std.testing.expect(testing.eventOf(resumed.records, .session_resumed) != null);
+    try std.testing.expect(resumed.state.notice.? == .resumed);
 }
 
 test "only an isolated run skips discovery and omits paths but keeps the date and user text" {
@@ -4918,7 +4906,7 @@ test "a callback refusal keeps the sign-in" {
         try std.testing.expect(event != .paste_replayed);
         if (event != .state) continue;
         const notice = event.state.notice orelse continue;
-        if (notice != .callback_invalid) continue;
+        if (notice != .event or notice.event != .callback_invalid) continue;
         try std.testing.expectEqual(.sign_in, std.meta.activeTag(event.state.work));
         break;
     } else return error.TestExpectedRefusal;
@@ -5047,10 +5035,11 @@ test "document facts name the fixed system block that the selected account sends
     );
 }
 
-test "session initialization releases every partial allocation with a blocked server choice" {
+test "a failed resume with a blocked server choice releases every partial allocation" {
     var tree: testing.Tree = try .init();
     defer tree.deinit();
     try tree.write(".git", "");
+    try tree.write(".drinky/broken.json", "{");
     try tree.write(".drinky/config.json",
         \\{"servers":{"a":{"base_url":"http://a/v1"}}}
     );
@@ -5074,6 +5063,7 @@ fn checkSessionInitialization(gpa: std.mem.Allocator, directory: []const u8) !vo
     var listener: InitializationListener = .{ .gpa = gpa };
     const controller = try create(gpa, std.testing.io, &.{
         .directories = .{ .working_directory = directory, .home = directory },
+        .saving = .{ .@"resume" = ".drinky/broken.json" },
         .environment = &environment,
         .frontend = .{
             .instructions = "Use the client.",
@@ -5381,7 +5371,7 @@ test "selecting the active login account keeps the resumed model for a retry" {
     const resumed = try rig.snapshot();
     defer resumed.deinit(gpa);
     try std.testing.expect(resumed.resumed);
-    try std.testing.expectEqual(account, resumed.state.notice.?.account_active);
+    try std.testing.expectEqual(account, resumed.state.notice.?.event.account_active);
     try std.testing.expect(resumed.state.choice.usesModel(account, "gpt-one"));
     try std.testing.expect(rig.send(&.retry).accepted());
     try rig.expectTurn(.stopped);
@@ -5792,7 +5782,7 @@ test "a failed key check keeps the account signed out and names the rejection or
         try std.testing.expect(!ended.sign_in_ended.signed_in);
         const failed = try rig.snapshot();
         defer failed.deinit(std.testing.allocator);
-        try std.testing.expectEqualDeep(notice, failed.state.notice.?);
+        try std.testing.expectEqualDeep(notice, failed.state.notice.?.event);
         try std.testing.expect(!rig.controller.listAccounts()[key].authenticated);
     }
     try std.testing.expect(stall.canceled);
@@ -6134,7 +6124,7 @@ test "a late second 401 cannot remove the grant of a concurrent refresh" {
     try expectRequest(&rig, 2, "authorization: Bearer e30.");
 }
 
-test "a resume restores the conversation, the transcript, the choice, and the interface state" {
+test "repeated resumes keep the transcript, conversation, choice, and interface state" {
     const gpa = std.testing.allocator;
     var rig: testing.Rig = undefined;
     try rig.init(&.{
@@ -6165,20 +6155,25 @@ test "a resume restores the conversation, the transcript, the choice, and the in
     );
     defer gpa.free(state_before);
 
-    try rig.restart(.{ .@"resume" = path });
-    try std.testing.expectEqualStrings(path, rig.controller.sessionFile().?);
-    const resumed = try rig.snapshot();
-    defer resumed.deinit(gpa);
-    try std.testing.expect(resumed.resumed);
-    try testing.expectUsers(resumed.records, &.{"Fix the test."});
-    try std.testing.expect(testing.eventOf(resumed.records, .session_resumed) != null);
-    const report = testing.eventOf(resumed.records, .session_file).?;
-    try std.testing.expectEqualStrings(path, report.?);
-    try std.testing.expectEqualStrings("Next step.", resumed.draft);
-    try std.testing.expect(resumed.settings.verbose);
-    try std.testing.expect(resumed.settings.raw);
-    try std.testing.expectEqual(@as(?u64, 12), resumed.statistics.context_tokens);
-    try std.testing.expectEqual(.high, resumed.state.choice.effort);
+    const before = try rig.snapshot();
+    defer before.deinit(gpa);
+    for (0..2) |_| {
+        try rig.restart(.{ .@"resume" = path });
+        try std.testing.expectEqualStrings(path, rig.controller.sessionFile().?);
+        const resumed = try rig.snapshot();
+        defer resumed.deinit(gpa);
+        try std.testing.expect(resumed.resumed);
+        try std.testing.expectEqualDeep(before.records, resumed.records);
+        try std.testing.expect(resumed.state.notice.? == .resumed);
+        try testing.expectUsers(resumed.records, &.{"Fix the test."});
+        const report = testing.eventOf(resumed.records, .session_file).?;
+        try std.testing.expectEqualStrings(path, report.?);
+        try std.testing.expectEqualStrings("Next step.", resumed.draft);
+        try std.testing.expect(resumed.settings.verbose);
+        try std.testing.expect(resumed.settings.raw);
+        try std.testing.expectEqual(@as(?u64, 12), resumed.statistics.context_tokens);
+        try std.testing.expectEqual(.high, resumed.state.choice.effort);
+    }
 
     _ = rig.send(&.{ .send_message = "Check it." });
     try rig.expectTurn(.stopped);
@@ -6764,52 +6759,173 @@ fn expectInterruptedCall(name: []const u8, mutating: bool) !void {
     try std.testing.expectEqual(mutating, rig.controller.listTurns()[0].drops_mutating_turn);
 }
 
-test "a resume of a missing session leaves an adjacent temporary file intact" {
-    var rig: testing.Rig = undefined;
-    try rig.init(&.{
-        .files = &.{.{ "example.json.tmp", "only copy" }},
-        .saving = .{ .@"resume" = "example.json" },
-    });
-    defer rig.deinit();
-    const dir = rig.tree.tmp.dir;
-    try dir.access(std.testing.io, "example.json.tmp", .{});
-    try std.testing.expect(rig.send(&.end_session).accepted());
-    var buffer: [32]u8 = undefined;
-    const text = try dir.readFile(std.testing.io, "example.json.tmp", &buffer);
-    try std.testing.expectEqualStrings("only copy", text);
+test "a missing resume path never receives a draft or replaces a neighboring file" {
+    const io = std.testing.io;
+    const cases = [_]struct { config: []const u8, save: bool, report: bool }{
+        .{ .config = "{}", .save = false, .report = false },
+        .{ .config = testing.config_retain, .save = true, .report = false },
+        .{ .config = testing.config_resume, .save = true, .report = true },
+    };
+    for (cases) |case| {
+        var rig: testing.Rig = undefined;
+        try rig.init(&.{
+            .config = case.config,
+            .files = &.{ .{ "example.json", "original" }, .{ "example.jso.tmp", "only copy" } },
+            .saving = .{ .@"resume" = "example.jso" },
+        });
+        defer rig.deinit();
+        const dir = rig.tree.tmp.dir;
+        try std.testing.expectEqual(case.save, rig.controller.sessionFile() != null);
+        try std.testing.expectEqual(case.report, rig.controller.resumeFile() != null);
+        const started = try rig.snapshot();
+        defer started.deinit(std.testing.allocator);
+        try std.testing.expect(!started.resumed);
+        try std.testing.expectEqual(0, started.records.len);
+        const failure = started.state.notice.?.resume_failed;
+        try std.testing.expect(failure.reason == .missing);
+        try std.testing.expectEqualStrings("example.jso", failure.path);
+        try std.testing.expect(rig.send(&.{ .keep_interface = .{
+            .draft = "New draft.",
+            .verbose = false,
+            .raw = false,
+        } }).accepted());
+        if (rig.controller.sessionFile()) |path| {
+            const root = try rig.tree.path(".drinky/sessions/");
+            try std.testing.expect(std.mem.startsWith(u8, path, root));
+            try std.Io.Dir.cwd().access(io, path, .{});
+        }
+        try std.testing.expectError(error.FileNotFound, dir.access(io, "example.jso", .{}));
+        try std.testing.expectError(error.FileNotFound, dir.access(io, "example.jso.lock", .{}));
+        try std.testing.expect(rig.send(&.end_session).accepted());
+        var buffer: [32]u8 = undefined;
+        const original = try dir.readFile(io, "example.json", &buffer);
+        try std.testing.expectEqualStrings("original", original);
+        const text = try dir.readFile(io, "example.jso.tmp", &buffer);
+        try std.testing.expectEqualStrings("only copy", text);
+    }
 }
 
-test "a resume refuses a locked, foreign, or broken file, keeps it, and starts a new file" {
+test "a failed resume reports the reason, preserves the file, and saves new work separately" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const sub_path = ".drinky/sessions/0123456789abcdef.json";
-    const cases = [_]struct { bytes: []const u8, lock: bool, tag: std.meta.Tag(Record.Event) }{
-        .{ .bytes = "{}", .lock = true, .tag = .session_locked },
-        .{ .bytes = "{\"format\":1}", .lock = false, .tag = .session_foreign },
-        .{ .bytes = "{", .lock = false, .tag = .session_unread },
+    const cases = [_]struct { bytes: []const u8, reason: std.meta.Tag(SessionFile.Failure) }{
+        .{ .bytes = "{}", .reason = .lock_unavailable },
+        .{ .bytes = "private", .reason = .unreadable },
+        .{ .bytes = "{\"format\":1}", .reason = .incompatible },
+        .{ .bytes = "{", .reason = .damaged },
     };
     for (cases) |case| {
         var tree: testing.Tree = try .init();
         defer tree.deinit();
         try tree.write(sub_path, case.bytes);
         const path = try tree.path(sub_path);
-        var held: ?SessionFile = if (case.lock) try SessionFile.claim(gpa, io, path) else null;
+        var held = if (case.reason == .lock_unavailable)
+            try SessionFile.claim(gpa, io, path)
+        else
+            null;
         defer if (held) |*file| file.close(io, .release);
+        var vtable = io.vtable.*;
+        if (case.reason == .unreadable) vtable.dirOpenFile = refuseSessionRead;
         var rig: testing.Rig = undefined;
-        try rig.init(&.{ .config = testing.config_resume, .saving = .{ .@"resume" = path } });
+        try rig.init(&.{
+            .io = .{ .userdata = io.userdata, .vtable = &vtable },
+            .config = testing.config_resume,
+            .saving = .{ .@"resume" = path },
+        });
         defer rig.deinit();
         const started = try rig.snapshot();
         defer started.deinit(gpa);
         try std.testing.expect(!started.resumed);
-        const reported = for (started.records) |*record| {
-            if (record.content == .event and record.content.event == case.tag) break true;
-        } else false;
-        try std.testing.expect(reported);
+        try std.testing.expectEqual(0, started.records.len);
+        const failure = started.state.notice.?.resume_failed;
+        try std.testing.expectEqualStrings(path, failure.path);
+        try std.testing.expectEqual(case.reason, std.meta.activeTag(failure.reason));
+        if (failure.reason == .unreadable)
+            try std.testing.expectEqualStrings("AccessDenied", failure.reason.unreadable);
+        try std.testing.expect(rig.send(&.{ .keep_interface = .{
+            .draft = "New draft.",
+            .verbose = false,
+            .raw = false,
+        } }).accepted());
+        const fresh = rig.controller.resumeFile().?;
+        try std.testing.expect(!std.mem.eql(u8, path, fresh));
+        try std.Io.Dir.cwd().access(io, fresh, .{});
+        try std.testing.expect(rig.send(&.end_session).accepted());
         const kept = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
         defer gpa.free(kept);
         try std.testing.expectEqualStrings(case.bytes, kept);
-        try std.testing.expect(!std.mem.eql(u8, path, rig.controller.sessionFile().?));
     }
+}
+
+fn refuseSessionRead(
+    userdata: ?*anyopaque,
+    dir: std.Io.Dir,
+    path: []const u8,
+    options: std.Io.Dir.OpenFileOptions,
+) std.Io.File.OpenError!std.Io.File {
+    if (std.mem.endsWith(u8, path, "0123456789abcdef.json")) return error.AccessDenied;
+    return std.testing.io.vtable.dirOpenFile(userdata, dir, path, options);
+}
+
+test "a lock that disappears before reopen does not make the session missing" {
+    try expectResumeLockFailure(.vanished);
+}
+
+test "denied lock creation does not make a readable session unreadable" {
+    try expectResumeLockFailure(.denied);
+}
+
+fn expectResumeLockFailure(problem: enum { vanished, denied }) !void {
+    const path = "example.json";
+    const session = .{ path, "original" };
+    var vtable = std.testing.io.vtable.*;
+    switch (problem) {
+        .vanished => vtable.dirOpenFile = removeLockBeforeOpen,
+        .denied => vtable.dirCreateFile = refuseLockCreation,
+    }
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable },
+        .files = switch (problem) {
+            .vanished => &.{ session, .{ path ++ ".lock", "" } },
+            .denied => &.{session},
+        },
+        .saving = .{ .@"resume" = path },
+    });
+    defer rig.deinit();
+    const started = try rig.snapshot();
+    defer started.deinit(std.testing.allocator);
+    const failure = started.state.notice.?.resume_failed;
+    const expected: ?[]const u8 = switch (problem) {
+        .vanished => null,
+        .denied => "AccessDenied",
+    };
+    try std.testing.expectEqualDeep(expected, failure.reason.lock_unavailable);
+    var buffer: [32]u8 = undefined;
+    const original = try rig.tree.tmp.dir.readFile(std.testing.io, path, &buffer);
+    try std.testing.expectEqualStrings("original", original);
+}
+
+fn removeLockBeforeOpen(
+    userdata: ?*anyopaque,
+    dir: std.Io.Dir,
+    path: []const u8,
+    options: std.Io.Dir.OpenFileOptions,
+) std.Io.File.OpenError!std.Io.File {
+    if (std.mem.endsWith(u8, path, "example.json.lock"))
+        dir.deleteFile(std.testing.io, path) catch unreachable;
+    return std.testing.io.vtable.dirOpenFile(userdata, dir, path, options);
+}
+
+fn refuseLockCreation(
+    userdata: ?*anyopaque,
+    dir: std.Io.Dir,
+    path: []const u8,
+    options: std.Io.Dir.CreateFileOptions,
+) std.Io.File.OpenError!std.Io.File {
+    if (std.mem.endsWith(u8, path, "example.json.lock")) return error.AccessDenied;
+    return std.testing.io.vtable.dirCreateFile(userdata, dir, path, options);
 }
 
 test "a failed save warns once until a save succeeds again" {
@@ -7019,8 +7135,8 @@ fn expectInvalidSession(content: *const SessionFile.Content) !void {
     const started = try rig.snapshot();
     defer started.deinit(gpa);
     try std.testing.expect(!started.resumed);
-    const unread = testing.eventOf(started.records, .session_unread).?;
-    try std.testing.expectEqualStrings("InvalidSession", unread.cause);
+    const failure = started.state.notice.?.resume_failed;
+    try std.testing.expectEqualStrings("InvalidSession", failure.reason.damaged);
 }
 
 test "a resume refuses a session file whose bytes changed after the save" {
@@ -7045,8 +7161,11 @@ test "a resume refuses a session file whose bytes changed after the save" {
     const started = try rig.snapshot();
     defer started.deinit(gpa);
     try std.testing.expect(!started.resumed);
-    const unread = testing.eventOf(started.records, .session_unread).?;
-    try std.testing.expectEqualStrings("ChecksumMismatch", unread.cause);
+    const failure = started.state.notice.?.resume_failed;
+    try std.testing.expectEqualStrings("ChecksumMismatch", failure.reason.damaged);
+    const kept = try rig.tree.tmp.dir.readFileAlloc(std.testing.io, sub_path, gpa, .unlimited);
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings(damaged, kept);
 }
 
 test "a ChatGPT turn retries a 401 with the saved user and workspace" {

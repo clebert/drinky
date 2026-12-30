@@ -248,22 +248,7 @@ pub const Setup = struct {
 
 pub const ContextDecision = enum { proceed, handoff };
 
-pub const ContextNote = union(enum) {
-    warning: u64,
-    handoff,
-
-    pub fn jsonParse(
-        gpa: std.mem.Allocator,
-        source: anytype,
-        options: std.json.ParseOptions,
-    ) !ContextNote {
-        const Json = union(enum) { warning: u64, handoff, handover };
-        return switch (try std.json.innerParse(Json, gpa, source, options)) {
-            .warning => |remaining| .{ .warning = remaining },
-            .handoff, .handover => .handoff,
-        };
-    }
-};
+pub const ContextNote = union(enum) { warning: u64, handoff };
 
 pub const Command = union(enum) {
     prompt: []const u8,
