@@ -2103,13 +2103,12 @@ test "a frame sequence keeps the scrollback seamless, the tail on screen, and th
 
 const scenario_rows_max = 5;
 const scenario_pages_max = 3;
+const scenario_steps_max = 16;
 
 const Transcript = struct {
-    blocks: [blocks_max]Block = undefined,
+    blocks: [scenario_steps_max]Block = undefined,
     count: usize = 0,
     id_next: usize = 0,
-
-    const blocks_max = 48;
 
     const Block = struct { id: usize, lines: usize, version: usize };
 
@@ -2143,7 +2142,7 @@ const Transcript = struct {
 
     fn change(self: *Transcript, random: std.Random) ?usize {
         switch (random.intRangeLessThan(u8, 0, 6)) {
-            0, 1 => if (self.count < blocks_max) {
+            0, 1 => {
                 self.blocks[self.count] = .{
                     .id = self.id_next,
                     .lines = random.intRangeAtMost(usize, 1, 3),
@@ -2193,7 +2192,7 @@ fn runScenario(gpa: std.mem.Allocator, seed: u64) !void {
     var pages = random.intRangeAtMost(usize, 1, scenario_pages_max);
     var lines: [scenario_rows_max * scenario_pages_max]Line = undefined;
     var buffers: [lines.len][16]u8 = undefined;
-    for (0..random.intRangeAtMost(usize, 1, 16)) |_| {
+    for (0..random.intRangeAtMost(usize, 1, scenario_steps_max)) |_| {
         const window_before = transcript.rowCount() -| size.rows * pages;
         const length_before = documentLength(&harness.emulator);
         const action = random.intRangeLessThan(u8, 0, 10);
