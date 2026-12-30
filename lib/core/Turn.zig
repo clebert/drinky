@@ -291,19 +291,24 @@ const Staging = struct {
         return &self.entries.items[index].kind.call;
     }
 
+    fn trimTrailingReasoning(entries: []const Entry) []const Entry {
+        var count = entries.len;
+        while (count > 0 and entries[count - 1].kind == .item and
+            entries[count - 1].kind.item == .reasoning) count -= 1;
+        return entries[0..count];
+    }
+
     fn resolve(self: *Staging) error{OutOfMemory}!Kept {
         try self.flushText();
         const entries = self.entries.items;
-        var count = entries.len;
-        for (entries, 0..) |entry, index| {
-            if (entry.kind == .call and entry.kind.call.output == null) {
-                count = index;
-                break;
-            }
-        }
-        while (count > 0 and entries[count - 1].kind == .item and
-            entries[count - 1].kind.item == .reasoning) count -= 1;
-        return .{ .count = count, .blocks = if (count > 0) entries[count - 1].block_end else 0 };
+        const cutoff = for (entries, 0..) |*entry, index| {
+            if (entry.kind == .call and entry.kind.call.output == null) break index;
+        } else entries.len;
+        const kept = trimTrailingReasoning(entries[0..cutoff]);
+        return .{
+            .count = kept.len,
+            .blocks = if (kept.len > 0) kept[kept.len - 1].block_end else 0,
+        };
     }
 
     fn preview(
@@ -312,11 +317,8 @@ const Staging = struct {
         unfinished: *std.ArrayList([]const u8),
     ) error{OutOfMemory}!void {
         const gpa = self.gpa;
-        const entries = self.entries.items;
-        var count = entries.len;
-        while (count > 0 and entries[count - 1].kind == .item and
-            entries[count - 1].kind.item == .reasoning) count -= 1;
-        for (entries[0..count]) |*entry| {
+        const entries = trimTrailingReasoning(self.entries.items);
+        for (entries) |*entry| {
             try items.ensureUnusedCapacity(gpa, 1);
             items.appendAssumeCapacity(switch (entry.kind) {
                 .item => |*item| try item.dupe(gpa),
@@ -324,7 +326,7 @@ const Staging = struct {
                 .text => unreachable,
             });
         }
-        for (entries[0..count]) |*entry| {
+        for (entries) |*entry| {
             const pending = switch (entry.kind) {
                 .call => |*pending| pending,
                 .item, .text => continue,
