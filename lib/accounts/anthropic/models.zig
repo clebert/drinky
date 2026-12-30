@@ -58,10 +58,7 @@ fn request(
 }
 
 fn parse(gpa: std.mem.Allocator, body: []const u8) error{ OutOfMemory, BadModelList }!paging.Page {
-    const envelope = try json.envelope(gpa, body, &.{
-        .field = "data",
-        .entries_max = paging.entries_max,
-    });
+    const envelope = try json.envelope(gpa, body, .{ .field = "data" });
     defer envelope.deinit();
 
     const models = try json.models(gpa, envelope.entries, decode);

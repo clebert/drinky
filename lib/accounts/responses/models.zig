@@ -60,10 +60,7 @@ fn parse(
     body: []const u8,
     source: Source,
 ) error{ OutOfMemory, BadModelList }![]Model {
-    const envelope = try json.envelope(gpa, body, &.{
-        .field = "data",
-        .entries_max = paging.entries_max,
-    });
+    const envelope = try json.envelope(gpa, body, .{ .field = "data" });
     defer envelope.deinit();
 
     const windows = switch (source) {

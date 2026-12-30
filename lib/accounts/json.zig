@@ -1,18 +1,15 @@
 const std = @import("std");
 
+const core = @import("core");
 const providers = @import("providers");
 
 const Model = @import("Model.zig");
+const paging = @import("paging.zig");
 
 const Envelope = struct {
     parsed: std.json.Parsed(std.json.Value),
     object: std.json.ObjectMap,
     entries: []const std.json.Value,
-
-    const Options = struct {
-        field: []const u8,
-        entries_max: usize,
-    };
 
     pub fn deinit(self: *const Envelope) void {
         self.parsed.deinit();
@@ -28,7 +25,7 @@ pub fn positive(comptime T: type, value: ?*const std.json.Value) ?T {
 pub fn envelope(
     gpa: std.mem.Allocator,
     body: []const u8,
-    options: *const Envelope.Options,
+    options: struct { field: []const u8 },
 ) error{ OutOfMemory, BadModelList }!Envelope {
     const parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch |err|
         return switch (err) {
@@ -39,7 +36,7 @@ pub fn envelope(
     const object = providers.json.object(&parsed.value) orelse return error.BadModelList;
     const entries = providers.json.array(object.getPtr(options.field)) orelse
         return error.BadModelList;
-    if (entries.items.len > options.entries_max) return error.BadModelList;
+    if (entries.items.len > paging.entries_max) return error.BadModelList;
     return .{ .parsed = parsed, .object = object.*, .entries = entries.items };
 }
 
@@ -84,24 +81,23 @@ test "a count that states a limit is positive and fits its type, and anything el
 
 test "an envelope bounds its entries and reports every malformed body as a bad model list" {
     const gpa = std.testing.allocator;
+    const entries = core.text.repeat("1,", paging.entries_max - 1) ++ "2";
     for ([_][]const u8{
         "not json",
         "[]",
         "{}",
         "{\"data\":{}}",
-        "{\"data\":[1,2,3]}",
+        "{\"data\":[" ++ entries ++ ",3]}",
     }) |body| {
-        try std.testing.expectError(
-            error.BadModelList,
-            envelope(gpa, body, &.{ .field = "data", .entries_max = 2 }),
-        );
+        try std.testing.expectError(error.BadModelList, envelope(gpa, body, .{ .field = "data" }));
     }
 
-    const at_max = try envelope(gpa, "{\"data\":[1,2],\"has_more\":true}", &.{
-        .field = "data",
-        .entries_max = 2,
-    });
+    const at_max = try envelope(
+        gpa,
+        "{\"data\":[" ++ entries ++ "],\"has_more\":true}",
+        .{ .field = "data" },
+    );
     defer at_max.deinit();
-    try std.testing.expectEqual(@as(usize, 2), at_max.entries.len);
+    try std.testing.expectEqual(@as(usize, paging.entries_max), at_max.entries.len);
     try std.testing.expect(at_max.object.get("has_more").?.bool);
 }

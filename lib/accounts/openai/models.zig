@@ -88,10 +88,7 @@ fn parseSubscription(
     body: []const u8,
     route: RouteTag,
 ) error{ OutOfMemory, BadModelList }![]Model {
-    const envelope = try json.envelope(gpa, body, &.{
-        .field = "models",
-        .entries_max = paging.entries_max,
-    });
+    const envelope = try json.envelope(gpa, body, .{ .field = "models" });
     defer envelope.deinit();
     return json.modelsWithContext(gpa, envelope.entries, RouteTag, route, decodeSubscription);
 }
