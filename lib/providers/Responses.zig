@@ -521,33 +521,25 @@ fn decode(
         return .progress;
     }
     if (std.mem.eql(u8, kind, "response.reasoning_summary_text.delta")) {
-        const delta = json.string(object.getPtr("delta")) orelse return .progress;
-        return self.reasoningDelta(arena, events, .summary, summaryIndex(object), delta);
-    }
-    if (std.mem.eql(u8, kind, "response.reasoning_text.delta")) {
-        const delta = json.string(object.getPtr("delta")) orelse return .progress;
-        return self.reasoningDelta(arena, events, .text, contentIndex(object), delta);
-    }
-    if (std.mem.eql(u8, kind, "response.reasoning_summary_part.added"))
-        return self.reasoningPartAdded(arena, object, events);
-    if (std.mem.eql(u8, kind, "response.output_item.added"))
-        return self.addedItem(arena, object, events);
-    if (std.mem.eql(u8, kind, "response.function_call_arguments.delta") or
+        if (json.string(object.getPtr("delta"))) |delta|
+            try self.reasoningDelta(arena, events, .summary, summaryIndex(object), delta);
+    } else if (std.mem.eql(u8, kind, "response.reasoning_text.delta")) {
+        if (json.string(object.getPtr("delta"))) |delta|
+            try self.reasoningDelta(arena, events, .text, contentIndex(object), delta);
+    } else if (std.mem.eql(u8, kind, "response.reasoning_summary_part.added")) {
+        try self.reasoningPartAdded(arena, object, events);
+    } else if (std.mem.eql(u8, kind, "response.output_item.added")) {
+        try self.addedItem(arena, object, events);
+    } else if (std.mem.eql(u8, kind, "response.function_call_arguments.delta") or
         std.mem.eql(u8, kind, "response.function_call_arguments.done"))
-        return self.callArguments(arena, object, events);
-
-    const maybe_stop_reason: ?core.Provider.Stop.Reason =
-        if (std.mem.eql(u8, kind, "response.completed"))
-            .complete
-        else if (std.mem.eql(u8, kind, "response.incomplete"))
-            .truncated
-        else
-            null;
-    if (maybe_stop_reason) |stop_reason| {
-        try self.terminal(arena, object, stop_reason, events);
-        return .progress;
-    }
-    return if (std.mem.startsWith(u8, kind, "response.")) .progress else .ignored;
+    {
+        try self.callArguments(arena, object, events);
+    } else if (std.mem.eql(u8, kind, "response.completed")) {
+        try self.terminal(arena, object, .complete, events);
+    } else if (std.mem.eql(u8, kind, "response.incomplete")) {
+        try self.terminal(arena, object, .truncated, events);
+    } else if (!std.mem.startsWith(u8, kind, "response.")) return .ignored;
+    return .progress;
 }
 
 fn terminal(
@@ -809,8 +801,8 @@ fn reasoningDelta(
     kind: Part.Kind,
     maybe_index: ?u64,
     delta: []const u8,
-) error{OutOfMemory}!Dialect.Decoded {
-    if (delta.len == 0) return .progress;
+) error{OutOfMemory}!void {
+    if (delta.len == 0) return;
     const index = maybe_index orelse if (self.open_part) |open| open.index else 0;
     const part: Part = .{ .kind = kind, .index = index };
     if (self.open_part == null or !self.open_part.?.eql(part)) {
@@ -818,7 +810,6 @@ fn reasoningDelta(
         try events.append(arena, .reasoning_started);
     }
     try events.append(arena, .{ .reasoning = delta });
-    return .progress;
 }
 
 fn reasoningPartAdded(
@@ -826,12 +817,12 @@ fn reasoningPartAdded(
     arena: std.mem.Allocator,
     object: *const std.json.ObjectMap,
     events: *Dialect.Events,
-) error{OutOfMemory}!Dialect.Decoded {
-    const index = summaryIndex(object) orelse return .progress;
-    const part = json.object(object.getPtr("part")) orelse return .progress;
-    const kind = json.string(part.getPtr("type")) orelse return .progress;
-    if (!std.mem.eql(u8, kind, "summary_text")) return .progress;
-    const text = json.string(part.getPtr("text")) orelse return .progress;
+) error{OutOfMemory}!void {
+    const index = summaryIndex(object) orelse return;
+    const part = json.object(object.getPtr("part")) orelse return;
+    const kind = json.string(part.getPtr("type")) orelse return;
+    if (!std.mem.eql(u8, kind, "summary_text")) return;
+    const text = json.string(part.getPtr("text")) orelse return;
     return self.reasoningDelta(arena, events, .summary, index, text);
 }
 
@@ -852,21 +843,18 @@ fn addedItem(
     arena: std.mem.Allocator,
     object: *const std.json.ObjectMap,
     events: *Dialect.Events,
-) !Dialect.Decoded {
+) !void {
     self.open_part = null;
-    const item = json.object(object.getPtr("item")) orelse return .progress;
-    const kind = json.string(item.getPtr("type")) orelse return .progress;
+    const item = json.object(object.getPtr("item")) orelse return;
+    const kind = json.string(item.getPtr("type")) orelse return;
     if (std.mem.eql(u8, kind, "reasoning")) {
         self.clearReasoning();
-        const id = try self.copyField(item.getPtr("id")) orelse return .progress;
+        const id = try self.copyField(item.getPtr("id")) orelse return;
         self.open_reasoning = .{ .id = id };
-        return .progress;
+        return;
     }
-    if (!std.mem.eql(u8, kind, "function_call")) return .progress;
-    if (!self.acceptsCall(item)) {
-        self.reply.reject(.unsupported);
-        return .progress;
-    }
+    if (!std.mem.eql(u8, kind, "function_call")) return;
+    if (!self.acceptsCall(item)) return self.reply.reject(.unsupported);
 
     {
         var call: OpenCall = .{ .output_index = outputIndex(object) };
@@ -878,15 +866,11 @@ fn addedItem(
         call.call_id = try self.copyField(item.getPtr("call_id"));
         call.name = try self.copyField(item.getPtr("name"));
         if (self.open_calls.items.len != 0) {
-            if (self.open_calls.items[0].progress != .streaming or !call.fullyIdentified()) {
-                self.reply.reject(.uncorrelated);
-                return .progress;
-            }
+            if (self.open_calls.items[0].progress != .streaming or !call.fullyIdentified())
+                return self.reply.reject(.uncorrelated);
             for (self.open_calls.items) |*open| {
-                if (!open.fullyIdentified() or call.sharesIdentity(open)) {
-                    self.reply.reject(.uncorrelated);
-                    return .progress;
-                }
+                if (!open.fullyIdentified() or call.sharesIdentity(open))
+                    return self.reply.reject(.uncorrelated);
             }
             call.progress = .queued;
         }
@@ -894,11 +878,10 @@ fn addedItem(
         appended = true;
     }
     if (self.open_calls.items.len == 1) {
-        const name = self.open_calls.items[0].name orelse return .progress;
+        const name = self.open_calls.items[0].name orelse return;
         if (self.open_reasoning) |*open| open.successor_open = true;
         try events.append(arena, .{ .tool_call_started = name });
     }
-    return .progress;
 }
 
 fn copyField(self: *Responses, value: ?*const std.json.Value) !?[]const u8 {
@@ -912,29 +895,25 @@ fn callArguments(
     arena: std.mem.Allocator,
     object: *const std.json.ObjectMap,
     events: *Dialect.Events,
-) error{OutOfMemory}!Dialect.Decoded {
+) error{OutOfMemory}!void {
     const calls = self.open_calls.items;
-    if (calls.len == 0) return .progress;
+    if (calls.len == 0) return;
     const id = json.string(object.getPtr("item_id"));
     const index = outputIndex(object);
     const call = for (calls) |*open| {
         if (open.conflicts(id, index)) continue;
         if (id != null and open.item_id != null) break open;
         if (index != null and open.output_index != null) break open;
-        if (calls.len == 1) return .progress;
-    } else {
-        self.reply.reject(.uncorrelated);
-        return .progress;
-    };
-    if (call.name == null) return .progress;
+        if (calls.len == 1) return;
+    } else return self.reply.reject(.uncorrelated);
+    if (call.name == null) return;
     switch (call.progress) {
-        .queued => return .progress,
+        .queued => return,
         .idle, .streaming => {},
     }
-    const delta = json.string(object.getPtr("delta")) orelse return .progress;
+    const delta = json.string(object.getPtr("delta")) orelse return;
     if (call.progress == .idle) call.progress = .streaming;
     try events.append(arena, .{ .tool_call_arguments = delta });
-    return .progress;
 }
 
 fn streamedFailure(
