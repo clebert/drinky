@@ -92,10 +92,10 @@ pub fn policy(
     var files: std.ArrayList([]const u8) = .empty;
     var protected: std.ArrayList([]const u8) = .empty;
     const located: accounts.json_store.Directories = .{ .working_directory = cwd, .home = home };
-    for (std.enums.values(accounts.json_store.Name)) |name| switch (toolAccess(name)) {
-        .unlisted => {},
-        .plain => try files.append(arena, try storePath(arena, io, &located, name)),
-        .locked => {
+    for (std.enums.values(accounts.json_store.Name)) |name| switch (name) {
+        .metadata, .state => {},
+        .config => try files.append(arena, try storePath(arena, io, &located, name)),
+        .auth, .models => {
             const path = try storePath(arena, io, &located, name);
             try files.append(arena, path);
             try files.append(arena, try accounts.json_store.lockPath(arena, path));
@@ -107,7 +107,7 @@ pub fn policy(
                 }));
             };
         },
-        .protected => try appendLinkChain(
+        .sandbox => try appendLinkChain(
             arena,
             io,
             try storePath(arena, io, &located, name),
@@ -123,17 +123,6 @@ pub fn policy(
             .run_files = SessionFile.runFiles(try physicalPath(arena, io, sessions)),
         },
         .reports = reports,
-    };
-}
-
-const Access = enum { unlisted, plain, locked, protected };
-
-fn toolAccess(name: accounts.json_store.Name) Access {
-    return switch (name) {
-        .auth, .models => .locked,
-        .config => .plain,
-        .sandbox => .protected,
-        .metadata, .state => .unlisted,
     };
 }
 
