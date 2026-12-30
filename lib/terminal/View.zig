@@ -800,7 +800,6 @@ const Harness = struct {
     }
 
     fn render(self: *Harness, lines: []const Line, size: Size, pages: usize) !void {
-        self.last_from = self.consumed;
         self.emulator.columns = size.columns;
         self.emulator.resize(size.rows);
         const sink = try self.view.beginFrame(size, pages);
@@ -818,7 +817,6 @@ const Harness = struct {
     }
 
     fn renderNative(self: *Harness, source: []const u8, rows: usize) !void {
-        self.last_from = self.consumed;
         self.emulator.resize(rows);
         const columns = self.emulator.columns;
         const sink = try self.view.beginFrame(.{ .columns = columns, .rows = rows }, 2);
@@ -844,6 +842,7 @@ const Harness = struct {
         try self.view.render();
         const bytes = self.out.written();
         try self.emulator.feed(bytes[self.consumed..]);
+        self.last_from = self.consumed;
         self.consumed = bytes.len;
     }
 
@@ -1121,11 +1120,10 @@ test "a second render after a prefix write synchronizes without repeating rows" 
         }
         try harness.renderFrame();
         try std.testing.expectEqualStrings("prefix", harness.emulator.document.items[0].items);
-        const painted = harness.consumed;
         try harness.renderFrame();
         try std.testing.expectEqualStrings(
             escape.sync_set ++ escape.sync_reset,
-            harness.out.written()[painted..],
+            harness.lastBytes(),
         );
     }
 }
