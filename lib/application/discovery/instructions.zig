@@ -132,53 +132,14 @@ pub const Result = struct {
 const Discovery = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    working_directory: []const u8,
+    source_boundary: []const u8,
+    link_boundary: []const u8,
     result: *Result,
 
-    const ScanOptions = struct {
-        directory: []const u8,
-        source_boundary: []const u8,
-        link_boundary: []const u8,
-    };
-
-    const CandidateOptions = struct {
-        source_path: []const u8,
-        source_boundary: []const u8,
-        link_boundary: []const u8,
-    };
-
-    const OpenOptions = struct {
-        source_path: []const u8,
-        content_boundary: []const u8,
-        follow_symlinks: bool,
-        was_symlink: bool,
-    };
-
-    fn run(self: *Discovery) !void {
-        const boundary = try project.findBoundary(self.gpa, self.io, self.working_directory);
-        if (boundary.unreadable_marker) |marker| try self.reportUnreadableMarker(&marker);
-        if (boundary.has_root) {
-            self.result.project_root_path = try self.gpa.dupe(u8, boundary.path);
-        }
-        const link_boundary = if (boundary.has_root)
-            boundary.path
-        else
-            self.working_directory;
-
-        var current = self.working_directory;
-        for (0..std.Io.Dir.max_path_bytes) |_| {
-            try self.scanDirectory(&.{
-                .directory = current,
-                .source_boundary = boundary.path,
-                .link_boundary = link_boundary,
-            });
-            if (std.mem.eql(u8, current, boundary.path)) break;
-            current = std.Io.Dir.path.dirname(current) orelse break;
-        }
-        std.mem.reverse(File, self.result.file_items.items);
-    }
-
-    fn reportUnreadableMarker(self: *Discovery, marker: *const project.Boundary.Marker) !void {
+    fn reportUnreadableMarker(
+        self: *const Discovery,
+        marker: *const project.Boundary.Marker,
+    ) !void {
         const marker_path = try std.Io.Dir.path.join(
             self.gpa,
             &.{ marker.directory, project.marker_name },
@@ -190,15 +151,15 @@ const Discovery = struct {
         } });
     }
 
-    fn scanDirectory(self: *Discovery, options: *const ScanOptions) !void {
+    fn scanDirectory(self: *const Discovery, directory: []const u8) !void {
         var dir = std.Io.Dir.cwd().openDir(
             self.io,
-            options.directory,
+            directory,
             .{ .iterate = true },
         ) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return self.result.report(&.{ .directory_unscanned = .{
-                .path = options.directory,
+                .path = directory,
                 .cause = @errorName(err),
             } }),
         };
@@ -211,48 +172,41 @@ const Discovery = struct {
             const maybe_entry = iterator.next(self.io) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return self.result.report(&.{ .scan_stopped = .{
-                    .path = options.directory,
+                    .path = directory,
                     .cause = @errorName(err),
                 } }),
             };
             const entry = maybe_entry orelse break;
             if (attempt == directory_entries_max) {
                 return self.result.report(&.{ .scan_capped = .{
-                    .path = options.directory,
+                    .path = directory,
                     .limit = directory_entries_max,
                 } });
             }
             if (std.mem.eql(u8, entry.name, "AGENTS.md")) {
-                const path = try std.Io.Dir.path.join(
-                    self.gpa,
-                    &.{ options.directory, entry.name },
-                );
+                const path = try std.Io.Dir.path.join(self.gpa, &.{ directory, entry.name });
                 defer self.gpa.free(path);
-                return self.loadCandidate(&.{
-                    .source_path = path,
-                    .source_boundary = options.source_boundary,
-                    .link_boundary = options.link_boundary,
-                });
+                return self.loadCandidate(path);
             }
             if (std.mem.eql(u8, entry.name, "CLAUDE.md")) claude_present = true;
             if (std.mem.eql(u8, entry.name, "AGENT.md")) agent_present = true;
         }
 
         if (claude_present) {
-            const path = try std.Io.Dir.path.join(self.gpa, &.{ options.directory, "CLAUDE.md" });
+            const path = try std.Io.Dir.path.join(self.gpa, &.{ directory, "CLAUDE.md" });
             defer self.gpa.free(path);
             if (try self.isRegularFile(path))
                 try self.result.report(&.{ .claude_ignored = path });
         }
         if (agent_present) {
-            const path = try std.Io.Dir.path.join(self.gpa, &.{ options.directory, "AGENT.md" });
+            const path = try std.Io.Dir.path.join(self.gpa, &.{ directory, "AGENT.md" });
             defer self.gpa.free(path);
             if (try self.isRegularFile(path))
                 try self.result.report(&.{ .agent_ignored = path });
         }
     }
 
-    fn isRegularFile(self: *Discovery, path: []const u8) !bool {
+    fn isRegularFile(self: *const Discovery, path: []const u8) !bool {
         const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return false,
@@ -260,66 +214,51 @@ const Discovery = struct {
         return stat.kind == .file;
     }
 
-    fn loadCandidate(self: *Discovery, options: *const CandidateOptions) !void {
+    fn loadCandidate(self: *const Discovery, source_path: []const u8) !void {
         const stat = std.Io.Dir.cwd().statFile(
             self.io,
-            options.source_path,
+            source_path,
             .{ .follow_symlinks = false },
         ) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return self.result.report(&.{ .uninspected = .{
-                .path = options.source_path,
+                .path = source_path,
                 .cause = @errorName(err),
             } }),
         };
-        switch (stat.kind) {
-            .file => try self.openCandidate(&.{
-                .source_path = options.source_path,
-                .content_boundary = options.source_boundary,
-                .follow_symlinks = false,
-                .was_symlink = false,
-            }),
-            .sym_link => {
-                const target_stat = std.Io.Dir.cwd().statFile(
-                    self.io,
-                    options.source_path,
-                    .{},
-                ) catch |err| switch (err) {
+        const was_symlink = stat.kind == .sym_link;
+        if (was_symlink) {
+            const target_stat = std.Io.Dir.cwd().statFile(self.io, source_path, .{}) catch |err|
+                switch (err) {
                     error.Canceled => return error.Canceled,
                     error.FileNotFound => return self.result.report(&.{
-                        .link_target_missing = options.source_path,
+                        .link_target_missing = source_path,
                     }),
                     else => return self.result.report(&.{ .link_uninspected = .{
-                        .path = options.source_path,
+                        .path = source_path,
                         .cause = @errorName(err),
                     } }),
                 };
-                if (target_stat.kind != .file) {
-                    try self.result.report(&.{ .link_target_irregular = options.source_path });
-                    return;
-                }
-                try self.openCandidate(&.{
-                    .source_path = options.source_path,
-                    .content_boundary = options.link_boundary,
-                    .follow_symlinks = true,
-                    .was_symlink = true,
-                });
-            },
-            else => try self.result.report(&.{ .irregular = options.source_path }),
+            if (target_stat.kind != .file) {
+                return self.result.report(&.{ .link_target_irregular = source_path });
+            }
+        } else if (stat.kind != .file) {
+            return self.result.report(&.{ .irregular = source_path });
         }
+        try self.openCandidate(source_path, was_symlink);
     }
 
-    fn openCandidate(self: *Discovery, options: *const OpenOptions) !void {
-        const file = std.Io.Dir.cwd().openFile(self.io, options.source_path, .{
+    fn openCandidate(self: *const Discovery, source_path: []const u8, was_symlink: bool) !void {
+        const file = std.Io.Dir.cwd().openFile(self.io, source_path, .{
             .allow_directory = false,
-            .follow_symlinks = options.follow_symlinks,
+            .follow_symlinks = was_symlink,
         }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => {
-                if (options.was_symlink and err == error.FileNotFound) {
-                    try self.result.report(&.{ .link_target_missing = options.source_path });
+                if (was_symlink and err == error.FileNotFound) {
+                    try self.result.report(&.{ .link_target_missing = source_path });
                 } else try self.result.report(&.{ .unopened = .{
-                    .path = options.source_path,
+                    .path = source_path,
                     .cause = @errorName(err),
                 } });
                 return;
@@ -330,12 +269,12 @@ const Discovery = struct {
         const stat = file.stat(self.io) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return self.result.report(&.{ .open_uninspected = .{
-                .path = options.source_path,
+                .path = source_path,
                 .cause = @errorName(err),
             } }),
         };
         if (stat.kind != .file) {
-            try self.result.report(&.{ .irregular = options.source_path });
+            try self.result.report(&.{ .irregular = source_path });
             return;
         }
 
@@ -343,17 +282,18 @@ const Discovery = struct {
         const target_length = file.realPath(self.io, &target_buffer) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return self.result.report(&.{ .unresolved = .{
-                .path = options.source_path,
+                .path = source_path,
                 .cause = @errorName(err),
             } }),
         };
         const target = target_buffer[0..target_length];
-        if (!tools.format.contains(&.{ .boundary = options.content_boundary, .target = target })) {
-            try self.result.report(&.{ .outside = options.source_path });
+        const boundary = if (was_symlink) self.link_boundary else self.source_boundary;
+        if (!tools.format.contains(&.{ .boundary = boundary, .target = target })) {
+            try self.result.report(&.{ .outside = source_path });
             return;
         }
         try self.result.take(self.io, &.{
-            .path = options.source_path,
+            .path = source_path,
             .identity = target,
             .file = file,
         });
@@ -406,13 +346,24 @@ pub fn discover(
 
     var result = Result.init(gpa, .project);
     errdefer result.deinit();
-    var discovery: Discovery = .{
+    const boundary = try project.findBoundary(gpa, io, working_directory);
+    const discovery: Discovery = .{
         .gpa = gpa,
         .io = io,
-        .working_directory = working_directory,
+        .source_boundary = boundary.path,
+        .link_boundary = if (boundary.has_root) boundary.path else working_directory,
         .result = &result,
     };
-    try discovery.run();
+    if (boundary.unreadable_marker) |marker| try discovery.reportUnreadableMarker(&marker);
+    if (boundary.has_root) result.project_root_path = try gpa.dupe(u8, boundary.path);
+
+    var current = working_directory;
+    for (0..std.Io.Dir.max_path_bytes) |_| {
+        try discovery.scanDirectory(current);
+        if (std.mem.eql(u8, current, discovery.source_boundary)) break;
+        current = std.Io.Dir.path.dirname(current) orelse break;
+    }
+    std.mem.reverse(File, result.file_items.items);
     return result;
 }
 
