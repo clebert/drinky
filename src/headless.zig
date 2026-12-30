@@ -30,7 +30,7 @@ const Listener = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     reporter: ?application.ReportWriter,
-    final: std.ArrayList(u8) = .empty,
+    final: []const u8 = "",
     outcome: ?application.Outcome = null,
     refusal: ?application.StartupRefusal = null,
     unsaved: ?application.Record.Event = null,
@@ -57,7 +57,7 @@ const Listener = struct {
 
     fn deinit(self: *Listener) void {
         self.closeMail();
-        self.final.deinit(self.gpa);
+        self.gpa.free(self.final);
         self.activity.deinit(self.gpa);
         if (self.outcome) |*outcome| outcome.deinit(self.gpa);
         if (self.refusal) |*refusal| refusal.deinit(self.gpa);
@@ -89,8 +89,7 @@ const Listener = struct {
             },
             .turn_ended => |*turn| {
                 self.outcome = turn.outcome.dupe(self.gpa) catch application.support.outOfMemory();
-                self.final.appendSlice(self.gpa, turn.answer) catch
-                    application.support.outOfMemory();
+                self.final = self.gpa.dupe(u8, turn.answer) catch application.support.outOfMemory();
             },
             .live => |*live| if (self.reporter != null) {
                 self.activity.observeLive(self.gpa, live);
@@ -199,7 +198,7 @@ const Listener = struct {
     }
 
     fn writeFinal(self: *const Listener, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const text = self.final.items;
+        const text = self.final;
         if (text.len == 0) return;
         try writer.writeAll(text);
         if (text[text.len - 1] != '\n') try writer.writeByte('\n');
