@@ -295,23 +295,7 @@ test "a forget drops a queued skill, so a new conversation receives none" {
     try std.testing.expect(maybe_skill == null);
 }
 
-test "the delivery of a queued skill stops at the time limit when its file never opens" {
-    const gpa = std.testing.allocator;
-    var fixture: testing.SkillFixture = try .init(gpa);
-    defer fixture.deinit(gpa);
-    try fixture.guard.queue(&checkWithoutHistory(gpa, "src/App.zig"));
-    var stall: testing.StallIo = undefined;
-    stall.init(gpa, .{ .open_file = "SKILL.md" });
-    defer stall.deinit();
-
-    const maybe_skill = try fixture.guard.takeQueued(gpa, stall.io(), &.{});
-    defer if (maybe_skill) |skill| skill.deinit(gpa);
-    try std.testing.expect(maybe_skill == null);
-    try std.testing.expect(stall.canceled.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 1), stall.slept().len);
-}
-
-test "a stalled skill file leaves the later queued skills for the next delivery" {
+test "a timeout cancels a stalled skill read and leaves the next skill queued" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var fixture: testing.SkillFixture = try .init(gpa);
@@ -332,6 +316,7 @@ test "a stalled skill file leaves the later queued skills for the next delivery"
     defer if (maybe_stalled) |stalled| stalled.deinit(gpa);
     try std.testing.expect(maybe_stalled == null);
     try std.testing.expect(stall.canceled.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), stall.slept().len);
 
     const maybe_delivered = try fixture.guard.takeQueued(gpa, io, &.{});
     defer if (maybe_delivered) |delivered| delivered.deinit(gpa);
