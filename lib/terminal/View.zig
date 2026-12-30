@@ -507,14 +507,9 @@ pub fn parkCursor(self: *View) !void {
     const count = self.printed.items.len;
     if (count == 0) return;
     const screen_bottom = self.screen_top_line + self.screenHeight() - 1;
-    try self.moveCursor(@min(self.origin_line + count - 1, screen_bottom));
-    const writer = self.writer;
-    try writer.writeAll("\r");
-    if (!self.cursor_visible) {
-        try writer.writeAll(escape.cursor_show);
-        self.cursor_visible = true;
-    }
-    try writer.flush();
+    const screen_line = @min(self.origin_line + count - 1, screen_bottom);
+    try self.showCursorAt(.{ .screen_line = screen_line, .column = 0 });
+    try self.writer.flush();
 }
 
 fn changes(self: *const View) Changes {
@@ -714,23 +709,26 @@ fn moveCursor(self: *View, screen_line: usize) !void {
     self.cursor_line = screen_line;
 }
 
-fn restoreCursor(self: *View) !void {
+fn showCursorAt(self: *View, position: struct { screen_line: usize, column: usize }) !void {
     const writer = self.writer;
+    try self.moveCursor(position.screen_line);
+    try writer.writeAll("\r");
+    try escape.cursorMove(writer, 'C', position.column);
+    if (!self.cursor_visible) {
+        try writer.writeAll(escape.cursor_show);
+        self.cursor_visible = true;
+    }
+}
+
+fn restoreCursor(self: *View) !void {
     if (self.frame.caret) |caret| {
         const screen_line = self.origin_line + self.frame_start + caret.row;
         if (self.lineVisible(screen_line)) {
-            try self.moveCursor(screen_line);
-            try writer.writeAll("\r");
-            try escape.cursorMove(writer, 'C', caret.column);
-            if (!self.cursor_visible) {
-                try writer.writeAll(escape.cursor_show);
-                self.cursor_visible = true;
-            }
-            return;
+            return self.showCursorAt(.{ .screen_line = screen_line, .column = caret.column });
         }
     }
     if (self.cursor_visible) {
-        try writer.writeAll(escape.cursor_hide);
+        try self.writer.writeAll(escape.cursor_hide);
         self.cursor_visible = false;
     }
 }
