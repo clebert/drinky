@@ -485,16 +485,11 @@ fn tailStart(text: []const u8, limits: *const Context.Bash) usize {
 }
 
 test "bash runs a command without a description and returns its output" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     const result = try run(&context,
         \\{"command":"echo hello"}
     );
-    defer result.deinit(gpa);
+    defer result.deinit(context.gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("hello\n", result.content);
 }
@@ -642,33 +637,23 @@ fn killEscapedGroup(io: std.Io, tmp: *std.testing.TmpDir) void {
 }
 
 test "bash preserves stdout and stderr order" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     const result = try run(&context,
         \\{"description":"Run the test command",
         \\"command":"printf out1; printf err1 >&2; printf out2; printf err2 >&2"}
     );
-    defer result.deinit(gpa);
+    defer result.deinit(context.gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("out1err1out2err2", result.content);
 }
 
 test "bash starts a command in a separate session" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     const result = try run(&context,
         \\{"description":"Run the test command",
         \\"command":"/bin/sh -c 'kill -STOP $$' >/dev/null 2>&1 & echo $$ $!"}
     );
-    defer result.deinit(gpa);
+    defer result.deinit(context.gpa);
     try std.testing.expect(!result.hasFailure());
     var fields = std.mem.tokenizeAny(u8, result.content, " \n");
     const shell = try std.fmt.parseInt(std.posix.pid_t, fields.next().?, 10);
@@ -852,16 +837,11 @@ test "bash reports an executable search failure as a tool error" {
 }
 
 test "bash reports a non-zero exit as an error" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     const result = try run(&context,
         \\{"description":"Run the test command","command":"echo boom; exit 3"}
     );
-    defer result.deinit(gpa);
+    defer result.deinit(context.gpa);
     try std.testing.expect(result.hasFailure());
     try std.testing.expect(std.mem.find(u8, result.content, "boom") != null);
     try std.testing.expect(std.mem.find(u8, result.content, "code 3") != null);
@@ -870,31 +850,21 @@ test "bash reports a non-zero exit as an error" {
 }
 
 test "a command reads its standard input from an empty source" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     const result = try run(&context,
         \\{"description":"Run the test command","command":"cat"}
     );
-    defer result.deinit(gpa);
+    defer result.deinit(context.gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("(No output)", result.content);
 }
 
 test "bash reports empty successful output" {
-    const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     const result = try run(&context,
         \\{"description":"Run the test command","command":"true"}
     );
-    defer result.deinit(gpa);
+    defer result.deinit(context.gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("(No output)", result.content);
     try testing.expectTimed(&result, &.{.{ .exit_code, 0 }});
