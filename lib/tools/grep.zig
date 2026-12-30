@@ -87,12 +87,11 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
     const pattern = input.pattern;
     const base = if (input.path.len == 0) "." else input.path;
     const limit = input.limit;
-    const bytes_read_max = context.host.search.bytes_read_max;
 
     var state: Search = .{
         .input = input,
         .base = base,
-        .bytes_read_max = bytes_read_max,
+        .bytes_read_max = context.host.search.bytes_read_max,
         .collector = .init(&.{
             .base = base,
             .pattern = input.glob,
@@ -173,7 +172,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
         if (bytes_capped) try out.writer.print(
             "\n[Drinky stopped after Drinky read {d} MiB. Refine the search or use a narrower " ++
                 "path or glob.]",
-            .{bytes_read_max >> 20},
+            .{state.bytes_read >> 20},
         );
         if (files_unsearched) try out.writer.writeAll(
             "\n[Drinky could not scan the full file tree. Drinky did not search some files.]",
@@ -569,47 +568,49 @@ test "grep marks a search incomplete when it cannot read a file" {
     try testing.expectConditions(&single, &.{.incomplete});
 }
 
-test "grep stops at the byte cap and states it" {
+test "grep reports whole MiB read at and beyond the byte cap" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var context = testing.toolContext(io);
     context.host.search.bytes_read_max = 1 << 20;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const data = try gpa.alloc(u8, 1 << 20);
+    const data = try gpa.alloc(u8, 2 << 20);
     defer gpa.free(data);
     @memset(data, 'a');
     @memcpy(data[0..4], "hit\n");
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = data });
-    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = data });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = data[0 .. 1 << 20] });
 
-    const found = try runIn(&context,
-        \\{{"pattern":"hit","path":".zig-cache/tmp/{s}"}}
-    , &tmp.sub_path);
-    defer found.deinit(gpa);
-    try std.testing.expect(!found.hasFailure());
-    var expected_buffer: [256]u8 = undefined;
-    const expected = try std.mem.print(
-        &expected_buffer,
-        ".zig-cache/tmp/{s}/a.txt:1:hit\n[Drinky stopped after Drinky read 1 MiB. Refine the " ++
-            "search or use a narrower path or glob.]",
-        .{tmp.sub_path},
-    );
-    try std.testing.expectEqualStrings(expected, found.content);
-    try expectMatches(&found, 1);
-    try testing.expectConditions(&found, &.{.byte_limit_reached});
+    for ([_]usize{ 1, 2 }) |size_mib| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = data[0 .. size_mib << 20] });
+        const found = try runIn(&context,
+            \\{{"pattern":"hit","path":".zig-cache/tmp/{s}"}}
+        , &tmp.sub_path);
+        defer found.deinit(gpa);
+        try std.testing.expect(!found.hasFailure());
+        var expected_buffer: [256]u8 = undefined;
+        const expected = try std.mem.print(
+            &expected_buffer,
+            ".zig-cache/tmp/{s}/a.txt:1:hit\n[Drinky stopped after Drinky read {d} MiB. " ++
+                "Refine the search or use a narrower path or glob.]",
+            .{ tmp.sub_path, size_mib },
+        );
+        try std.testing.expectEqualStrings(expected, found.content);
+        try expectMatches(&found, 1);
+        try testing.expectConditions(&found, &.{.byte_limit_reached});
 
-    const missed = try runIn(&context,
-        \\{{"pattern":"miss","path":".zig-cache/tmp/{s}"}}
-    , &tmp.sub_path);
-    defer missed.deinit(gpa);
-    try std.testing.expectEqualStrings(
-        "Drinky found no matches for miss in the part that Drinky searched. Use a narrower " ++
-            "path or glob because the search was incomplete.",
-        missed.content,
-    );
-    try expectMatches(&missed, 0);
-    try testing.expectConditions(&missed, &.{.byte_limit_reached});
+        const missed = try runIn(&context,
+            \\{{"pattern":"miss","path":".zig-cache/tmp/{s}"}}
+        , &tmp.sub_path);
+        defer missed.deinit(gpa);
+        try std.testing.expectEqualStrings(
+            "Drinky found no matches for miss in the part that Drinky searched. Use a narrower " ++
+                "path or glob because the search was incomplete.",
+            missed.content,
+        );
+        try expectMatches(&missed, 0);
+        try testing.expectConditions(&missed, &.{.byte_limit_reached});
+    }
 }
 
 test "grep states a file tree that is too large to scan" {
