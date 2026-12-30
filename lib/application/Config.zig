@@ -1013,11 +1013,9 @@ test "load reads the request section" {
         \\  "attempts_max": 5, "delay_ms_initial": 100, "delay_ms_max": 900 } }
     );
     defer config.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.anthropic).connect_ms);
-    try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.openai).connect_ms);
-    try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.xai).connect_ms);
-    try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.deepseek).connect_ms);
-    try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(.openrouter).connect_ms);
+    for (std.enums.values(accounts.Account.Vendor)) |vendor| {
+        try std.testing.expectEqual(@as(u64, 1000), config.timeouts.get(vendor).connect_ms);
+    }
     try std.testing.expectEqual(@as(u64, 2000), config.timeouts.get(.anthropic).idle_ms);
     try std.testing.expectEqual(@as(u64, 3000), config.timeouts.get(.openai).idle_ms);
     try std.testing.expectEqual(@as(u64, 4500), config.timeouts.get(.xai).idle_ms);
