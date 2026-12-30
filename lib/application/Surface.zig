@@ -77,7 +77,6 @@ pub const Statistics = struct {
 
 pub const Turn = struct {
     committed: usize,
-    canceled: bool = false,
     blocks: std.ArrayList(Block) = .empty,
     thinking_discarded: std.ArrayList(Transcript.Entry) = .empty,
     served_buffer: [accounts.Model.name_bytes_max]u8 = undefined,

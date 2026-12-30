@@ -393,6 +393,7 @@ const Work = union(enum) {
         last_join: ?Turns.Join = null,
         records_saved: usize,
         unsaved: ?[]const u8 = null,
+        canceled: bool = false,
     };
     const SignIn = struct {
         id: u64,
@@ -1121,7 +1122,7 @@ fn sendMessage(self: *Controller, text: []const u8) !void {
 
 fn waitMessage(self: *Controller, waiting: *const Command.Waiting) !void {
     const turn = self.targetTurn(waiting.operation) orelse return self.refuse(.stale);
-    if (self.surface.activeTurn().?.canceled) return self.refuse(.busy);
+    if (turn.canceled) return self.refuse(.busy);
     try self.session.putWaiting(waiting.text);
     turn.waiting += 1;
 }
@@ -1439,21 +1440,17 @@ fn runTurn(self: *Controller, turn: *const TurnStart) !void {
 }
 
 fn cancelWork(self: *Controller, id: u64) !void {
-    if (self.work.view().operation() != id) return self.refuse(.stale);
     switch (self.work) {
-        .idle => unreachable,
-        .turn => |*turn| {
-            const active = self.surface.activeTurn().?;
-            if (active.canceled) return;
-            active.canceled = true;
-            if (turn.context == .paused) turn.context = .normal;
-            try self.session.send(&.cancel);
-            try self.returnWaiting(turn);
-        },
-        inline .sign_in, .sign_out, .fetch => |*work| {
+        .idle => return self.refuse(.stale),
+        inline .turn, .sign_in, .sign_out, .fetch => |*work, tag| {
+            if (work.id != id) return self.refuse(.stale);
             if (work.canceled) return;
             work.canceled = true;
-            try self.account_registry.send(&.cancel);
+            if (tag == .turn) {
+                if (work.context == .paused) work.context = .normal;
+                try self.session.send(&.cancel);
+                try self.returnWaiting(work);
+            } else try self.account_registry.send(&.cancel);
         },
     }
 }
@@ -1494,7 +1491,8 @@ fn applySessionEvent(self: *Controller, event: *const core.Session.Event) !void 
             }
         },
         .context_paused => {
-            if (!self.surface.activeTurn().?.canceled) self.activeTurn().context = .paused;
+            const turn = self.activeTurn();
+            if (!turn.canceled) turn.context = .paused;
         },
         .turn_ended => return self.applyTurnEnd(event),
         .text_started,
@@ -2407,8 +2405,8 @@ fn persist(self: *Controller) error{OutOfMemory}!void {
 
 fn confirmCheckpoint(self: *Controller) void {
     const file = if (self.session_file) |*file| file else return;
-    const turn = self.surface.activeTurn() orelse return;
-    if (!turn.canceled) self.session.confirmCheckpoint(self.revision_seen, !file.failed);
+    if (self.work != .turn or self.work.turn.canceled) return;
+    self.session.confirmCheckpoint(self.revision_seen, !file.failed);
 }
 
 fn settledSession(self: *Controller, scope: Scope) error{OutOfMemory}!?[]u8 {
