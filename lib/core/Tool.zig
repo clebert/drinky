@@ -315,17 +315,11 @@ pub const Progress = union(enum) {
         running: Tools,
 
         pub fn eql(self: *const Phase, other: *const Phase) bool {
-            const same_tag = std.meta.activeTag(self.*) == std.meta.activeTag(other.*);
             return switch (self.*) {
-                .starting, .waiting, .thinking, .writing, .retrying => same_tag,
-                .calling => |names| switch (other.*) {
-                    .calling => |other_names| eqlNames(names, other_names),
-                    .starting, .waiting, .thinking, .writing, .retrying, .running => false,
-                },
-                .running => |*tools| switch (other.*) {
-                    .running => |*other_tools| tools.eql(other_tools),
-                    .starting, .waiting, .thinking, .writing, .retrying, .calling => false,
-                },
+                .starting, .waiting, .thinking, .writing, .retrying => std.meta.activeTag(self.*) ==
+                    std.meta.activeTag(other.*),
+                .calling => |names| other.* == .calling and eqlNames(names, other.calling),
+                .running => |*tools| other.* == .running and tools.eql(&other.running),
             };
         }
 
