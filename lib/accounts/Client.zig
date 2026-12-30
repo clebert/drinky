@@ -20,6 +20,7 @@ words: std.heap.ArenaAllocator,
 routes: []Route,
 active: ?*Route,
 transport: ?providers.Transport,
+stream_http: ?*providers.Http,
 held: ?core.Provider.Event,
 served: std.ArrayList(u8),
 
@@ -46,7 +47,6 @@ const Route = struct {
     server: ?[]const u8,
     credential: providers.Credential,
     dialect: Dialect,
-    http: providers.Http,
     inner: providers.Provider,
 };
 
@@ -85,29 +85,36 @@ pub fn init(
         .routes = &.{},
         .active = null,
         .transport = options.transport,
+        .stream_http = null,
         .held = null,
         .served = .empty,
     };
-    errdefer self.words.deinit();
+    errdefer self.deinit();
+    if (options.access == .servers and options.access.servers.len == 0) return;
     const arena = self.words.allocator();
+    const transport = options.transport orelse stream: {
+        const http = try arena.create(providers.Http);
+        http.* = .init(gpa, io);
+        self.stream_http = http;
+        break :stream http.transport();
+    };
     switch (options.access) {
         .credential => |credential| {
             const routes = try arena.alloc(Route, 1);
-            try self.initRoute(&routes[0], options, &.{ .credential = credential });
+            try self.initRoute(&routes[0], transport, options.timeouts, &.{
+                .credential = credential,
+            });
             self.routes = routes;
         },
         .servers => |servers| {
             const routes = try arena.alloc(Route, servers.len);
-            var ready: usize = 0;
-            errdefer for (routes[0..ready]) |*route| deinitRoute(route);
-            for (routes, servers) |*route, *server| {
-                try self.initRoute(route, options, &.{
+            for (routes, servers, 0..) |*route, *server, index| {
+                try self.initRoute(route, transport, options.timeouts, &.{
                     .credential = server.credential,
                     .server = server,
                 });
-                ready += 1;
+                self.routes = routes[0 .. index + 1];
             }
-            self.routes = routes;
         },
     }
 }
@@ -115,7 +122,8 @@ pub fn init(
 fn initRoute(
     self: *Client,
     route: *Route,
-    options: *const Options,
+    transport: providers.Transport,
+    timeouts: providers.Transport.Timeouts,
     source: *const struct { credential: providers.Credential, server: ?*const Server = null },
 ) error{OutOfMemory}!void {
     const account = self.account;
@@ -154,25 +162,22 @@ fn initRoute(
         .server = name,
         .credential = source.credential,
         .dialect = dialect,
-        .http = .init(self.gpa, self.io),
         .inner = undefined,
     };
     route.inner = .init(self.gpa, self.io, &.{
         .dialect = route.dialect.dialect(),
-        .transport = self.transport orelse route.http.transport(),
+        .transport = transport,
         .credential = source.credential,
-        .timeouts = options.timeouts,
+        .timeouts = timeouts,
     });
 }
 
-fn deinitRoute(route: *Route) void {
-    route.inner.deinit();
-    route.http.deinit();
-    route.dialect.deinit();
-}
-
 pub fn deinit(self: *Client) void {
-    for (self.routes) |*route| deinitRoute(route);
+    for (self.routes) |*route| {
+        route.inner.deinit();
+        route.dialect.deinit();
+    }
+    if (self.stream_http) |http| http.deinit();
     self.served.deinit(self.gpa);
     self.words.deinit();
 }
