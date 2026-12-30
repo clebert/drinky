@@ -911,6 +911,16 @@ const fixture = struct {
     const write_call: Tool.Call = .{ .id = "w1", .name = "write", .arguments = "{}" };
     const stop_complete: Provider.Event = .{ .stopped = .{} };
     const reply_ok: testing.FakeProvider.Reply = .{ .done = &.{ message("ok"), stop_complete } };
+    const write_then_read: []const testing.FakeProvider.Reply = &.{
+        .{ .done = &.{
+            .{ .tool_call_started = "write" },
+            toolCall(write_call),
+            .{ .tool_call_started = "read" },
+            toolCall(call),
+            stop_complete,
+        } },
+        reply_ok,
+    };
     const canceled_text = "Drinky canceled the call before it received its result. " ++
         "The call can have completed some or all of its work.";
     const unstarted_text = "Drinky did not run the call because the turn ended.";
@@ -1075,16 +1085,7 @@ test "a cancel while a tool call runs answers the next call as a call that did n
     try harness.init(std.testing.allocator, std.testing.io, &.{});
     defer harness.deinit();
 
-    harness.provider.load(&.{
-        .{ .done = &.{
-            .{ .tool_call_started = "write" },
-            fixture.toolCall(fixture.write_call),
-            .{ .tool_call_started = "read" },
-            fixture.toolCall(fixture.call),
-            fixture.stop_complete,
-        } },
-        fixture.reply_ok,
-    });
+    harness.provider.load(fixture.write_then_read);
     harness.runner.hook = .{ .session = &harness.session, .command = .cancel };
     try std.testing.expectEqualStrings(
         \\tool_call_started:write
@@ -1142,16 +1143,7 @@ test "a cancel during a write answers the write as started and the next call as 
     try harness.init(std.testing.allocator, std.testing.io, &.{});
     defer harness.deinit();
 
-    harness.provider.load(&.{
-        .{ .done = &.{
-            .{ .tool_call_started = "write" },
-            fixture.toolCall(fixture.write_call),
-            .{ .tool_call_started = "read" },
-            fixture.toolCall(fixture.call),
-            fixture.stop_complete,
-        } },
-        fixture.reply_ok,
-    });
+    harness.provider.load(fixture.write_then_read);
     harness.runner.hook = .{
         .session = &harness.session,
         .command = .cancel,
