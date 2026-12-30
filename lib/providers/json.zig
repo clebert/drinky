@@ -89,12 +89,10 @@ pub fn writeParametersSchema(
     try stringify.beginObject();
     for (parameters) |parameter| {
         try stringify.objectField(parameter.name);
-        try stringify.beginObject();
-        try stringify.objectField("type");
-        try stringify.write(@tagName(parameter.type));
-        try stringify.objectField("description");
-        try stringify.write(parameter.description);
-        try stringify.endObject();
+        try stringify.write(.{
+            .type = @tagName(parameter.type),
+            .description = parameter.description,
+        });
     }
     try stringify.endObject();
     try stringify.objectField("required");
