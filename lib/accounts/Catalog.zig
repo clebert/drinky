@@ -700,7 +700,7 @@ test "the own list wins every field it states, and the entry fills the rest" {
     const catalog = &rig.catalog;
 
     const vendor = vendorModel("gpt-5.6-sol", 872_000, .high);
-    try catalog.setAccount(testing.openai_codex, &.{vendor}, .local_and_saved);
+    try catalog.setAccount(testing.openai_codex, &.{vendor}, .local);
 
     var public = Model.init("gpt-5.6-sol") catch unreachable;
     public.context_window = 1_050_000;
@@ -725,7 +725,7 @@ test "an own list that states no reasoning keeps every level of the entry out" {
 
     var vendor = vendorModel("claude-haiku-4-5-20251001", 200_000, null);
     vendor.thinking = .unsupported;
-    try catalog.setAccount(testing.anthropic, &.{vendor}, .local_and_saved);
+    try catalog.setAccount(testing.anthropic, &.{vendor}, .local);
 
     var public = Model.init("claude-haiku-4-5-20251001") catch unreachable;
     public.thinking = .supported;
@@ -749,7 +749,7 @@ test "an own list that denies the effort control keeps every level of the entry 
 
     var vendor = vendorModel("claude-fable-5", 200_000, null);
     vendor.efforts_denied = true;
-    try catalog.setAccount(testing.anthropic, &.{vendor}, .local_and_saved);
+    try catalog.setAccount(testing.anthropic, &.{vendor}, .local);
 
     var public = Model.init("claude-fable-5") catch unreachable;
     public.thinking = .supported;
@@ -771,7 +771,7 @@ test "an entry that states no reasoning keeps the levels of the own list" {
     try catalog.setAccount(
         testing.anthropic,
         &.{vendorModel("claude-opus-4-8", 1_000_000, .high)},
-        .local_and_saved,
+        .local,
     );
 
     var public = Model.init("claude-opus-4-8") catch unreachable;
@@ -794,7 +794,7 @@ test "a model without an entry is offered only when its own list describes it" {
     try catalog.setAccount(testing.openai, &.{
         vendorModel("text-embedding-3-large", null, null),
         vendorModel("gpt-5.6-sol", null, null),
-    }, .local_and_saved);
+    }, .local);
     try std.testing.expect(catalog.isEmpty(testing.openai));
 
     var public = Model.init("gpt-5.6-sol") catch unreachable;
@@ -815,7 +815,7 @@ test "a model without an entry is offered only when its own list describes it" {
     try catalog.setAccount(testing.thinkingmachines, &.{
         vendorModel("thinkingmachines/Windowed", 65_536, null),
         vendorModel("thinkingmachines/Unwindowed", null, null),
-    }, .local_and_saved);
+    }, .local);
     const windowed = catalog.find(testing.thinkingmachines, "thinkingmachines/Windowed").?;
     try std.testing.expect(windowed.outputLimitUnknown(&Account.table[testing.thinkingmachines]));
     try std.testing.expect(
@@ -835,7 +835,7 @@ test "an entry matches a model by its exact id or by its served name" {
         alias,
         vendorModel("grok-4.6", null, null),
         vendorModel("grok-4.6-fast", null, null),
-    }, .local_and_saved);
+    }, .local);
     try describe(catalog, .xai, &.{
         chatEntry(vendorModel("grok-4.20-0309-reasoning", 1_000_000, null)),
         chatEntry(vendorModel("grok-4.6", 500_000, .xhigh)),
@@ -855,6 +855,7 @@ test "an entry that is not a chat model, lacks tools, or lacks the protocol drop
     defer rig.deinit();
     const catalog = &rig.catalog;
     const described = vendorModel("described", 200_000, .high);
+    try catalog.setAccount(testing.anthropic, &.{described}, .local);
 
     var image = chatEntry(described);
     image.kind = .other;
@@ -870,7 +871,6 @@ test "an entry that is not a chat model, lacks tools, or lacks the protocol drop
         .{ .entry = foreign, .offered = false },
         .{ .entry = matching, .offered = true },
     }) |case| {
-        try catalog.setAccount(testing.anthropic, &.{described}, .local_and_saved);
         try describe(catalog, .anthropic, &.{case.entry});
         try std.testing.expectEqual(
             case.offered,
@@ -888,7 +888,7 @@ test "the entry of one provider never reaches the account of another" {
     try catalog.setAccount(
         testing.anthropic,
         &.{vendorModel("shared-name", null, .high)},
-        .local_and_saved,
+        .local,
     );
     try describe(catalog, .openai, &.{chatEntry(vendorModel("shared-name", 1_050_000, null))});
 
