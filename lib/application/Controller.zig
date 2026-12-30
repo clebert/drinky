@@ -489,18 +489,17 @@ pub const Event = union(enum) {
 
     pub fn dupe(self: *const Event, gpa: std.mem.Allocator) error{OutOfMemory}!Event {
         return switch (self.*) {
-            .snapshot => |*value| .{ .snapshot = try value.dupe(gpa) },
-            .state => |*value| .{ .state = try value.dupe(gpa) },
-            inline .append_record, .replace_record => |*value, tag| @unionInit(
-                Event,
-                @tagName(tag),
-                try value.dupe(gpa),
-            ),
+            inline .snapshot,
+            .state,
+            .live,
+            .startup_refused,
+            .append_record,
+            .replace_record,
+            => |*value, tag| @unionInit(Event, @tagName(tag), try value.dupe(gpa)),
             .record_text => |value| .{
                 .record_text = .{ .id = value.id, .text = try gpa.dupe(u8, value.text) },
             },
             .remove_records => |ids| .{ .remove_records = try gpa.dupe(u64, ids) },
-            .live => |*value| .{ .live = try value.dupe(gpa) },
             .turn_ended => |*value| turn: {
                 const answer = try gpa.dupe(u8, value.answer);
                 errdefer gpa.free(answer);
@@ -508,7 +507,6 @@ pub const Event = union(enum) {
                     .turn_ended = .{ .outcome = try value.outcome.dupe(gpa), .answer = answer },
                 };
             },
-            .startup_refused => |*value| .{ .startup_refused = try value.dupe(gpa) },
             .messages_returned => |texts| .{
                 .messages_returned = try Record.dupeData(gpa, texts),
             },
@@ -526,20 +524,17 @@ pub const Event = union(enum) {
 
     pub fn deinit(self: *const Event, gpa: std.mem.Allocator) void {
         switch (self.*) {
-            .snapshot => |*value| value.deinit(gpa),
-            .state => |*value| value.deinit(gpa),
+            inline .snapshot, .state, .live, .startup_refused => |*value| value.deinit(gpa),
             .append_record, .replace_record => |value| {
                 var owned = value;
                 owned.deinit(gpa);
             },
             .record_text => |value| gpa.free(value.text),
             .remove_records => |ids| gpa.free(ids),
-            .live => |*value| value.deinit(gpa),
             .turn_ended => |*value| {
                 value.outcome.deinit(gpa);
                 gpa.free(value.answer);
             },
-            .startup_refused => |*value| value.deinit(gpa),
             .messages_returned => |*texts| Record.freeData(gpa, texts),
             .statistics,
             .clear_conversation,
