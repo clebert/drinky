@@ -109,18 +109,21 @@ pub fn apply(
             try self.transcript.append(&source, .{});
         },
         .turn_ended => |outcome| {
-            const status: Record.Work.Status = switch (outcome) {
-                .stopped => |reason| switch (reason) {
-                    .complete => .complete,
-                    .truncated => .truncated,
-                },
-                .canceled => .canceled,
-                .failed, .exhausted => .failed,
-            };
+            const status: Record.Work.Status, const maybe_diagnostic: ?Record.Event =
+                switch (outcome) {
+                    .stopped => |reason| switch (reason) {
+                        .complete => .{ .complete, null },
+                        .truncated => .{ .truncated, .reply_truncated },
+                    },
+                    .canceled => .{ .canceled, .turn_canceled },
+                    .exhausted => .{ .failed, .tool_rounds_exhausted },
+                    .failed => |*failure| .{ .failed, .{ .request_failed = .from(failure) } },
+                };
             finishThinking(self);
             if (status != .complete) restoreThinking(self, turn);
             self.transcript.endMessage();
-            try recordOutcome(self, &outcome);
+            if (maybe_diagnostic) |diagnostic|
+                try self.transcript.append(&.{ .event = diagnostic }, .{});
             self.transcript.closeWork(&.{ .time_ms = time.awake_ms, .status = status });
             self.endTurn(&outcome);
             return outcome;
@@ -268,19 +271,6 @@ fn recordServed(
         .served = served.served,
     } } }, .{ .survives_discard = true });
     self.transcript.closeWork(&.{ .time_ms = time.awake_ms, .status = .complete });
-}
-
-fn recordOutcome(self: *Surface, outcome: *const core.Session.Outcome) !void {
-    const event: Record.Event = switch (outcome.*) {
-        .stopped => |reason| switch (reason) {
-            .complete => return,
-            .truncated => .reply_truncated,
-        },
-        .canceled => .turn_canceled,
-        .exhausted => .tool_rounds_exhausted,
-        .failed => |*failure| .{ .request_failed = .from(failure) },
-    };
-    try self.transcript.append(&.{ .event = event }, .{});
 }
 
 test "a tool call is pending while it streams and describes its command once it runs" {
