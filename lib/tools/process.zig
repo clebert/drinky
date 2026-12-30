@@ -20,8 +20,6 @@ const ChildErrorInt = @Int(.unsigned, @sizeOf(anyerror) * 8);
 
 const groups_tracked_max = 16;
 
-const group_reserved: std.posix.pid_t = -1;
-
 pub const stop_signal: std.posix.SIG = .USR1;
 
 pub const stop_environment = "DRINKY_STOP_FD";
@@ -312,8 +310,7 @@ fn reserve() ?*Slot {
     std.Io.Threaded.mutexLockUncancelable(&slots_mutex);
     defer std.Io.Threaded.mutexUnlock(&slots_mutex);
     for (&slots) |*slot| {
-        if (slot.group.load(.acquire) != 0) continue;
-        slot.group.store(group_reserved, .release);
+        if (slot.state.load(.acquire).command_id != 0) continue;
         slot.assign();
         slot.relay = null;
         return slot;
