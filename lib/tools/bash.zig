@@ -782,58 +782,48 @@ test "bash hands the environment of its host to the command" {
 }
 
 test "bash skips a directory with the executable name in PATH" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDir(io, "bash", .default_dir);
-    const path_entry = try gpa.printSentinel(
-        "PATH=.zig-cache/tmp/{s}:/bin:/usr/bin",
-        .{tmp.sub_path},
-        0,
-    );
-    defer gpa.free(path_entry);
-    const entries = [_:null]?[*:0]const u8{path_entry.ptr};
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = gpa,
-        .host = .{ .io = io, .environ = .{ .block = .{ .slice = &entries } } },
-    };
-    const result = try run(&context,
+    const result = try runWithBashDirectory(&.{
+        .path_suffix = ":/bin:/usr/bin",
+        .input_json =
         \\{"description":"Run the test command","command":"printf ok"}
-    );
-    defer result.deinit(gpa);
+        ,
+    });
+    defer result.deinit(std.testing.allocator);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("ok", result.content);
 }
 
 test "bash reports an executable search failure as a tool error" {
-    const gpa = std.testing.allocator;
+    const result = try runWithBashDirectory(&.{
+        .path_suffix = "",
+        .input_json =
+        \\{"description":"Run the test command","command":"printf unreachable"}
+        ,
+    });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(result.hasFailure());
+    try std.testing.expect(std.mem.find(u8, result.content, "error AccessDenied") != null);
+    try std.testing.expect(std.mem.find(u8, result.content, "exit code") == null);
+}
+
+fn runWithBashDirectory(options: *const struct {
+    path_suffix: []const u8,
+    input_json: []const u8,
+}) !core.Tool.Output {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(io, "bash", .default_dir);
-    const path_entry = try gpa.printSentinel(
-        "PATH=.zig-cache/tmp/{s}",
-        .{tmp.sub_path},
+    var context = testing.toolContext(io);
+    const path_entry = try context.gpa.printSentinel(
+        "PATH=.zig-cache/tmp/{s}{s}",
+        .{ tmp.sub_path, options.path_suffix },
         0,
     );
-    defer gpa.free(path_entry);
+    defer context.gpa.free(path_entry);
     const entries = [_:null]?[*:0]const u8{path_entry.ptr};
-    const context: Context = .{
-        .sink = testing.discard_sink,
-
-        .gpa = gpa,
-        .host = .{ .io = io, .environ = .{ .block = .{ .slice = &entries } } },
-    };
-    const result = try run(&context,
-        \\{"description":"Run the test command","command":"printf unreachable"}
-    );
-    defer result.deinit(gpa);
-    try std.testing.expect(result.hasFailure());
-    try std.testing.expect(std.mem.find(u8, result.content, "error AccessDenied") != null);
-    try std.testing.expect(std.mem.find(u8, result.content, "exit code") == null);
+    context.host.environ = .{ .block = .{ .slice = &entries } };
+    return run(&context, options.input_json);
 }
 
 test "bash reports a non-zero exit as an error" {
