@@ -476,7 +476,7 @@ pub fn init(gpa: std.mem.Allocator, id: u64, source: *const Source) error{OutOfM
                 var owned = result.*;
                 owned.name = try gpa.dupe(u8, result.name);
                 errdefer gpa.free(owned.name);
-                owned.description = try dupeDescription(gpa, &result.description);
+                owned.description = try dupeData(gpa, result.description);
                 errdefer owned.description.deinit(gpa);
                 owned.output = try result.output.dupe(gpa);
                 errdefer owned.output.deinit(gpa);
@@ -488,15 +488,6 @@ pub fn init(gpa: std.mem.Allocator, id: u64, source: *const Source) error{OutOfM
             inline else => |text, tag| @unionInit(Content, @tagName(tag), try copy(gpa, text)),
         },
     };
-}
-
-fn dupeDescription(
-    gpa: std.mem.Allocator,
-    description: *const tools.Registry.Description,
-) error{OutOfMemory}!tools.Registry.Description {
-    var result = description.*;
-    if (result.subject) |*subject| subject.text = try gpa.dupe(u8, subject.text);
-    return result;
 }
 
 pub fn dupe(self: *const Record, gpa: std.mem.Allocator) error{OutOfMemory}!Record {
