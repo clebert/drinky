@@ -274,12 +274,15 @@ fn settle(fetched: anytype) core.Provider.Error!@typeInfo(@TypeOf(fetched)).erro
 
 test "a client reports credits before the stop and keeps the reply after a failed usage read" {
     const gpa = std.testing.allocator;
+    const balance =
+        \\{"balance_infos":[{"currency":"USD","total_balance":"7.14"}]}
+    ;
     var rig: CredentialRig = undefined;
     try rig.init(testing.deepseek, &.{"sk-deepseek"}, &.{
         .{ .body = providers.testing.reply_stream },
-        .{ .body = "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"7.14\"}]}" },
+        .{ .body = balance },
         .{ .body = providers.testing.reply_stream },
-        .{ .status = .internal_server_error },
+        .{ .status = .internal_server_error, .body = balance },
     });
     defer rig.deinit();
 
@@ -293,16 +296,6 @@ test "a client reports credits before the stop and keeps the reply after a faile
         \\stopped:complete|
         \\
     , first);
-    try std.testing.expect(std.mem.find(
-        u8,
-        rig.transport.requests.items[0],
-        "POST https://api.deepseek.com/v1/responses\n",
-    ) != null);
-    try std.testing.expectEqualStrings(
-        "GET https://api.deepseek.com/user/balance\nauthorization: Bearer sk-deepseek\n" ++
-            "accept: application/json\n\n",
-        rig.transport.requests.items[1],
-    );
 
     const second = try traceReply(gpa, &rig.client);
     defer gpa.free(second);
@@ -313,6 +306,16 @@ test "a client reports credits before the stop and keeps the reply after a faile
         \\stopped:complete|
         \\
     , second);
+
+    const requests = rig.transport.requests.items;
+    try std.testing.expectEqual(4, requests.len);
+    const post = "POST https://api.deepseek.com/v1/responses\n";
+    try std.testing.expect(std.mem.find(u8, requests[0], post) != null);
+    const get = "GET https://api.deepseek.com/user/balance\n" ++
+        "authorization: Bearer sk-deepseek\n" ++
+        "accept: application/json\n\n";
+    try std.testing.expectEqualStrings(get, requests[1]);
+    try std.testing.expectEqualStrings(get, requests[3]);
 }
 
 const CredentialRig = struct {
