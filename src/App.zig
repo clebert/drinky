@@ -1154,7 +1154,8 @@ fn send(self: *App, value: *const application.Command) !application.Response {
     return response;
 }
 fn submit(self: *App) !void {
-    switch (self.mode()) {
+    const current = self.mode();
+    switch (current) {
         .key => |account| return self.submitKey(account),
         .prompt, .turn, .picker, .picker_fetch, .page, .sign_in, .sign_out => {},
     }
@@ -1163,7 +1164,7 @@ fn submit(self: *App) !void {
     if (self.screen.editor.blank()) return;
     const text = try self.screen.editor.expanded(.submission);
     defer self.gpa.free(text);
-    switch (self.mode()) {
+    switch (current) {
         .sign_in => |sign_in| {
             const response = try self.send(&.{ .submit_callback = .{
                 .operation = sign_in.operation,
@@ -1171,11 +1172,10 @@ fn submit(self: *App) !void {
             } });
             if (response.accepted()) self.paste_edits = self.edits;
         },
-        .turn => if (confirmed)
+        .prompt, .turn => if (confirmed)
             try self.sendMessage(text)
         else
-            try self.submitDuringTurn(text),
-        .prompt => if (confirmed) try self.sendMessage(text) else try self.submitLine(text),
+            try self.submitLine(text, current == .turn),
         .picker, .picker_fetch, .page, .sign_out, .key => unreachable,
     }
 }
@@ -1238,34 +1238,20 @@ fn cancelKeyStep(self: *App, account: usize) !void {
     defer message.deinit(self.gpa);
     try self.showMessage(&message);
 }
-fn submitLine(self: *App, line: []const u8) !void {
-    const command_name = command.name(line) orelse return self.sendMessage(line);
-    if (try command.check(self.gpa, line, self.controller.listSkills())) |message|
-        return self.confirm(.message, message);
-    const tail = command.tail(line, command_name);
-    if (command.skillName(command_name)) |skill| {
-        const response = try self.send(&.{ .invoke_skill = .{
-            .name = skill,
-            .arguments = tail,
-            .line = line,
-        } });
-        if (response.accepted()) self.clearDraft();
-        return;
+fn submitLine(self: *App, line: []const u8, during_turn: bool) !void {
+    const input = command.parse(line) orelse return self.sendMessage(line);
+    switch (try input.resolve(self.gpa, self.controller.listSkills(), during_turn)) {
+        .command => |value| try self.runCommand(value, .line),
+        .skill => |skill| {
+            const response = try self.send(&.{ .invoke_skill = skill });
+            if (response.accepted()) self.clearDraft();
+        },
+        .invalid => |message| self.confirm(.message, message),
+        .unavailable, .help => |*message| {
+            defer message.deinit(self.gpa);
+            try self.showMessage(message);
+        },
     }
-    try self.runCommand(command.lookup(command_name).?, .line);
-}
-fn submitDuringTurn(self: *App, line: []const u8) !void {
-    const command_name = command.name(line) orelse return self.sendMessage(line);
-    if (try command.checkDuringTurn(self.gpa, line, self.controller.listSkills())) |issue| {
-        switch (issue.kind) {
-            .invalid => return self.confirm(.message, issue.message),
-            .unavailable, .help => {
-                defer issue.message.deinit(self.gpa);
-                return self.showMessage(&issue.message);
-            },
-        }
-    }
-    try self.runCommand(command.lookupDuringTurn(command_name).?, .line);
 }
 fn sendMessage(self: *App, line: []const u8) !void {
     const value: application.Command = switch (self.mode()) {

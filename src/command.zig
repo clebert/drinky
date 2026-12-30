@@ -4,14 +4,14 @@ const reference = @import("reference.zig");
 
 const ui = @import("ui/root.zig");
 
-pub fn name(line: []const u8) ?[]const u8 {
+pub fn parse(line: []const u8) ?Line {
     if (!std.mem.startsWith(u8, line, "/")) return null;
     const body = line[1..];
     const end = std.mem.findAny(u8, body, application.reference.blank_bytes) orelse body.len;
-    return body[0..end];
+    return .{ .text = line, .name = body[0..end] };
 }
 
-pub fn skillName(command_name: []const u8) ?[]const u8 {
+fn skillName(command_name: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, command_name, reference.skill_prefix)) return null;
     const skill = command_name[reference.skill_prefix.len..];
     return if (skill.len == 0) null else skill;
@@ -51,111 +51,84 @@ fn lookupMode(
     return found;
 }
 
-pub fn lookup(command_name: []const u8) ?reference.Command {
-    return lookupMode(command_name, false, .submit);
-}
-
-pub fn lookupDuringTurn(command_name: []const u8) ?reference.Command {
-    return lookupMode(command_name, true, .submit);
-}
-
 pub fn completionSuffix(line: []const u8, during_turn: bool) ?[]const u8 {
-    const prefix = name(line) orelse return null;
+    const prefix = (parse(line) orelse return null).name;
     if (line.len != 1 + prefix.len) return null;
     const command = lookupMode(prefix, during_turn, .complete) orelse return null;
     return @tagName(command)[prefix.len..];
 }
 
-pub fn tail(line: []const u8, command_name: []const u8) []const u8 {
-    std.debug.assert(std.mem.startsWith(u8, line[1..], command_name));
-    return std.mem.trim(u8, line[1 + command_name.len ..], application.reference.blank_bytes);
-}
+const Line = struct {
+    text: []const u8,
+    name: []const u8,
 
-const Issue = struct {
-    kind: Kind,
-    message: ui.Message,
+    pub fn resolve(
+        self: *const Line,
+        gpa: std.mem.Allocator,
+        skills: []const application.query.Skill,
+        during_turn: bool,
+    ) error{OutOfMemory}!Resolution {
+        const tail = self.text[1 + self.name.len ..];
+        const arguments = std.mem.trim(u8, tail, application.reference.blank_bytes);
+        if (skillName(self.name)) |skill| {
+            for (skills) |*known| {
+                if (!std.mem.eql(u8, known.name, skill)) continue;
+                if (during_turn) return turnRefusal(gpa, self.name);
+                return .{ .skill = .{ .name = skill, .arguments = arguments, .line = self.text } };
+            }
+            return invalid(gpa, "Drinky does not recognize the skill {s}.", skill);
+        }
+        const command = lookupMode(self.name, during_turn, .submit) orelse
+            return invalid(gpa, "Drinky does not recognize the command /{s}.", self.name);
+        if (arguments.len > 0)
+            return invalid(gpa, "The command /{s} takes no argument.", self.name);
+        if (during_turn and command == .help) return .{ .help = try ui.Message.print(
+            gpa,
+            .information,
+            "Commands during a turn: " ++ comptime reference.turnCommands("") ++ ".",
+            .{},
+        ) };
+        if (during_turn and !availableDuringTurn(command)) return turnRefusal(gpa, self.name);
+        return .{ .command = command };
+    }
+};
 
-    const Kind = enum { invalid, unavailable, help };
+const Resolution = union(enum) {
+    command: reference.Command,
+    skill: application.Command.Skill,
+    invalid: ui.Message,
+    unavailable: ui.Message,
+    help: ui.Message,
 };
 
 fn invalid(
     gpa: std.mem.Allocator,
     comptime format: []const u8,
     value: []const u8,
-) error{OutOfMemory}!Issue {
-    return .{
-        .kind = .invalid,
-        .message = try ui.Message.print(gpa, .warning, format, .{value}),
-    };
+) error{OutOfMemory}!Resolution {
+    return .{ .invalid = try ui.Message.print(gpa, .warning, format, .{value}) };
 }
 
-fn turnRefusal(gpa: std.mem.Allocator, command_name: []const u8) error{OutOfMemory}!Issue {
-    return .{
-        .kind = .unavailable,
-        .message = try ui.Message.print(
-            gpa,
-            .warning,
-            "The command /{s} cannot run while a turn runs.",
-            .{command_name},
-        ),
-    };
+fn turnRefusal(gpa: std.mem.Allocator, command_name: []const u8) error{OutOfMemory}!Resolution {
+    return .{ .unavailable = try ui.Message.print(
+        gpa,
+        .warning,
+        "The command /{s} cannot run while a turn runs.",
+        .{command_name},
+    ) };
 }
 
-fn checkMode(
-    gpa: std.mem.Allocator,
-    line: []const u8,
-    skills: []const application.query.Skill,
-    during_turn: bool,
-) error{OutOfMemory}!?Issue {
-    const command_name = name(line) orelse return null;
-    if (skillName(command_name)) |skill| {
-        for (skills) |known| {
-            if (!std.mem.eql(u8, known.name, skill)) continue;
-            if (during_turn) return try turnRefusal(gpa, command_name);
-            return null;
-        }
-        return try invalid(gpa, "Drinky does not recognize the skill {s}.", skill);
-    }
-    const resolved = lookupMode(command_name, during_turn, .submit) orelse
-        return try invalid(gpa, "Drinky does not recognize the command /{s}.", command_name);
-    if (tail(line, command_name).len > 0)
-        return try invalid(gpa, "The command /{s} takes no argument.", command_name);
-    if (!during_turn) return null;
-    if (resolved == .help) return .{
-        .kind = .help,
-        .message = try ui.Message.print(
-            gpa,
-            .information,
-            "Commands during a turn: " ++ comptime reference.turnCommands("") ++ ".",
-            .{},
-        ),
-    };
-    if (!availableDuringTurn(resolved)) return try turnRefusal(gpa, command_name);
-    return null;
-}
-
-pub fn check(
-    gpa: std.mem.Allocator,
-    line: []const u8,
-    skills: []const application.query.Skill,
-) error{OutOfMemory}!?ui.Message {
-    const issue = try checkMode(gpa, line, skills, false) orelse return null;
-    return issue.message;
-}
-
-pub fn checkDuringTurn(
-    gpa: std.mem.Allocator,
-    line: []const u8,
-    skills: []const application.query.Skill,
-) error{OutOfMemory}!?Issue {
-    return checkMode(gpa, line, skills, true);
-}
-
-test "check reports only what keeps a line unrunnable" {
+test "the prompt accepts messages, commands and skills and warns about invalid lines" {
     const gpa = std.testing.allocator;
-    const skills = [_]application.query.Skill{.{ .name = "demo", .description = "Demo." }};
-    for ([_][]const u8{ "/effort", "/effort \n ", "not a command", "", "/skill:demo it" }) |line|
-        try std.testing.expect(try check(gpa, line, &skills) == null);
+    try std.testing.expect(parse("not a command") == null);
+    try std.testing.expect(parse("") == null);
+    for ([_][]const u8{ "/effort", "/effort \n " }) |line|
+        try expectResolution(gpa, line, &demo, false, &.{ .command = .effort });
+    try expectResolution(gpa, "/skill:demo it", &demo, false, &.{ .skill = .{
+        .name = "demo",
+        .arguments = "it",
+        .line = "/skill:demo it",
+    } });
     const cases = [_]struct { line: []const u8, text: []const u8 }{
         .{ .line = "/nope", .text = "Drinky does not recognize the command /nope." },
         .{ .line = "/nope\n", .text = "Drinky does not recognize the command /nope." },
@@ -166,162 +139,154 @@ test "check reports only what keeps a line unrunnable" {
         .{ .line = "/skill: do it", .text = "The command /skill: takes no argument." },
         .{ .line = "/skill:nope", .text = "Drinky does not recognize the skill nope." },
     };
-    for (cases) |case| try expectMessage(try check(gpa, case.line, &skills), .warning, case.text);
+    for (cases) |case|
+        try expectResolution(gpa, case.line, &demo, false, &.{ .invalid = warning(case.text) });
 }
 
-const no_skills: []const application.query.Skill = &.{};
+const demo = [_]application.query.Skill{.{ .name = "demo", .description = "Demo." }};
+const alpha = [_]application.query.Skill{.{ .name = "alpha", .description = "Alpha." }};
+const turn_help: ui.Message = .{
+    .severity = .information,
+    .content = "Commands during a turn: /raw, /verbose.",
+};
 
-fn expectMessage(
-    maybe_message: ?ui.Message,
-    severity: ui.Message.Severity,
-    text: []const u8,
-) !void {
-    const message = maybe_message orelse return error.TestExpectedMessage;
-    defer message.deinit(std.testing.allocator);
-    try std.testing.expectEqual(severity, message.severity);
-    try std.testing.expectEqualStrings(text, message.content);
+fn warning(text: []const u8) ui.Message {
+    return .{ .severity = .warning, .content = text };
 }
 
-fn expectIssue(
-    maybe_issue: ?Issue,
-    kind: Issue.Kind,
-    severity: ui.Message.Severity,
-    text: []const u8,
+fn expectResolution(
+    gpa: std.mem.Allocator,
+    line: []const u8,
+    skills: []const application.query.Skill,
+    during_turn: bool,
+    expected: *const Resolution,
 ) !void {
-    const issue = maybe_issue orelse return error.TestExpectedMessage;
-    try expectMessage(issue.message, severity, text);
-    try std.testing.expectEqual(kind, issue.kind);
+    const input = parse(line) orelse return error.TestExpectedCommand;
+    const actual = try input.resolve(gpa, skills, during_turn);
+    defer switch (actual) {
+        .command, .skill => {},
+        .invalid, .unavailable, .help => |*message| message.deinit(gpa),
+    };
+    try std.testing.expectEqualDeep(expected.*, actual);
 }
 
 test "a turn accepts a message and display toggles, and refuses other commands" {
-    const gpa = std.testing.allocator;
-    try std.testing.expect(try checkDuringTurn(gpa, "a message", no_skills) == null);
-    try std.testing.expect(try checkDuringTurn(gpa, "/raw", no_skills) == null);
-    try std.testing.expect(try checkDuringTurn(gpa, "/verbose", no_skills) == null);
-    const notice = "Commands during a turn: /raw, /verbose.";
-    const cases = [_]struct {
-        line: []const u8,
-        kind: Issue.Kind,
-        severity: ui.Message.Severity,
-        text: []const u8,
-    }{
-        .{ .line = "/verbose extra", .kind = .invalid, .severity = .warning, .text = "The " ++
-            "command /verbose takes no argument." },
-        .{ .line = "/effort", .kind = .unavailable, .severity = .warning, .text = "The command " ++
-            "/effort cannot run while a turn runs." },
-        .{ .line = "/nope", .kind = .invalid, .severity = .warning, .text = "Drinky does not " ++
-            "recognize the command /nope." },
-        .{ .line = "/", .kind = .help, .severity = .information, .text = notice },
-        .{ .line = "/help", .kind = .help, .severity = .information, .text = notice },
+    const core = @import("core");
+    try std.testing.expect(parse("a message") == null);
+    const cases = [_]struct { line: []const u8, expected: Resolution }{
+        .{ .line = "/raw", .expected = .{ .command = .raw } },
+        .{ .line = "/verbose", .expected = .{ .command = .verbose } },
+        .{ .line = "/verbose extra", .expected = .{
+            .invalid = warning("The command /verbose takes no argument."),
+        } },
+        .{ .line = "/effort", .expected = .{
+            .unavailable = warning("The command /effort cannot run while a turn runs."),
+        } },
+        .{ .line = "/nope", .expected = .{
+            .invalid = warning("Drinky does not recognize the command /nope."),
+        } },
+        .{ .line = "/", .expected = .{ .help = turn_help } },
+        .{ .line = "/help", .expected = .{ .help = turn_help } },
     };
-    for (cases) |case| {
-        const issue = try checkDuringTurn(gpa, case.line, no_skills);
-        try expectIssue(issue, case.kind, case.severity, case.text);
+    for (&cases) |*case| {
+        try std.testing.checkAllAllocationFailures(
+            core.testing.no_resize_allocator,
+            expectResolution,
+            .{ case.line, &.{}, true, &case.expected },
+        );
     }
 }
 
 test "a line resolves its command, its aliases, its skill, and its trimmed tail" {
-    try std.testing.expect(name("just a message") == null);
-    try std.testing.expect(name(" /new") == null);
+    const gpa = std.testing.allocator;
+    try std.testing.expect(parse("just a message") == null);
+    try std.testing.expect(parse(" /new") == null);
     const cases = [_]struct { line: []const u8, command: reference.Command }{
         .{ .line = "/", .command = .help },
         .{ .line = "/skill:", .command = .skill },
         .{ .line = "/new", .command = .new },
     };
-    for (cases) |case| try std.testing.expectEqual(case.command, lookup(name(case.line).?).?);
-    try std.testing.expectEqualStrings("alpha", skillName(name("/skill:alpha it").?).?);
-    try std.testing.expect(skillName("skill:") == null);
+    for (cases) |case|
+        try expectResolution(gpa, case.line, &.{}, false, &.{ .command = case.command });
+    try expectResolution(gpa, "/skill:alpha it", &alpha, false, &.{ .skill = .{
+        .name = "alpha",
+        .arguments = "it",
+        .line = "/skill:alpha it",
+    } });
     const line = "/skill:alpha Keep decisions.\nPreserve the checks.\n";
-    try std.testing.expectEqualStrings(
-        "Keep decisions.\nPreserve the checks.",
-        tail(line, name(line).?),
-    );
+    try expectResolution(gpa, line, &alpha, false, &.{ .skill = .{
+        .name = "alpha",
+        .arguments = "Keep decisions.\nPreserve the checks.",
+        .line = line,
+    } });
 }
 
 test "prefix lookup preserves exact commands, aliases, and skill syntax" {
-    const cases = [_]struct { name: []const u8, command: reference.Command }{
-        .{ .name = "effort", .command = .effort },
-        .{ .name = "eff", .command = .effort },
-        .{ .name = "logo", .command = .logout },
-        .{ .name = "sk", .command = .skill },
-        .{ .name = "", .command = .help },
-        .{ .name = "skill:", .command = .skill },
-        .{ .name = "new", .command = .new },
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { line: []const u8, command: reference.Command }{
+        .{ .line = "/effort", .command = .effort },
+        .{ .line = "/eff", .command = .effort },
+        .{ .line = "/logo", .command = .logout },
+        .{ .line = "/sk", .command = .skill },
+        .{ .line = "/", .command = .help },
+        .{ .line = "/skill:", .command = .skill },
+        .{ .line = "/new", .command = .new },
     };
-    for (cases) |case| try std.testing.expectEqual(case.command, lookup(case.name).?);
-    try std.testing.expectEqualStrings("alpha", skillName("skill:alpha").?);
-    for ([_][]const u8{ "n", "ne", "s", "l", "r", "nope" }) |command_name|
-        try std.testing.expect(lookup(command_name) == null);
+    for (cases) |case|
+        try expectResolution(gpa, case.line, &alpha, false, &.{ .command = case.command });
+    try expectResolution(gpa, "/skill:alpha", &alpha, false, &.{ .skill = .{
+        .name = "alpha",
+        .arguments = "",
+        .line = "/skill:alpha",
+    } });
+    for ([_][]const u8{ "/n", "/ne", "/s", "/l", "/r", "/nope" }) |line|
+        try expectUnknown(line, &alpha, false);
+}
+
+fn expectUnknown(
+    line: []const u8,
+    skills: []const application.query.Skill,
+    during_turn: bool,
+) !void {
+    const gpa = std.testing.allocator;
+    const text = try gpa.print("Drinky does not recognize the command {s}.", .{line});
+    defer gpa.free(text);
+    try expectResolution(gpa, line, skills, during_turn, &.{ .invalid = warning(text) });
 }
 
 test "turn prefixes use availability and preserve exact refusals" {
     const gpa = std.testing.allocator;
-    const skills = [_]application.query.Skill{.{ .name = "demo", .description = "Demo." }};
-    try std.testing.expect(try checkDuringTurn(gpa, "/r", &skills) == null);
-    try std.testing.expect(try checkDuringTurn(gpa, "/v", &skills) == null);
-    try expectIssue(
-        try checkDuringTurn(gpa, "/h", &skills),
-        .help,
-        .information,
-        "Commands during a turn: /raw, /verbose.",
-    );
-    for ([_][]const u8{ "/eff", "/n", "/ne", "/s" }) |line| {
-        const expected = try std.fmt.allocPrint(
-            gpa,
-            "Drinky does not recognize the command {s}.",
-            .{line},
-        );
-        defer gpa.free(expected);
-        try expectIssue(try checkDuringTurn(gpa, line, &skills), .invalid, .warning, expected);
-    }
-    try expectIssue(
-        try checkDuringTurn(gpa, "/effort", &skills),
-        .unavailable,
-        .warning,
-        "The command /effort cannot run while a turn runs.",
-    );
-    try expectIssue(
-        try checkDuringTurn(gpa, "/new", &skills),
-        .unavailable,
-        .warning,
-        "The command /new cannot run while a turn runs.",
-    );
-    try expectIssue(
-        try checkDuringTurn(gpa, "/effort high", &skills),
-        .invalid,
-        .warning,
-        "The command /effort takes no argument.",
-    );
-    try expectIssue(
-        try checkDuringTurn(gpa, "/skill:demo", &skills),
-        .unavailable,
-        .warning,
-        "The command /skill:demo cannot run while a turn runs.",
-    );
-    try expectIssue(
-        try checkDuringTurn(gpa, "/skill:nope", &skills),
-        .invalid,
-        .warning,
-        "Drinky does not recognize the skill nope.",
-    );
+    try expectResolution(gpa, "/r", &demo, true, &.{ .command = .raw });
+    try expectResolution(gpa, "/v", &demo, true, &.{ .command = .verbose });
+    try expectResolution(gpa, "/h", &demo, true, &.{ .help = turn_help });
+    for ([_][]const u8{ "/eff", "/n", "/ne", "/s" }) |line|
+        try expectUnknown(line, &demo, true);
+    try expectResolution(gpa, "/effort", &demo, true, &.{
+        .unavailable = warning("The command /effort cannot run while a turn runs."),
+    });
+    try expectResolution(gpa, "/new", &demo, true, &.{
+        .unavailable = warning("The command /new cannot run while a turn runs."),
+    });
+    try expectResolution(gpa, "/effort high", &demo, true, &.{
+        .invalid = warning("The command /effort takes no argument."),
+    });
+    try expectResolution(gpa, "/skill:demo", &demo, true, &.{
+        .unavailable = warning("The command /skill:demo cannot run while a turn runs."),
+    });
+    try expectResolution(gpa, "/skill:nope", &demo, true, &.{
+        .invalid = warning("Drinky does not recognize the skill nope."),
+    });
 }
 
 test "prefix arguments keep the existing validation" {
     const gpa = std.testing.allocator;
-    try expectMessage(
-        try check(gpa, "/eff high", no_skills),
-        .warning,
-        "The command /eff takes no argument.",
-    );
-    try expectMessage(
-        try check(gpa, "/s high", no_skills),
-        .warning,
-        "Drinky does not recognize the command /s.",
-    );
-    try expectIssue(
-        try checkDuringTurn(gpa, "/r high", no_skills),
-        .invalid,
-        .warning,
-        "The command /r takes no argument.",
-    );
+    try expectResolution(gpa, "/eff high", &.{}, false, &.{
+        .invalid = warning("The command /eff takes no argument."),
+    });
+    try expectResolution(gpa, "/s high", &.{}, false, &.{
+        .invalid = warning("Drinky does not recognize the command /s."),
+    });
+    try expectResolution(gpa, "/r high", &.{}, true, &.{
+        .invalid = warning("The command /r takes no argument."),
+    });
 }
