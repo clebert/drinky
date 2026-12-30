@@ -25,11 +25,11 @@ const Held = struct { value: []const u8, storage: std.meta.Tag(store.Commit) };
 
 const vtable: providers.Credential.VTable = .{ .token = token, .renew = renew };
 
-pub fn init(gpa: std.mem.Allocator, io: std.Io, options: *const Options) error{OutOfMemory}!Key {
+pub fn init(gpa: std.mem.Allocator, io: std.Io, options: *const Options) Key {
     return .{
         .gpa = gpa,
         .io = io,
-        .path = try gpa.dupe(u8, options.path),
+        .path = options.path,
         .account = options.account,
         .held = null,
         .mutex = .init,
@@ -38,7 +38,6 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, options: *const Options) error{O
 
 pub fn deinit(self: *Key) void {
     if (self.held) |held| self.gpa.free(held.value);
-    self.gpa.free(self.path);
 }
 
 pub fn load(self: *Key) store.Error!void {
@@ -183,7 +182,7 @@ test "load distinguishes absent, malformed, and valid API key entries" {
     defer tmp.cleanup();
     var path_buffer: [128]u8 = undefined;
     const path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
-    var key = try Key.init(std.testing.allocator, io, &.{ .path = path, .account = "deepseek" });
+    var key = Key.init(std.testing.allocator, io, &.{ .path = path, .account = "deepseek" });
     defer key.deinit();
 
     try testing.writeStore(io, &tmp, "{}");
@@ -209,7 +208,7 @@ fn checkReload(gpa: std.mem.Allocator) !void {
     defer tmp.cleanup();
     var path_buffer: [128]u8 = undefined;
     const path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
-    var key = try Key.init(gpa, io, &.{ .path = path, .account = "deepseek" });
+    var key = Key.init(gpa, io, &.{ .path = path, .account = "deepseek" });
     defer key.deinit();
 
     const saved = "{\"deepseek\":{\"api_key\":\"sk-test\"}}";

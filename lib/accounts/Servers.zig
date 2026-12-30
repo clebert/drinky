@@ -94,9 +94,8 @@ const Held = struct {
         options: *const struct { auth_path: []const u8, name: []const u8 },
     ) error{OutOfMemory}!*Held {
         const held = try gpa.create(Held);
-        errdefer gpa.destroy(held);
         const id = entryId(&held.id_buffer, options.name);
-        held.key = try Key.init(gpa, io, &.{ .path = options.auth_path, .account = id });
+        held.key = Key.init(gpa, io, &.{ .path = options.auth_path, .account = id });
         return held;
     }
 

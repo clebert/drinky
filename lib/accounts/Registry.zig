@@ -456,7 +456,7 @@ fn initSlot(
     const row = &Account.table[index];
     if (row.hostsServers()) return .servers;
     const login = switch (row.credential) {
-        .key => return .{ .key = try Key.init(self.gpa, self.io, &.{
+        .key => return .{ .key = Key.init(self.gpa, self.io, &.{
             .path = self.auth_path,
             .account = row.id,
         }) },
