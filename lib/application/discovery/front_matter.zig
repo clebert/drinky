@@ -211,23 +211,22 @@ fn collectDescription(
     return collectPlain(lines, first_value, out);
 }
 
+fn nextContinuation(lines: *std.mem.SplitIterator(u8, .scalar)) ?[]const u8 {
+    const resume_index = lines.index;
+    const line = trimLine(lines.next() orelse return null);
+    const indent = leadingWhitespace(line);
+    if (line.len == 0 or indent > 0) return line[indent..];
+    lines.index = resume_index;
+    return null;
+}
+
 fn collectPlain(
     lines: *std.mem.SplitIterator(u8, .scalar),
     first_value: []const u8,
     out: *std.Io.Writer,
 ) !void {
     try appendDescription(out, first_value);
-    while (true) {
-        const resume_index = lines.index;
-        const line = trimLine(lines.next() orelse break);
-        if (line.len == 0) continue;
-        if (line[0] != ' ' and line[0] != '\t') {
-            lines.index = resume_index;
-            break;
-        }
-        const part = std.mem.trim(u8, line, " \t");
-        if (part.len > 0 and part[0] != '#') try appendDescription(out, part);
-    }
+    while (nextContinuation(lines)) |part| try appendDescription(out, part);
 }
 
 fn collectQuoted(
@@ -247,18 +246,7 @@ fn collectQuoted(
         try writeQuoted(out, opening, quote);
         started = true;
     }
-    while (true) {
-        const resume_index = lines.index;
-        const line = trimLine(lines.next() orelse break);
-        if (line.len == 0) {
-            breaks += 1;
-            continue;
-        }
-        if (line[0] != ' ' and line[0] != '\t') {
-            lines.index = resume_index;
-            break;
-        }
-        const content = std.mem.trimStart(u8, line, " \t");
+    while (nextContinuation(lines)) |content| {
         if (content.len == 0) {
             breaks += 1;
             continue;
