@@ -37,16 +37,25 @@ test "the reports stop at their cap with one event that names the omission" {
     const gpa = std.testing.allocator;
     var reports: Reports = .{ .subject = .skills };
     defer reports.deinit(gpa);
-    for (0..count_max + 8) |_|
-        try reports.add(gpa, &.{ .skill_report = .{ .not_text = "/skills/demo/SKILL.md" } });
 
-    try std.testing.expectEqual(@as(usize, count_max), reports.events().len);
-    try std.testing.expectEqualStrings(
-        "/skills/demo/SKILL.md",
-        reports.events()[0].skill_report.not_text,
-    );
+    const path = "/skills/demo/SKILL.md";
+    var source = path.*;
+    try reports.add(gpa, &.{ .skill_report = .{ .not_text = &source } });
+    source[0] = 'x';
+    for (1..count_max + 8) |index|
+        try reports.add(gpa, &.{ .skill_report = .{ .count_capped = index } });
+
+    const retained = reports.events();
+    try std.testing.expectEqual(@as(usize, count_max), retained.len);
+    try std.testing.expectEqualStrings(path, retained[0].skill_report.not_text);
+    for (1..count_max - 1) |index| {
+        try std.testing.expectEqual(
+            Record.Event{ .skill_report = .{ .count_capped = index } },
+            retained[index],
+        );
+    }
     try std.testing.expectEqual(
         Record.Event{ .reports_omitted = .skills },
-        reports.events()[count_max - 1],
+        retained[count_max - 1],
     );
 }
