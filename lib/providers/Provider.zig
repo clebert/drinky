@@ -978,9 +978,8 @@ fn holdReply(
     io: std.Io,
     server: *std.Io.net.Server,
     hold: Hold,
-    reached: *std.Io.Queue(u8),
-) (std.Io.net.Server.AcceptError || std.Io.Reader.DelimiterError || std.Io.Writer.Error ||
-    std.Io.QueueClosedError)!void {
+    reached: *std.Io.Event,
+) (std.Io.net.Server.AcceptError || std.Io.Reader.DelimiterError || std.Io.Writer.Error)!void {
     var connection = try server.accept(io);
     defer connection.close(io);
     var read_buffer: [4096]u8 = undefined;
@@ -996,7 +995,7 @@ fn holdReply(
             "content-length: 4096\r\n\r\ndata: {\"type\":\"response.in_progress\"}\n");
         try writer.interface.flush();
     }
-    try reached.putOne(io, 1);
+    reached.set(io);
     var never: std.Io.Event = .unset;
     try never.wait(io);
     unreachable;
@@ -1046,13 +1045,9 @@ fn expectCanceledRead(hold: Hold, timeouts: Transport.Timeouts) !void {
     });
     defer gpa.free(endpoint);
 
-    var reached_buffer: [1]u8 = undefined;
-    var reached: std.Io.Queue(u8) = .init(&reached_buffer);
+    var reached: std.Io.Event = .unset;
     var serve = try io.concurrent(holdReply, .{ io, &server, hold, &reached });
-    var reaped = false;
-    defer if (!reaped) {
-        _ = serve.cancel(io) catch {};
-    };
+    errdefer serve.cancel(io) catch {};
 
     var responses: Responses = .init(gpa, .{ .account = "openai", .endpoint = endpoint });
     defer responses.deinit();
@@ -1069,10 +1064,9 @@ fn expectCanceledRead(hold: Hold, timeouts: Transport.Timeouts) !void {
     defer provider_under_test.deinit();
 
     var reading = try io.concurrent(drainStream, .{ gpa, provider_under_test.provider() });
-    _ = try reached.getOne(io);
+    try reached.wait(io);
     if (hold == .stream) try opened.opened.wait(io);
     try std.testing.expectError(error.Canceled, reading.cancel(io));
-    reaped = true;
     try std.testing.expectError(error.Canceled, serve.cancel(io));
 }
 
