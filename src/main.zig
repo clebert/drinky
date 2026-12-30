@@ -15,12 +15,6 @@ const failure_exit_code = 1;
 
 var stop_pipe: ?std.Io.File = null;
 
-const TerminalStart = struct {
-    directories: application.Directories,
-    environment: *const std.process.Environ.Map,
-    start: command_line.Terminal,
-};
-
 pub const panic = std.debug.FullPanic(restoreAndPanic);
 
 pub fn main(init: std.process.Init) !void {
@@ -48,11 +42,7 @@ fn run(init: *const std.process.Init) !void {
     defer environment.deinit();
     _ = environment.swapRemove(program_resume.token_variable);
     switch (parsed) {
-        .terminal => |*options| return runTerminal(init, &.{
-            .directories = directories,
-            .environment = &environment,
-            .start = options.*,
-        }),
+        .terminal => |*options| return runTerminal(init, &directories, &environment, options),
         .models, .run, .refused => {},
     }
 
@@ -91,11 +81,15 @@ fn run(init: *const std.process.Init) !void {
     if (!succeeded) std.process.exit(failure_exit_code);
 }
 
-fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void {
+fn runTerminal(
+    init: *const std.process.Init,
+    directories: *const application.Directories,
+    environment: *const std.process.Environ.Map,
+    options: *const command_line.Terminal,
+) !void {
     const gpa = init.gpa;
     const io = init.io;
-    const directories = &start.directories;
-    const block = try start.environment.createPosixBlock(gpa, .{});
+    const block = try environment.createPosixBlock(gpa, .{});
     defer block.deinit(gpa);
     const maybe_token = program_resume.token(init.environ_map);
     var maybe_executable_error: ?App.ExecutableError = null;
@@ -115,7 +109,7 @@ fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void
         if (maybe_executable) |path| .{ .token = token, .executable = path } else null
     else
         null;
-    const saving: application.Saving = switch (start.start) {
+    const saving: application.Saving = switch (options.*) {
         .default, .draft => if (maybe_owner != null) .resumable else .unresumable,
         .@"resume" => |path| .{ .@"resume" = path },
     };
@@ -127,11 +121,11 @@ fn runTerminal(init: *const std.process.Init, start: *const TerminalStart) !void
         .working_directory = directories.working_directory,
         .home = directories.home,
         .device = tty.device(),
-        .environment = start.environment,
+        .environment = environment,
         .environ = .{ .block = block },
         .herdr = Herdr.fromEnviron(init.environ_map),
         .saving = saving,
-        .draft = switch (start.start) {
+        .draft = switch (options.*) {
             .draft => |draft| draft,
             .default, .@"resume" => null,
         },
