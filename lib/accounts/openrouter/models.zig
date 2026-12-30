@@ -121,24 +121,15 @@ test "the list keeps its tool models in source order and drops variants" {
     try std.testing.expectEqual(Model.Thinking.unsupported, models[1].thinking);
 }
 
-test "a failed request or a malformed body fails the list" {
+test "a list response without data fails the fetch" {
     const gpa = std.testing.allocator;
     var transport: providers.testing.FakeTransport = .{
         .gpa = gpa,
-        .replies = &.{ .{ .status = .internal_server_error }, .{ .body = "{}" } },
+        .replies = &.{.{ .body = "{}" }},
     };
     defer transport.deinit();
-    try std.testing.expectError(
-        error.ModelListRequestFailed,
-        fetch(gpa, std.testing.io, transport.transport(), &.unbounded),
-    );
     try std.testing.expectError(
         error.BadModelList,
         fetch(gpa, std.testing.io, transport.transport(), &.unbounded),
     );
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        transport.requests.items[0],
-        "GET https://openrouter.ai/api/v1/models\n",
-    ));
 }

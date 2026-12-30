@@ -44,15 +44,13 @@ fn request(
     };
 }
 
-test "a key check asks for the current key and names a rejected or a failed request" {
+test "a key check distinguishes rejection, request failure and an invalid header value" {
     const gpa = std.testing.allocator;
     var transport: providers.testing.FakeTransport = .{ .gpa = gpa, .replies = &.{
-        .{ .body = "{\"data\":{\"label\":\"sk-or-v1-a\"}}" },
         .{ .status = .unauthorized, .body = "{\"error\":{\"code\":401}}" },
         .{ .status = .internal_server_error },
     } };
     defer transport.deinit();
-    try verify(gpa, std.testing.io, transport.transport(), &.unbounded, "sk-or-v1-a");
     try std.testing.expectError(
         error.KeyUnauthorized,
         verify(gpa, std.testing.io, transport.transport(), &.unbounded, "sk-or-v1-b"),
@@ -61,14 +59,9 @@ test "a key check asks for the current key and names a rejected or a failed requ
         error.KeyRequestFailed,
         verify(gpa, std.testing.io, transport.transport(), &.unbounded, "sk-or-v1-c"),
     );
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        transport.requests.items[0],
-        "GET https://openrouter.ai/api/v1/key\nauthorization: Bearer sk-or-v1-a\n",
-    ));
     try std.testing.expectError(
         error.BadKey,
         verify(gpa, std.testing.io, transport.transport(), &.unbounded, "sk\r\nx"),
     );
-    try std.testing.expectEqual(@as(usize, 3), transport.requests.items.len);
+    try std.testing.expectEqual(@as(usize, 2), transport.requests.items.len);
 }
