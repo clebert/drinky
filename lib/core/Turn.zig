@@ -537,7 +537,6 @@ fn endStep(self: *Turn, staging: *Staging, outcome: Session.Outcome) Step {
 }
 
 fn reply(self: *Turn, staging: *Staging) Reply {
-    staging.discard();
     const setup = self.setup;
     const request: Provider.Request = .{
         .model = setup.model,
