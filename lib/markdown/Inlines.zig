@@ -74,7 +74,7 @@ pub fn unescape(url: []const u8, buffer: []u8) []const u8 {
     var length: usize = 0;
     var index: usize = 0;
     while (index < url.len) : (index += 1) {
-        if (url[index] == '\\' and Parser.escapeAt(url, index) != null) index += 1;
+        if (Parser.escapeAt(url, index) != null) index += 1;
         if (length == buffer.len) return url;
         buffer[length] = url[index];
         length += 1;
@@ -86,10 +86,8 @@ pub fn sameUnescaped(left: []const u8, right: []const u8) bool {
     var left_index: usize = 0;
     var right_index: usize = 0;
     while (left_index < left.len and right_index < right.len) {
-        if (left[left_index] == '\\' and Parser.escapeAt(left, left_index) != null) left_index += 1;
-        if (right[right_index] == '\\' and Parser.escapeAt(right, right_index) != null) {
-            right_index += 1;
-        }
+        if (Parser.escapeAt(left, left_index) != null) left_index += 1;
+        if (Parser.escapeAt(right, right_index) != null) right_index += 1;
         if (left[left_index] != right[right_index]) return false;
         left_index += 1;
         right_index += 1;

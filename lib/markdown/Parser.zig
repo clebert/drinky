@@ -251,7 +251,8 @@ fn codeAt(text: []const u8, index: usize) Token {
 }
 
 pub fn escapeAt(text: []const u8, index: usize) ?Token {
-    if (index + 1 >= text.len or !std.ascii.isPunctuation(text[index + 1])) return null;
+    if (index + 1 >= text.len) return null;
+    if (text[index] != '\\' or !std.ascii.isPunctuation(text[index + 1])) return null;
     return .{ .kind = .escape, .start = index + 1, .end = index + 2, .after = index + 2 };
 }
 
@@ -303,7 +304,7 @@ pub fn destinationAt(text: []const u8, index: usize) ?Destination {
         at = start;
         while (at < text.len and text[at] != '>') : (at += 1) {
             if (text[at] == '<') return null;
-            if (text[at] == '\\' and escapeAt(text, at) != null) at += 1;
+            if (escapeAt(text, at) != null) at += 1;
         }
         if (at >= text.len) return null;
         url = text[start..at];
@@ -314,7 +315,7 @@ pub fn destinationAt(text: []const u8, index: usize) ?Destination {
         while (at < text.len) : (at += 1) {
             const byte = text[at];
             if (byte <= ' ' or byte == 0x7f) break;
-            if (byte == '\\' and escapeAt(text, at) != null) {
+            if (escapeAt(text, at) != null) {
                 at += 1;
             } else if (byte == '(') {
                 depth += 1;
