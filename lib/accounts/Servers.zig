@@ -13,6 +13,7 @@ const Servers = @This();
 gpa: std.mem.Allocator,
 io: std.Io,
 auth_path: []const u8,
+entries_arena: std.heap.ArenaAllocator,
 entries: std.ArrayList(Entry),
 holders: std.ArrayList(*Held),
 
@@ -74,7 +75,6 @@ pub const Name = struct {
 };
 
 pub const Entry = struct {
-    arena: std.heap.ArenaAllocator,
     server: Server,
     held: *Held,
     load_error: ?store.Error,
@@ -131,14 +131,14 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, auth_path: []const u8) Servers {
         .gpa = gpa,
         .io = io,
         .auth_path = auth_path,
+        .entries_arena = .init(gpa),
         .entries = .empty,
         .holders = .empty,
     };
 }
 
 pub fn deinit(self: *Servers) void {
-    for (self.entries.items) |*entry| entry.arena.deinit();
-    self.entries.deinit(self.gpa);
+    self.entries_arena.deinit();
     self.destroyHoldersFrom(0);
     self.holders.deinit(self.gpa);
 }
@@ -149,22 +149,17 @@ fn destroyHoldersFrom(self: *Servers, first: usize) void {
 }
 
 pub fn set(self: *Servers, servers: []const Server) error{OutOfMemory}!void {
-    var next: std.ArrayList(Entry) = try .initCapacity(self.gpa, servers.len);
-    errdefer next.deinit(self.gpa);
+    var arena: std.heap.ArenaAllocator = .init(self.gpa);
+    errdefer arena.deinit();
+    var next: std.ArrayList(Entry) = try .initCapacity(arena.allocator(), servers.len);
     const first_new = self.holders.items.len;
-    errdefer {
-        for (next.items) |*entry| entry.arena.deinit();
-        self.destroyHoldersFrom(first_new);
-    }
+    errdefer self.destroyHoldersFrom(first_new);
     for (servers) |*server| {
         std.debug.assert(validName(server.name));
         for (next.items) |*earlier|
             std.debug.assert(!std.mem.eql(u8, earlier.server.name, server.name));
-        var arena: std.heap.ArenaAllocator = .init(self.gpa);
-        errdefer arena.deinit();
         const copied = try server.copy(arena.allocator());
         const entry: Entry = if (self.find(server.name)) |kept| .{
-            .arena = arena,
             .server = copied,
             .held = kept.held,
             .load_error = kept.load_error,
@@ -181,7 +176,6 @@ pub fn set(self: *Servers, servers: []const Server) error{OutOfMemory}!void {
                 else => load_error = err,
             };
             break :created .{
-                .arena = arena,
                 .server = copied,
                 .held = held,
                 .load_error = load_error,
@@ -189,8 +183,8 @@ pub fn set(self: *Servers, servers: []const Server) error{OutOfMemory}!void {
         };
         next.appendAssumeCapacity(entry);
     }
-    for (self.entries.items) |*entry| entry.arena.deinit();
-    self.entries.deinit(self.gpa);
+    self.entries_arena.deinit();
+    self.entries_arena = arena;
     self.entries = next;
 }
 
