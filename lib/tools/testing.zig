@@ -380,13 +380,9 @@ pub const SkillFixture = struct {
 };
 
 pub fn expectMeasures(output: *const core.Tool.Output, expected: []const Measured) !void {
-    var count: usize = 0;
     var measures = output.measures;
-    var entries = measures.iterator();
-    while (entries.next()) |entry| {
-        if (entry.key != .duration_ms) count += 1;
-    }
-    try std.testing.expectEqual(expected.len, count);
+    measures.remove(.duration_ms);
+    try std.testing.expectEqual(expected.len, measures.count());
     for (expected) |item| {
         try std.testing.expectEqual(@as(?u64, item[1]), output.measures.get(item[0]));
     }
