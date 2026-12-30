@@ -687,74 +687,49 @@ test "setup rollback preserves the setup error when termios restoration fails" {
     );
 }
 
-test "successful setup and repeated cleanup manage every terminal mode once" {
+test "after setup, cleanup restores cooked mode once before potentially blocking output" {
     var output: TestWriter = .{};
-    var control: TestControl = .{};
+    var control: TestControl = .{ .log = &output };
     var state: RawState = .{};
 
+    const expected_setup = [_]TestWriter.Operation{
+        .paste_set,
+        .keyboard_set,
+        .grapheme_set,
+        .cursor_hide,
+        .flush,
+    };
     try enterWith(&state, &output.interface, control.termios());
-
     try std.testing.expect(control.raw);
     try std.testing.expectEqual(@as(usize, 1), control.set_count);
     try std.testing.expectEqual(@as(usize, 0), control.restore_count);
     try std.testing.expectEqualSlices(
         TestWriter.Operation,
-        &.{ .paste_set, .keyboard_set, .grapheme_set, .cursor_hide, .flush },
+        &expected_setup,
         output.operations[0..output.operations_len],
     );
 
-    cleanupWith(&state, &output.interface, control.termios());
-    cleanupWith(&state, &output.interface, control.termios());
-    try std.testing.expect(!control.raw);
-    try std.testing.expectEqual(@as(usize, 1), control.restore_count);
-    try std.testing.expectEqual(RawState{}, state);
-    try std.testing.expectEqualSlices(
-        TestWriter.Operation,
-        &.{
-            .paste_set,
-            .keyboard_set,
-            .grapheme_set,
-            .cursor_hide,
-            .flush,
-            .cursor_show,
-            .grapheme_reset,
-            .keyboard_reset,
-            .paste_reset,
-            .newline,
-            .flush,
-        },
-        output.operations[0..output.operations_len],
-    );
-}
-
-test "shutdown restores cooked mode before the potentially blocking presentation output" {
-    var output: TestWriter = .{};
-    var control: TestControl = .{ .log = &output };
-    var state: RawState = .{};
-
-    try enterWith(&state, &output.interface, control.termios());
-    cleanupWith(&state, &output.interface, control.termios());
-
-    try std.testing.expect(!control.raw);
-    try std.testing.expectEqual(RawState{}, state);
-    try std.testing.expectEqualSlices(
-        TestWriter.Operation,
-        &.{
-            .paste_set,
-            .keyboard_set,
-            .grapheme_set,
-            .cursor_hide,
-            .flush,
-            .restore,
-            .cursor_show,
-            .grapheme_reset,
-            .keyboard_reset,
-            .paste_reset,
-            .newline,
-            .flush,
-        },
-        output.operations[0..output.operations_len],
-    );
+    const expected_lifecycle = expected_setup ++ [_]TestWriter.Operation{
+        .restore,
+        .cursor_show,
+        .grapheme_reset,
+        .keyboard_reset,
+        .paste_reset,
+        .newline,
+        .flush,
+    };
+    for (0..2) |_| {
+        cleanupWith(&state, &output.interface, control.termios());
+        try std.testing.expect(!control.raw);
+        try std.testing.expectEqual(@as(usize, 1), control.set_count);
+        try std.testing.expectEqual(@as(usize, 1), control.restore_count);
+        try std.testing.expectEqual(RawState{}, state);
+        try std.testing.expectEqualSlices(
+            TestWriter.Operation,
+            &expected_lifecycle,
+            output.operations[0..output.operations_len],
+        );
+    }
 }
 
 test "shutdown restores cooked mode even when presentation output fails" {
