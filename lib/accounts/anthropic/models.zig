@@ -233,42 +233,37 @@ test "the pages stop at the page cap" {
 
 test "the entries of every page count against one bound" {
     const gpa = std.testing.allocator;
-    const first_page = "{\"data\":[" ++
+    const one_below_limit = "{\"data\":[" ++
         core.text.repeat("{\"id\":\"a\"},", paging.entries_max - 2) ++
         "{\"id\":\"last\"}],\"has_more\":true}";
-    var transport: providers.testing.FakeTransport = .{
-        .gpa = gpa,
-        .replies = &.{
-            .{ .body = first_page },
-            .{ .body = "{\"data\":[{\"id\":\"b\"}]}" },
-            .{ .body = first_page },
-            .{ .body = "{\"data\":[{\"id\":\"b\"},{\"id\":\"c\"}]}" },
-        },
-    };
-    defer transport.deinit();
-    const models = try fetchWithKey(&transport);
-    defer gpa.free(models);
-    try std.testing.expectEqual(@as(usize, paging.entries_max), models.len);
-    try std.testing.expectError(error.BadModelList, fetchWithKey(&transport));
-    try std.testing.expectEqual(@as(usize, 4), transport.requests.items.len);
-}
-
-test "the list follows the last id to the next page and bounds the entries of every page" {
-    const gpa = std.testing.allocator;
-    const first_page = "{\"data\":[" ++ core.text.repeat("{\"id\":\"claude-a\"},", 999) ++
+    const one_thousand = "{\"data\":[" ++ core.text.repeat("{\"id\":\"claude-a\"},", 999) ++
         "{\"id\":\"claude-b\"}],\"has_more\":true}";
-    const last_page = "{\"data\":[" ++ core.text.repeat("{\"id\":\"claude-c\"},", 99) ++
+    const full_page = "{\"data\":[" ++ core.text.repeat("{\"id\":\"claude-c\"},", 99) ++
         "{\"id\":\"claude-c\"}],\"has_more\":false}";
     var transport: providers.testing.FakeTransport = .{
         .gpa = gpa,
-        .replies = &.{ .{ .body = first_page }, .{ .body = last_page } },
+        .replies = &.{
+            .{ .body = one_below_limit }, .{ .body = "{\"data\":[{\"id\":\"b\"}]}" },
+            .{ .body = one_below_limit }, .{ .body = "{\"data\":[{\"id\":\"b\"},{\"id\":\"c\"}]}" },
+            .{ .body = one_thousand },    .{ .body = full_page },
+        },
     };
     defer transport.deinit();
 
-    try std.testing.expectError(error.BadModelList, fetchWithKey(&transport));
+    const models = try fetchWithKey(&transport);
+    defer gpa.free(models);
+    try std.testing.expectEqual(@as(usize, paging.entries_max), models.len);
+
+    const one_over_limit = fetchWithKey(&transport);
+    try std.testing.expectError(error.BadModelList, one_over_limit);
+    try std.testing.expectEqual(@as(usize, 4), transport.requests.items.len);
+
+    const full_page_overflow = fetchWithKey(&transport);
+    try std.testing.expectError(error.BadModelList, full_page_overflow);
+    try std.testing.expectEqual(@as(usize, 6), transport.requests.items.len);
     try std.testing.expect(std.mem.startsWith(
         u8,
-        transport.requests.items[1],
+        transport.requests.last().?,
         "GET https://api.anthropic.com/v1/models?limit=100&after_id=claude-b\n",
     ));
 }
