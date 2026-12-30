@@ -12,9 +12,7 @@ established: bool,
 client: std.http.Client,
 request: std.http.Client.Request,
 response: std.http.Client.Response,
-body: *std.Io.Reader,
 header_arena: std.heap.ArenaAllocator,
-headers: std.ArrayList(std.http.Header),
 transfer_buffer: [16384]u8,
 
 pub const FetchError = Transport.Error || std.Io.Reader.LimitedAllocError;
@@ -40,9 +38,7 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io) Http {
         .client = undefined,
         .request = undefined,
         .response = undefined,
-        .body = undefined,
         .header_arena = .init(gpa),
-        .headers = .empty,
         .transfer_buffer = undefined,
     };
 }
@@ -76,12 +72,7 @@ fn open(ptr: *anyopaque, request: *const Transport.Request) Transport.Error!Tran
     const self: *Http = @ptrCast(@alignCast(ptr));
     self.teardown();
     errdefer self.teardown();
-    try core.timeout.run(self.io, request.timeout_ms, connect, .{ self, request }, null);
-    return .{
-        .status = self.response.head.status,
-        .headers = self.headers.items,
-        .body = self.body,
-    };
+    return core.timeout.run(self.io, request.timeout_ms, connect, .{ self, request }, null);
 }
 
 fn close(ptr: *anyopaque) void {
@@ -89,7 +80,7 @@ fn close(ptr: *anyopaque) void {
     self.teardown();
 }
 
-fn connect(self: *Http, request: *const Transport.Request) Transport.Error!void {
+fn connect(self: *Http, request: *const Transport.Request) Transport.Error!Transport.Reply {
     self.client = .{ .allocator = self.gpa, .io = self.io };
     errdefer self.client.deinit();
 
@@ -123,22 +114,24 @@ fn connect(self: *Http, request: *const Transport.Request) Transport.Error!void 
     }
 
     self.response = try self.request.receiveHead(&.{});
-    try self.captureHeaders();
-    self.body = self.response.reader(&self.transfer_buffer);
+    const headers = try self.captureHeaders();
+    const body = self.response.reader(&self.transfer_buffer);
     self.established = true;
+    return .{ .status = self.response.head.status, .headers = headers, .body = body };
 }
 
-fn captureHeaders(self: *Http) error{OutOfMemory}!void {
+fn captureHeaders(self: *Http) error{OutOfMemory}![]const std.http.Header {
     _ = self.header_arena.reset(.retain_capacity);
     const arena = self.header_arena.allocator();
-    self.headers = .empty;
-    var headers = self.response.head.iterateHeaders();
-    while (headers.next()) |header| {
-        try self.headers.append(arena, .{
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    var iterator = self.response.head.iterateHeaders();
+    while (iterator.next()) |header| {
+        try headers.append(arena, .{
             .name = try arena.dupe(u8, header.name),
             .value = try arena.dupe(u8, header.value),
         });
     }
+    return headers.items;
 }
 
 fn teardown(self: *Http) void {
