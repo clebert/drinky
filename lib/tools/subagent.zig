@@ -239,15 +239,13 @@ fn collect(
     defer phases.deinit();
     phases.publish();
 
-    const input_files = try process.pipe();
-    var input_owned: [2]bool = .{ true, true };
-    defer closeOwned(io, &input_files, &input_owned);
-    const reply_files = try process.pipe();
-    var reply_owned: [2]bool = .{ true, true };
-    defer closeOwned(io, &reply_files, &reply_owned);
-    const failure_files = try process.pipe();
-    var failure_owned: [2]bool = .{ true, true };
-    defer closeOwned(io, &failure_files, &failure_owned);
+    var input_reader: ?std.Io.File, var input_writer: ?std.Io.File = try process.pipe();
+    defer if (input_writer) |file| file.close(io);
+    defer if (input_reader) |file| file.close(io);
+    var reply = try ReportPipe.init();
+    defer reply.deinit(io);
+    var failure = try ReportPipe.init();
+    defer failure.deinit(io);
     var reports = try ReportPipe.init();
     defer reports.deinit(io);
     const stops = if (request.mode == .normal) try process.pipe() else null;
@@ -255,28 +253,30 @@ fn collect(
     if (stops) |files| try ReportPipe.nonblocking(files[1].handle);
 
     var tracked = try spawnRun(context, request, &.{
-        .input = input_files[0].handle,
-        .output = reply_files[1].handle,
-        .errors = failure_files[1].handle,
+        .input = input_reader.?.handle,
+        .output = reply.writer.?.handle,
+        .errors = failure.writer.?.handle,
         .report = reports.writer.?.handle,
         .stop = if (stops) |files| files[0].handle else null,
     });
     defer tracked.deinit(io);
-    closeAt(io, &input_files, &input_owned, 0);
-    closeAt(io, &reply_files, &reply_owned, 1);
-    closeAt(io, &failure_files, &failure_owned, 1);
+    input_reader.?.close(io);
+    input_reader = null;
+    reply.closeWriter(io);
+    failure.closeWriter(io);
     reports.closeWriter(io);
 
-    var reply_future = try io.concurrent(capture, .{ io, reply_files[0], &captured.reply });
+    var reply_future = try io.concurrent(capture, .{ io, reply.reader, &captured.reply });
     defer endCapture(io, &reply_future);
-    var failure_future = try io.concurrent(capture, .{ io, failure_files[0], &captured.failure });
+    var failure_future = try io.concurrent(capture, .{ io, failure.reader, &captured.failure });
     defer endCapture(io, &failure_future);
 
-    input_files[1].writeStreamingAll(io, request.prompt) catch |err| switch (err) {
+    input_writer.?.writeStreamingAll(io, request.prompt) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => {},
     };
-    closeAt(io, &input_files, &input_owned, 1);
+    input_writer.?.close(io);
+    input_writer = null;
 
     var decoder: ReportPipe.Decoder = .{};
     var buffer: [read_buffer_bytes]u8 = undefined;
@@ -360,16 +360,6 @@ fn spawnRun(
         .files = files.*,
         .run_id = run_id,
     });
-}
-
-fn closeAt(io: std.Io, files: *const [2]std.Io.File, owned: *[2]bool, index: usize) void {
-    if (!owned[index]) return;
-    files[index].close(io);
-    owned[index] = false;
-}
-
-fn closeOwned(io: std.Io, files: *const [2]std.Io.File, owned: *[2]bool) void {
-    for (0..files.len) |index| closeAt(io, files, owned, index);
 }
 
 const CaptureError = std.Io.File.ReadStreamingError || error{OutOfMemory};
