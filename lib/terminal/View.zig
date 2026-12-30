@@ -1574,9 +1574,8 @@ test "an over-wide row clips at the margin and keeps the cursor synced" {
     try sink.text("z");
     sink.setCaret(1);
     sink.end(.{ .id = 1, .line = 0 });
-    try harness.view.render();
     harness.emulator.resize(4);
-    try harness.emulator.feed(harness.out.written());
+    try harness.renderFrame();
     try std.testing.expectEqual(@as(usize, 2), harness.emulator.document.items.len);
     const top_row = harness.emulator.document.items[0].items;
     try std.testing.expect(std.mem.find(u8, top_row, "abc") != null);
@@ -1602,23 +1601,18 @@ test "a replayed capture composes the rows of the composition it captured" {
     try sink.text("你好");
     sink.end(.{ .id = 0, .line = 1 });
     try sink.capture(gpa, first, &lines);
-    try harness.view.render();
     harness.emulator.resize(4);
-    try harness.emulator.feed(harness.out.written());
-    harness.consumed = harness.out.written().len;
+    try harness.renderFrame();
     try harness.emulator.expectVisible(&.{ "bold", "你好" });
     try std.testing.expectEqual(@as(usize, 2), lines.count());
 
-    harness.last_from = harness.consumed;
     const replayed = try harness.view.beginFrame(.{ .columns = 10, .rows = 4 }, 1);
     for (0..lines.count()) |index| {
         replayed.begin();
         try replayed.replay(&lines, index);
         replayed.end(.{ .id = 0, .line = index });
     }
-    try harness.view.render();
-    try harness.emulator.feed(harness.out.written()[harness.consumed..]);
-    harness.consumed = harness.out.written().len;
+    try harness.renderFrame();
     try harness.emulator.expectVisible(&.{ "bold", "你好" });
     try std.testing.expect(std.mem.find(u8, harness.lastBytes(), "bold") == null);
     try std.testing.expect(std.mem.find(u8, harness.lastBytes(), "你好") == null);
@@ -1816,9 +1810,7 @@ test "a complete repaint restores history beyond the frame limit and keeps it on
         if (item.caret) |column| sink.setCaret(column);
         sink.end(item.anchor);
     }
-    try harness.view.render();
-    try harness.emulator.feed(harness.out.written());
-    harness.consumed = harness.out.written().len;
+    try harness.renderFrame();
     try harness.emulator.expectVisible(&.{ "r0", "r1", "r2", "r3", "P", "status" });
     try harness.emulator.expectCaret(&.{ .frame_len = 6, .row = 4, .column = 1 });
 
@@ -1994,9 +1986,8 @@ test "canonical text boundaries survive separate sink writes" {
     try sink.text("\u{FE0F}");
     try sink.repeat("x", 9);
     sink.end(.{ .id = 1, .line = 0 });
-    try harness.view.render();
     harness.emulator.resize(4);
-    try harness.emulator.feed(harness.out.written());
+    try harness.renderFrame();
 
     const rows = harness.emulator.document.items;
     const output = harness.out.written();
@@ -2035,9 +2026,8 @@ test "a fragment boundary takes a guard only where the two fragments can fuse" {
     try sink.repeat("─", 2);
     try sink.repeat("x", 40);
     sink.end(.{ .id = 2, .line = 0 });
-    try harness.view.render();
     harness.emulator.resize(4);
-    try harness.emulator.feed(harness.out.written());
+    try harness.renderFrame();
 
     const rows = harness.emulator.document.items;
     const expected = [_][]const u8{
