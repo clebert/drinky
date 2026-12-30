@@ -1578,12 +1578,7 @@ fn endTurn(self: *Controller, outcome: *const core.Session.Outcome, turn: *const
                     .credential_reloaded = .{
                         .account = account,
                         .server = nameText(&target.server),
-                        .next = if (self.choice.model == null)
-                            .{ .step = self.stepOf(&target) }
-                        else if (turn.context == .handoff)
-                            .send_message
-                        else
-                            .retry_turn,
+                        .next = if (turn.context == .handoff) .send_message else .retry_turn,
                     },
                 });
             }
