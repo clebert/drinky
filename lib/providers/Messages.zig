@@ -1170,10 +1170,25 @@ test "an unsigned thinking block closes as a proof and replays only under its sw
 }
 
 test "a rejected block latches through the terminal usage" {
-    const Case = struct { frames: []const []const u8, expected: []const u8 };
+    const Case = struct {
+        frames: []const []const u8,
+        delta: []const u8 =
+            \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},
+            \\"usage":{"output_tokens":5}}
+        ,
+        expected: []const u8,
+    };
+    const server_usage =
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":6}}
+    ;
+    const orphan_usage =
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
+    ;
     const invalid_reply = "usage:0/5/0/0\nfailed:invalid_reply|-|\n";
     const uncorrelated_reply = "usage:0/5/0/0\nfailed:unsupported_reply|-|" ++
         "The stream named a block other than the open one.\n";
+    const unsupported_reply = "usage:0/6/0/0\nfailed:unsupported_reply|-|" ++
+        "The reply holds content that Drinky cannot keep.\n";
     const cases = [_]Case{
         .{ .frames = &.{
             \\{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}
@@ -1217,16 +1232,27 @@ test "a rejected block latches through the terminal usage" {
             \\"partial_json":"{}"}}
             ,
         }, .expected = "tool_call_started:read\n" ++ invalid_reply },
+        .{ .frames = &.{
+            \\{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use",
+            \\"id":"tool_1"}}
+            ,
+            \\{"type":"content_block_delta","index":0,"delta":{"type":"server_tool_delta"}}
+            ,
+            \\{"type":"content_block_stop","index":0}
+            ,
+        }, .delta = server_usage, .expected = unsupported_reply },
+        .{ .frames = &.{
+            \\{"type":"content_block_stop","index":0}
+        }, .delta = orphan_usage, .expected = "usage:0/3/0/0\nfailed:invalid_reply|-|\n" },
     };
     for (cases) |case| {
+        errdefer for (case.frames) |frame| std.debug.print("Block frame: {s}\n", .{frame});
         var rig: Rig = undefined;
         rig.init(test_options);
         defer rig.deinit();
         try rig.frames.feed(case.frames);
         try rig.frames.feed(&.{
-            \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},
-            \\"usage":{"output_tokens":5}}
-            ,
+            case.delta,
             \\{"type":"message_stop"}
             ,
         });
@@ -1374,47 +1400,6 @@ test "stop_reason folds to a terminal status and the last non-null delta wins" {
         defer std.testing.allocator.free(expected);
         try rig.frames.expect(expected);
     }
-}
-
-test "an unsupported content block and a stop that closes nothing latch through the usage" {
-    var unsupported: Rig = undefined;
-    unsupported.init(test_options);
-    defer unsupported.deinit();
-    try unsupported.frames.feed(&.{
-        \\{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use",
-        \\"id":"tool_1"}}
-        ,
-        \\{"type":"content_block_delta","index":0,"delta":{"type":"server_tool_delta"}}
-        ,
-        \\{"type":"content_block_stop","index":0}
-        ,
-        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":6}}
-        ,
-        \\{"type":"message_stop"}
-        ,
-    });
-    try unsupported.frames.expect(
-        \\usage:0/6/0/0
-        \\failed:unsupported_reply|-|The reply holds content that Drinky cannot keep.
-        \\
-    );
-
-    var orphan: Rig = undefined;
-    orphan.init(test_options);
-    defer orphan.deinit();
-    try orphan.frames.feed(&.{
-        \\{"type":"content_block_stop","index":0}
-        ,
-        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
-        ,
-        \\{"type":"message_stop"}
-        ,
-    });
-    try orphan.frames.expect(
-        \\usage:0/3/0/0
-        \\failed:invalid_reply|-|
-        \\
-    );
 }
 
 test "a tool block names its call, streams its input, and closes as one call" {
