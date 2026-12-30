@@ -163,11 +163,9 @@ test "find matches files by glob under a directory" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.txt", .data = "" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"**/*.zig","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     var expected_buffer: [128]u8 = undefined;
@@ -214,11 +212,9 @@ test "find keeps one slash after a search directory with a trailing slash" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"*.zig","path":".zig-cache/tmp/{s}/"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     var expected_buffer: [128]u8 = undefined;
     const expected =
@@ -239,12 +235,10 @@ test "find lists a link to a file and follows no link to a directory" {
     defer docs.close(io);
     try docs.writeFile(io, .{ .sub_path = "guide.md", .data = "" });
     try tmp.dir.symLink(io, ".", "loop", .{ .is_directory = true });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"pattern":"**/*.md","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
 
-    const result = try run(&context, input);
+    const result = try runIn(&context,
+        \\{{"pattern":"**/*.md","path":".zig-cache/tmp/{s}"}}
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     var expected_buffer: [256]u8 = undefined;
@@ -266,11 +260,9 @@ test "find reports how many more matched beyond the limit" {
     for ([_][]const u8{ "a.txt", "b.txt", "c.txt" }) |name| {
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
     }
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"*.txt","path":".zig-cache/tmp/{s}","limit":1}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     var expected_buffer: [128]u8 = undefined;
@@ -282,10 +274,9 @@ test "find reports how many more matched beyond the limit" {
     try std.testing.expectEqualStrings(expected, result.content);
     try testing.expectTimed(&result, &.{ .{ .matches, 1 }, .{ .matches_omitted, 2 } });
 
-    const single_input = try std.mem.print(&input_buffer,
+    const single = try runIn(&context,
         \\{{"pattern":"*.txt","path":".zig-cache/tmp/{s}","limit":2}}
-    , .{tmp.sub_path});
-    const single = try run(&context, single_input);
+    , &tmp.sub_path);
     defer single.deinit(gpa);
     try std.testing.expectStringEndsWith(
         single.content,
@@ -304,12 +295,10 @@ test "find reports a search that reached the entry cap" {
     for ([_][]const u8{ "a.txt", "b.txt", "c.txt" }) |name| {
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
     }
-    var input_buffer: [128]u8 = undefined;
 
-    const found_input = try std.mem.print(&input_buffer,
+    const found = try runIn(&context,
         \\{{"pattern":"*.txt","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const found = try run(&context, found_input);
+    , &tmp.sub_path);
     defer found.deinit(gpa);
     try std.testing.expect(!found.hasFailure());
     try std.testing.expectStringEndsWith(
@@ -320,10 +309,9 @@ test "find reports a search that reached the entry cap" {
     try testing.expectTimed(&found, &.{.{ .matches, 2 }});
     try testing.expectConditions(&found, &.{.tree_limit_reached});
 
-    const missed_input = try std.mem.print(&input_buffer,
+    const missed = try runIn(&context,
         \\{{"pattern":"*.md","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const missed = try run(&context, missed_input);
+    , &tmp.sub_path);
     defer missed.deinit(gpa);
     try std.testing.expectEqualStrings(
         "No files match *.md in the part that Drinky searched. Use a narrower path or " ++
@@ -344,13 +332,11 @@ test "find marks a search incomplete when it cannot read a directory" {
     try tmp.dir.createDir(io, "locked", .default_dir);
     try tmp.dir.setFilePermissions(io, "locked", .fromMode(0), .{});
     defer tmp.dir.setFilePermissions(io, "locked", .fromMode(0o700), .{}) catch {};
-    var input_buffer: [128]u8 = undefined;
     var expected_buffer: [256]u8 = undefined;
 
-    const found_input = try std.mem.print(&input_buffer,
+    const found = try runIn(&context,
         \\{{"pattern":"**/*.md","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const found = try run(&context, found_input);
+    , &tmp.sub_path);
     defer found.deinit(gpa);
     try std.testing.expect(!found.hasFailure());
     const expected = try std.mem.print(
@@ -362,10 +348,9 @@ test "find marks a search incomplete when it cannot read a directory" {
     try testing.expectTimed(&found, &.{ .{ .matches, 1 }, .{ .entries_unread, 1 } });
     try testing.expectConditions(&found, &.{.incomplete});
 
-    const missed_input = try std.mem.print(&input_buffer,
+    const missed = try runIn(&context,
         \\{{"pattern":"**/*.zig","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const missed = try run(&context, missed_input);
+    , &tmp.sub_path);
     defer missed.deinit(gpa);
     try std.testing.expectEqualStrings(
         "No files match **/*.zig in the part that Drinky searched. Drinky could not read 1 entry.",
@@ -416,11 +401,9 @@ test "find reports when no files match" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"*.md","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("No files match *.md.", result.content);
@@ -587,12 +570,10 @@ test "find reports skipped noise after an empty search" {
     var repository = try tmp.dir.createDirPathOpen(io, ".git/objects", .{});
     defer repository.close(io);
     try repository.writeFile(io, .{ .sub_path = "ignored.md", .data = "" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"pattern":"**/*.md","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
 
-    const result = try run(&context, input);
+    const result = try runIn(&context,
+        \\{{"pattern":"**/*.md","path":".zig-cache/tmp/{s}"}}
+    , &tmp.sub_path);
     defer result.deinit(gpa);
 
     try std.testing.expect(!result.hasFailure());

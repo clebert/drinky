@@ -306,11 +306,9 @@ test "grep finds a literal substring with a glob filter" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "nope\nneedle here\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.txt", .data = "needle here\n" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"needle","path":".zig-cache/tmp/{s}","glob":"**/*.zig"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     var expected_buffer: [128]u8 = undefined;
@@ -334,11 +332,9 @@ test "grep searches a single file given as the path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "nope\nneedle here\n" });
-    var input_buffer: [160]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"needle","path":".zig-cache/tmp/{s}/a.zig"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     var expected_buffer: [128]u8 = undefined;
@@ -356,11 +352,9 @@ test "grep ignores the glob when the path is a single file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "needle here\n" });
-    var input_buffer: [192]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"needle","path":".zig-cache/tmp/{s}/a.zig","glob":"**/*.txt"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     var expected_buffer: [128]u8 = undefined;
@@ -411,13 +405,11 @@ test "grep replaces invalid UTF-8 in matched lines" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "latin1.txt", .data = "caf\xE9 latte\n" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"pattern":"caf","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
 
     const context = testing.toolContext(io);
-    const result = try run(&context, input);
+    const result = try runIn(&context,
+        \\{{"pattern":"caf","path":".zig-cache/tmp/{s}"}}
+    , &tmp.sub_path);
     defer result.deinit(std.testing.allocator);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expect(std.unicode.utf8ValidateSlice(result.content));
@@ -432,11 +424,9 @@ test "grep is case-insensitive when asked" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "Needle Here\n" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"NEEDLE","path":".zig-cache/tmp/{s}","ignore_case":true}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expect(std.mem.find(u8, result.content, "a.txt:1:Needle Here") != null);
@@ -451,11 +441,9 @@ test "grep stops at the result limit and reports it" {
         .sub_path = "f.txt",
         .data = "hit one\nhit two\nhit three\n",
     });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"hit","path":".zig-cache/tmp/{s}","limit":2}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     var expected_buffer: [256]u8 = undefined;
@@ -551,12 +539,10 @@ test "grep marks a search incomplete when it cannot read a file" {
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hit\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "locked.txt", .data = "hit\n" });
     try tmp.dir.setFilePermissions(io, "locked.txt", .fromMode(0), .{});
-    var input_buffer: [160]u8 = undefined;
 
-    const found_input = try std.mem.print(&input_buffer,
+    const found = try runIn(&context,
         \\{{"pattern":"hit","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const found = try run(&context, found_input);
+    , &tmp.sub_path);
     defer found.deinit(gpa);
     try std.testing.expect(!found.hasFailure());
     var expected_buffer: [128]u8 = undefined;
@@ -569,10 +555,9 @@ test "grep marks a search incomplete when it cannot read a file" {
     try testing.expectTimed(&found, &.{ .{ .matches, 1 }, .{ .entries_unread, 1 } });
     try testing.expectConditions(&found, &.{.incomplete});
 
-    const single_input = try std.mem.print(&input_buffer,
+    const single = try runIn(&context,
         \\{{"pattern":"hit","path":".zig-cache/tmp/{s}/locked.txt"}}
-    , .{tmp.sub_path});
-    const single = try run(&context, single_input);
+    , &tmp.sub_path);
     defer single.deinit(gpa);
     try std.testing.expect(!single.hasFailure());
     try std.testing.expectEqualStrings(
@@ -597,12 +582,10 @@ test "grep stops at the byte cap and states it" {
     @memcpy(data[0..4], "hit\n");
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = data });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = data });
-    var input_buffer: [128]u8 = undefined;
 
-    const found_input = try std.mem.print(&input_buffer,
+    const found = try runIn(&context,
         \\{{"pattern":"hit","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const found = try run(&context, found_input);
+    , &tmp.sub_path);
     defer found.deinit(gpa);
     try std.testing.expect(!found.hasFailure());
     var expected_buffer: [256]u8 = undefined;
@@ -616,10 +599,9 @@ test "grep stops at the byte cap and states it" {
     try expectMatches(&found, 1);
     try testing.expectConditions(&found, &.{.byte_limit_reached});
 
-    const missed_input = try std.mem.print(&input_buffer,
+    const missed = try runIn(&context,
         \\{{"pattern":"miss","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const missed = try run(&context, missed_input);
+    , &tmp.sub_path);
     defer missed.deinit(gpa);
     try std.testing.expectEqualStrings(
         "Drinky found no matches for miss in the part that Drinky searched. Use a narrower " ++
@@ -708,11 +690,9 @@ test "grep reports no matches of a complete search" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "hit\n" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
+    const result = try runIn(&context,
         \\{{"pattern":"miss","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
-    const result = try run(&context, input);
+    , &tmp.sub_path);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("Drinky found no matches for miss.", result.content);
@@ -729,12 +709,10 @@ test "grep reports skipped noise after an empty search" {
     var dependency = try tmp.dir.createDirPathOpen(io, "node_modules/pkg", .{});
     defer dependency.close(io);
     try dependency.writeFile(io, .{ .sub_path = "ignored.txt", .data = "needle\n" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"pattern":"needle","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
 
-    const result = try run(&context, input);
+    const result = try runIn(&context,
+        \\{{"pattern":"needle","path":".zig-cache/tmp/{s}"}}
+    , &tmp.sub_path);
     defer result.deinit(gpa);
 
     try std.testing.expect(!result.hasFailure());
@@ -863,11 +841,9 @@ test "grep canceled while reading a file propagates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "hit\n" });
-    var input_buffer: [128]u8 = undefined;
-    const input = try std.mem.print(&input_buffer,
-        \\{{"pattern":"hit","path":".zig-cache/tmp/{s}"}}
-    , .{tmp.sub_path});
     var cancel: testing.CancelIo = .init(.file_open);
     const context = testing.toolContext(cancel.io());
-    try std.testing.expectError(error.Canceled, run(&context, input));
+    try std.testing.expectError(error.Canceled, runIn(&context,
+        \\{{"pattern":"hit","path":".zig-cache/tmp/{s}"}}
+    , &tmp.sub_path));
 }
