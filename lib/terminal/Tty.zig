@@ -462,7 +462,6 @@ test "a restore reverses each pending mode once, and a restore after deinit writ
     tty.in_handle = handles[0];
     tty.out_handle = handles[1];
     tty.original = std.mem.zeroes(std.posix.termios);
-    try tty.resize.init();
     tty.raw_state = .{
         .raw_owned = true,
         .resets_pending = .initMany(&.{ .paste, .keyboard, .grapheme, .cursor, .screen_alternate }),
@@ -482,6 +481,11 @@ test "a restore reverses each pending mode once, and a restore after deinit writ
         buffer[0..@intCast(count)],
     );
 
+    {
+        tty.input_stop = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        errdefer tty.closeInputStop();
+        try tty.resize.init();
+    }
     tty.raw_state = .{ .raw_owned = true, .resets_pending = .initOne(.cursor) };
     active.store(&tty, .release);
     tty.deinit();
