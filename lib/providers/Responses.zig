@@ -1069,15 +1069,11 @@ fn usageLimitText(arena: std.mem.Allocator, detail: *const std.json.ObjectMap) !
             std.ascii.toUpper(plan[0]),
             plan[1..],
         });
-    const maybe_seconds = json.unsigned(detail.getPtr("resets_in_seconds"));
-    const reset_text = if (maybe_seconds) |seconds|
-        try arena.print(" It resets in {s}.", .{try resetText(arena, seconds)})
-    else
-        "";
-    return arena.print(
-        "{s} reached its usage limit.{s}",
-        .{ subject, reset_text },
-    );
+    const limit_format = "{s} reached its usage limit.";
+    const seconds = json.unsigned(detail.getPtr("resets_in_seconds")) orelse
+        return arena.print(limit_format, .{subject});
+    const wait = try resetText(arena, seconds);
+    return arena.print(limit_format ++ " It resets in {s}.", .{ subject, wait });
 }
 
 fn resetText(arena: std.mem.Allocator, seconds: u64) ![]const u8 {
