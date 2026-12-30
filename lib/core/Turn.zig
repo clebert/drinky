@@ -436,18 +436,22 @@ pub fn run(self: *Turn) Session.Outcome {
                 },
             }
         };
-        if (calls) self.publishPending(&staging);
-        if (calls) self.answer(&staging) catch |err| {
-            if (err == error.Canceled) self.answerCanceled(&staging);
-            self.commit(&staging) catch fatal.outOfMemory();
-            return switch (err) {
-                error.Canceled => .canceled,
-                error.OutOfMemory => fatal.outOfMemory(),
-                error.ConcurrencyUnavailable => .{
-                    .failed = .{ .reason = .concurrency_unavailable },
-                },
+        if (calls) {
+            self.publishPending(&staging);
+            var buffer: [tool_calls_max]usize = undefined;
+            const indexes = staging.callIndexes(&buffer);
+            self.answer(&staging, indexes) catch |err| {
+                if (err == error.Canceled) self.answerCanceled(&staging, indexes);
+                self.commit(&staging) catch fatal.outOfMemory();
+                return switch (err) {
+                    error.Canceled => .canceled,
+                    error.OutOfMemory => fatal.outOfMemory(),
+                    error.ConcurrencyUnavailable => .{
+                        .failed = .{ .reason = .concurrency_unavailable },
+                    },
+                };
             };
-        };
+        }
         self.commit(&staging) catch fatal.outOfMemory();
         const loaded = self.loadSkills() catch |err| return switch (err) {
             error.Canceled => .canceled,
@@ -657,9 +661,7 @@ fn measure(self: *Turn, tokens: u64, setup: *const Session.Setup) void {
     self.emit(&.{ .context = tokens });
 }
 
-fn answer(self: *Turn, staging: *Staging) AnswerError!void {
-    var buffer: [tool_calls_max]usize = undefined;
-    const calls = staging.callIndexes(&buffer);
+fn answer(self: *Turn, staging: *Staging, calls: []const usize) AnswerError!void {
     var position: usize = 0;
     while (position < calls.len) {
         try self.io.checkCancel();
@@ -767,9 +769,8 @@ fn publishPending(self: *Turn, staging: *const Staging) void {
     self.emit(&.{ .checkpoint = revision });
 }
 
-fn answerCanceled(self: *Turn, staging: *Staging) void {
-    var buffer: [tool_calls_max]usize = undefined;
-    for (staging.callIndexes(&buffer)) |index| {
+fn answerCanceled(self: *Turn, staging: *Staging, calls: []const usize) void {
+    for (calls) |index| {
         const pending = staging.pendingAt(index);
         if (pending.output != null) continue;
         const content = self.closedCallContent(pending) catch fatal.outOfMemory();
