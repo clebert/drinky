@@ -44,7 +44,6 @@ offer: ?Offer = null,
 turns: Turns,
 working_directory: []const u8,
 home_directory: []const u8,
-branch_root: ?[]const u8 = null,
 branch_head: ?project.Head = null,
 notice: ?Record.Event = null,
 notice_id: u64 = 0,
@@ -690,7 +689,6 @@ fn init(self: *Controller, gpa: std.mem.Allocator, io: std.Io, options: *const O
     if (maybe_refusal) |*refusal| return self.refuseStartup(refusal);
     try self.sync();
     if (options.startup == .session) {
-        self.branch_root = self.harness.loaded.project_instructions.projectRoot();
         try self.refreshBranch();
         try self.reportStart();
         self.persist_pending = true;
@@ -790,7 +788,9 @@ fn homeDirectory(
 }
 
 fn refreshBranch(self: *Controller) error{OutOfMemory}!void {
-    const root = self.branch_root orelse return self.setBranch(null);
+    if (self.startup == .run) return;
+    const root = self.harness.loaded.project_instructions.projectRoot() orelse
+        return self.setBranch(null);
     var maybe_head = try project.head(self.gpa, self.io, root);
     self.setBranch(if (maybe_head) |*head| head else null);
 }
@@ -842,7 +842,6 @@ fn adoptReload(self: *Controller) !void {
         }
     }
     self.clients.close();
-    self.branch_root = self.harness.loaded.project_instructions.projectRoot();
     try self.refreshBranch();
     const shown = self.settings.display();
     self.settings.window_pages = config.window_pages;
