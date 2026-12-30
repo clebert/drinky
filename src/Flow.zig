@@ -221,14 +221,12 @@ pub fn show(
     switch (step) {
         .help => {
             try self.setTitle("Command", .{});
-            for (std.enums.values(reference.Command)) |command| {
+            inline for (comptime std.enums.values(reference.Command)) |command| {
                 if (command == .help) continue;
-                const summary = reference.commands.get(command).summary;
-                const name = try self.gpa.print("/{s}", .{@tagName(command)});
-                defer self.gpa.free(name);
-                const extra = try self.gpa.print("{s}.", .{summary});
-                defer self.gpa.free(extra);
-                try self.addRow(.{ .command = command }, &.{ .name = name, .extra = extra });
+                try self.addRow(.{ .command = command }, &.{
+                    .name = reference.line(command),
+                    .extra = comptime reference.commands.get(command).summary ++ ".",
+                });
             }
         },
         .vendor => {
