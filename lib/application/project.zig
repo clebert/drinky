@@ -392,16 +392,23 @@ test "Git reads return every allocation failure and release every partial alloca
     var tree: testing.Tree = try .init();
     defer tree.deinit();
     try tree.write("repo/.git/worktrees/next/commondir", "../..\n");
+    try tree.write("repo/.git/worktrees/next/HEAD", "ref: refs/heads/next\n");
     try tree.write("next/.git", "gitdir: ../repo/.git/worktrees/next\n");
+    const root = try tree.path("next");
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
         checkGitDirectory,
-        .{ try tree.path("next"), try tree.path("repo/.git") },
+        .{ root, try tree.path("repo/.git") },
     );
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
         checkMainCheckout,
-        .{ try tree.path("next"), try tree.path("repo") },
+        .{ root, try tree.path("repo") },
+    );
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkHead,
+        .{root},
     );
 }
 
@@ -425,19 +432,6 @@ fn checkMainCheckout(
         return error.TestExpectedMainCheckout;
     defer gpa.free(found);
     try std.testing.expectEqualStrings(expected, found);
-}
-
-test "a head read returns every allocation failure and releases every partial allocation" {
-    var tree: testing.Tree = try .init();
-    defer tree.deinit();
-    try tree.write("repo/.git/worktrees/next/HEAD", "ref: refs/heads/next\n");
-    try tree.write("next/.git", "gitdir: ../repo/.git/worktrees/next\n");
-    const root = try tree.path("next");
-    try std.testing.checkAllAllocationFailures(
-        core.testing.no_resize_allocator,
-        checkHead,
-        .{root},
-    );
 }
 
 fn checkHead(
