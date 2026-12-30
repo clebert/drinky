@@ -148,9 +148,8 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
         try arena.allocator().dupeSentinel(?[*:0]const u8, options.program, null);
     const path = context.host.environ.getPosix("PATH") orelse std.Io.Threaded.default_PATH;
 
-    const error_files = try pipe();
-    var error_files_owned = true;
-    defer if (error_files_owned) std.Io.File.closeMany(io, &error_files);
+    var child_errors = try ReportPipe.init();
+    defer child_errors.deinit(io);
 
     const slot = reserve() orelse return error.SystemResources;
     errdefer _ = slot.release();
@@ -164,26 +163,23 @@ pub fn spawn(context: *const Context, options: *const Options) SpawnError!Tracke
             .files = options.files,
             .argv = argv.ptr,
             .environ = options.environ,
-            .error_handle = error_files[1].handle,
+            .error_handle = child_errors.writer.?.handle,
             .path = path,
         });
         errdefer killAndReapChild(pid);
-        error_files[1].close(io);
-        error_files_owned = false;
-        errdefer error_files[0].close(io);
-        try readChildError(io, error_files[0], .setup);
+        child_errors.closeWriter(io);
+        try readChildError(io, child_errors.reader, .setup);
         slot.group.store(pid, .seq_cst);
         if (terminating.load(.seq_cst)) return error.Canceled;
         try io.checkCancel();
         try sendSetup(start[1].handle, "1");
         break :launch pid;
     };
-    defer error_files[0].close(io);
     errdefer {
         process_tree.kill(process_id);
         reapChild(process_id);
     }
-    try readChildError(io, error_files[0], .exec);
+    try readChildError(io, child_errors.reader, .exec);
 
     return .{
         .child = .{
