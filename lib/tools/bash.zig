@@ -274,13 +274,13 @@ fn collect(
 ) CollectError!std.process.Child.Term {
     const io = context.host.io;
     const output_files = try process.pipe();
-    var pipe_owned = true;
-    defer if (pipe_owned) std.Io.File.closeMany(io, &output_files);
-    var tracked = try spawnCommand(context, command, output_files[1]);
+    var tracked = spawnCommand(context, command, output_files[1]) catch |err| {
+        std.Io.File.closeMany(io, &output_files);
+        return err;
+    };
     defer stopped_for_user.* = tracked.stoppedForUser();
     output_files[1].close(io);
     defer output_files[0].close(io);
-    pipe_owned = false;
     defer tracked.deinit(io);
 
     var progress: OutputProgress = .{ .context = context, .timing = .{
