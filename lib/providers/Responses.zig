@@ -2263,11 +2263,7 @@ test "a streamed error frame fails with its reason and message" {
         },
     };
     for (cases) |case| {
-        var rig: Rig = undefined;
-        rig.init(test_options);
-        defer rig.deinit();
-        try rig.frames.feed(&.{case.payload});
-        try rig.frames.expect(case.expected);
+        try expectStream(&test_options, &.{case.payload}, case.expected);
         try Rig.checkDecodeAllocationFailures(test_options, &.{case.payload});
     }
 }
@@ -2606,9 +2602,6 @@ test "ChatGPT replays calls from any account but only its own encrypted proofs" 
 
 test "ChatGPT refuses a function outside the declared namespace" {
     for ([_][]const u8{ "", "\"namespace\":\"foreign\",", "\"namespace\":null," }) |field| {
-        var rig: Rig = undefined;
-        rig.init(chatgpt_options);
-        defer rig.deinit();
         const done = try std.testing.allocator.print(
             "{{\"type\":\"response.output_item.done\",\"item\":{{\"type\":\"function_call\"," ++
                 "{s}\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\"," ++
@@ -2616,10 +2609,10 @@ test "ChatGPT refuses a function outside the declared namespace" {
             .{field},
         );
         defer std.testing.allocator.free(done);
-        try rig.frames.feed(&.{ done, "{\"type\":\"response.completed\",\"response\":{}}" });
-        try rig.frames.expect(
-            "failed:unsupported_reply|-|The reply holds content that Drinky cannot keep.\n",
-        );
+        try expectStream(&chatgpt_options, &.{
+            done,
+            "{\"type\":\"response.completed\",\"response\":{}}",
+        }, "failed:unsupported_reply|-|The reply holds content that Drinky cannot keep.\n");
     }
 }
 
@@ -2642,11 +2635,9 @@ test "ChatGPT describes a plan limit with or without a message before and during
             .retry_after_ms = null,
             .body = payload,
         }, prefix ++ "429 Too Many Requests: " ++ case.text);
-        var rig: Rig = undefined;
-        rig.init(chatgpt_options);
-        defer rig.deinit();
-        try rig.frames.feed(&.{"{\"type\":\"response.failed\",\"response\":" ++ payload ++ "}"});
-        try rig.frames.expect(prefix ++ case.text ++ "\n");
+        try expectStream(&chatgpt_options, &.{
+            "{\"type\":\"response.failed\",\"response\":" ++ payload ++ "}",
+        }, prefix ++ case.text ++ "\n");
     }
 }
 
@@ -2679,10 +2670,8 @@ test "ChatGPT distinguishes a usage limit from temporary failures before and dur
             .retry_after_ms = null,
             .body = payload,
         }, prefix ++ status ++ ": plan [code: " ++ case.code ++ "]");
-        var rig: Rig = undefined;
-        rig.init(chatgpt_options);
-        defer rig.deinit();
-        try rig.frames.feed(&.{"{\"type\":\"response.failed\",\"response\":" ++ payload ++ "}"});
-        try rig.frames.expect(prefix ++ "plan [code: " ++ case.code ++ "]\n");
+        try expectStream(&chatgpt_options, &.{
+            "{\"type\":\"response.failed\",\"response\":" ++ payload ++ "}",
+        }, prefix ++ "plan [code: " ++ case.code ++ "]\n");
     }
 }
