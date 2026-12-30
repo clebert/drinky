@@ -179,12 +179,10 @@ test "an absent file remembers nothing and an empty model alone does not create 
 }
 
 fn openForTest(gpa: std.mem.Allocator, io: std.Io, tmp: *const std.testing.TmpDir) !State {
-    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(home);
-    const working_directory = try std.process.currentPathAlloc(io, gpa);
-    defer gpa.free(working_directory);
+    var home_buffer: [128]u8 = undefined;
+    const home = try testing.tmpHome(&home_buffer, tmp);
     return open(gpa, io, &.{
-        .directories = .{ .working_directory = working_directory, .home = home },
+        .directories = .{ .working_directory = ".", .home = home },
         .project = "/work",
     });
 }
