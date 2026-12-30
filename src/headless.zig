@@ -206,7 +206,7 @@ const Listener = struct {
 };
 
 const Activity = struct {
-    live: ?application.Live = null,
+    live: application.Live = .{},
     model_record: ?u64 = null,
     idle: Idle = .waiting,
     data: bool = false,
@@ -216,12 +216,12 @@ const Activity = struct {
     const Sent = struct { hash: u64, time_ms: i64 };
 
     fn deinit(self: *Activity, gpa: std.mem.Allocator) void {
-        if (self.live) |*live| live.deinit(gpa);
+        self.live.deinit(gpa);
     }
 
     fn observeLive(self: *Activity, gpa: std.mem.Allocator, live: *const application.Live) void {
         const copy = live.dupe(gpa) catch application.support.outOfMemory();
-        if (self.live) |*previous| previous.deinit(gpa);
+        self.live.deinit(gpa);
         self.live = copy;
         self.data = true;
         if (live.calls.len > 0 or live.thinking) self.idle = .waiting;
@@ -251,12 +251,7 @@ const Activity = struct {
         self: *const Activity,
         names: *[application.report_names_max][]const u8,
     ) application.ToolProgress.Phase {
-        const live = if (self.live) |*live| live else return self.idlePhase();
-        return live.activity(names) orelse self.idlePhase();
-    }
-
-    fn idlePhase(self: *const Activity) application.ToolProgress.Phase {
-        return switch (self.idle) {
+        return self.live.activity(names) orelse switch (self.idle) {
             .waiting => .waiting,
             .writing => .writing,
             .retrying => .retrying,
