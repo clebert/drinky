@@ -212,7 +212,9 @@ fn checkRunProfile(gpa: std.mem.Allocator, root: []const u8) !void {
     try std.testing.expect(std.mem.find(u8, std.mem.span(bash[2].?), "sessions") == null);
     const run = try sandbox.argv(allocator, io, &.{"drinky"}, "1234567890abcdef");
     const profile = std.mem.span(run[2].?);
-    const directory = try allocator.print("{s}/a\\\"b/sessions", .{root});
+    const backslashes_doubled = try std.mem.replaceOwned(u8, allocator, root, "\\", "\\\\");
+    const quoted_root = try std.mem.replaceOwned(u8, allocator, backslashes_doubled, "\"", "\\\"");
+    const directory = try allocator.print("{s}/a\\\"b/sessions", .{quoted_root});
     try std.testing.expectEqual(4, std.mem.count(u8, profile, directory));
     const create = try allocator.print(
         "(allow file-write-create\n  (literal \"{s}\")\n)",
