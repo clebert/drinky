@@ -189,7 +189,7 @@ pub fn configure(self: *Catalog, servers: []const Servers.Server) error{OutOfMem
         }
         std.mem.swap(std.ArrayList(ServerList), &self.servers, &next);
     }
-    try self.loadLists(.servers);
+    if (self.servers.items.len != 0) try self.loadLists(.servers);
 }
 
 pub fn listsServer(self: *Catalog, name: []const u8) bool {
