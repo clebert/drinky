@@ -1236,15 +1236,13 @@ test "an oversized command keeps its output tail and states the stop" {
     const result = try runSpillTest(io, root, &.{ .input = input, .limits = .{} });
     defer result.deinit(gpa);
     try std.testing.expect(result.hasFailure());
-    try std.testing.expect(std.mem.find(
-        u8,
+    try std.testing.expectStringStartsWith(result.content, "[Drinky omitted earlier output.");
+    _ = try reportedSpillPath(result.content);
+    try std.testing.expect(std.mem.find(u8, result.content, ".]\nx\nx\n") != null);
+    try std.testing.expectStringEndsWith(
         result.content,
         "[The command produced more than 8 MiB of output. " ++
             "Drinky stopped every process that it found in the process tree of the command.]",
-    ) != null);
-    try std.testing.expect(std.mem.find(u8, result.content, "Drinky omitted") != null);
-    try std.testing.expect(
-        std.mem.find(u8, result.content, "Drinky saved the full sanitized output to ") != null,
     );
     try std.testing.expect(result.measures.get(.duration_ms) != null);
     try std.testing.expect(result.measures.get(.lines) != null);
