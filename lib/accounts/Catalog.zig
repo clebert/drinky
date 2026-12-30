@@ -1340,26 +1340,15 @@ test "a cached limit that is not a count reads as unstated" {
 }
 
 test "a missing or unreadable cache leaves an empty catalog" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
+    var rig: TestCatalog = undefined;
+    try rig.init(std.testing.allocator);
+    defer rig.deinit();
+    for (0..Account.table.len) |index| try std.testing.expect(rig.catalog.isEmpty(index));
 
-    var missing = try init(gpa, io, &.{ .working_directory = ".", .home = home });
-    for (0..Account.table.len) |index| try std.testing.expect(missing.isEmpty(index));
-    missing.deinit();
-
-    var directory = try tmp.dir.createDirPathOpen(io, ".drinky", .{});
-    directory.close(io);
-    try tmp.dir.writeFile(io, .{ .sub_path = ".drinky/models.json", .data = "not json" });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".drinky/metadata.json", .data = "[]" });
-
-    var broken = try init(gpa, io, &.{ .working_directory = ".", .home = home });
-    defer broken.deinit();
-    try std.testing.expect(broken.isEmpty(testing.anthropic));
-    try std.testing.expect(broken.isEmpty(testing.openai));
+    try rig.write("metadata.json", "[]");
+    try rig.reload("not json");
+    try std.testing.expect(rig.catalog.isEmpty(testing.anthropic));
+    try std.testing.expect(rig.catalog.isEmpty(testing.openai));
 }
 
 test "a server list carries its server name, holds with its base URL, and takes its levels" {
