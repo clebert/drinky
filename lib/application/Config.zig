@@ -51,7 +51,7 @@ const File = struct {
     required_skills: []const File.RequiredSkill = &.{},
     request: Request = .{},
     bash: Bash = .{},
-    interface: Interface = .{},
+    interface: Settings = .{},
     session: Session = .{},
     servers: Servers = .{},
     default_effort: ?JsonString = null,
@@ -86,12 +86,6 @@ const File = struct {
         output_lines_max: usize = bash_default.lines_max,
         output_bytes_max: usize = bash_default.bytes_max,
         timeout_ms: u64 = bash_default.timeout_ms,
-    };
-
-    const Interface = struct {
-        window_pages: usize = Settings.window_pages_default,
-        verbose: bool = (Settings{}).verbose,
-        raw: bool = (Settings{}).raw,
     };
 
     const Session = struct {
