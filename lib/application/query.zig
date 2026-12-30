@@ -38,8 +38,6 @@ pub const Model = struct {
     output_limit_unknown: bool,
 };
 
-const Origin = struct { author: []const u8, server: ?[]const u8 };
-
 pub const Effort = struct {
     requested: core.Provider.Effort,
     folds: ?[levels.len]?core.Provider.Effort,
@@ -95,14 +93,7 @@ pub fn accountsOf(
             .servers = registry.hostsServers(index),
             .servers_missing = registry.lacksServers(index),
             .authors = row.model_source == .openrouter,
-            .remembered = if (remembered) |name| remembered: {
-                const origin = originOf(index, name);
-                break :remembered .{
-                    .model = name,
-                    .author = origin.author,
-                    .server = origin.server,
-                };
-            } else null,
+            .remembered = if (remembered) |name| modelIdentity(row, name) else null,
         };
     }
     return result;
@@ -121,22 +112,20 @@ pub fn modelWithoutAuthor(name: []const u8) []const u8 {
 }
 
 pub fn modelOf(account: usize, model: *const accounts.Model) Model {
-    const origin = originOf(account, model.name());
+    const row = &accounts.Account.table[account];
+    const identity = modelIdentity(row, model.name());
     return .{
-        .name = model.name(),
-        .author = origin.author,
-        .server = origin.server,
-        .output_limit_unknown = model.outputLimitUnknown(&accounts.Account.table[account]),
+        .name = identity.model,
+        .author = identity.author,
+        .server = identity.server,
+        .output_limit_unknown = model.outputLimitUnknown(row),
     };
 }
 
-fn originOf(account: usize, name: []const u8) Origin {
-    const server = if (accounts.Account.table[account].hostsServers())
-        accounts.Servers.serverOf(name)
-    else
-        null;
+fn modelIdentity(row: *const accounts.Account, name: []const u8) Account.Remembered {
+    const server = if (row.hostsServers()) accounts.Servers.serverOf(name) else null;
     const listed = if (server) |prefix| name[prefix.len + 1 ..] else name;
-    return .{ .author = accounts.Model.authorOf(listed), .server = server };
+    return .{ .model = name, .author = accounts.Model.authorOf(listed), .server = server };
 }
 
 pub fn effortOf(choice: *const Choice) Effort {
