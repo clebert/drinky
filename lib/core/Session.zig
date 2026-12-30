@@ -1781,30 +1781,6 @@ test "a burst of read-only calls runs at most the bound at a time" {
     try std.testing.expectEqual(count, harness.runner.calls.items.len);
 }
 
-test "a read-only call whose task cannot start fails the turn and stays unanswered" {
-    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
-        .concurrent_limit = .limited(2),
-    });
-    defer threaded.deinit();
-    var harness: testing.Harness = undefined;
-    try harness.init(std.testing.allocator, threaded.io(), &.{});
-    defer harness.deinit();
-
-    harness.provider.load(&.{
-        .{ .done = &.{
-            .{ .tool_call_started = "read" },
-            fixture.toolCall(fixture.call),
-            fixture.stop_complete,
-        } },
-    });
-    try std.testing.expectEqualStrings(
-        \\tool_call_started:read
-        \\tail_discarded:1
-        \\turn_ended:failed:concurrency_unavailable:
-    , try harness.turn("hi"));
-    try std.testing.expectEqual(@as(usize, 0), harness.runner.calls.items.len);
-}
-
 test "a turn whose task cannot start fails as unavailable concurrency and sends no request" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
         .concurrent_limit = .limited(1),
@@ -2514,7 +2490,7 @@ test "the durable state of a finished turn holds its items, its prompt, and its 
     try std.testing.expectEqual(@as(u64, 12), durable.measured.?.tokens);
 }
 
-test "a dropped tail of unstarted calls gets a new checkpoint revision" {
+test "a read-only call whose task cannot start fails the turn and raises the checkpoint revision" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
         .concurrent_limit = .limited(2),
     });
@@ -2527,11 +2503,19 @@ test "a dropped tail of unstarted calls gets a new checkpoint revision" {
         .forward = harness.session.options.sink,
     };
     harness.session.options.sink = probe.sink();
+
     harness.provider.load(&.{.{ .done = &.{
+        .{ .tool_call_started = "read" },
         fixture.toolCall(fixture.call),
         fixture.stop_complete,
     } }});
-    _ = try harness.turn("hi");
+    try std.testing.expectEqualStrings(
+        \\tool_call_started:read
+        \\tail_discarded:1
+        \\turn_ended:failed:concurrency_unavailable:
+    , try harness.turn("hi"));
+    try std.testing.expectEqual(@as(usize, 0), harness.runner.calls.items.len);
+
     const locked = harness.session.lockDurable();
     defer harness.session.unlockDurable();
     try std.testing.expectEqual(@as(usize, 0), locked.durable.pending.len);
