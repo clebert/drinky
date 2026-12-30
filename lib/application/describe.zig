@@ -15,7 +15,7 @@ const head =
     "# Drinky\n\nDrinky is a coding agent. This document describes the harness.\n" ++
     "Answer a question about Drinky from this document.\n\n";
 
-const discovery =
+const discovery = std.fmt.comptimePrint(
     \\
     \\## Discovery
     \\
@@ -41,8 +41,14 @@ const discovery =
     \\  of the skill list in the system prompt of a run. This entry has no effect in a session.
     \\- Drinky reads `metadata` only as a block map, with one indented `key: value` line for each
     \\  entry. Drinky ignores a value on the `metadata:` line itself and reports it.
+    \\- Drinky skips and reports a `SKILL.md` file above the window of one `read` call. The
+    \\  window is {d} lines or {d} KiB, so one call always holds a whole skill.
+    \\- On a name clash a project skill wins over a user skill, and the closest copy wins over a
+    \\  copy farther up.
+    \\- The `user_instructions` key adds instruction files that no walk finds, and the
+    \\  `required_skills` key pairs a path pattern with a skill.
     \\
-;
+, .{ tools.read.lines_max, @divExact(tools.read.bytes_max, 1024) });
 
 const servers = std.fmt.comptimePrint(
     \\
@@ -293,7 +299,6 @@ fn write(
     try writer.writeAll(session_files);
     try writer.writeAll(tool_processes);
     try writer.writeAll(discovery);
-    try writeSkillRules(writer);
     try writer.writeAll(sandbox_rules);
     try writeSystemHeaders(writer);
     try writer.writeAll(repository);
@@ -369,18 +374,6 @@ fn writeSystemHeaders(writer: *std.Io.Writer) !void {
         \\system prompt after it names Drinky as the harness. The other accounts send no such block.
         \\
     );
-}
-
-fn writeSkillRules(writer: *std.Io.Writer) !void {
-    try writer.print(
-        \\- Drinky skips and reports a `SKILL.md` file above the window of one `read` call. The
-        \\  window is {d} lines or {d} KiB, so one call always holds a whole skill.
-        \\- On a name clash a project skill wins over a user skill, and the closest copy wins over a
-        \\  copy farther up.
-        \\- The `user_instructions` key adds instruction files that no walk finds, and the
-        \\  `required_skills` key pairs a path pattern with a skill.
-        \\
-    , .{ tools.read.lines_max, @divExact(tools.read.bytes_max, 1024) });
 }
 
 test "the shared reference separates frontend text from config and preserves discovery facts" {
