@@ -856,8 +856,7 @@ test "a registry without a guard queues no skill" {
 
 test describe {
     const gpa = std.testing.allocator;
-    const Expected = struct { kind: Description.Kind, text: []const u8 };
-    const cases = [_]struct { name: []const u8, input: []const u8, expected: ?Expected }{
+    const cases = [_]struct { name: []const u8, input: []const u8, expected: ?Description.Subject }{
         .{
             .name = "read",
             .input = "{\"path\":\"src/App.zig\"}",
@@ -914,30 +913,25 @@ test describe {
         .{ .name = "nonesuch", .input = "{\"path\":\"a.zig\"}", .expected = null },
     };
     for (cases) |case| {
+        errdefer std.debug.print("{s} input: {s}\n", .{ case.name, case.input });
         const description = try describe(gpa, &.{
             .id = "",
             .name = case.name,
             .arguments = case.input,
         });
         defer description.deinit(gpa);
-        const expected = case.expected orelse {
-            try std.testing.expect(description.subject == null);
-            continue;
-        };
-        const subject = description.subject orelse return error.TestExpectedSubject;
-        try std.testing.expectEqual(expected.kind, subject.kind);
-        try std.testing.expectEqualStrings(expected.text, subject.text);
+        try std.testing.expectEqualDeep(case.expected, description.subject);
     }
 }
 
 test "commands and tasks carry their short purpose separately from the input" {
     const gpa = std.testing.allocator;
     const registry: Registry = .{ .host = .{ .io = std.testing.io, .executable = "/drinky" } };
-    const cases = [_]struct { name: []const u8, input: []const u8, expected: ?[]const u8 }{
+    const cases = [_]struct { name: []const u8, input: []const u8, expected: ?Purpose }{
         .{
             .name = "bash",
             .input = "{\"command\":\"zig build test\",\"description\":\"Run the tests\"}",
-            .expected = "Run the tests",
+            .expected = .{ .command = "Run the tests" },
         },
         .{ .name = "bash", .input = "{\"command\":\"zig build test\"}", .expected = null },
         .{ .name = "subagent", .input = "{\"prompt\":\"Review.\"}", .expected = null },
@@ -953,29 +947,23 @@ test "commands and tasks carry their short purpose separately from the input" {
             .input =
             \\{"prompt":"Review.","description":"Review the changes","extra":1,"extra":2}
             ,
-            .expected = "Review the changes",
+            .expected = .{ .task = "Review the changes" },
         },
         .{
             .name = "readonly_subagent",
             .input = "{\"description\":\"Check timing\"}",
-            .expected = "Check timing",
+            .expected = .{ .task = "Check timing" },
         },
         .{ .name = "nonesuch", .input = "{\"description\":\"Run the tests\"}", .expected = null },
     };
     for (cases) |case| {
+        errdefer std.debug.print("{s} input: {s}\n", .{ case.name, case.input });
         const shown = try registry.purpose(gpa, &.{
             .id = "",
             .name = case.name,
             .arguments = case.input,
         });
         defer if (shown) |*value| value.deinit(gpa);
-        const expected = case.expected orelse {
-            try std.testing.expect(shown == null);
-            continue;
-        };
-        const value = shown orelse return error.TestExpectedText;
-        if (std.mem.eql(u8, case.name, "bash")) {
-            try std.testing.expectEqualStrings(expected, value.command);
-        } else try std.testing.expectEqualStrings(expected, value.task);
+        try std.testing.expectEqualDeep(case.expected, shown);
     }
 }
