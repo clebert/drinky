@@ -834,18 +834,21 @@ test "cache_control also marks the last block of the previous user envelope" {
     const parsed = try Rig.body(test_options, &testRequest(&items, null));
     defer parsed.deinit();
     const envelopes = parsed.value.object.get("messages").?.array.items;
-    try std.testing.expectEqual(@as(usize, 5), envelopes.len);
-    const marked = [_]bool{ false, false, false, true, false, true };
-    var block_index: usize = 0;
-    for (envelopes) |envelope| {
-        for (envelope.object.get("content").?.array.items) |block| {
-            try std.testing.expect(block_index < marked.len);
-            const carries = block.object.get("cache_control") != null;
-            try std.testing.expectEqual(marked[block_index], carries);
-            block_index += 1;
+    const expected = [_][]const bool{
+        &.{false},
+        &.{false},
+        &.{ false, true },
+        &.{false},
+        &.{true},
+    };
+    try std.testing.expectEqual(expected.len, envelopes.len);
+    for (envelopes, expected) |envelope, markers| {
+        const blocks = envelope.object.get("content").?.array.items;
+        try std.testing.expectEqual(markers.len, blocks.len);
+        for (blocks, markers) |block, marked| {
+            try std.testing.expectEqual(marked, block.object.get("cache_control") != null);
         }
     }
-    try std.testing.expectEqual(marked.len, block_index);
 }
 
 test "a named effort writes adaptive thinking and keeps the replay, no effort drops both" {
