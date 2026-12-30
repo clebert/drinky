@@ -315,7 +315,7 @@ pub fn sweep(
         else => return,
     };
     defer dir.close(io);
-    var stale: std.ArrayList([name_bytes]u8) = .empty;
+    var stale: std.array_hash_map.Auto([name_bytes]u8, void) = .empty;
     defer stale.deinit(gpa);
     var iterator = dir.iterate();
     for (0..names_scanned_max) |_| {
@@ -329,11 +329,9 @@ pub fn sweep(
             else => continue,
         };
         if (now_ms - stat.mtime.toMilliseconds() <= retention_ms) continue;
-        for (stale.items) |*known| {
-            if (std.mem.eql(u8, known, name)) break;
-        } else try stale.append(gpa, name.*);
+        if (!stale.contains(name.*)) try stale.putNoClobber(gpa, name.*, {});
     }
-    for (stale.items) |*name| try removeStale(io, dir, name, retention_ms);
+    for (stale.keys()) |*name| try removeStale(io, dir, name, retention_ms);
 }
 
 fn removeStale(
