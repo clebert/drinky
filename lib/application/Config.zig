@@ -723,20 +723,20 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
     });
     errdefer user_instructions.deinit();
 
-    var required: std.ArrayList(RequiredSkill) = .empty;
+    const required_skills = try gpa.alloc(RequiredSkill, parsed.value.required_skills.len);
+    var ready: usize = 0;
     errdefer {
-        for (required.items) |item| {
-            gpa.free(item.glob);
-            gpa.free(item.skill);
+        for (required_skills[0..ready]) |required| {
+            gpa.free(required.glob);
+            gpa.free(required.skill);
         }
-        required.deinit(gpa);
+        gpa.free(required_skills);
     }
-    for (parsed.value.required_skills) |configured| {
-        const owned_glob = try gpa.dupe(u8, configured.glob.value);
-        errdefer gpa.free(owned_glob);
-        const owned_skill = try gpa.dupe(u8, configured.skill.value);
-        errdefer gpa.free(owned_skill);
-        try required.append(gpa, .{ .glob = owned_glob, .skill = owned_skill });
+    for (required_skills, parsed.value.required_skills) |*required, *configured| {
+        required.glob = try gpa.dupe(u8, configured.glob.value);
+        errdefer gpa.free(required.glob);
+        required.skill = try gpa.dupe(u8, configured.skill.value);
+        ready += 1;
     }
 
     var effort_dropped: ?[]const u8 = null;
@@ -763,11 +763,6 @@ fn loadFromData(gpa: std.mem.Allocator, io: std.Io, options: *const DataOptions)
     }
     const unknown_keys_omitted = try collectUnknownKeys(gpa, &source.value, &unknown);
     const unknown_keys = try unknown.toOwnedSlice(gpa);
-    errdefer {
-        for (unknown_keys) |key| gpa.free(key);
-        gpa.free(unknown_keys);
-    }
-    const required_skills = try required.toOwnedSlice(gpa);
     return .{
         .path = options.owned_path,
         .timeouts = timeoutsOf(&request),
@@ -1582,6 +1577,10 @@ fn checkLoadAllocationFailure(gpa: std.mem.Allocator, io: std.Io, home: []const 
     defer config.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 1), config.user_instructions.files().len);
     try std.testing.expectEqual(@as(usize, 1), config.user_instructions.reports.events().len);
+    try std.testing.expectEqualDeep(&[_]RequiredSkill{
+        .{ .glob = "**/*.zig", .skill = "zig-style" },
+        .{ .glob = "**/*.md", .skill = "writing" },
+    }, config.required_skills);
     try std.testing.expect(config.effort_dropped != null);
     try std.testing.expectEqual(@as(usize, 4), config.unknown_keys.len);
     try std.testing.expectEqualStrings("xhigh", config.servers[0].efforts.get(.high).?);
@@ -1599,6 +1598,8 @@ test "the config load frees every partial allocation" {
     try tree.write(".drinky/first.md", "First.\n");
     try tree.write(".drinky/config.json",
         \\{ "user_instructions": [{ "path": "first.md" }, { "path": "missing.md" }],
+        \\  "required_skills": [{ "glob": "**/*.zig", "skill": "zig-style" },
+        \\    { "glob": "**/*.md", "skill": "writing" }],
         \\  "future": { "openai": "nope" }, "default_effort": "nope",
         \\  "unknown": 1, "interface": { "transcript_mode": "unknown" },
         \\  "servers": { "llama": { "base_url": "http://studio:8080/v1/",
