@@ -966,7 +966,6 @@ fn skillFacts(self: *Controller) error{OutOfMemory}![]const query.Skill {
 fn keyText(self: *Controller, requested: *const Command.Target) error{OutOfMemory}!?[]const u8 {
     if (self.key_read) |owned| self.gpa.free(owned);
     self.key_read = null;
-    if (requested.account >= query.account_count) return null;
     const target = self.registryTarget(requested.account, requested.server) orelse return null;
     self.key_read = try self.account_registry.storedKey(&target, self.gpa);
     return self.key_read;
@@ -985,6 +984,7 @@ fn registryTarget(
     account: usize,
     server: ?[]const u8,
 ) ?accounts.Registry.Target {
+    if (account >= query.account_count) return null;
     const hosts = self.account_registry.hostsServers(account);
     const text = server orelse return if (hosts) null else .{ .account = account };
     if (!hosts) return null;
@@ -1252,7 +1252,6 @@ fn stepOf(self: *Controller, target: *const accounts.Registry.Target) Record.Eve
 fn signOut(self: *Controller, target: *const Command.Target) !void {
     if (self.refuseBusy()) return;
     const account = target.account;
-    if (account >= query.account_count) return self.refuse(.unknown_target);
     const resolved = self.registryTarget(account, target.server) orelse
         return self.refuse(.unknown_target);
     if (!self.account_registry.signedIn(&resolved))
@@ -1312,7 +1311,6 @@ fn submitCallback(self: *Controller, callback: *const Command.Callback) !void {
 fn fetchModels(self: *Controller, requested: *const Command.Target) !void {
     if (self.refuseBusy()) return;
     const account = requested.account;
-    if (account >= query.account_count) return self.refuse(.unknown_target);
     const target = self.registryTarget(account, requested.server) orelse
         return self.refuse(.unknown_target);
     if (!self.account_registry.signedIn(&target)) return self.refuse(.signed_out);
