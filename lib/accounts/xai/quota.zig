@@ -210,16 +210,13 @@ test parse {
     try std.testing.expectEqual(@as(?u32, null), stale.primary.?.window_minutes);
     try std.testing.expectEqual(@as(?u64, null), stale.primary.?.reset_seconds);
 
-    try std.testing.expect(try parse(gpa, "{}", now_ms) == null);
-    try std.testing.expect(try parse(gpa, "not-json", now_ms) == null);
-    try std.testing.expect(try parse(
-        gpa,
+    for ([_][]const u8{
+        "{}",
+        "not-json",
         "{\"config\":{\"creditUsagePercent\":-1}}",
-        now_ms,
-    ) == null);
-    try std.testing.expect(try parse(
-        gpa,
         "{\"config\":{\"creditUsagePercent\":\"1\"}}",
-        now_ms,
-    ) == null);
+    }) |body| {
+        errdefer std.debug.print("Input: {s}\n", .{body});
+        try std.testing.expect(try parse(gpa, body, now_ms) == null);
+    }
 }

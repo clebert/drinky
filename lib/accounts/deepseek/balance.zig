@@ -44,19 +44,15 @@ test parse {
     ;
     try std.testing.expectEqual(@as(f64, 0), (try parse(gpa, integer)).?.remaining());
 
-    try std.testing.expect(try parse(gpa, "{}") == null);
-    try std.testing.expect(try parse(gpa, "not-json") == null);
-    try std.testing.expect(try parse(gpa, "{\"balance_infos\":[]}") == null);
-    try std.testing.expect(try parse(
-        gpa,
+    for ([_][]const u8{
+        "{}",
+        "not-json",
+        "{\"balance_infos\":[]}",
         "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"x\"}]}",
-    ) == null);
-    try std.testing.expect(try parse(
-        gpa,
         "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"-1\"}]}",
-    ) == null);
-    try std.testing.expect(try parse(
-        gpa,
         "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"1e308\"}]}",
-    ) == null);
+    }) |body| {
+        errdefer std.debug.print("Input: {s}\n", .{body});
+        try std.testing.expect(try parse(gpa, body) == null);
+    }
 }

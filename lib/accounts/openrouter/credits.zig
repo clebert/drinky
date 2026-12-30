@@ -32,30 +32,17 @@ test parse {
     const string_figures = "{\"data\":{\"total_credits\":\"10\",\"total_usage\":5}}";
     try std.testing.expectEqual(@as(f64, 5), (try parse(gpa, string_figures)).?.remaining());
 
-    try std.testing.expect(try parse(gpa, "{}") == null);
-    try std.testing.expect(try parse(gpa, "not-json") == null);
-    try std.testing.expect(try parse(
-        gpa,
+    for ([_][]const u8{
+        "{}",
+        "not-json",
         "{\"data\":{\"total_credits\":1}}",
-    ) == null);
-    try std.testing.expect(try parse(
-        gpa,
         "{\"data\":{\"total_usage\":1}}",
-    ) == null);
-    try std.testing.expect(try parse(
-        gpa,
         "{\"data\":{\"total_credits\":-1,\"total_usage\":0}}",
-    ) == null);
-    try std.testing.expect(try parse(
-        gpa,
         "{\"data\":{\"total_credits\":1e308,\"total_usage\":0}}",
-    ) == null);
-    try std.testing.expect(try parse(
-        gpa,
         "{\"data\":{\"total_credits\":1,\"total_usage\":1e308}}",
-    ) == null);
-    try std.testing.expect(try parse(
-        gpa,
         "{\"data\":{\"total_credits\":\"x\",\"total_usage\":0}}",
-    ) == null);
+    }) |body| {
+        errdefer std.debug.print("Input: {s}\n", .{body});
+        try std.testing.expect(try parse(gpa, body) == null);
+    }
 }
