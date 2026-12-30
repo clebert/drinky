@@ -2024,7 +2024,6 @@ fn sessionPath(self: *const Controller) ?[]const u8 {
 }
 
 fn sendSnapshot(self: *Controller) !void {
-    self.publish();
     const entries = self.surface.transcript.entries();
     const records = try self.gpa.alloc(Record, entries.len);
     defer self.gpa.free(records);
