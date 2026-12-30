@@ -522,40 +522,23 @@ test truncate {
 }
 
 test wrapper {
-    var basic = wrapper("abcdef", 3);
-    try std.testing.expectEqualStrings("abc", basic.next().?);
-    try std.testing.expectEqualStrings("def", basic.next().?);
-    try std.testing.expect(basic.next() == null);
+    try expectWrappedRows("abcdef", 3, &.{ "abc", "def" });
+    try expectWrappedRows("ab\tcd", 4, &.{ "ab", "cd" });
+    try expectWrappedRows("你好世", 3, &.{ "你", "好", "世" });
+    try expectWrappedRows("", 3, &.{""});
+    try expectWrappedRows("ab\n", 10, &.{ "ab", "" });
+    try expectWrappedRows("ab\ncd", 10, &.{ "ab", "cd" });
+    try expectWrappedRows("ab cd\nef", 0, &.{ "ab cd", "ef" });
+}
 
-    var tabbed = wrapper("ab\tcd", 4);
-    try std.testing.expectEqualStrings("ab", tabbed.next().?);
-    try std.testing.expectEqualStrings("cd", tabbed.next().?);
-    try std.testing.expect(tabbed.next() == null);
-
-    var wide = wrapper("你好世", 3);
-    try std.testing.expectEqualStrings("你", wide.next().?);
-    try std.testing.expectEqualStrings("好", wide.next().?);
-    try std.testing.expectEqualStrings("世", wide.next().?);
-    try std.testing.expect(wide.next() == null);
-
-    var empty = wrapper("", 3);
-    try std.testing.expectEqualStrings("", empty.next().?);
-    try std.testing.expect(empty.next() == null);
-
-    var trailing = wrapper("ab\n", 10);
-    try std.testing.expectEqualStrings("ab", trailing.next().?);
-    try std.testing.expectEqualStrings("", trailing.next().?);
-    try std.testing.expect(trailing.next() == null);
-
-    var newline = wrapper("ab\ncd", 10);
-    try std.testing.expectEqualStrings("ab", newline.next().?);
-    try std.testing.expectEqualStrings("cd", newline.next().?);
-    try std.testing.expect(newline.next() == null);
-
-    var narrow = wrapper("ab cd\nef", 0);
-    try std.testing.expectEqualStrings("ab cd", narrow.next().?);
-    try std.testing.expectEqualStrings("ef", narrow.next().?);
-    try std.testing.expect(narrow.next() == null);
+fn expectWrappedRows(text: []const u8, columns_max: usize, expected: []const []const u8) !void {
+    var iterator = wrapper(text, columns_max);
+    for (expected, 1..) |row, number| {
+        errdefer std.debug.print("The check failed at row {d}.\n", .{number});
+        const actual = iterator.next() orelse return error.MissingRow;
+        try std.testing.expectEqualStrings(row, actual);
+    }
+    try std.testing.expectEqual(null, iterator.next());
 }
 
 test "word wrapping keeps CRLF between source spans" {
@@ -568,21 +551,9 @@ test "word wrapping keeps CRLF between source spans" {
 }
 
 test "the wrap breaks between words and keeps each word whole" {
-    var prose = wrapper("one two three", 7);
-    try std.testing.expectEqualStrings("one two", prose.next().?);
-    try std.testing.expectEqualStrings("three", prose.next().?);
-    try std.testing.expect(prose.next() == null);
-
-    var early = wrapper("aaa bbbb", 5);
-    try std.testing.expectEqualStrings("aaa", early.next().?);
-    try std.testing.expectEqualStrings("bbbb", early.next().?);
-    try std.testing.expect(early.next() == null);
-
-    var long = wrapper("aaa bbbbbbb", 5);
-    try std.testing.expectEqualStrings("aaa", long.next().?);
-    try std.testing.expectEqualStrings("bbbbb", long.next().?);
-    try std.testing.expectEqualStrings("bb", long.next().?);
-    try std.testing.expect(long.next() == null);
+    try expectWrappedRows("one two three", 7, &.{ "one two", "three" });
+    try expectWrappedRows("aaa bbbb", 5, &.{ "aaa", "bbbb" });
+    try expectWrappedRows("aaa bbbbbbb", 5, &.{ "aaa", "bbbbb", "bb" });
 
     const spaced = "abcde   fgh";
     var blanks = wrapper(spaced, 5);
@@ -592,10 +563,7 @@ test "the wrap breaks between words and keeps each word whole" {
     try std.testing.expectEqualStrings("fgh", blanks.next().?);
     try std.testing.expect(blanks.next() == null);
 
-    var joined = wrapper("ab c\u{00A0}d", 4);
-    try std.testing.expectEqualStrings("ab", joined.next().?);
-    try std.testing.expectEqualStrings("c\u{00A0}d", joined.next().?);
-    try std.testing.expect(joined.next() == null);
+    try expectWrappedRows("ab c\u{00A0}d", 4, &.{ "ab", "c\u{00A0}d" });
 }
 
 test nextWord {
