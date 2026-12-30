@@ -351,33 +351,32 @@ test "a key uses its models.dev provider id and a login names its route or produ
 }
 
 test "each Responses row takes the switches of its vendor, and only openai-codex is Codex" {
+    const VendorSwitches = struct {
+        plain_reasoning: bool = false,
+        require_parameters: bool = false,
+        system_message: bool = false,
+        empty_message: bool = false,
+    };
     for (&table) |*account| {
         const options = switch (account.dialect) {
             .responses => |responses| responses,
             .messages => continue,
         };
-        const plain = switch (account.vendor) {
-            .openrouter, .deepseek, .mistral, .server => true,
-            .anthropic, .openai, .xai, .thinkingmachines => false,
-        };
-        const routed = switch (account.vendor) {
-            .openrouter => true,
-            .anthropic, .openai, .xai, .deepseek, .thinkingmachines, .mistral, .server => false,
-        };
-        const system_message = switch (account.vendor) {
-            .openai => account.model_source != .chatgpt,
-            .anthropic, .xai, .openrouter, .deepseek, .thinkingmachines, .mistral, .server => false,
-        };
-        const empty_message = switch (account.vendor) {
-            .server => true,
-            .anthropic, .openai, .xai, .openrouter, .deepseek, .thinkingmachines, .mistral => false,
+        const chatgpt = account.model_source == .chatgpt;
+        const expected: VendorSwitches = switch (account.vendor) {
+            .anthropic, .xai, .thinkingmachines => .{},
+            .openai => .{ .system_message = !chatgpt },
+            .openrouter => .{ .plain_reasoning = true, .require_parameters = true },
+            .deepseek, .mistral => .{ .plain_reasoning = true },
+            .server => .{ .plain_reasoning = true, .empty_message = true },
         };
         const switches = options.switches;
-        try std.testing.expectEqual(account.model_source == .chatgpt, switches.chatgpt);
-        try std.testing.expectEqual(plain, switches.plain_reasoning);
-        try std.testing.expectEqual(routed, switches.require_parameters);
-        try std.testing.expectEqual(system_message, switches.system_message);
-        try std.testing.expectEqual(empty_message, switches.empty_message);
+        errdefer std.debug.print("Account: {s}\n", .{account.id});
+        try std.testing.expectEqual(chatgpt, switches.chatgpt);
+        try std.testing.expectEqual(expected.plain_reasoning, switches.plain_reasoning);
+        try std.testing.expectEqual(expected.require_parameters, switches.require_parameters);
+        try std.testing.expectEqual(expected.system_message, switches.system_message);
+        try std.testing.expectEqual(expected.empty_message, switches.empty_message);
         try std.testing.expectEqual(std.mem.eql(u8, account.id, "openai-codex"), options.codex);
     }
 }
