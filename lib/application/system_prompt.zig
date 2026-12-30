@@ -456,63 +456,38 @@ test "composition orders sections and preserves instruction Markdown" {
     try std.testing.expect(environment_index < precedence_index);
     try std.testing.expect(precedence_index < project_index);
     try std.testing.expect(project_index < skills_index);
-    try std.testing.expect(std.mem.find(
-        u8,
-        prompt,
-        "<current_date>1970-01-01</current_date>",
-    ) != null);
-    try std.testing.expect(std.mem.find(
-        u8,
-        prompt,
-        "1. The system prompt core.\n" ++
-            "2. The project instructions.\n" ++
-            "3. The skills.\n\n" ++
-            "A request in the conversation wins over a conflicting instruction from these " ++
-            "sources.\n" ++
-            "A more specific project instruction file wins in its own directory tree.",
-    ) != null);
+    try testing.expectContains(prompt, "<current_date>1970-01-01</current_date>");
+    try testing.expectContains(prompt, "1. The system prompt core.\n" ++
+        "2. The project instructions.\n" ++
+        "3. The skills.\n\n" ++
+        "A request in the conversation wins over a conflicting instruction from these " ++
+        "sources.\n" ++
+        "A more specific project instruction file wins in its own directory tree.");
     try std.testing.expect(std.mem.find(u8, prompt, "The user instructions.") == null);
-    try std.testing.expect(std.mem.find(u8, prompt, "repo&amp;root/package") != null);
-    try std.testing.expect(std.mem.find(u8, prompt, broad) != null);
+    try testing.expectContains(prompt, "repo&amp;root/package");
+    try testing.expectContains(prompt, broad);
     try std.testing.expect(std.mem.find(u8, prompt, "left &amp;&amp;") == null);
-    try std.testing.expect(std.mem.find(
-        u8,
-        prompt,
-        "Use &lt;this&gt; &amp; &quot;that&quot;…",
-    ) != null);
-    try std.testing.expect(std.mem.find(
-        u8,
-        prompt,
-        "The skills below provide specialized instructions.\n" ++
-            "When the user requests a skill or the task matches a skill description, read the " ++
-            "skill file before you proceed.\n\n" ++
-            "<skills>\n  <skill_file path=\"/skills/a&apos;b/SKILL.md\">",
-    ) != null);
+    try testing.expectContains(prompt, "Use &lt;this&gt; &amp; &quot;that&quot;…");
+    try testing.expectContains(prompt, "The skills below provide specialized instructions.\n" ++
+        "When the user requests a skill or the task matches a skill description, read the " ++
+        "skill file before you proceed.\n\n" ++
+        "<skills>\n  <skill_file path=\"/skills/a&apos;b/SKILL.md\">");
     try std.testing.expect(std.mem.find(u8, prompt, "<location>") == null);
-    try std.testing.expect(std.mem.find(
-        u8,
-        prompt,
-        "<skill_file path=\"/skills/second/SKILL.md\">\n" ++
-            "    <name>second</name>\n" ++
-            "    <description>Use the second skill.</description>",
-    ) != null);
+    try testing.expectContains(prompt, "<skill_file path=\"/skills/second/SKILL.md\">\n" ++
+        "    <name>second</name>\n" ++
+        "    <description>Use the second skill.</description>");
     try std.testing.expect(std.mem.find(u8, prompt, "<name>hidden</name>") == null);
     try std.testing.expectEqual(
         @as(usize, 2),
         std.mem.count(u8, prompt, "<skill_file path="),
     );
-    try std.testing.expect(std.mem.find(
-        u8,
-        prompt,
-        "## Project instructions\n\n" ++
-            "<project_instructions>\n" ++
-            "  <instruction_file path=\"",
-    ) != null);
-    try std.testing.expect(std.mem.find(
-        u8,
+    try testing.expectContains(prompt, "## Project instructions\n\n" ++
+        "<project_instructions>\n" ++
+        "  <instruction_file path=\"");
+    try testing.expectContains(
         prompt,
         "  </instruction_file>\n</project_instructions>\n\n## Skills",
-    ) != null);
+    );
     const broad_index = std.mem.find(u8, prompt, "# Broad").?;
     const specific_index = std.mem.find(u8, prompt, "\">\nspecific\n").?;
     try std.testing.expect(broad_index < specific_index);
@@ -659,22 +634,18 @@ test "the required skills section names every rule and stays out without one" {
         try testing.expectContains(prompt, text);
         try std.testing.expect(std.mem.find(u8, read_only, text) == null);
     }
-    try std.testing.expect(std.mem.find(
-        u8,
-        prompt,
-        "<required_skills>\n" ++
-            "  <required_skill pattern=\"**/*.zig\" skill=\"zig-style\" " ++
-            "path=\"/work/.agents/skills/zig-style/SKILL.md\" />\n" ++
-            "  <required_skill pattern=\"src/&lt;b&gt;/*.ts\" skill=\"ts-style\" " ++
-            "path=\"/work/skills/ts/SKILL.md\" />\n" ++
-            "</required_skills>",
-    ) != null);
+    try testing.expectContains(prompt, "<required_skills>\n" ++
+        "  <required_skill pattern=\"**/*.zig\" skill=\"zig-style\" " ++
+        "path=\"/work/.agents/skills/zig-style/SKILL.md\" />\n" ++
+        "  <required_skill pattern=\"src/&lt;b&gt;/*.ts\" skill=\"ts-style\" " ++
+        "path=\"/work/skills/ts/SKILL.md\" />\n" ++
+        "</required_skills>");
 
     var plain_options = emptyOptions();
     plain_options.skills = &skill_items;
     const plain = try compose(gpa, &plain_options);
     defer gpa.free(plain);
-    try std.testing.expect(std.mem.find(u8, plain, "## Skills") != null);
+    try testing.expectContains(plain, "## Skills");
     try std.testing.expect(std.mem.find(u8, plain, "## Required skills") == null);
 }
 
@@ -719,12 +690,11 @@ test "generated paths cannot add prompt lines or controls" {
     const prompt = try compose(gpa, &options);
     defer gpa.free(prompt);
 
-    try std.testing.expect(std.mem.find(
-        u8,
+    try testing.expectContains(
         prompt,
         "  <working_directory>/work\\x0a```\\x1b\\xe2\\x80\\xae&amp;&quot;&apos;" ++
             "</working_directory>\n",
-    ) != null);
+    );
 }
 
 test "a session lists a skill that its metadata hides from a run, and a run leaves it out" {
@@ -741,8 +711,8 @@ test "a session lists a skill that its metadata hides from a run, and a run leav
     session_options.skills = &skill_items;
     const session_prompt = try compose(gpa, &session_options);
     defer gpa.free(session_prompt);
-    try std.testing.expect(std.mem.find(u8, session_prompt, "<name>review</name>") != null);
-    try std.testing.expect(std.mem.find(u8, session_prompt, "2. The skills.") != null);
+    try testing.expectContains(session_prompt, "<name>review</name>");
+    try testing.expectContains(session_prompt, "2. The skills.");
 
     var run_options = emptyOptions();
     run_options.skills = &skill_items;
@@ -790,7 +760,7 @@ test "empty project and skill sections are omitted independently" {
     const skill_prompt = try compose(gpa, &skill_options);
     defer gpa.free(skill_prompt);
     try std.testing.expect(std.mem.find(u8, skill_prompt, "## Project instructions") == null);
-    try std.testing.expect(std.mem.find(u8, skill_prompt, "## Skills") != null);
+    try testing.expectContains(skill_prompt, "## Skills");
 
     var tree: testing.Tree = try .init();
     defer tree.deinit();
@@ -805,6 +775,6 @@ test "empty project and skill sections are omitted independently" {
     project_options.skills = &hidden_items;
     const project_prompt = try compose(gpa, &project_options);
     defer gpa.free(project_prompt);
-    try std.testing.expect(std.mem.find(u8, project_prompt, "## Project instructions") != null);
+    try testing.expectContains(project_prompt, "## Project instructions");
     try std.testing.expect(std.mem.find(u8, project_prompt, "## Skills") == null);
 }
