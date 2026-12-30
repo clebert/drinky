@@ -14,6 +14,7 @@ variables: []const core.Runner.Variable = &.{},
 deadline: core.timeout.Deadline = .unbounded,
 skill_guard: ?*SkillGuard = null,
 history: []const core.Conversation.Item = &.{},
+usage: core.Tool.Progress.Context = .{ .tokens = null, .window = null },
 
 pub const Error = error{ Canceled, OutOfMemory, WriteFailed };
 

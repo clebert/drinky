@@ -350,13 +350,11 @@ const CallSink = struct {
 
     fn run(self: *CallSink) Runner.Error!Tool.Output {
         const turn = self.turn;
-        return turn.options.runner.run(
-            turn.gpa,
-            &self.pending.call,
-            turn.conversation.items.items,
-            turn.setup.variables,
-            .{ .ptr = self, .vtable = &vtable },
-        );
+        return turn.options.runner.run(turn.gpa, &self.pending.call, &.{
+            .history = turn.conversation.items.items,
+            .variables = turn.setup.variables,
+            .context = turn.context,
+        }, .{ .ptr = self, .vtable = &vtable });
     }
 
     fn forward(ptr: *anyopaque, event: *const Runner.Event) void {

@@ -4242,6 +4242,26 @@ test "only an isolated run skips discovery and omits paths but keeps the date an
     }
 }
 
+test "context_usage sees the calling reply's measurement before any warning" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .replies = &.{
+        .{ .body = testing.callStream("context_usage", null) },
+        .{ .body = testing.callStream("context_usage", 42_123) },
+        .{ .body = testing.callStream("context_usage", null) },
+        .{ .body = providers.testing.reply_stream },
+    } });
+    defer rig.deinit();
+    try std.testing.expect(rig.send(&.{ .send_message = "Review the changes." }).accepted());
+    try rig.expectTurn(.stopped);
+    try expectRequest(&rig, 0, "\"name\":\"context_usage\"");
+    try expectRequest(&rig, 1, "Used at last measurement: unknown");
+    const reading = "Used at last measurement: 42123 tokens\\nEstimated remaining: 157877 tokens";
+    try expectRequest(&rig, 2, reading);
+    const last = rig.transport.requests.items[3];
+    try std.testing.expectEqual(2, std.mem.count(u8, last, reading));
+    try std.testing.expect(std.mem.find(u8, last, "Remaining:") == null);
+}
+
 test "a critical run sends one warning and continues to run tools without a pause" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{

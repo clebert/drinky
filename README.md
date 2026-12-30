@@ -12,9 +12,9 @@ that you can read, build from source, and change.
   makes one binary.
 - **A visible prompt.** The [fixed core](lib/application/system_prompt.zig) of the system prompt is
   short. `/system` shows the system prompt with your instructions.
-- **Ten tools.** The model gets `read`, `write`, `edit`, `find`, `grep`, `bash`, `describe_drinky`,
-  `subagent`, `readonly_subagent`, and `isolated_subagent`. Drinky has no plugin system and calls no
-  MCP server.
+- **Eleven tools.** The model gets `read`, `write`, `edit`, `find`, `grep`, `bash`,
+  `describe_drinky`, `context_usage`, `subagent`, `readonly_subagent`, and `isolated_subagent`.
+  Drinky has no plugin system and calls no MCP server.
 - **Fork it and own it.** The repository holds the instructions, the skills, and the check script
   that a coding agent needs. Let your agent change what you do not like.
 - **No history, no telemetry.** Old conversations are a privacy risk, so Drinky keeps none by

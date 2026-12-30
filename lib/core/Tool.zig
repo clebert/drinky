@@ -292,11 +292,16 @@ pub const Progress = union(enum) {
 
         pub const Pressure = struct { remaining: u64, critical: bool };
 
-        pub fn pressure(self: *const Context) ?Pressure {
+        pub fn remainingTokens(self: *const Context) ?u64 {
             const used = self.tokens orelse return null;
             const window = self.window orelse return null;
             if (window == 0) return null;
-            const remaining = window -| used;
+            return window -| used;
+        }
+
+        pub fn pressure(self: *const Context) ?Pressure {
+            const remaining = self.remainingTokens() orelse return null;
+            const window = self.window.?;
             if (remaining > @min(48_000, @divFloor(window, 4))) return null;
             return .{
                 .remaining = remaining,

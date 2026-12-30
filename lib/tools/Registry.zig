@@ -4,6 +4,7 @@ const core = @import("core");
 
 const bash = @import("bash.zig");
 const Context = @import("Context.zig");
+const context_usage = @import("context_usage.zig");
 const describe_drinky = @import("describe_drinky.zig");
 const edit = @import("edit.zig");
 const find = @import("find.zig");
@@ -84,6 +85,7 @@ const read_only_entries = [_]Entry{
         .timeout_ms = search.timeout_ms,
     },
     .{ .tool = describe_drinky.spec, .run = describe_drinky.run },
+    .{ .tool = context_usage.spec, .run = context_usage.run },
 };
 
 const run_entries = read_only_entries ++ [_]Entry{
@@ -167,8 +169,7 @@ fn run(
     ptr: *anyopaque,
     gpa: std.mem.Allocator,
     call: *const core.Tool.Call,
-    items: []const core.Conversation.Item,
-    variables: []const core.Runner.Variable,
+    options: *const core.Runner.Options,
     sink: core.Runner.Sink,
 ) core.Runner.Error!core.Tool.Output {
     const self: *Registry = @ptrCast(@alignCast(ptr));
@@ -185,11 +186,12 @@ fn run(
     const context: Context = .{
         .gpa = gpa,
         .host = self.host,
-        .variables = variables,
+        .variables = options.variables,
         .sink = sink,
         .deadline = deadline,
         .skill_guard = self.skill_guard,
-        .history = items,
+        .history = options.history,
+        .usage = options.context,
     };
     return entry.run(&context, call.arguments) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => |known| known,
@@ -324,6 +326,7 @@ test "the registry offers tools with their execution rules and refuses the rest"
         .{ .name = "find", .execution = .read_only },
         .{ .name = "grep", .execution = .read_only },
         .{ .name = "describe_drinky", .execution = .read_only },
+        .{ .name = "context_usage", .execution = .read_only },
         .{ .name = "write", .execution = .mutating },
         .{ .name = "edit", .execution = .mutating },
         .{ .name = "bash", .execution = .mutating },
@@ -335,8 +338,8 @@ test "the registry offers tools with their execution rules and refuses the rest"
     const no_executable: Context.Host = .{ .io = std.testing.io, .executable = null };
     var cases = [_]struct { registry: Registry, count: usize }{
         .{ .registry = .{ .host = host }, .count = expected.len },
-        .{ .registry = .{ .host = no_executable, .mode = .normal }, .count = 7 },
-        .{ .registry = .{ .host = host, .mode = .read_only }, .count = 4 },
+        .{ .registry = .{ .host = no_executable, .mode = .normal }, .count = 8 },
+        .{ .registry = .{ .host = host, .mode = .read_only }, .count = 5 },
         .{ .registry = .{ .host = host, .mode = .isolated }, .count = 0 },
     };
     for (&cases) |*case| {
@@ -356,13 +359,7 @@ test "the registry offers tools with their execution rules and refuses the rest"
             const shown = try registry.purpose(gpa, &call);
             defer if (shown) |*value| value.deinit(gpa);
             try std.testing.expect(shown == null);
-            const refused = try registry.runner().run(
-                gpa,
-                &call,
-                &.{},
-                &.{},
-                testing.discard_sink,
-            );
+            const refused = try registry.runner().run(gpa, &call, &.{}, testing.discard_sink);
             defer refused.deinit(gpa);
             try testing.expectConditions(&refused, &.{.unknown_tool});
         }
@@ -383,7 +380,7 @@ test "Bash and the subagent tools reject a byte array as a description" {
         const shown = try registry.purpose(gpa, &call);
         defer if (shown) |*value| value.deinit(gpa);
         try std.testing.expect(shown == null);
-        const result = try registry.runner().run(gpa, &call, &.{}, &.{}, testing.discard_sink);
+        const result = try registry.runner().run(gpa, &call, &.{}, testing.discard_sink);
         defer result.deinit(gpa);
         try testing.expectConditions(&result, &.{.invalid_arguments});
         try std.testing.expectEqualStrings(
@@ -401,7 +398,6 @@ test "an unknown tool comes back as a failed output" {
     const unknown = try tools.run(
         gpa,
         &.{ .id = "1", .name = "nope", .arguments = "{}" },
-        &.{},
         &.{},
         testing.discard_sink,
     );
@@ -514,7 +510,7 @@ fn expectInvalidCall(
     call: *const core.Tool.Call,
     expected: []const u8,
 ) !void {
-    const invalid = try tools.run(gpa, call, &.{}, &.{}, testing.discard_sink);
+    const invalid = try tools.run(gpa, call, &.{}, testing.discard_sink);
     defer invalid.deinit(gpa);
     try testing.expectConditions(&invalid, &.{.invalid_arguments});
     try testing.expectMeasures(&invalid, &.{});
@@ -530,7 +526,7 @@ test "the runner hands a call to its tool with the state of the host" {
         .id = "1",
         .name = "describe_drinky",
         .arguments = "{}",
-    }, &.{}, &.{}, testing.discard_sink);
+    }, &.{}, testing.discard_sink);
     defer described.deinit(gpa);
     try std.testing.expect(!described.hasFailure());
     try std.testing.expectEqualStrings("# Drinky\n", described.content);
@@ -548,7 +544,6 @@ test "the runner hands a call to its tool with the state of the host" {
         gpa,
         &.{ .id = "2", .name = "read", .arguments = arguments },
         &.{},
-        &.{},
         testing.discard_sink,
     );
     defer shown.deinit(gpa);
@@ -558,6 +553,60 @@ test "the runner hands a call to its tool with the state of the host" {
         .{ .line_first, 1 },
         .{ .lines_total, 2 },
     });
+}
+
+test "context_usage reports each known count and never reports a negative remainder" {
+    const cases = [_]struct { context: core.Tool.Progress.Context, expected: []const u8 }{
+        .{
+            .context = .{ .tokens = 0, .window = 128_000 },
+            .expected = "Context window: 128000 tokens\nUsed at last measurement: 0 tokens\n" ++
+                "Estimated remaining: 128000 tokens",
+        },
+        .{
+            .context = .{ .tokens = 130_000, .window = 128_000 },
+            .expected = "Context window: 128000 tokens\n" ++
+                "Used at last measurement: 130000 tokens\nEstimated remaining: 0 tokens",
+        },
+        .{
+            .context = .{ .tokens = 1, .window = null },
+            .expected = "Context window: unknown\nUsed at last measurement: 1 token\n" ++
+                "Estimated remaining: unknown",
+        },
+        .{
+            .context = .{ .tokens = null, .window = 128_000 },
+            .expected = "Context window: 128000 tokens\nUsed at last measurement: unknown\n" ++
+                "Estimated remaining: unknown",
+        },
+        .{
+            .context = .{ .tokens = null, .window = null },
+            .expected = "Context window: unknown\nUsed at last measurement: unknown\n" ++
+                "Estimated remaining: unknown",
+        },
+    };
+    for (&cases) |*case| try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        expectContextUsage,
+        .{ &case.context, case.expected },
+    );
+}
+
+fn expectContextUsage(
+    gpa: std.mem.Allocator,
+    context: *const core.Tool.Progress.Context,
+    expected: []const u8,
+) !void {
+    var registry: Registry = .{ .host = .{ .io = std.testing.io }, .mode = .read_only };
+    const call: core.Tool.Call = .{ .id = "1", .name = "context_usage", .arguments = "{}" };
+    const result = try registry.runner().run(
+        gpa,
+        &call,
+        &.{ .context = context.* },
+        testing.discard_sink,
+    );
+    defer result.deinit(gpa);
+    try std.testing.expectEqualStrings(expected, result.content);
+    try testing.expectConditions(&result, &.{});
+    try testing.expectMeasures(&result, &.{});
 }
 
 test "find and grep distinguish line breaks from literal escapes in result paths" {
@@ -605,7 +654,7 @@ test "a command gets the variables of its call in place of the same names of the
         \\{"command":"env | grep -E '^(SHARED|ADDED|KEPT)=' | sort",
         \\"description":"List the variables"}
         ,
-    }, &.{}, &variables, testing.discard_sink);
+    }, &.{ .variables = &variables }, testing.discard_sink);
     defer result.deinit(gpa);
     try std.testing.expect(!result.hasFailure());
     try std.testing.expectEqualStrings("ADDED=call\nKEPT=host\nSHARED=call\n", result.content);
@@ -635,7 +684,7 @@ test "a guarded change waits for its skill, which a round boundary delivers and 
         .{ .id = "2", .name = "edit", .arguments = edit_arguments },
     };
     for (&calls) |*call| {
-        const refused = try tools.run(gpa, call, &.{}, &.{}, testing.discard_sink);
+        const refused = try tools.run(gpa, call, &.{}, testing.discard_sink);
         defer refused.deinit(gpa);
         try testing.expectConditions(&refused, &.{.skill_required});
     }
@@ -658,7 +707,7 @@ test "a guarded change waits for its skill, which a round boundary delivers and 
     };
     try std.testing.expect((try tools.takeSkill(gpa, &history)) == null);
     for (&calls) |*call| {
-        const changed = try tools.run(gpa, call, &history, &.{}, testing.discard_sink);
+        const changed = try tools.run(gpa, call, &.{ .history = &history }, testing.discard_sink);
         defer changed.deinit(gpa);
         try std.testing.expect(!changed.hasFailure());
     }
@@ -669,11 +718,11 @@ test "a guarded change waits for its skill, which a round boundary delivers and 
     defer gpa.free(edited);
     try std.testing.expectEqualStrings("const x = 2;\n", edited);
 
-    const proven = try tools.run(gpa, &calls[0], &.{}, &.{}, testing.discard_sink);
+    const proven = try tools.run(gpa, &calls[0], &.{}, testing.discard_sink);
     defer proven.deinit(gpa);
     try std.testing.expect(!proven.hasFailure());
     tools.reset();
-    const forgotten = try tools.run(gpa, &calls[0], &.{}, &.{}, testing.discard_sink);
+    const forgotten = try tools.run(gpa, &calls[0], &.{}, testing.discard_sink);
     defer forgotten.deinit(gpa);
     try testing.expectConditions(&forgotten, &.{.skill_required});
 }
@@ -724,7 +773,7 @@ fn expectGuardedCall(
     call: *const core.Tool.Call,
 ) !void {
     tools.reset();
-    const result = try tools.run(gpa, call, &.{}, &.{}, testing.discard_sink);
+    const result = try tools.run(gpa, call, &.{}, testing.discard_sink);
     defer result.deinit(gpa);
     if (std.mem.eql(u8, call.name, "read")) {
         try std.testing.expectEqualStrings("old", result.content);
@@ -747,7 +796,7 @@ test "duplicate file arguments stay invalid without a skill or a transcript subj
         ,
     }) |arguments| {
         const call: core.Tool.Call = .{ .id = "1", .name = "write", .arguments = arguments };
-        const result = try tools.run(gpa, &call, &.{}, &.{}, testing.discard_sink);
+        const result = try tools.run(gpa, &call, &.{}, testing.discard_sink);
         defer result.deinit(gpa);
         try testing.expectConditions(&result, &.{.invalid_arguments});
         try std.testing.expect((try tools.takeSkill(gpa, &.{})) == null);
@@ -770,7 +819,7 @@ test "an invalid edit with repeated unknown fields queues no skill" {
     , .{fixture.root});
     defer gpa.free(arguments);
     const call: core.Tool.Call = .{ .id = "1", .name = "edit", .arguments = arguments };
-    const result = try tools.run(gpa, &call, &.{}, &.{}, testing.discard_sink);
+    const result = try tools.run(gpa, &call, &.{}, testing.discard_sink);
     defer result.deinit(gpa);
     try testing.expectConditions(&result, &.{.invalid_arguments});
     try std.testing.expect((try tools.takeSkill(gpa, &.{})) == null);
@@ -801,7 +850,7 @@ test "a guarded call holds one time limit across every skill file that it reads"
         .id = "1",
         .name = "write",
         .arguments = arguments,
-    }, &.{}, &.{}, testing.discard_sink);
+    }, &.{}, testing.discard_sink);
     defer refused.deinit(gpa);
     try testing.expectConditions(&refused, &.{.skill_required});
     try std.testing.expect(std.mem.find(u8, refused.content, "error Timeout") != null);
@@ -827,7 +876,7 @@ test "a read of a guarded file queues its skill, and a failed read queues none" 
         .id = "1",
         .name = "read",
         .arguments = missing_arguments,
-    }, &.{}, &.{}, testing.discard_sink);
+    }, &.{}, testing.discard_sink);
     defer missing.deinit(gpa);
     try testing.expectConditions(&missing, &.{.path_missing});
     try std.testing.expect((try tools.takeSkill(gpa, &.{})) == null);
@@ -837,7 +886,6 @@ test "a read of a guarded file queues its skill, and a failed read queues none" 
     const shown = try tools.run(
         gpa,
         &.{ .id = "2", .name = "read", .arguments = arguments },
-        &.{},
         &.{},
         testing.discard_sink,
     );

@@ -176,14 +176,13 @@ const FakeRunner = struct {
         ptr: *anyopaque,
         gpa: std.mem.Allocator,
         call: *const Tool.Call,
-        items: []const Conversation.Item,
-        variables: []const Runner.Variable,
+        options: *const Runner.Options,
         sink: Runner.Sink,
     ) Runner.Error!Tool.Output {
         const self: *FakeRunner = @ptrCast(@alignCast(ptr));
         for (self.reports) |*report| sink.emit(self.io, report);
         if (self.probe) |session| try self.probeDurable(session);
-        const recorded = try self.record(call, items.len, variables);
+        const recorded = try self.record(call, options.history.len, options.variables);
         if (recorded.fired) |hook| {
             if (hook.command == .cancel) try self.awaitCancel(hook.after_cancel);
         }

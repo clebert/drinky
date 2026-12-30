@@ -15,8 +15,7 @@ pub const VTable = struct {
         ptr: *anyopaque,
         gpa: std.mem.Allocator,
         call: *const Tool.Call,
-        items: []const Conversation.Item,
-        variables: []const Variable,
+        options: *const Options,
         sink: Sink,
     ) Error!Tool.Output,
     takeSkill: *const fn (
@@ -25,6 +24,12 @@ pub const VTable = struct {
         items: []const Conversation.Item,
     ) Error!?Skill,
     reset: *const fn (ptr: *anyopaque) void,
+};
+
+pub const Options = struct {
+    history: []const Conversation.Item = &.{},
+    variables: []const Variable = &.{},
+    context: Tool.Progress.Context = .{ .tokens = null, .window = null },
 };
 
 pub const Error = error{ Canceled, OutOfMemory };
@@ -101,11 +106,10 @@ pub fn run(
     self: Runner,
     gpa: std.mem.Allocator,
     call: *const Tool.Call,
-    items: []const Conversation.Item,
-    variables: []const Variable,
+    options: *const Options,
     sink: Sink,
 ) Error!Tool.Output {
-    return self.vtable.run(self.ptr, gpa, call, items, variables, sink);
+    return self.vtable.run(self.ptr, gpa, call, options, sink);
 }
 
 pub fn takeSkill(
