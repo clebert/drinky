@@ -403,10 +403,7 @@ fn decode(
             .message = errorMessage(object) orelse "",
         } });
     } else if (std.mem.eql(u8, kind, "message_delta")) {
-        if (json.object(object.getPtr("usage"))) |usage| {
-            mergeUsage(&self.reply.usage, usage);
-            try events.append(arena, .{ .usage = self.reply.usage });
-        }
+        try self.appendUsage(arena, object, events);
         if (messageDeltaStopReason(object)) |reason| self.stop_reason = foldStop(reason);
     } else if (std.mem.eql(u8, kind, "message_stop")) {
         if (self.open_block != null) self.reply.reject(.invalid);
@@ -415,10 +412,7 @@ fn decode(
         self.reply.reject(.invalid);
     } else if (message_start) {
         if (json.object(object.getPtr("message"))) |message| {
-            if (json.object(message.getPtr("usage"))) |usage| {
-                mergeUsage(&self.reply.usage, usage);
-                try events.append(arena, .{ .usage = self.reply.usage });
-            }
+            try self.appendUsage(arena, message, events);
             if (json.string(message.getPtr("model"))) |model_name| {
                 try self.reply.serve(self.gpa, model_name);
             }
@@ -621,12 +615,20 @@ fn errorReason(object: *const std.json.ObjectMap) ?core.Provider.Failure.Reason 
     return null;
 }
 
-fn mergeUsage(usage: *core.Provider.Usage, object: *const std.json.ObjectMap) void {
+fn appendUsage(
+    self: *Messages,
+    arena: std.mem.Allocator,
+    parent: *const std.json.ObjectMap,
+    events: *Dialect.Events,
+) error{OutOfMemory}!void {
+    const object = json.object(parent.getPtr("usage")) orelse return;
+    const usage = &self.reply.usage;
     if (json.unsigned(object.getPtr("input_tokens"))) |value| usage.input = value;
     if (json.unsigned(object.getPtr("output_tokens"))) |value| usage.output = value;
     if (json.unsigned(object.getPtr("cache_read_input_tokens"))) |value| usage.cache_read = value;
     if (json.unsigned(object.getPtr("cache_creation_input_tokens"))) |value|
         usage.cache_write = value;
+    try events.append(arena, .{ .usage = usage.* });
 }
 
 fn parseQuota(headers: []const std.http.Header, now_seconds: i64) ?core.Provider.Quota {
