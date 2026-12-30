@@ -145,37 +145,6 @@ fn applyEdit(
     return .{ .data = updated, .matches = matches };
 }
 
-test applyEdit {
-    const gpa = std.testing.allocator;
-
-    const unique = try applyEdit(gpa, &.{
-        .data = "one two three",
-        .old = "two",
-        .new = "2",
-        .replace_all = false,
-    });
-    defer gpa.free(unique.data);
-    try std.testing.expectEqualStrings("one 2 three", unique.data);
-    try std.testing.expectEqual(@as(usize, 1), unique.matches);
-
-    try std.testing.expectError(
-        error.NotFound,
-        applyEdit(gpa, &.{ .data = "abc", .old = "z", .new = "y", .replace_all = false }),
-    );
-    try std.testing.expectError(
-        error.NotUnique,
-        applyEdit(gpa, &.{ .data = "a a a", .old = "a", .new = "b", .replace_all = false }),
-    );
-    try std.testing.expectError(
-        error.NotUnique,
-        applyEdit(gpa, &.{ .data = "aaa", .old = "aa", .new = "b", .replace_all = false }),
-    );
-    try std.testing.expectError(
-        error.EmptyOldText,
-        applyEdit(gpa, &.{ .data = "abc", .old = "", .new = "y", .replace_all = false }),
-    );
-}
-
 test "replace_all replaces each match without overlap and refuses a missing or empty old_text" {
     const gpa = std.testing.allocator;
     const cases = [_]struct {
@@ -336,20 +305,26 @@ test "an edit refuses a result at the file size limit and keeps the file" {
     try std.testing.expectEqualStrings(&data, kept);
 }
 
-test "a missing or ambiguous old_text names its condition" {
+test "edit reports the condition and keeps the file for missing, ambiguous or empty old_text" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const context = testing.toolContext(io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one two two" });
     var input_buffer: [192]u8 = undefined;
-    const cases = [_]struct { old: []const u8, condition: core.Tool.Condition }{
-        .{ .old = "three", .condition = .target_missing },
-        .{ .old = "two", .condition = .target_ambiguous },
-        .{ .old = "", .condition = .invalid_arguments },
+    const cases = [_]struct {
+        data: []const u8,
+        old: []const u8,
+        condition: core.Tool.Condition,
+    }{
+        .{ .data = "one two two", .old = "three", .condition = .target_missing },
+        .{ .data = "one two two", .old = "two", .condition = .target_ambiguous },
+        .{ .data = "a a a", .old = "a", .condition = .target_ambiguous },
+        .{ .data = "aaa", .old = "aa", .condition = .target_ambiguous },
+        .{ .data = "one two two", .old = "", .condition = .invalid_arguments },
     };
     for (cases) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = case.data });
         const input = try std.mem.print(&input_buffer,
             \\{{"path":".zig-cache/tmp/{s}/f.txt","old_text":"{s}","new_text":"2"}}
         , .{ tmp.sub_path, case.old });
@@ -357,10 +332,10 @@ test "a missing or ambiguous old_text names its condition" {
         defer result.deinit(gpa);
         try testing.expectConditions(&result, &.{case.condition});
         try testing.expectMeasures(&result, &.{});
+        const kept = try tmp.dir.readFileAlloc(io, "f.txt", gpa, .limited(64));
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings(case.data, kept);
     }
-    const kept = try tmp.dir.readFileAlloc(io, "f.txt", gpa, .limited(64));
-    defer gpa.free(kept);
-    try std.testing.expectEqualStrings("one two two", kept);
 }
 
 test "edit canceled while reading propagates" {
