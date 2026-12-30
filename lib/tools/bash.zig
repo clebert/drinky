@@ -1500,9 +1500,7 @@ test "tailStart cuts a newline-terminated oversized line" {
 test "tailStart cuts a lone oversized line on a codepoint boundary" {
     const text = "\u{00e9}\u{00e9}\u{00e9}\u{00e9}";
     const limits: Context.Bash = .{ .lines_max = 1000, .bytes_max = 3 };
-    const start = tailStart(text, &limits);
-    try std.testing.expect(start % 2 == 0);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(text[start..]));
+    try std.testing.expectEqualStrings("\u{00e9}", text[tailStart(text, &limits)..]);
 }
 
 test "tailStart honors zero output limits" {
