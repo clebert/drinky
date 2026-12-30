@@ -212,11 +212,7 @@ test "replace_all replaces each match without overlap and refuses a missing or e
 test "edit rewrites the file on disk" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = io },
-    };
+    const context = testing.toolContext(io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one two three" });
@@ -236,11 +232,7 @@ test "edit rewrites the file on disk" {
 test "an edit through a link changes the target, and an edited file keeps its mode" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = io },
-    };
+    const context = testing.toolContext(io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "one two three" });
@@ -275,11 +267,7 @@ test "an edit through a link changes the target, and an edited file keeps its mo
 test "edit measures the lines it took out and put in" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = io },
-    };
+    const context = testing.toolContext(io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\ntwo\nthree\nfour\n" });
@@ -306,11 +294,7 @@ test "edit measures the lines it took out and put in" {
 test "an edit with replace_all rewrites every match and counts only the matches" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = io },
-    };
+    const context = testing.toolContext(io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "foo(foo, foo)\nfoo\n" });
@@ -332,11 +316,7 @@ test "an edit with replace_all rewrites every match and counts only the matches"
 test "an edit refuses a result at the file size limit and keeps the file" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = io },
-    };
+    const context = testing.toolContext(io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const matches = 1 << 12;
@@ -359,11 +339,7 @@ test "an edit refuses a result at the file size limit and keeps the file" {
 test "a missing or ambiguous old_text names its condition" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = io },
-    };
+    const context = testing.toolContext(io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one two two" });
@@ -388,7 +364,6 @@ test "a missing or ambiguous old_text names its condition" {
 }
 
 test "edit canceled while reading propagates" {
-    const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "one two three" });
@@ -397,11 +372,7 @@ test "edit canceled while reading propagates" {
         \\{{"path":".zig-cache/tmp/{s}/f.txt","old_text":"two","new_text":"2"}}
     , .{tmp.sub_path});
     var cancel: testing.CancelIo = .init(.file_open);
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = cancel.io() },
-    };
+    const context = testing.toolContext(cancel.io());
     try std.testing.expectError(error.Canceled, run(&context, input));
 }
 
@@ -416,11 +387,7 @@ test "edit canceled mid-write propagates and leaves the file untouched" {
         \\{{"path":".zig-cache/tmp/{s}/f.txt","old_text":"two","new_text":"2"}}
     , .{tmp.sub_path});
     var cancel: testing.CancelIo = .init(.file_write);
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = cancel.io() },
-    };
+    const context = testing.toolContext(cancel.io());
     try std.testing.expectError(error.Canceled, run(&context, input));
     const data = try tmp.dir.readFileAlloc(io, "f.txt", gpa, .limited(64));
     defer gpa.free(data);
@@ -429,11 +396,7 @@ test "edit canceled mid-write propagates and leaves the file untouched" {
 
 test "edit rejects an oversized file" {
     const gpa = std.testing.allocator;
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const data = try gpa.alloc(u8, fs.file_bytes_max + 1);

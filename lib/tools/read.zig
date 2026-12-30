@@ -140,11 +140,7 @@ pub fn run(context: *const Context, input_json: []const u8) Context.Error!core.T
 }
 
 test "read of missing file reports an error" {
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = std.testing.allocator,
-        .host = .{ .io = std.testing.io },
-    };
+    const context = testing.toolContext(std.testing.io);
     const result = try run(&context,
         \\{"path":"/definitely/not/here.txt"}
     );
@@ -176,11 +172,7 @@ fn readTestFile(file: *const TestFile) !core.Tool.Output {
         .offset = file.offset,
         .limit = file.limit,
     }, .{ .emit_null_optional_fields = false }, &input);
-    return run(&.{
-        .sink = testing.discard_sink,
-        .gpa = std.testing.allocator,
-        .host = .{ .io = std.testing.io },
-    }, input.buffered());
+    return run(&testing.toolContext(std.testing.io), input.buffered());
 }
 
 test "read paginates and points at the next offset" {
@@ -365,7 +357,6 @@ fn expectLineCap(options: struct { limit: ?usize = null }) !void {
 }
 
 test "read canceled while opening propagates" {
-    const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = "one" });
@@ -374,11 +365,7 @@ test "read canceled while opening propagates" {
         \\{{"path":".zig-cache/tmp/{s}/f.txt"}}
     , .{tmp.sub_path});
     var cancel: testing.CancelIo = .init(.file_open);
-    const context: Context = .{
-        .sink = testing.discard_sink,
-        .gpa = gpa,
-        .host = .{ .io = cancel.io() },
-    };
+    const context = testing.toolContext(cancel.io());
     try std.testing.expectError(error.Canceled, run(&context, input));
 }
 
