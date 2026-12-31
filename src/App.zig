@@ -1921,12 +1921,6 @@ test "terminal turns use frontend instructions and append replies to the transcr
     );
 }
 
-const sign_in_titles = blk: {
-    var titles: [accounts.Account.table.len][]const u8 = undefined;
-    for (&accounts.Account.table, 0..) |*row, index| titles[index] = "Sign in: " ++ row.id;
-    break :blk titles;
-};
-
 const removal_warning = "Press Ctrl+N again to remove the last prompt. Tool changes stay.";
 const rewind_warning = "Press Enter again to rewind. Tool changes stay.";
 
@@ -2275,7 +2269,7 @@ const Rig = struct {
         try self.keys("\r");
         const lead = try gpa.print(authorization_lead ++ "{s}:", .{id});
         defer gpa.free(lead);
-        const caption_row = try gpa.print("{s} · ", .{sign_in_titles[account]});
+        const caption_row = try gpa.print("Sign in: {s} · ", .{id});
         defer gpa.free(caption_row);
         const browser_notice = try gpa.print(
             "Drinky could not open the browser for the sign-in to {s}.",
