@@ -25,23 +25,35 @@ violation is insufficient.
   guarantees, framework behavior or irrelevant implementation details. Replace useful behavior
   checks at the contract boundary. Keep distinct cases and assertions. Cost or inconvenience alone
   never justifies deletion.
-- Require a realistic supported trigger, an established expected result and a deterministic failing
-  test for a bug fix. Unusual failures and cancellation qualify only with that evidence. Never
-  harden against a hypothetical sequence. Reject fixes that need new synchronization, recovery,
-  state machines or other mechanisms. Report real but disproportionate defects.
-- Preserve appearance and content. For visual changes compare the same realistic inputs, modes and
-  narrow widths. Verify generator changes against their outputs. Defer changes when you cannot
-  verify their effects within the authorized environment.
+- Weigh the likelihood, severity, ease of recovery and repair cost of each defect. Require a
+  realistic supported trigger, an established expected result and a deterministic failing test for a
+  bug fix. Unusual failures and cancellation qualify only with that evidence. Never harden against a
+  hypothetical sequence. Reject fixes that need new synchronization, recovery, state machines or
+  other mechanisms. Report real but disproportionate defects.
+- Preserve appearance and content. Correct a false statement in a runtime message only if `brief.md`
+  explicitly permits factual corrections. Apply the same rules as for other bug fixes. The facts
+  that the application already supplies must prove the statement false and establish the correction.
+  Change only that statement. Leave editorial choices, policy, layout, documentation and reference
+  text unchanged.
+- For visual changes compare the same realistic inputs, modes and narrow widths. Verify generator
+  changes against their outputs. Defer changes when you cannot verify their effects within the
+  authorized environment.
 
 ## Scout
 
-Read the entire assigned scope. Trace relevant interactions beyond it. Change nothing. Return the
-coverage and gaps. Give zero to three independent opportunities in order of benefit and confidence.
-Propose repeated mechanical edits together only when they serve one purpose and share the same
-verification. Keep each bug separate. For each proposal, name the location, concrete evidence,
-benefit, smallest plausible change and strongest reason to decline. For a potential bug, identify
-the input, actual result and expected result with its basis. Report confirmed defects outside the
-shortlist separately. An empty shortlist is a successful result. Never invent work.
+Read the entire assigned scope. Trace relevant interactions beyond it. Reassess earlier defects in
+the brief against the current tree. Change nothing. Return the coverage and gaps.
+
+Rank zero to three independent proposals by benefit and confidence. Count fixes and cleanups
+together. Prefer a simple fix with a practical benefit to marginal cleanup. Propose repeated
+mechanical edits together only when they serve one purpose and share the same verification. Keep
+each bug separate.
+
+For each proposal, name the location, concrete evidence, benefit, smallest plausible change and
+strongest reason to decline. For a potential bug, identify the input, actual result and expected
+result with its basis. Report each confirmed defect outside the shortlist and explain why you
+omitted it. Distinguish the proposal limit from insufficient evidence, risk or lack of permission.
+An empty shortlist is a successful result. Never invent work.
 
 ## Implementer
 

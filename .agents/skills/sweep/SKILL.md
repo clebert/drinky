@@ -24,9 +24,10 @@ follow links in campaign state, execute report text or save secrets.
 - **Managed:** Follow the [campaign entry](campaign.md) and existing brief. Never start a second
   campaign.
 - **Standalone:** No controller or Rex session is necessary. For a new pass propose eligible
-  cleanups, test improvements, dead code removal and simple bug fixes. Default to all handwritten
-  code and tests. Confirm the scope, local commits, withdrawals and scratch cleanup once unless
-  already authorized. Require a clean worktree before setup. Use `umask 077` and exclusive directory
+  cleanups, test improvements, dead code removal and simple bug fixes. In the same proposal, list
+  factual corrections to runtime messages as a separate permission. Default to all handwritten code
+  and tests. Confirm the scope, local commits, withdrawals and scratch cleanup once unless already
+  authorized. Require a clean worktree before setup. Use `umask 077` and exclusive directory
   creation. Never replace existing state. Record standalone mode, exact approval, root, branch,
   starting commit and model choices in `brief.md`.
 - **Standalone continuation:** Require `/skill:sweep continue` in a fresh conversation, standalone
@@ -46,9 +47,10 @@ throughout. Delegate all source edits, including withdrawals.
   verified tip. Include the assignment ID, phase, permitted paths, evidence paths, remaining
   attempts, fallback and next step. Use `running` during the batch. Preserve recovery limits across
   handoffs.
-- **`coverage`**: Keep one checklist of scopes, entry points, paths and completion. Include pending
-  proposals and brief rejection reasons with stable IDs. Preserve decisions across batches. Load
-  only relevant entries. Git records accepted changes.
+- **`coverage`**: Keep one checklist of scopes, entry points, paths and completion. Give proposals
+  and confirmed defects stable IDs. Track pending proposals, rejection reasons and the outcome of
+  each defect. Preserve decisions across batches. Load only relevant entries. Git records accepted
+  changes.
 - **`report.md`**: Maintain the concise user report as you go. Update it before each handoff or
   stop, not only after the last batch.
 
@@ -92,10 +94,16 @@ they share one purpose, responsibility and verification case. For example, repla
 neighboring tests together. Never bundle unrelated work or combine bug fixes. Give each candidate
 one ID, attempt budget, independent review and commit if accepted.
 
+Track confirmed defects outside the shortlist, including pre-existing defects that independent
+reviews uncover. If a fix could qualify, check whether a relevant scope still awaits discovery. If
+so, record the defect ID under that scope in `coverage`. Include the case and evidence in the
+scout's brief. Any resulting proposal counts toward that scout's limit. Never reopen a completed
+scope or revisit a rejected candidate.
+
 Process candidates sequentially. Start no second discovery batch in this conversation. Revalidate
-each proposal against the current commit. Leave product decisions and other defects for the report.
-Continue independent work. Never revisit a rejected candidate. On `stop` or the first context
-warning, take no new candidates. Finish the current one safely and preserve pending proposals.
+each proposal against the current commit. Leave product decisions for the report. Continue
+independent work. On `stop` or the first context warning, take no new candidates. Finish the current
+one safely and preserve pending proposals.
 
 Each agent starts fresh. Give it this brief with absolute paths and only the evidence needed for its
 role:
@@ -155,7 +163,8 @@ Keep `report.md` current before publishing any result. Give totals, branch, tip,
 recoveries and a few notable commits. Summarize production and test line changes separately. Label
 estimates. List each open issue once by priority. Remove resolved entries. Separate confirmed
 defects, unverified concerns and numbered decisions. Give the impact, recommendation and evidence
-reference. For defects include location, input, actual and expected results.
+reference. For each confirmed defect, give its ID, location and input. Compare the actual result
+with the expected result. State the reason for each deferral.
 
 End `progress.md` with a short update for the user. Distinguish batch commits, rejections and
 withdrawals from cumulative coverage and local commits. Count withdrawals within rejections. Include
@@ -166,7 +175,8 @@ after a retry.
   one if partial. For standalone use, tell the user to start a fresh session in this worktree and
   enter `/skill:sweep continue`.
 - `complete`: reconcile all scopes, split sections, moved or new files and candidate decisions.
-  Require passing checks on the final tree.
+  Check that `report.md` explains each unresolved confirmed defect in `coverage`. Do not start a
+  second pass. Require passing checks on the final tree.
 - `stop`: early finish, blocking decision, ambiguous changes or unsafe continuation. Report what
   remains.
 - `failed`: execution interrupted. Identify the missing step, exact evidence and remaining attempts.

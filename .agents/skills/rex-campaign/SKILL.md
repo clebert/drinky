@@ -33,6 +33,7 @@ overrides. For example:
 ```text
 Sweep <root> on <branch> once with <model> at <effort>?
 Simplify code and tests, remove dead internals and fix simple reproducible defects.
+Correct false statements in runtime messages with facts the application already supplies.
 Verify each change. Commit accepted changes locally. Withdraw rejected campaign edits.
 Launch and submit supervisors in Rex. Handle emergency handoffs and one recovery per assignment.
 Close finished supervisor tabs with empty editors. Remove only disposable scratch files.
