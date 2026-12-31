@@ -7353,7 +7353,8 @@ test "ChatGPT signs in, lists public models, completes a tool turn and revokes t
     try submitRegistration(&rig, operation, &.{
         .url = url,
         .fields = "code=one%2Btwo%26three&client_id=issued",
-    }, .signed_in);
+    });
+    try expectSignInEnd(&rig, operation, true);
     try expectRequest(&rig, 0, "POST https://auth.openai.com/api/accounts/oauth/token\n" ++
         "content-type: application/x-www-form-urlencoded\n\n" ++
         "grant_type=authorization_code&client_id=issued&code=one%2Btwo%26three&");
@@ -7437,7 +7438,6 @@ fn submitRegistration(
     rig: *testing.Rig,
     operation: u64,
     callback: *const struct { url: []const u8, fields: []const u8 },
-    expected: enum { reauthorize, signed_in, rejected },
 ) !void {
     const line = try std.testing.allocator.print(
         "http://127.0.0.1:1455/auth/callback?{s}&state={s}",
@@ -7448,15 +7448,13 @@ fn submitRegistration(
         .operation = operation,
         .line = line,
     } }).accepted());
-    const success = switch (expected) {
-        .reauthorize => return,
-        .signed_in => true,
-        .rejected => false,
-    };
+}
+
+fn expectSignInEnd(rig: *testing.Rig, operation: u64, signed_in: bool) !void {
     const event = try rig.eventOf(.sign_in_ended);
     defer event.deinit(std.testing.allocator);
     try std.testing.expectEqual(operation, event.sign_in_ended.operation);
-    try std.testing.expectEqual(success, event.sign_in_ended.signed_in);
+    try std.testing.expectEqual(signed_in, event.sign_in_ended.signed_in);
 }
 
 const invalid_grant: providers.testing.FakeTransport.Reply = .{
@@ -7490,7 +7488,7 @@ fn reauthorize(rig: *testing.Rig, operation: u64) ![]u8 {
     try submitRegistration(rig, operation, &.{
         .url = first,
         .fields = "code=spent&client_id=issued",
-    }, .reauthorize);
+    });
     const update = try rig.eventOf(.replace_record);
     defer update.deinit(gpa);
     const record = &update.replace_record;
@@ -7545,7 +7543,8 @@ test "invalid_grant replaces the ChatGPT authorization in one sign-in with a fre
     rig.transport.replies = &.{
         invalid_grant, .{ .body = grant }, .{ .body = accounts.testing.ChatGpt.keys },
     };
-    try submitRegistration(&rig, operation, &.{ .url = url, .fields = "code=fresh" }, .signed_in);
+    try submitRegistration(&rig, operation, &.{ .url = url, .fields = "code=fresh" });
+    try expectSignInEnd(&rig, operation, true);
     try expectRequest(&rig, 0, "&client_id=issued&code=spent&");
     try expectRequest(&rig, 1, "&client_id=issued&code=fresh&");
     try expectVerifier(&rig, 1, url);
@@ -7575,13 +7574,11 @@ test "a canceled, denied, mismatched, replayed or rejected ChatGPT retry saves n
         const url = try reauthorize(&rig, operation);
         defer gpa.free(url);
         if (case.fields) |fields| {
-            try submitRegistration(&rig, operation, &.{ .url = url, .fields = fields }, .rejected);
+            try submitRegistration(&rig, operation, &.{ .url = url, .fields = fields });
         } else {
             try std.testing.expect(rig.send(&.{ .cancel = operation }).accepted());
-            const ended = try rig.eventOf(.sign_in_ended);
-            defer ended.deinit(gpa);
-            try std.testing.expect(!ended.sign_in_ended.signed_in);
         }
+        try expectSignInEnd(&rig, operation, false);
         try std.testing.expectEqual(case.requests, rig.transport.requests.items.len);
         try std.testing.expectEqual(2, rig.browser.launches);
         try std.testing.expect(rig.loopback.listening() == null);
@@ -7622,7 +7619,8 @@ test "a denied or invalid ChatGPT registration keeps the host and the active acc
         if (first) |held| {
             try expectFreshAuthorization(&.{ .first = held, .next = url });
         } else first = try gpa.dupe(u8, url);
-        try submitRegistration(&rig, operation, &.{ .url = url, .fields = fields }, .rejected);
+        try submitRegistration(&rig, operation, &.{ .url = url, .fields = fields });
+        try expectSignInEnd(&rig, operation, false);
         const snapshot = try rig.snapshot();
         defer snapshot.deinit(gpa);
         try std.testing.expectEqual(accounts.testing.openai, snapshot.state.choice.account);
@@ -7666,7 +7664,8 @@ test "a late ChatGPT registration cannot overwrite a concurrent sign-in" {
     try submitRegistration(&rig, operation, &.{
         .url = url,
         .fields = "code=valid&client_id=issued",
-    }, .rejected);
+    });
+    try expectSignInEnd(&rig, operation, false);
     var saved = (try accounts.json_store.open(gpa, std.testing.io, path)).?;
     defer saved.deinit();
     const entry = saved.entry("openai-chatgpt").?;
