@@ -5696,6 +5696,15 @@ test "a refused quit keeps the prompt and the draft until storage recovers" {
     try std.testing.expect(rig.app.quitting);
 }
 
+const refused_quit_options: Rig.Options = .{
+    .start = false,
+    .keys = &.{.{ "openai", "sk-openai" }},
+    .model = "gpt-5.6-sol",
+    .config = application.testing.config_resume,
+    .saving = .resumable,
+    .replies = &.{.{ .body = providers.testing.reply_stream }},
+};
+
 test "a refused quit ignores Enter read during deletion and accepts the next edit" {
     const Refusal = struct {
         fn delete(
@@ -5711,14 +5720,7 @@ test "a refused quit ignores Enter read during deletion and accepts the next edi
         }
     };
     var rig: Rig = undefined;
-    try rig.init(&.{
-        .start = false,
-        .keys = &.{.{ "openai", "sk-openai" }},
-        .model = "gpt-5.6-sol",
-        .config = application.testing.config_resume,
-        .saving = .resumable,
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
-    });
+    try rig.init(&refused_quit_options);
     defer rig.deinit();
     const io = rig.clock.io();
     rig.app.input_future = try io.concurrent(readInput, .{&rig.app});
@@ -5776,14 +5778,7 @@ test "a read that returns late after a refused quit cannot submit the draft" {
         }
     };
     var rig: Rig = undefined;
-    try rig.init(&.{
-        .start = false,
-        .keys = &.{.{ "openai", "sk-openai" }},
-        .model = "gpt-5.6-sol",
-        .config = application.testing.config_resume,
-        .saving = .resumable,
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
-    });
+    try rig.init(&refused_quit_options);
     defer rig.deinit();
     var device = rig.app.device.vtable.*;
     device.waitInput = Delayed.waitInput;
@@ -5805,14 +5800,7 @@ test "a read that returns late after a refused quit cannot submit the draft" {
 
 test "a refused quit cannot turn a split paste into a submission" {
     var rig: Rig = undefined;
-    try rig.init(&.{
-        .start = false,
-        .keys = &.{.{ "openai", "sk-openai" }},
-        .model = "gpt-5.6-sol",
-        .config = application.testing.config_resume,
-        .saving = .resumable,
-        .replies = &.{.{ .body = providers.testing.reply_stream }},
-    });
+    try rig.init(&refused_quit_options);
     defer rig.deinit();
     try std.Io.Dir.cwd().createDirPath(std.testing.io, rig.app.controller.resumeFile().?);
     const first = "private\x04\x04" ++ terminal.escape.paste_begin ++ "pasted";
