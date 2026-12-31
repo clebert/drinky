@@ -2597,8 +2597,6 @@ test "a clear reads the files again, reports them, and keeps the verbose value" 
         .replies = &.{.{ .body = providers.testing.reply_stream }},
     });
     defer rig.deinit();
-    const initial = try rig.snapshot();
-    defer initial.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), rig.controller.listSkills().len);
 
     try rig.tree.write("AGENTS.md", "New project rule.");
@@ -2707,8 +2705,6 @@ test "a running turn refuses a session file report and keeps its streamed text i
     try rig.init(&.{ .transport = transport.transport() });
     defer rig.deinit();
     defer transport.released.set(std.testing.io);
-    const initial = try rig.snapshot();
-    initial.deinit(std.testing.allocator);
     _ = rig.send(&.{ .send_message = "Task." });
     try transport.reached.wait(std.testing.io);
     const streamed = try rig.snapshot();
@@ -2761,8 +2757,6 @@ test "the authorization record keeps its typed content and its id through the si
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .authenticated = false });
     defer rig.deinit();
-    const initial = try rig.snapshot();
-    initial.deinit(std.testing.allocator);
     _ = rig.send(&.{ .select_account = accounts.testing.anthropic_claude });
     const callback = try rig.callbackUrl();
     defer std.testing.allocator.free(callback);
