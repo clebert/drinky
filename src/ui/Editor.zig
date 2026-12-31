@@ -1022,7 +1022,7 @@ test "a marker wider than the terminal wraps but stays one atom" {
     defer gpa.free(plain);
     try testing.expectShows(plain, &.{"\r\n[Paste #1: 11 lines]\r\n"});
     try std.testing.expectEqual(2, std.mem.count(u8, painted, role.sequence(.accent)));
-    try expectCaretAt(&editor, size, .{ .row = 2, .column = 8 });
+    try expectPaintedCaret(&editor, size, painted, .{ .row = 2, .column = 8 });
     editor.moveHome();
     editor.moveRight();
     try std.testing.expectEqual(atom.end, editor.caret);
@@ -1113,11 +1113,11 @@ test render {
     var editor = Editor.init(gpa);
     defer editor.deinit();
     try editor.insert("hi");
-    try std.testing.expectEqual(@as(usize, 3), editor.rows(.{ .columns = 80, .rows = 24 }, 24));
-    try expectCaretAt(&editor, .{ .columns = 80, .rows = 24 }, .{ .row = 1, .column = 2 });
-
-    const painted = try rendered(gpa, &editor, .{ .columns = 80, .rows = 24 });
+    const size: terminal.View.Size = .{ .columns = 80, .rows = 24 };
+    try std.testing.expectEqual(@as(usize, 3), editor.rows(size, size.rows));
+    const painted = try rendered(gpa, &editor, size);
     defer gpa.free(painted);
+    try expectPaintedCaret(&editor, size, painted, .{ .row = 1, .column = 2 });
     try testing.expectShows(painted, &.{"hi"});
     try testing.expectShows(painted, &.{"─"});
     try testing.expectHides(painted, &.{ "┌", "┐", "│", "└", "┘" });
@@ -1165,9 +1165,9 @@ test "the caret before a newline at the right margin underlines the last cell" {
         editor.moveLeft();
         try expectCaretAt(&editor, size, .{ .row = 2, .column = 0 });
         editor.moveLeft();
-        try expectCaretAt(&editor, size, .{ .row = 1, .column = 7 });
         const painted = try rendered(gpa, &editor, size);
         defer gpa.free(painted);
+        try expectPaintedCaret(&editor, size, painted, .{ .row = 1, .column = 7 });
         const cue = try gpa.print("\x1b[4m{s}\x1b[0m", .{case.last});
         defer gpa.free(cue);
         try testing.expectShows(painted, &.{cue});
@@ -1186,17 +1186,21 @@ test "a full-width line reserves an empty trailing row for the wrapped caret" {
     var editor = Editor.init(gpa);
     defer editor.deinit();
     try editor.insert("abc");
-    editor.reflow(.{ .columns = 3, .rows = 24 }, 24);
-
-    try std.testing.expectEqual(@as(usize, 4), editor.rows(.{ .columns = 3, .rows = 24 }, 24));
-    try expectCaretAt(&editor, .{ .columns = 3, .rows = 24 }, .{ .row = 2, .column = 0 });
-    try std.testing.expectEqual(@as(usize, 4), try renderedRows(gpa, &editor, 3));
+    const size: terminal.View.Size = .{ .columns = 3, .rows = 24 };
+    editor.reflow(size, size.rows);
+    try std.testing.expectEqual(@as(usize, 4), editor.rows(size, size.rows));
+    const wrapped = try rendered(gpa, &editor, size);
+    defer gpa.free(wrapped);
+    try expectPaintedCaret(&editor, size, wrapped, .{ .row = 2, .column = 0 });
+    try std.testing.expectEqual(@as(usize, 4), testing.paintedRows(wrapped));
 
     editor.moveLeft();
-    editor.reflow(.{ .columns = 3, .rows = 24 }, 24);
-    try std.testing.expectEqual(@as(usize, 3), editor.rows(.{ .columns = 3, .rows = 24 }, 24));
-    try expectCaretAt(&editor, .{ .columns = 3, .rows = 24 }, .{ .row = 1, .column = 2 });
-    try std.testing.expectEqual(@as(usize, 3), try renderedRows(gpa, &editor, 3));
+    editor.reflow(size, size.rows);
+    try std.testing.expectEqual(@as(usize, 3), editor.rows(size, size.rows));
+    const unwrapped = try rendered(gpa, &editor, size);
+    defer gpa.free(unwrapped);
+    try expectPaintedCaret(&editor, size, unwrapped, .{ .row = 1, .column = 2 });
+    try std.testing.expectEqual(@as(usize, 3), testing.paintedRows(unwrapped));
 }
 
 test "an open input preserves a wide grapheme without side glyphs" {
@@ -1208,9 +1212,9 @@ test "an open input preserves a wide grapheme without side glyphs" {
     const size: terminal.View.Size = .{ .columns = 3, .rows = 24 };
     editor.reflow(size, size.rows);
     try std.testing.expectEqual(@as(usize, 3), editor.rows(size, size.rows));
-    try expectCaretAt(&editor, size, .{ .row = 1, .column = 2 });
     const painted = try rendered(gpa, &editor, size);
     defer gpa.free(painted);
+    try expectPaintedCaret(&editor, size, painted, .{ .row = 1, .column = 2 });
     try testing.expectShows(painted, &.{"你"});
     try testing.expectHides(painted, &.{ "┌", "┐", "│", "└", "┘" });
 }
@@ -1228,7 +1232,10 @@ test "a copy of the draft keeps spaces and explicit breaks across native wraps a
         const plain = try terminal.testing.plainText(gpa, painted);
         defer gpa.free(plain);
         try testing.expectShows(plain, &.{"\r\naaa  bbbb\r\nend \r\n"});
-        try expectCaretAt(&editor, size, .{ .row = if (columns < 9) 3 else 2, .column = 4 });
+        try expectPaintedCaret(&editor, size, painted, .{
+            .row = if (columns < 9) 3 else 2,
+            .column = 4,
+        });
     }
 }
 
@@ -1300,12 +1307,6 @@ fn renderedWithOptions(
     return gpa.dupe(u8, try rig.painted());
 }
 
-fn renderedRows(gpa: std.mem.Allocator, editor: *const Editor, columns: usize) !usize {
-    const painted = try rendered(gpa, editor, .{ .columns = columns, .rows = 24 });
-    defer gpa.free(painted);
-    return testing.paintedRows(painted);
-}
-
 fn expectCaretAt(
     editor: *const Editor,
     size: terminal.View.Size,
@@ -1314,7 +1315,16 @@ fn expectCaretAt(
     const gpa = std.testing.allocator;
     const painted = try rendered(gpa, editor, size);
     defer gpa.free(painted);
-    var emulator: terminal.testing.Emulator = try .init(gpa, size.columns);
+    try expectPaintedCaret(editor, size, painted, expected);
+}
+
+fn expectPaintedCaret(
+    editor: *const Editor,
+    size: terminal.View.Size,
+    painted: []const u8,
+    expected: terminal.View.Caret,
+) !void {
+    var emulator: terminal.testing.Emulator = try .init(std.testing.allocator, size.columns);
     defer emulator.deinit();
     try emulator.feed(painted);
     try emulator.expectCaret(&.{
@@ -1358,7 +1368,7 @@ test "pasted Unicode separators keep the caret and Backspace on the displayed li
     const painted = try rendered(std.testing.allocator, &editor, size);
     defer std.testing.allocator.free(painted);
     try testing.expectShows(painted, &.{"\r\na\r\n\r\nmuted\r\n"});
-    try expectCaretAt(&editor, size, .{ .row = 3, .column = 5 });
+    try expectPaintedCaret(&editor, size, painted, .{ .row = 3, .column = 5 });
     editor.backspace();
     try expectExpanded(&editor, prefix ++ "mute");
     try expectCaretAt(&editor, size, .{ .row = 3, .column = 4 });
@@ -1524,7 +1534,7 @@ test "a tall body caps its rows and scrolls the window to keep the caret in view
     defer gpa.free(bottom);
     try testing.expectShows(bottom, &.{"↑4"});
     try testing.expectHides(bottom, &.{comptime role.sequence(.muted) ++ " ↓"});
-    try expectCaretAt(&editor, size, .{ .row = 6, .column = 2 });
+    try expectPaintedCaret(&editor, size, bottom, .{ .row = 6, .column = 2 });
 
     for (0..9) |_| editor.moveUp(80);
     editor.reflow(size, size.rows);
@@ -1532,7 +1542,7 @@ test "a tall body caps its rows and scrolls the window to keep the caret in view
     defer gpa.free(top);
     try testing.expectHides(top, &.{comptime role.sequence(.muted) ++ " ↑"});
     try testing.expectShows(top, &.{"↓4"});
-    try expectCaretAt(&editor, size, .{ .row = 1, .column = 2 });
+    try expectPaintedCaret(&editor, size, top, .{ .row = 1, .column = 2 });
 }
 
 test "a scrolled draft starts a separate line below the frame and keeps soft wraps" {
@@ -1545,13 +1555,13 @@ test "a scrolled draft starts a separate line below the frame and keeps soft wra
     const painted = try rendered(gpa, &editor, size);
     defer gpa.free(painted);
     try testing.expectShows(painted, &.{"\r\n89abcdefgh\r\n"});
-    try expectCaretAt(&editor, size, .{ .row = 3, .column = 2 });
+    try expectPaintedCaret(&editor, size, painted, .{ .row = 3, .column = 2 });
     editor.moveHome();
     editor.reflow(size, size.rows);
     const top = try rendered(gpa, &editor, size);
     defer gpa.free(top);
     try testing.expectShows(top, &.{"\r\n0123456789ab\r\n"});
-    try expectCaretAt(&editor, size, .{ .row = 1, .column = 0 });
+    try expectPaintedCaret(&editor, size, top, .{ .row = 1, .column = 0 });
 }
 
 test "the frame edges report the rows scrolled out of view" {
