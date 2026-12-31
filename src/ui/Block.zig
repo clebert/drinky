@@ -803,40 +803,35 @@ const markdown_reply =
 ;
 
 fn rendered(gpa: std.mem.Allocator, block: *Block, columns: usize, skip: usize) ![]u8 {
-    var rig: testing.Rig = undefined;
-    rig.init(gpa);
-    defer rig.deinit();
-    const placement = try rig.begin(&.{
-        .columns = columns,
-        .rows = 100,
-        .pages = 8,
-        .skip = skip,
-    });
-    try block.render(gpa, &placement);
-    return gpa.dupe(u8, try rig.painted());
+    return (try renderFrame(gpa, block, .{ .columns = columns, .skip = skip })).painted;
 }
 
-fn composedRowsAt(
+fn renderFrame(
     gpa: std.mem.Allocator,
     block: *Block,
-    columns: usize,
-    skip: usize,
-) !usize {
+    options: struct { columns: usize, skip: usize = 0 },
+) !struct { rows: usize, painted: []u8 } {
     var rig: testing.Rig = undefined;
     rig.init(gpa);
     defer rig.deinit();
     const placement = try rig.begin(&.{
-        .columns = columns,
+        .columns = options.columns,
         .rows = 100,
         .pages = 8,
-        .skip = skip,
+        .skip = options.skip,
     });
     try block.render(gpa, &placement);
-    return placement.sink.composed();
+    const count = placement.sink.composed();
+    return .{ .rows = count, .painted = try gpa.dupe(u8, try rig.painted()) };
 }
 
 fn composedRows(gpa: std.mem.Allocator, block: *Block, columns: usize) !usize {
-    return composedRowsAt(gpa, block, columns, 0);
+    var rig: testing.Rig = undefined;
+    rig.init(gpa);
+    defer rig.deinit();
+    const placement = try rig.begin(&.{ .columns = columns, .rows = 100, .pages = 8 });
+    try block.render(gpa, &placement);
+    return placement.sink.composed();
 }
 
 fn renderedRows(gpa: std.mem.Allocator, block: *Block, columns: usize, skip: usize) !usize {
@@ -952,10 +947,10 @@ test "command ranges keep native input and every detail through replay and clipp
         defer block.deinit(gpa);
         for ([_]usize{ 100, 40, 37, 36, 25, 24, 9, 1 }) |columns| {
             const expected_rows = block.rows(columns);
-            try std.testing.expectEqual(expected_rows, try composedRows(gpa, &block, columns));
-            const painted = try rendered(gpa, &block, columns, 0);
-            defer gpa.free(painted);
-            const plain = try terminal.testing.plainText(gpa, painted);
+            const full = try renderFrame(gpa, &block, .{ .columns = columns });
+            defer gpa.free(full.painted);
+            try std.testing.expectEqual(expected_rows, full.rows);
+            const plain = try terminal.testing.plainText(gpa, full.painted);
             defer gpa.free(plain);
             const header_end = std.mem.find(u8, plain, "\r\n") orelse plain.len;
             if (columns == 37) try testing.expectHides(plain[0..header_end], &.{"File:"});
@@ -970,11 +965,11 @@ test "command ranges keep native input and every detail through replay and clipp
                 compact.items,
                 "Error:DrinkycouldnotrunthecommandbecauseoferrorAccessDenied.",
             ));
-            try testing.expectHides(painted, &.{ "↪", "$ " });
+            try testing.expectHides(full.painted, &.{ "↪", "$ " });
             if (columns == 100) {
                 const muted = comptime role.sequence(.muted);
                 const code = comptime role.sequence(.code);
-                try testing.expectShows(painted, &.{
+                try testing.expectShows(full.painted, &.{
                     muted ++ "```bash",
                     code ++ "git diff --check",
                     code ++ "  你好👩‍💻 tail",
@@ -983,7 +978,7 @@ test "command ranges keep native input and every detail through replay and clipp
                 });
             }
             if (columns == 100 or columns == 1) {
-                var emulator = try emulated(gpa, painted, columns);
+                var emulator = try emulated(gpa, full.painted, columns);
                 defer emulator.deinit();
                 try std.testing.expectEqual(expected_rows, emulator.document.items.len);
                 for (emulator.document.items) |row| {
@@ -994,18 +989,15 @@ test "command ranges keep native input and every detail through replay and clipp
             }
             const replayed = try rendered(gpa, &block, columns, 0);
             defer gpa.free(replayed);
-            try std.testing.expectEqualStrings(painted, replayed);
-            const clipped = try rendered(gpa, &block, columns, 2);
-            defer gpa.free(clipped);
-            try std.testing.expectEqual(
-                expected_rows - 2,
-                try composedRowsAt(gpa, &block, columns, 2),
-            );
+            try std.testing.expectEqualStrings(full.painted, replayed);
+            const clipped = try renderFrame(gpa, &block, .{ .columns = columns, .skip = 2 });
+            defer gpa.free(clipped.painted);
+            try std.testing.expectEqual(expected_rows - 2, clipped.rows);
             var fresh = try Block.init(gpa, &source);
             defer fresh.deinit(gpa);
             const clipped_fresh = try rendered(gpa, &fresh, columns, 2);
             defer gpa.free(clipped_fresh);
-            try std.testing.expectEqualStrings(clipped_fresh, clipped);
+            try std.testing.expectEqualStrings(clipped_fresh, clipped.painted);
         }
     }
 }
