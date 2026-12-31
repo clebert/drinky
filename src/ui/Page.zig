@@ -9,6 +9,7 @@ const testing = @import("testing.zig");
 
 const Page = @This();
 
+const caption_rows = 1;
 const hint = "↑/↓: Scroll · PgUp/PgDn: Page · Home/End: Jump";
 
 gpa: std.mem.Allocator,
@@ -75,12 +76,12 @@ pub fn moveDown(self: *Page, size: terminal.View.Size) void {
 
 pub fn pageUp(self: *Page, size: terminal.View.Size) void {
     self.reflow(size);
-    self.setScroll(size, self.scroll -| @max(self.bodyRows(size), 1));
+    self.setScroll(size, self.scroll -| @max(bodyRows(size.rows), 1));
 }
 
 pub fn pageDown(self: *Page, size: terminal.View.Size) void {
     self.reflow(size);
-    self.setScroll(size, self.scroll +| @max(self.bodyRows(size), 1));
+    self.setScroll(size, self.scroll +| @max(bodyRows(size.rows), 1));
 }
 
 pub fn moveHome(self: *Page) void {
@@ -107,8 +108,16 @@ pub fn render(
     placement: *const paint.Placement,
     size: terminal.View.Size,
 ) !void {
-    const caption_rows = try self.caption().render(placement);
-    const head_rows = self.headRows(size);
+    const caption: Caption = .{
+        .title = self.title,
+        .controls = switch (self.presentation) {
+            .markdown => "Esc: Close · M: Source · " ++ hint,
+            .source => "Esc: Close · M: Render · " ++ hint,
+        },
+        .rows_max = caption_rows,
+    };
+    _ = try caption.render(placement);
+    const head_rows = headRows(size.rows);
     if (head_rows > caption_rows) {
         const line = placement.base + caption_rows;
         if (placement.begin(line)) placement.end(line);
@@ -124,27 +133,12 @@ pub fn render(
     }
 }
 
-fn controls(self: *const Page) []const u8 {
-    return switch (self.presentation) {
-        .markdown => "Esc: Close · M: Source · " ++ hint,
-        .source => "Esc: Close · M: Render · " ++ hint,
-    };
+fn headRows(viewport_rows: usize) usize {
+    return @min(caption_rows + 1, viewport_rows);
 }
 
-fn caption(self: *const Page) Caption {
-    return .{
-        .title = self.title,
-        .controls = self.controls(),
-        .rows_max = 1,
-    };
-}
-
-fn captionRows(self: *const Page, size: terminal.View.Size) usize {
-    return self.caption().rows(size.columns);
-}
-
-fn headRows(self: *const Page, size: terminal.View.Size) usize {
-    return @min(self.captionRows(size) + 1, size.rows);
+fn bodyRows(viewport_rows: usize) usize {
+    return viewport_rows - headRows(viewport_rows);
 }
 
 fn renderPlain(placement: *const paint.Placement, content: []const u8) !void {
@@ -159,10 +153,6 @@ fn renderPlain(placement: *const paint.Placement, content: []const u8) !void {
     }
 }
 
-fn bodyRows(self: *const Page, size: terminal.View.Size) usize {
-    return size.rows - self.headRows(size);
-}
-
 fn contentRows(self: *const Page) usize {
     if (self.content.len == 0) return 0;
     if (self.layout_presentation == .source)
@@ -172,7 +162,7 @@ fn contentRows(self: *const Page) usize {
 
 fn scrollMax(self: *const Page, size: terminal.View.Size) usize {
     std.debug.assert(self.layout_columns == size.columns);
-    return self.layout_rows -| self.bodyRows(size);
+    return self.layout_rows -| bodyRows(size.rows);
 }
 
 fn setScroll(self: *Page, size: terminal.View.Size, row: usize) void {
