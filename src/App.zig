@@ -1439,11 +1439,9 @@ fn selectRow(self: *App) !void {
                 } });
             },
         },
-        .model => |named| {
-            const name = try self.gpa.dupe(u8, named.name);
-            defer self.gpa.free(name);
-            self.closeFlow();
-            _ = try self.send(&.{ .select_model = .{ .account = named.account, .model = name } });
+        .model => |row| {
+            defer self.closeFlow();
+            _ = try self.send(&.{ .select_model = .{ .account = row.account, .model = row.name } });
         },
         .effort => |level| {
             self.closeFlow();
