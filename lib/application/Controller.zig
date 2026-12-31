@@ -5470,25 +5470,18 @@ test "a model fetch replacement updates the next turn after each outcome" {
     const replacement_store =
         "{\"openai-codex\":{\"access\":\"access-second\",\"refresh\":\"refresh-second\"," ++
         "\"expires_ms\":4102444800000,\"account_id\":\"account-2\"}}";
+    const models: providers.testing.FakeTransport.Reply = .{ .body = testing.plan_models_body };
+    const metadata: providers.testing.FakeTransport.Reply = .{ .body = "{\"data\":[]}" };
+    const turn: providers.testing.FakeTransport.Reply = .{ .body = providers.testing.reply_stream };
     const Outcome = enum { complete, failed, canceled };
     for (std.enums.values(Outcome)) |outcome| {
         var stall: providers.testing.FakeTransport.Stall = .{ .io = std.testing.io };
-        const replies = [_]providers.testing.FakeTransport.Reply{
-            rejected_reply,
-            switch (outcome) {
-                .complete => .{ .body = testing.plan_models_body },
-                .failed => .{ .status = .bad_request },
-                .canceled => .{ .stall = &stall },
-            },
-            .{ .body = if (outcome == .canceled)
-                providers.testing.reply_stream
-            else
-                "{\"data\":[]}" },
-            .{ .body = providers.testing.reply_stream },
-        };
-        const count: usize = if (outcome == .canceled) 3 else 4;
         var options = plan_options;
-        options.replies = replies[0..count];
+        options.replies = switch (outcome) {
+            .complete => &.{ rejected_reply, models, metadata, turn },
+            .failed => &.{ rejected_reply, .{ .status = .bad_request }, metadata, turn },
+            .canceled => &.{ rejected_reply, .{ .stall = &stall }, turn },
+        };
         var rig: testing.Rig = undefined;
         try rig.init(&options);
         defer rig.deinit();
@@ -5518,6 +5511,9 @@ test "a model fetch replacement updates the next turn after each outcome" {
                 try std.testing.expect(testing.eventOf(snapshot.records, .models_fetched) == null);
             },
         }
+        const turn_index = options.replies.len - 1;
+        try std.testing.expectEqual(turn_index, rig.transport.requests.items.len);
+        try expectRequest(&rig, 0, "authorization: Bearer access-first\n");
         try expectRequest(&rig, 1, "chatgpt-account-id: account-2\n");
         _ = rig.send(&.{ .send_message = "hello" });
         try rig.expectTurn(.stopped);
@@ -5527,9 +5523,9 @@ test "a model fetch replacement updates the next turn after each outcome" {
             "gpt-5.6-sol",
             ended.state.choice.modelName().?,
         );
-        try std.testing.expectEqual(@as(usize, count), rig.transport.requests.items.len);
-        try expectRequest(&rig, count - 1, "authorization: Bearer access-second\n");
-        try expectRequest(&rig, count - 1, "chatgpt-account-id: account-2\n");
+        try std.testing.expectEqual(options.replies.len, rig.transport.requests.items.len);
+        try expectRequest(&rig, turn_index, "authorization: Bearer access-second\n");
+        try expectRequest(&rig, turn_index, "chatgpt-account-id: account-2\n");
     }
 }
 
