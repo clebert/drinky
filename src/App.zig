@@ -675,6 +675,7 @@ fn handleKeys(self: *App, keys: *const @FieldType(UiEvent, "keys")) !void {
         try self.settle();
         if (before != std.meta.activeTag(self.mode()) and exitOf(&event) != null) {
             while (self.input.next()) |_| {}
+            self.input.discardPendingPaste();
             break;
         }
     }
@@ -4667,6 +4668,30 @@ test "an exit key that closes a page drops the rest of its read" {
     try rig.waitFor(&.{ .{ .alternate_screen = false }, .{ .editor = "" } });
     try rig.keys("abc");
     try rig.waitFor(&.{.{ .editor = "abc" }});
+}
+
+test "a page exit drops a split paste but preserves other split keys" {
+    const cases = [_]struct { exit_read: []const u8, next_read: []const u8, draft: []const u8 }{
+        .{
+            .exit_read = "\x04" ++ terminal.escape.paste_begin ++ "pa",
+            .next_read = "ste" ++ terminal.escape.paste_end ++ "x",
+            .draft = "x",
+        },
+        .{ .exit_read = "\x04\x1bO", .next_read = "Dx", .draft = "x" },
+        .{ .exit_read = "\x04\xc3", .next_read = "\xa9x", .draft = "éx" },
+    };
+    for (cases) |case| {
+        var rig: Rig = undefined;
+        try rig.init(&.{ .start = false, .keys = &.{.{ "openai", "sk-openai" }} });
+        defer rig.deinit();
+        const app = &rig.app;
+        _ = try app.applyBatch(&.{try app.keyEvent("/system\r")});
+        try std.testing.expect(app.screen.activePage() != null);
+        _ = try app.applyBatch(&.{try app.keyEvent(case.exit_read)});
+        try std.testing.expect(app.screen.activePage() == null);
+        _ = try app.applyBatch(&.{try app.keyEvent(case.next_read)});
+        try std.testing.expectEqualStrings(case.draft, app.screen.editor.visible());
+    }
 }
 
 test "an edit between two quick presses of Ctrl+C prevents a quit" {

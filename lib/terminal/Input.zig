@@ -86,6 +86,11 @@ pub fn discard(self: *Input) void {
     self.discarding = self.in_paste or self.start < self.pending.items.len;
 }
 
+pub fn discardPendingPaste(self: *Input) void {
+    const data = self.pending.items[self.start..];
+    if (self.in_paste or std.mem.startsWith(u8, data, escape.paste_begin)) self.discarding = true;
+}
+
 pub fn next(self: *Input) ?Key {
     while (self.start < self.pending.items.len) {
         const data = self.pending.items[self.start..];
