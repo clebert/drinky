@@ -1303,11 +1303,12 @@ fn runCommand(self: *App, value: reference.Command, origin: Origin) !void {
         .system => {
             self.closeFlow();
             const documents = self.controller.documents();
-            const page = if (documents.system_header) |header|
+            const maybe_combined = if (documents.system_header) |header|
                 try std.mem.concat(self.gpa, u8, &.{ header, "\n\n", documents.system_prompt })
             else
-                try self.gpa.dupe(u8, documents.system_prompt);
-            defer self.gpa.free(page);
+                null;
+            defer if (maybe_combined) |combined| self.gpa.free(combined);
+            const page = maybe_combined orelse documents.system_prompt;
             try self.screen.openPage(&.{ .title = "System prompt", .content = page });
             if (origin == .line) self.clearDraft();
         },
