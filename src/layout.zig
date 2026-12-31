@@ -910,36 +910,34 @@ test "a block rewrite above the window repaints the complete transcript" {
     try ui.testing.expectShows(screen.out.written(), &.{"waiting"});
 
     try rig.addModels(1, 7);
-    const slid = rig.prompt(&.{ .window_pages = application.Settings.window_pages_min });
     var painted = screen.out.written().len;
-    try projectConversation(gpa, &screen.view, size, &slid);
+    try projectConversation(gpa, &screen.view, size, &scene);
     try ui.testing.expectShows(screen.out.written()[painted..], &.{"block6"});
     try ui.testing.expectHides(screen.out.written()[painted..], &.{"block0"});
     try std.testing.expect(!resetSince(screen.out.written(), painted));
 
     try rig.replace(0, &.{ .event = .{ .text = "changed above" } });
     painted = screen.out.written().len;
-    try projectConversation(gpa, &screen.view, size, &slid);
+    try projectConversation(gpa, &screen.view, size, &scene);
     try std.testing.expect(resetSince(screen.out.written(), painted));
     painted = screen.out.written().len;
-    try projectConversation(gpa, &screen.view, size, &slid);
+    try projectConversation(gpa, &screen.view, size, &scene);
     try std.testing.expect(!resetSince(screen.out.written(), painted));
 
     try rig.replace(0, &.{ .event = .{ .text = "changed again" } });
     painted = screen.out.written().len;
-    try projectConversation(gpa, &screen.view, size, &slid);
+    try projectConversation(gpa, &screen.view, size, &scene);
     try std.testing.expect(resetSince(screen.out.written(), painted));
     try ui.testing.expectShows(screen.out.written()[painted..], &.{ "changed again", "block0" });
 
     var reply = try ui.testing.numberedLines(gpa, 20);
     defer reply.deinit(gpa);
     try rig.add(&.{ .model = reply.items });
-    const streaming = rig.prompt(&.{ .window_pages = application.Settings.window_pages_min });
-    try projectConversation(gpa, &screen.view, size, &streaming);
+    try projectConversation(gpa, &screen.view, size, &scene);
     for (0..4) |_| {
         try rig.transcript.block_list.lastPtr().?.appendText(gpa, "\nmore");
         painted = screen.out.written().len;
-        try projectConversation(gpa, &screen.view, size, &streaming);
+        try projectConversation(gpa, &screen.view, size, &scene);
         try ui.testing.expectShows(screen.out.written()[painted..], &.{"more"});
         try std.testing.expect(!resetSince(screen.out.written(), painted));
     }
