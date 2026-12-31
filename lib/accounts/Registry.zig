@@ -434,13 +434,12 @@ pub fn init(self: *Registry, gpa: std.mem.Allocator, io: std.Io, options: *const
     self.loop = null;
     self.worker = null;
     self.load_errors = @splat(null);
-    var loaded: usize = 0;
-    errdefer for (self.slots[0..loaded]) |*slot| slot.deinit();
+    var initialized: usize = 0;
+    errdefer for (self.slots[0..initialized]) |*slot| slot.deinit();
     for (&self.slots, 0..) |*slot, index| {
         slot.* = try self.initSlot(index, &options.directories);
-        errdefer slot.deinit();
+        initialized = index + 1;
         try self.reloadCredential(index);
-        loaded = index + 1;
     }
     self.catalog = try Catalog.init(gpa, io, &options.directories);
     errdefer self.catalog.deinit();
