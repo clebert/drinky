@@ -5,7 +5,6 @@ const providers = @import("providers");
 
 const token_response_bytes_max = 256 * 1024;
 const refresh_margin_ms = 5 * std.time.ms_per_min;
-const lifetime_ms_default = std.time.ms_per_hour;
 
 const seed_len = 32;
 const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(seed_len);
@@ -169,12 +168,10 @@ pub fn readReply(
     const refresh = providers.json.string(object.getPtr("refresh_token")) orelse
         options.refresh_kept;
     if (refresh.len == 0) return error.MissingRefreshToken;
-    const maybe_expires_in = providers.json.integer(object.getPtr("expires_in"));
-    const lifetime_ms = if (maybe_expires_in) |expires_in| lifetime: {
-        if (expires_in <= 0) return error.MissingExpiry;
-        break :lifetime std.math.mul(i64, expires_in, std.time.ms_per_s) catch
-            return error.MissingExpiry;
-    } else lifetime_ms_default;
+    const seconds = providers.json.integer(object.getPtr("expires_in")) orelse std.time.s_per_hour;
+    if (seconds <= 0) return error.MissingExpiry;
+    const lifetime_ms = std.math.mul(i64, seconds, std.time.ms_per_s) catch
+        return error.MissingExpiry;
     const expires_ms = expiresAt(&.{ .now_ms = options.now_ms, .lifetime_ms = lifetime_ms }) orelse
         return error.MissingExpiry;
 
@@ -531,7 +528,7 @@ test "a token reply keeps the refresh token it replaces and expires before its l
     defer full.deinit(gpa);
     try std.testing.expectEqualStrings("at", full.access);
     try std.testing.expectEqualStrings("rt", full.refresh);
-    try std.testing.expectEqual(test_now_ms + 3_600_000 - refresh_margin_ms, full.expires_ms);
+    try std.testing.expectEqual(test_now_ms + 3_300_000, full.expires_ms);
 
     const partial = try parseReply(gpa, &.{
         .body = "{\"access_token\":\"at2\"}",
@@ -540,10 +537,7 @@ test "a token reply keeps the refresh token it replaces and expires before its l
     });
     defer partial.deinit(gpa);
     try std.testing.expectEqualStrings("kept", partial.refresh);
-    try std.testing.expectEqual(
-        test_now_ms + lifetime_ms_default - refresh_margin_ms,
-        partial.expires_ms,
-    );
+    try std.testing.expectEqual(test_now_ms + 3_300_000, partial.expires_ms);
 }
 
 test "a short token keeps half its lifetime before it counts as expired" {
