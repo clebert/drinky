@@ -237,7 +237,7 @@ const ToolResult = struct {
     raw: Raw,
     metadata: paint.Metadata,
     input: ?paint.Box.Input,
-    purpose: ?application.ToolPurpose,
+    purpose: ?paint.Box.Purpose,
     subagent: bool,
 
     const Raw = struct { text: []const u8, marks: []const paint.Mark };
@@ -344,8 +344,8 @@ pub fn init(gpa: std.mem.Allocator, source: *const Source) !Block {
             .tool_result => |*result| tool_result: {
                 const metadata = try copyMetadata(gpa, &result.metadata);
                 errdefer gpa.free(metadata.fields);
-                const purpose = if (result.purpose) |*value| try copyPurpose(gpa, value) else null;
-                errdefer if (purpose) |*value| value.deinit(gpa);
+                const maybe_purpose = try preparePurpose(gpa, &result.purpose);
+                errdefer if (maybe_purpose) |*purpose| gpa.free(purpose.text);
                 const text = try gpa.dupe(u8, result.text);
                 errdefer gpa.free(text);
                 break :tool_result .{ .tool_result = .{
@@ -353,7 +353,7 @@ pub fn init(gpa: std.mem.Allocator, source: *const Source) !Block {
                     .raw = try ToolResult.composeRaw(gpa, result),
                     .metadata = metadata,
                     .input = result.input,
-                    .purpose = purpose,
+                    .purpose = maybe_purpose,
                     .subagent = application.support.startsSubagent(result.call.name),
                 } };
             },
@@ -384,26 +384,19 @@ fn copyMetadata(gpa: std.mem.Allocator, metadata: *const paint.Metadata) !paint.
     };
 }
 
-fn copyPurpose(
+fn preparePurpose(
     gpa: std.mem.Allocator,
-    purpose: *const application.ToolPurpose,
-) error{OutOfMemory}!application.ToolPurpose {
+    maybe_purpose: *const ?application.ToolPurpose,
+) error{OutOfMemory}!?paint.Box.Purpose {
+    const label: []const u8, const text: []const u8 = switch (maybe_purpose.* orelse return null) {
+        .command => |description| .{ paint.command_label, description },
+        .task => |description| .{ paint.task_label, description },
+    };
     var line: std.Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
-    switch (purpose.*) {
-        inline else => |text, tag| {
-            format.writeSingleLine(&line.writer, text) catch return error.OutOfMemory;
-            return @unionInit(application.ToolPurpose, @tagName(tag), try line.toOwnedSlice());
-        },
-    }
-}
-
-fn shownPurpose(maybe_purpose: *const ?application.ToolPurpose) ?paint.Box.Purpose {
-    const shown: paint.Box.Purpose = switch (maybe_purpose.* orelse return null) {
-        .command => |text| .{ .label = paint.command_label, .text = text },
-        .task => |text| .{ .label = paint.task_label, .text = text },
-    };
-    return if (shown.text.len == 0) null else shown;
+    format.writeSingleLine(&line.writer, text) catch return error.OutOfMemory;
+    if (line.written().len == 0) return null;
+    return .{ .label = label, .text = try line.toOwnedSlice() };
 }
 
 pub fn deinit(self: *Block, gpa: std.mem.Allocator) void {
@@ -415,7 +408,7 @@ pub fn deinit(self: *Block, gpa: std.mem.Allocator) void {
             gpa.free(result.raw.text);
             gpa.free(result.raw.marks);
             gpa.free(result.metadata.fields);
-            if (result.purpose) |*purpose| purpose.deinit(gpa);
+            if (result.purpose) |*purpose| gpa.free(purpose.text);
         },
     }
     self.cache.deinit(gpa);
@@ -523,7 +516,7 @@ fn look(self: *const Block) Look {
             .body = .{
                 .text = result.text,
                 .metadata = result.metadata,
-                .purpose = shownPurpose(&result.purpose),
+                .purpose = result.purpose,
                 .input = result.input,
             },
         } },
