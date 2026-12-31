@@ -1461,7 +1461,11 @@ test "a client opens for an authenticated account and not for a signed-out one" 
     var client: Client = undefined;
     try rig.registry.open(&client, testing.xai);
     defer client.deinit();
-    try expectRequestLine(&rig, &client, "POST https://api.x.ai/v1/responses\n");
+    const provider = client.provider();
+    try provider.open(&providers.testing.empty_request);
+    provider.close();
+    const line = "POST https://api.x.ai/v1/responses\n";
+    try std.testing.expect(std.mem.startsWith(u8, rig.transport.requests.getLast(), line));
     try std.testing.expectEqual(@as(u64, 4), rig.registry.timeoutsOf(testing.xai).idle_ms);
 
     var refused: Client = undefined;
@@ -3597,17 +3601,6 @@ test "a copy of a login end keeps its outcome, and a failed copy leaks nothing" 
     try std.testing.expectEqualStrings(path, failure.path);
     try std.testing.expectEqual(error.AccessDenied, failure.save_error);
     try core.testing.checkCopyAllocationFailures(Event, &.{ saved, memory_only });
-}
-
-fn expectRequestLine(rig: *testing.Rig, client: *Client, line: []const u8) !void {
-    const reply = try providers.testing.trace(
-        rig.gpa,
-        client.provider(),
-        &providers.testing.empty_request,
-    );
-    rig.gpa.free(reply);
-    const requests = rig.transport.requests.items;
-    try std.testing.expect(std.mem.startsWith(u8, requests[requests.len - 1], line));
 }
 
 fn expectToken(expected: []const u8, held: providers.Credential) !void {
