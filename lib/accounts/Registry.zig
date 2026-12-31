@@ -830,7 +830,6 @@ fn run(self: *Registry) void {
     self.mailbox.cancel(self.io);
     self.mailbox.reap(self.io);
     self.worker = null;
-    self.mailbox.drain(self.io, self.gpa);
 }
 
 fn serve(self: *Registry) core.actor.Mailbox(Mail, mail_capacity).Error!void {
