@@ -1898,8 +1898,6 @@ test "markdown holds row parity over arbitrary marker soup" {
             try text.appendSlice(gpa, tokens[random.uintLessThan(usize, tokens.len)]);
         }
         for ([_]usize{ 1, 2, 3, 5, 9, 40, 100 }) |columns| {
-            rig.out.clearRetainingCapacity();
-            rig.view.forget();
             const placement = try rig.begin(&.{ .columns = columns, .rows = 2000 });
             try render(&placement, .{}, text.items);
             try std.testing.expectEqual(rows(text.items, columns), placement.sink.composed());
