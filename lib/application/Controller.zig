@@ -3152,16 +3152,7 @@ test "a resume keeps the selected server without a model despite a sibling proje
     var rig: testing.Rig = undefined;
     try rig.init(&options);
     defer rig.deinit();
-    const started = rig.send(&.{ .submit_key = .{
-        .account = account,
-        .server = "a",
-        .value = "replacement",
-    } });
-    try std.testing.expect(started.operation != null);
-    const ended = (try rig.eventOf(.sign_in_ended)).sign_in_ended;
-    try std.testing.expect(ended.signed_in);
-    try std.testing.expectEqualStrings("a", ended.server.?.text());
-    try expectRequest(&rig, 0, "GET http://a/v1/models\n");
+    try replaceKeyForServerA(&rig);
     try expectRefusal(rig.send(&.{ .send_message = "Private." }), .no_model);
     _ = rig.send(&.{ .keep_interface = .{ .draft = "Private.", .verbose = false, .raw = false } });
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
@@ -3207,6 +3198,19 @@ test "a resume keeps the selected server without a model despite a sibling proje
     try expectRequest(&rig, 1, "POST http://b/v1/responses\n");
     try expectRequest(&rig, 1, "Public.");
     try std.testing.expect(std.mem.find(u8, rig.transport.requests.items[1], "Private.") == null);
+}
+
+fn replaceKeyForServerA(rig: *testing.Rig) !void {
+    const started = rig.send(&.{ .submit_key = .{
+        .account = accounts.testing.server,
+        .server = "a",
+        .value = "replacement",
+    } });
+    try std.testing.expect(started.operation != null);
+    const ended = (try rig.eventOf(.sign_in_ended)).sign_in_ended;
+    try std.testing.expect(ended.signed_in);
+    try std.testing.expectEqualStrings("a", ended.server.?.text());
+    try expectRequest(rig, 0, "GET http://a/v1/models\n");
 }
 
 test "a server key replacement never selects the remembered model of another server" {
@@ -3256,16 +3260,7 @@ test "a server key replacement never selects the remembered model of another ser
         }
         const remembered = rig.controller.listAccounts()[account].remembered.?;
         try std.testing.expectEqualStrings("b/m", remembered.model);
-        const started = rig.send(&.{ .submit_key = .{
-            .account = account,
-            .server = "a",
-            .value = "replacement",
-        } });
-        try std.testing.expect(started.operation != null);
-        const ended = (try rig.eventOf(.sign_in_ended)).sign_in_ended;
-        try std.testing.expect(ended.signed_in);
-        try std.testing.expectEqualStrings("a", ended.server.?.text());
-        try expectRequest(&rig, 0, "GET http://a/v1/models\n");
+        try replaceKeyForServerA(&rig);
         const after = try rig.snapshot();
         defer after.deinit(gpa);
         const signed_in = testing.eventOf(after.records, .signed_in).?;
