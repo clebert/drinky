@@ -4220,12 +4220,17 @@ test "exit keys during a slow cancel cannot block the end of the turn" {
     try rig.waitFor(&.{ .{ .activity = false }, .{ .editor = "x" } });
 }
 
+fn pickLoginFromOpenAi(rig: *Rig, comptime account: usize) !void {
+    try rig.keys("/login\r");
+    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai" } });
+    const steps = account - accounts.testing.openai;
+    try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
+}
+
 const xai_key_caption = "Sign in: xai · Enter: Save key · Esc: Cancel";
 
 fn openXaiKeyStep(rig: *Rig) !void {
-    try rig.keys("/login\r");
-    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai" } });
-    try rig.keys("\x1b[B\x1b[B\r");
+    try pickLoginFromOpenAi(rig, accounts.testing.xai);
     try rig.waitFor(&.{ .{ .absent = "Sign in · ↑/↓" }, .{ .text = xai_key_caption } });
 }
 
@@ -4258,10 +4263,7 @@ test "a sign-in to a server opens the model list of that server" {
         .replies = &.{.{ .body = "{\"data\":[{\"id\":\"qwen4\"}]}" }},
     });
     defer rig.deinit();
-    try rig.keys("/login\r");
-    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai" } });
-    const steps = accounts.testing.server - accounts.testing.openai;
-    try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
+    try pickLoginFromOpenAi(&rig, accounts.testing.server);
     try rig.waitFor(&.{.{ .text = "Server: server · ↑/↓" }});
     try rig.keys("\r");
     try rig.waitFor(&.{.{ .text = "Sign in: server/llama" }});
@@ -4281,10 +4283,7 @@ test "a pick of the server account without servers names the key until a key pre
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
-    try rig.keys("/login\r");
-    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai" } });
-    const steps = accounts.testing.server - accounts.testing.openai;
-    try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
+    try pickLoginFromOpenAi(&rig, accounts.testing.server);
     const hint = "Set servers in ~/.drinky/config.json. Then run /new to use server.";
     try rig.waitFor(&.{
         .{ .absent = "Sign in · ↑/↓" },
@@ -4308,10 +4307,7 @@ test "a pick of the server account lists its servers and opens the key step of t
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
-    try rig.keys("/login\r");
-    try rig.waitFor(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .text = " > openai" } });
-    const steps = accounts.testing.server - accounts.testing.openai;
-    try rig.keys(core.text.repeat("\x1b[B", steps) ++ "\r");
+    try pickLoginFromOpenAi(&rig, accounts.testing.server);
     try rig.waitFor(&.{
         .{ .text = "Server: server · ↑/↓" },
         .{ .text = " > llama" },
