@@ -1148,8 +1148,7 @@ fn send(self: *App, value: *const application.Command) !application.Response {
     const response = self.controller.submit(value);
     const refusal = response.refusal orelse return response;
     const message = try wording.refusal(self.gpa, value, &refusal) orelse return response;
-    defer message.deinit(self.gpa);
-    try self.showMessage(&message);
+    self.showMessage(message);
     return response;
 }
 fn submit(self: *App) !void {
@@ -1233,9 +1232,7 @@ fn cancelKeyStep(self: *App, account: usize) !void {
     self.closeKeyStep();
     var failure: application.Record.Event.SignInFailure = .from(account, error.Canceled);
     failure.server = serverText(&server);
-    const message = try wording.event(self.gpa, &.{ .sign_in_failed = failure });
-    defer message.deinit(self.gpa);
-    try self.showMessage(&message);
+    self.showMessage(try wording.event(self.gpa, &.{ .sign_in_failed = failure }));
 }
 fn submitLine(self: *App, line: []const u8, during_turn: bool) !void {
     const input = command.parse(line) orelse return self.sendMessage(line);
@@ -1246,10 +1243,7 @@ fn submitLine(self: *App, line: []const u8, during_turn: bool) !void {
             if (response.accepted()) self.clearDraft();
         },
         .invalid => |message| self.confirm(.message, message),
-        .unavailable, .help => |*message| {
-            defer message.deinit(self.gpa);
-            try self.showMessage(message);
-        },
+        .unavailable, .help => |message| self.showMessage(message),
     }
 }
 fn sendMessage(self: *App, line: []const u8) !void {
@@ -1348,7 +1342,7 @@ fn openCheckedStep(self: *App, checked: CheckedStep, origin: Origin) !void {
     };
     const missing = self.missingTarget(checked) orelse return self.openCommandStep(step, origin);
     self.closeFlow();
-    try self.showMessage(&missing);
+    try self.reportNotice(missing.severity, "{s}", .{missing.content});
 }
 fn missingTarget(self: *App, checked: CheckedStep) ?ui.Message {
     const facts = self.controller.listAccounts();
@@ -1714,12 +1708,11 @@ fn reportNotice(
     comptime template: []const u8,
     args: anytype,
 ) !void {
-    const notice = try ui.Message.print(self.gpa, severity, template, args);
-    if (self.armed(.message)) self.confirmation = null;
-    self.screen.setNotice(notice);
+    self.showMessage(try ui.Message.print(self.gpa, severity, template, args));
 }
-fn showMessage(self: *App, message: *const ui.Message) !void {
-    try self.reportNotice(message.severity, "{s}", .{message.content});
+fn showMessage(self: *App, message: ui.Message) void {
+    if (self.armed(.message)) self.confirmation = null;
+    self.screen.setNotice(message);
 }
 test "the startup failures stay in the transcript with the branch and the notice across snapshots" {
     for ([_]bool{ false, true }) |resume_lost| try checkStartupFailures(resume_lost);
