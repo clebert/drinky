@@ -130,7 +130,6 @@ pub const Metadata = struct {
 
     pub const Identity = struct {
         end: usize,
-        value: ?Box.Range = null,
         role: ?role.Name = null,
     };
 
@@ -234,11 +233,9 @@ pub const Animation = struct {
 const Cut = struct {
     kept: []const u8,
     shortened: bool,
-    suffix: []const u8 = "",
 
     pub fn writeEllipsis(self: *const Cut, sink: *terminal.View.Sink) !void {
         if (self.shortened) try sink.text(ellipsis);
-        try sink.text(self.suffix);
     }
 };
 
@@ -384,24 +381,6 @@ pub fn boxRows(body: *const Box, columns: usize) usize {
         count += terminal.width.rows(line.text, columns);
     }
     return count;
-}
-
-fn identityCut(text: []const u8, identity: *const Metadata.Identity, columns: usize) Cut {
-    const first = text[0..identity.end];
-    if (identity.value) |value| {
-        const prefix = first[0..value.start];
-        const suffix = first[value.end..];
-        const fixed_columns = terminal.width.ofText(prefix) + terminal.width.ofText(suffix);
-        if (columns > fixed_columns) {
-            const shown = cut(first[value.start..value.end], columns - fixed_columns);
-            return .{
-                .kept = first[0 .. value.start + shown.kept.len],
-                .shortened = shown.shortened,
-                .suffix = suffix,
-            };
-        }
-    }
-    return cut(first, columns);
 }
 
 pub fn writeOutcome(
@@ -692,11 +671,12 @@ fn metadataRow(
     const sink = placement.sink;
     try role.apply(sink, .muted);
     const identity = &metadata.identity;
-    const width = terminal.width.ofText(text[0..identity.end]);
+    const label = text[0..identity.end];
+    const width = terminal.width.ofText(label);
     const shown: Cut = if (width > placement.columns)
-        identityCut(text, identity, placement.columns)
+        cut(label, placement.columns)
     else
-        .{ .kept = text[0..identity.end], .shortened = false };
+        .{ .kept = label, .shortened = false };
     try dimCut(sink, &shown, identity.role);
     if (width <= placement.columns) try metadataFields(sink, metadata.fields, &.{
         .text = text,

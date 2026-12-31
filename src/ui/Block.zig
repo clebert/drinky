@@ -193,7 +193,6 @@ pub const Work = struct {
             .metadata = .{
                 .identity = .{
                     .end = layout.identity_end,
-                    .value = .{ .start = identity_prefix.len, .end = layout.identity_end },
                     .role = if (maybe_status) |status| switch (status) {
                         .complete => .success,
                         .canceled, .truncated => .warning,
