@@ -2299,7 +2299,7 @@ test "a pending or completed call keeps the draft across verbosity toggles" {
     for (0..2) |stage| {
         rig.screen.setVerbose(!rig.screen.verbose);
         rig.screen.setVerbose(!rig.screen.verbose);
-        gpa.free(try rig.paintPlain(40));
+        try rig.paintFrame(.{ .columns = 40, .rows = 24 });
         const draft = try rig.screen.editor.expanded(.draft);
         defer gpa.free(draft);
         try std.testing.expectEqualStrings("draft", draft);
@@ -2584,9 +2584,8 @@ test "verbose tools color each identity by its status and mark search limits in 
             "\x1b[31m"
         else if (partial) "\x1b[33m" else "\x1b[32m";
         for ([_]usize{ 120, 8, 1, 120 }) |columns| {
-            const plain = try rig.paintPlain(columns);
-            defer gpa.free(plain);
             if (columns <= 8) {
+                try rig.paintFrame(.{ .columns = columns, .rows = 24 });
                 const shortened = try gpa.print("{s}\x1b[2m{s}", .{
                     color,
                     if (columns == 1) "…" else "Tool:",
@@ -2597,6 +2596,8 @@ test "verbose tools color each identity by its status and mark search limits in 
                     try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[33m") == null);
                 continue;
             }
+            const plain = try rig.paintPlain(columns);
+            defer gpa.free(plain);
             const identity = try gpa.print("Tool: {s} ({s})", .{ case.name, case.status });
             defer gpa.free(identity);
             try testing.expectContains(plain, identity);
