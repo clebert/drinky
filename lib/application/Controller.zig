@@ -5804,13 +5804,19 @@ test "a failed key check keeps the account signed out and names the rejection or
     try std.testing.expect(rig.controller.readKey(&.{ .account = key }) == null);
 }
 
-const choice_call_stream =
-    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
-    "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
-    "\"name\":\"bash\",\"arguments\":" ++
-    "\"{\\\"command\\\":\\\"echo choice:$DRINKY_MODEL:$DRINKY_EFFORT\\\"," ++
-    "\\\"description\\\":\\\"Print the choice\\\"}\"}}\n\n" ++
-    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+fn bashStream(comptime call: struct { command: []const u8, description: []const u8 }) []const u8 {
+    return "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
+        "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
+        "\"name\":\"bash\",\"arguments\":" ++
+        "\"{\\\"command\\\":\\\"" ++ call.command ++ "\\\"," ++
+        "\\\"description\\\":\\\"" ++ call.description ++ "\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+}
+
+const choice_call_stream = bashStream(.{
+    .command = "echo choice:$DRINKY_MODEL:$DRINKY_EFFORT",
+    .description = "Print the choice",
+});
 
 test "requests and tools use the selected model and effort across turns" {
     var rig: testing.Rig = undefined;
@@ -5954,18 +5960,13 @@ test "mixed restricted subagents share four slots and keep complete and partial 
     try std.testing.expectEqual(1, partial);
 }
 
-const sleep_call_stream =
-    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\"," ++
-    "\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\"," ++
-    "\"name\":\"bash\",\"arguments\":" ++
-    "\"{\\\"command\\\":\\\"echo armed; exec sleep 600\\\"," ++
-    "\\\"description\\\":\\\"Wait for a stop\\\"}\"}}\n\n" ++
-    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+const sleep_call_stream = bashStream(.{
+    .command = "echo armed; exec sleep 600",
+    .description = "Wait for a stop",
+});
 
 test "a stop for a completed command cannot reach the next command before its mail arrives" {
-    const gpa = std.testing.allocator;
-    const first = try std.mem.replaceOwned(u8, gpa, sleep_call_stream, "; exec sleep 600", "");
-    defer gpa.free(first);
+    const first = bashStream(.{ .command = "echo armed", .description = "Wait for a stop" });
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .replies = &.{ .{ .body = first }, .{ .body = sleep_call_stream } } });
     defer rig.deinit();
