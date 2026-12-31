@@ -160,7 +160,7 @@ pub const Turn = struct {
             .now_ms = options.now_ms,
         }) catch return error.OutOfMemory;
         self.details.text = out.written();
-        return ui.Block.Work.box(out.written()[0..header_end], &self.work_layout, null);
+        return ui.Block.Work.box(out.written()[0..header_end], &self.work_layout);
     }
 };
 
@@ -1254,7 +1254,7 @@ test "a device write failure stays distinct from an allocation failure" {
     );
 }
 
-test "a work row in a small window keeps its current measurements and final status" {
+test "a work row in a small window keeps its live and final measurements" {
     const gpa = std.testing.allocator;
     const size: terminal.View.Size = .{ .columns = 80, .rows = 2 };
     var device: terminal.testing.FakeDevice = undefined;
@@ -1286,7 +1286,7 @@ test "a work row in a small window keeps its current measurements and final stat
         active_rows,
         "Work: agent thinks · Total: 3s · Tools: 0",
     );
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active_rows, "Work: "));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active_rows, "Work"));
     rig.time.awake_ms = 4_000;
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
@@ -1295,9 +1295,9 @@ test "a work row in a small window keeps its current measurements and final stat
     const complete_rows = try std.mem.join(arena.allocator(), "\n", complete.rows);
     try expectSummary(
         complete_rows,
-        "Work: complete · Total: 4s · Tools: 0",
+        "Work · Total: 4s · Tools: 0",
     );
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete_rows, "Work: "));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete_rows, "Work"));
 }
 
 test "a work update inside the frame keeps all history above the visible screen" {
@@ -1601,7 +1601,7 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
         active,
         "Work: agent thinks · Total: 6s · Tools: 0",
     );
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active, "Work: "));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active, "Work"));
     try std.testing.expect(std.mem.find(u8, active, "alpha") == null);
     try std.testing.expect(std.mem.find(u8, active, "βeta") == null);
 
@@ -1615,7 +1615,7 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
     rig.screen.setVerbose(!rig.screen.verbose);
     const complete = try rig.paintPlain(80);
     defer gpa.free(complete);
-    try expectSummary(complete, "Work: complete · Total: 7s · Tools: 0");
+    try expectSummary(complete, "Work · Total: 7s · Tools: 0");
     try testing.expectContains(complete, "answer");
 
     rig.screen.setVerbose(!rig.screen.verbose);
@@ -1623,7 +1623,7 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
     defer gpa.free(full);
     try testing.expectContains(full, "alpha");
     try testing.expectContains(full, "βeta");
-    try std.testing.expect(std.mem.find(u8, full, "Work: ") == null);
+    try std.testing.expect(std.mem.find(u8, full, "Work") == null);
 }
 
 test "verbose on adds no rows for thinking without visible text" {
@@ -1653,7 +1653,7 @@ test "verbose on adds no rows for thinking without visible text" {
     }
 }
 
-test "work reports each terminal outcome and freezes its measurements" {
+test "every turn outcome keeps the same work label and frozen measurements" {
     const outcomes = [_]core.Session.Outcome{
         .{ .stopped = .complete },
         .canceled,
@@ -1661,9 +1661,7 @@ test "work reports each terminal outcome and freezes its measurements" {
         .exhausted,
         .{ .stopped = .truncated },
     };
-    const statuses = [_][]const u8{ "complete", "canceled", "failed", "failed", "truncated" };
-    const colors = [_][]const u8{ "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[31m", "\x1b[33m" };
-    for (&outcomes, statuses, colors) |*outcome, status, color| {
+    for (&outcomes) |*outcome| {
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
@@ -1683,36 +1681,32 @@ test "work reports each terminal outcome and freezes its measurements" {
         rig.time.awake_ms = 50_000;
         const painted = try rig.paintPlain(80);
         defer std.testing.allocator.free(painted);
-        const expected = try std.testing.allocator.print(
-            "Work: {s} · Total: 9s · Tools: 0",
-            .{status},
+        const fields = " · Total: 9s · Tools: 0";
+        try expectSummary(painted, "Work" ++ fields);
+        try testing.expectContains(
+            rig.out.written(),
+            "\x1b[36m\x1b[2mWork\x1b[0m\x1b[2;39m" ++ fields,
         );
-        defer std.testing.allocator.free(expected);
-        try expectSummary(painted, expected);
-        const colored = try std.testing.allocator.print(
-            "{s}\x1b[2mWork: {s}\x1b[0m",
-            .{ color, status },
-        );
-        defer std.testing.allocator.free(colored);
-        try testing.expectContains(rig.out.written(), colored);
-        try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[32;7m") == null);
-        try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[31;7m") == null);
-        try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[36;7m") == null);
         rig.screen.setVerbose(!rig.screen.verbose);
         const thinking = try rig.paintPlain(80);
         defer std.testing.allocator.free(thinking);
         try testing.expectContains(thinking, "abc");
-        try std.testing.expect(std.mem.find(u8, thinking, "Work: ") == null);
+        try std.testing.expect(std.mem.find(u8, thinking, "Work") == null);
     }
 }
 
-test "a retry keeps the failed work summary separate from the new attempt" {
+test "a retry reports the failed attempt separately from the work totals" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
-    rig.screen.setVerbose(!rig.screen.verbose);
+    rig.screen.setVerbose(false);
     try rig.start("prompt");
+    const call: core.Tool.Call = .{ .id = "c1", .name = "read", .arguments = "{}" };
+    try rig.apply(&.{ .tool_call_started = call.name });
+    try rig.apply(&.{ .tool_started = call });
+    try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{ .content = "x" } } });
+    try rig.apply(&.committed);
     try rig.apply(&.reasoning_started);
     try rig.apply(&.{ .reasoning = "first" });
     rig.time.awake_ms = 1_000;
@@ -1723,8 +1717,8 @@ test "a retry keeps the failed work summary separate from the new attempt" {
     rig.time.awake_ms = 9_000;
     try rig.apply(&.{ .attempt_failed = .{
         .attempt = 1,
-        .failure = .{ .reason = .overloaded },
-        .delay_ms = 0,
+        .failure = .{ .reason = .network },
+        .delay_ms = 500,
     } });
     rig.time.awake_ms = 10_000;
     try rig.apply(&.reasoning_started);
@@ -1734,11 +1728,15 @@ test "a retry keeps the failed work summary separate from the new attempt" {
     try rig.apply(&.{ .text = "answer" });
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
-    const painted = try rig.paintPlain(80);
+    const painted = try rig.paintPlain(100);
     defer gpa.free(painted);
-    try expectSummary(painted, "Work: failed · Total: 9s · Tools: 0");
-    try expectSummary(painted, "Work: complete · Total: 2s · Tools: 0");
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, painted, "Work: "));
+    try expectSummary(painted, "Work · Total: 9s · Tools: 1");
+    try testing.expectContains(
+        painted,
+        "ℹ Attempt 1 failed. Drinky could not reach the provider. Drinky tries again in 500ms.",
+    );
+    try expectSummary(painted, "Work · Total: 2s · Tools: 0");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, painted, "Work"));
 }
 
 test "a work row folds thinking and finished calls across steps until agent text ends it" {
@@ -1791,8 +1789,8 @@ test "a work row folds thinking and finished calls across steps until agent text
     try rig.end(&.{ .stopped = .complete });
     const complete = try rig.paintPlain(80);
     defer gpa.free(complete);
-    try expectSummary(complete, "Work: complete · Total: 7s · Tools: 2");
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete, "Work: "));
+    try expectSummary(complete, "Work · Total: 7s · Tools: 2");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, complete, "Work"));
     try std.testing.expect(std.mem.find(u8, complete, "Tool:") == null);
     try testing.expectContains(complete, "answer");
 
@@ -1801,7 +1799,7 @@ test "a work row folds thinking and finished calls across steps until agent text
     defer gpa.free(full);
     for ([_][]const u8{ "Tool: read (complete)", "Tool: bash (complete)", "plan", "done" }) |part|
         try testing.expectContains(full, part);
-    try std.testing.expect(std.mem.find(u8, full, "Work: ") == null);
+    try std.testing.expect(std.mem.find(u8, full, "Work") == null);
 }
 
 test "verbose off names the work that runs now and hides the rows of running calls" {
@@ -1813,7 +1811,7 @@ test "verbose off names the work that runs now and hides the rows of running cal
     try rig.start("prompt");
     const idle = try rig.paintPlain(80);
     defer gpa.free(idle);
-    try std.testing.expect(std.mem.find(u8, idle, "Work: ") == null);
+    try std.testing.expect(std.mem.find(u8, idle, "Work") == null);
 
     rig.time.awake_ms = 1_000;
     try rig.apply(&.{ .tool_call_started = "read" });
@@ -1843,7 +1841,7 @@ test "verbose off names the work that runs now and hides the rows of running cal
     const waiting = try rig.paintPlain(80);
     defer gpa.free(waiting);
     try expectSummary(waiting, "Work: agent waits for the model · Total: 3s · Tools: 3");
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, waiting, "Work: "));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, waiting, "Work"));
 
     try rig.apply(&.reasoning_started);
     try rig.apply(&.{ .reasoning = "next" });
@@ -1851,7 +1849,7 @@ test "verbose off names the work that runs now and hides the rows of running cal
     try rig.apply(&.committed);
     try paintAndExpectSummary(&rig, "Work: agent waits for the model · Total: 3s · Tools: 3");
     try rig.end(&.canceled);
-    try paintAndExpectSummary(&rig, "Work: canceled · Total: 3s · Tools: 3");
+    try paintAndExpectSummary(&rig, "Work · Total: 3s · Tools: 3");
 }
 
 fn paintAndExpectSummary(rig: *Rig, expected: []const u8) !void {
@@ -1904,7 +1902,7 @@ test "work activities name requested calls until a call runs, isolate thinking, 
     rig.time.awake_ms = 1_000;
     try paintAndExpectSummary(&rig, "Work: agent waits for the model · Total: 1s · Tools: 3");
     try rig.end(&.{ .stopped = .complete });
-    try paintAndExpectSummary(&rig, "Work: complete · Total: 1s · Tools: 3");
+    try paintAndExpectSummary(&rig, "Work · Total: 1s · Tools: 3");
     rig.screen.setVerbose(!rig.screen.verbose);
     const full = try rig.paintPlain(80);
     defer gpa.free(full);
@@ -1990,7 +1988,7 @@ test "work activities keep the prefix for a single overwide grapheme" {
     }
 }
 
-test "an attempt that fails without work closes the committed work row as complete" {
+test "an attempt that fails without new work preserves the committed work totals" {
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
@@ -2012,7 +2010,7 @@ test "an attempt that fails without work closes the committed work row as comple
     try rig.apply(&.{ .text = "answer" });
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
-    try paintAndExpectSummary(&rig, "Work: complete · Total: 3s · Tools: 1");
+    try paintAndExpectSummary(&rig, "Work · Total: 3s · Tools: 1");
 }
 
 test "agent text, a notice, and a skill note end a work run, and a commit or blank text does not" {
@@ -2047,7 +2045,7 @@ test "agent text, a notice, and a skill note end a work run, and a commit or bla
         try rig.end(&.{ .stopped = .complete });
         const painted = try rig.paintPlain(80);
         defer std.testing.allocator.free(painted);
-        try std.testing.expectEqual(case.runs, std.mem.count(u8, painted, "Work: "));
+        try std.testing.expectEqual(case.runs, std.mem.count(u8, painted, "Work"));
     }
 }
 
@@ -2063,7 +2061,7 @@ test "live work excludes time before text or a model notice closed the previous 
         const call = try splitWork(&rig, boundary, .pending);
         const running = try rig.paintPlain(80);
         defer std.testing.allocator.free(running);
-        try expectSummary(running, "Work: complete · Total: 5s · Tools: 0");
+        try expectSummary(running, "Work · Total: 5s · Tools: 0");
         try expectSummary(running, "Work: agent runs read · Total: 1s · Tools: 1");
 
         rig.time.awake_ms = 8_000;
@@ -2092,8 +2090,8 @@ test "finished work excludes time already counted for a pending or running call"
         try rig.end(&.{ .stopped = .complete });
         const complete = try rig.paintPlain(80);
         defer std.testing.allocator.free(complete);
-        try expectSummary(complete, "Work: complete · Total: 5s · Tools: 0");
-        try expectSummary(complete, "Work: complete · Total: 5s · Tools: 1");
+        try expectSummary(complete, "Work · Total: 5s · Tools: 0");
+        try expectSummary(complete, "Work · Total: 5s · Tools: 1");
     }
 }
 
@@ -2158,7 +2156,7 @@ test "a discard removes every part of a text run that a model notice split" {
     try std.testing.expect(std.mem.find(u8, painted, "discard-after") == null);
 }
 
-test "work after a model notice starts a new run with its own time and status" {
+test "work after a model notice starts a new run with its own timer" {
     const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
@@ -2176,8 +2174,8 @@ test "work after a model notice starts a new run with its own time and status" {
     try rig.end(&.canceled);
     const painted = try rig.paintPlain(80);
     defer gpa.free(painted);
-    try expectSummary(painted, "Work: complete · Total: 1s · Tools: 0");
-    try expectSummary(painted, "Work: canceled · Total: 2s · Tools: 0");
+    try expectSummary(painted, "Work · Total: 1s · Tools: 0");
+    try expectSummary(painted, "Work · Total: 2s · Tools: 0");
 }
 
 test "the open work row names a streaming call, and a cancel closes the row" {
@@ -2193,7 +2191,7 @@ test "the open work row names a streaming call, and a cancel closes the row" {
     try paintAndExpectSummary(&rig, "Work: agent calls read · Total: 0s · Tools: 0");
     try rig.apply(&.{ .tail_discarded = 2 });
     try rig.end(&.canceled);
-    try paintAndExpectSummary(&rig, "Work: canceled · Total: 0s · Tools: 0");
+    try paintAndExpectSummary(&rig, "Work · Total: 0s · Tools: 0");
 }
 
 test "a verbose tool call streams and runs in the work row and ends as a block" {
@@ -2206,7 +2204,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     try rig.apply(&.{ .reasoning = "plan" });
     const thinking = try rig.paintPlain(80);
     defer gpa.free(thinking);
-    try std.testing.expect(std.mem.find(u8, thinking, "Work: ") == null);
+    try std.testing.expect(std.mem.find(u8, thinking, "Work") == null);
 
     try rig.apply(&.{ .tool_call_started = "bash" });
     try rig.apply(&.{ .tool_call_arguments = "{\"command\":" });
@@ -2240,7 +2238,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     try std.testing.expectEqual(.success, block.metadata.identity.role);
     const done = try rig.paintPlain(80);
     defer gpa.free(done);
-    try std.testing.expect(std.mem.find(u8, done, "Work: ") == null);
+    try std.testing.expect(std.mem.find(u8, done, "Work") == null);
     try testing.expectContains(done, "\r\nBash: Build it\r\n```bash\r\nzig build\r\n```");
     try std.testing.expect(std.mem.find(u8, done, "{\"command\"") == null);
 
@@ -2362,7 +2360,7 @@ test "a short command stays hidden until its result appears in verbose mode" {
         try rig.end(&.{ .stopped = .complete });
         const complete = try rig.paintPlain(56);
         defer gpa.free(complete);
-        try testing.expectContains(complete, "Work: complete");
+        try testing.expectContains(complete, "Work · Total: 0s · Tools: 1");
         try std.testing.expect(std.mem.find(u8, complete, "Print the text") == null);
         try std.testing.expect(std.mem.find(u8, complete, "$ echo") == null);
         try std.testing.expect(std.mem.find(u8, complete, "```bash") == null);
@@ -2385,7 +2383,7 @@ test "a short command stays hidden until its result appears in verbose mode" {
         rig.screen.setVerbose(!rig.screen.verbose);
         const restored = try rig.paintPlain(56);
         defer gpa.free(restored);
-        try testing.expectContains(restored, "Work: complete");
+        try testing.expectContains(restored, "Work · Total: 0s · Tools: 1");
         try std.testing.expect(std.mem.find(u8, restored, "$ echo") == null);
         try std.testing.expect(std.mem.find(u8, restored, "```bash") == null);
 
@@ -3481,7 +3479,7 @@ test "parallel tasks share running time and freeze completion times" {
     const done = try rig.paintPlain(120);
     defer gpa.free(done);
     try std.testing.expect(std.mem.find(u8, done, "Task 1:") == null);
-    try std.testing.expect(std.mem.find(u8, done, "Work: ") == null);
+    try std.testing.expect(std.mem.find(u8, done, "Work") == null);
     try expectSummary(done, "Tool: readonly_subagent (canceled) · Time: 16.0s · " ++
         "Context: 90%" ++ reviewer);
     try testing.expectContains(rig.out.written(), "Context: \x1b[31m\x1b[2m90%");
@@ -3577,7 +3575,7 @@ test "work counts keep subagents apart from tool calls and start again after age
     try rig.apply(&.{ .tool_started = calls[0] });
     const running = try rig.paintPlain(120);
     defer gpa.free(running);
-    try expectSummary(running, "Work: complete · Total: 0s · Tools: 1 · Subagents: 2");
+    try expectSummary(running, "Work · Total: 0s · Tools: 1 · Subagents: 2");
     try expectSummary(running, "Work: subagent starts · Total: 0s · Tools: 0 · Subagents: 1");
     for (calls) |call| try rig.apply(&.{ .tool_result = .{
         .call = call,
@@ -3586,7 +3584,7 @@ test "work counts keep subagents apart from tool calls and start again after age
     try rig.end(&.canceled);
     const canceled = try rig.paintPlain(120);
     defer gpa.free(canceled);
-    try expectSummary(canceled, "Work: canceled · Total: 0s · Tools: 0 · Subagents: 2");
+    try expectSummary(canceled, "Work · Total: 0s · Tools: 0 · Subagents: 2");
 }
 
 test "a rejected subagent call counts as a subagent whatever its arguments lack" {
@@ -3633,7 +3631,7 @@ test "a rejected subagent call counts as a subagent whatever its arguments lack"
     try rig.end(&.{ .stopped = .complete });
     const complete = try rig.paintPlain(120);
     defer gpa.free(complete);
-    try expectSummary(complete, "Work: complete · Total: 0s" ++ cases[2].counts);
+    try expectSummary(complete, "Work · Total: 0s" ++ cases[2].counts);
 }
 
 test "a subagent keeps its task and clock when its own Bash command becomes stoppable" {

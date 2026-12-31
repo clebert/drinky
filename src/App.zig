@@ -1882,7 +1882,7 @@ test "raw scrollback preserves source lines, shows the tool state, and keeps the
     defer rig.deinit();
     try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
     try rig.keys(prompt ++ "\r");
-    const summary = "Work: complete · Total: 0s · Tools: 1";
+    const summary = "Work · Total: 0s · Tools: 1";
     try rig.waitFor(&.{ .{ .text = "final item" }, .{ .line = summary }, .{ .activity = false } });
 
     try rig.keysUntilIdle("/raw\r");
@@ -3575,8 +3575,9 @@ test "startup verbosity selects thinking text or summaries at the terminal bound
         });
         defer rig.deinit();
         try rig.keys("hello\r");
-        const shown = if (case.verbose) "visible thinking" else "Work: complete";
-        const hidden = if (case.verbose) "Work: " else "visible thinking";
+        const summary = "Work · Total: 0s · Tools: 0";
+        const shown = if (case.verbose) "visible thinking" else summary;
+        const hidden = if (case.verbose) summary else "visible thinking";
         try rig.waitFor(&.{
             .{ .rows = &.{ "hello", shown, "done" } },
             .{ .absent = hidden },
@@ -3594,7 +3595,7 @@ test "startup verbosity selects thinking text or summaries at the terminal bound
         try rig.keys("\r");
         try rig.waitFor(&.{
             .{ .absent = "visible thinking" },
-            .{ .absent = "Work: " },
+            .{ .absent = "Work" },
             .{ .absent = "done" },
             .{ .editor = "hello" },
         });

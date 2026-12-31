@@ -134,7 +134,7 @@ pub fn present(self: *Transcript, mode: ui.Block.Mode) Run {
             items[first].presentWork(&.{
                 .elapsed_ms = closed.time_ms - run.started_ms.?,
                 .counts = run.counts,
-                .state = .{ .closed = closed.status },
+                .state = .closed,
             });
             run = .{ .previous_end_ms = closed.time_ms };
         } else {

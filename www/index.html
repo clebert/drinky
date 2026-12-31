@@ -169,10 +169,6 @@
         order: 1;
       }
 
-      .success {
-        color: var(--success);
-      }
-
       .edge {
         position: relative;
         height: 1.5em;
@@ -248,19 +244,14 @@
         }
       }
 
-      @container (width < 20ch) {
-        .hints {
-          display: none;
-        }
-      }
-
-      @container (width < 42ch) {
+      @container (width < 32ch) {
         .tool-calls {
           display: none;
         }
       }
 
-      @container (width < 30ch) {
+      @container (width < 20ch) {
+        .hints,
         .completed-time {
           display: none;
         }
@@ -323,7 +314,7 @@
               Add a --version flag that prints the version from build.zig.zon, and test it.
             </p>
             <p class="row">
-              <span class="dim success">Work: complete</span
+              <span class="dim accent">Work</span
               ><span class="dim completed-time"> · Total: 1m 48s</span
               ><span class="dim tool-calls"> · Tools: 15</span>
             </p>
