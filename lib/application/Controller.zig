@@ -4502,9 +4502,7 @@ test "a run accepts only a cancel and a snapshot and offers prompt removal after
         rig.send(&.{ .select_account = accounts.testing.openai_codex }),
         .unavailable,
     );
-    try std.testing.expect(rig.send(&.{ .cancel = running.state.work.operation().? }).accepted());
-    try rig.expectTurn(.canceled);
-    try std.testing.expect(stall.canceled);
+    try cancelStalledTurn(&rig, running.state.work.operation().?, &stall);
     try std.testing.expectEqual(@as(usize, 1), rig.transport.requests.items.len);
     const path = try std.testing.allocator.dupe(u8, rig.controller.sessionFile().?);
     defer std.testing.allocator.free(path);
@@ -4515,6 +4513,16 @@ test "a run accepts only a cancel and a snapshot and offers prompt removal after
     try std.testing.expect(resumed.state.offer == .removal);
     const removed = rig.send(&.{ .remove_last_prompt = resumed.state.offer.removal.turn });
     try std.testing.expectEqualStrings("Task.", removed.recovered.?);
+}
+
+fn cancelStalledTurn(
+    rig: *testing.Rig,
+    operation: u64,
+    stall: *const providers.testing.FakeTransport.Stall,
+) !void {
+    try std.testing.expect(rig.send(&.{ .cancel = operation }).accepted());
+    try rig.expectTurn(.canceled);
+    try std.testing.expect(stall.canceled);
 }
 
 test "the state reaches the client only when it changes" {
@@ -4567,9 +4575,8 @@ test "a new turn publishes no previous retry or removal offer" {
         const first = rig.send(&.{ .send_message = "First task." });
         if (case.canceled) {
             try stall.reached.wait(std.testing.io);
-            _ = rig.send(&.{ .cancel = first.operation.? });
-        }
-        try rig.expectTurn(if (case.canceled) .canceled else .failed);
+            try cancelStalledTurn(&rig, first.operation.?, &stall);
+        } else try rig.expectTurn(.failed);
         const offered = try rig.snapshot();
         defer offered.deinit(std.testing.allocator);
         try std.testing.expectEqual(
@@ -4652,8 +4659,7 @@ test "a notice dismissal keeps the removal offer, and a removal recovers the lin
     const sent = rig.send(&.{ .send_message = "Task." });
     try std.testing.expect(sent.recovered == null);
     try stall.reached.wait(std.testing.io);
-    _ = rig.send(&.{ .cancel = sent.operation.? });
-    try rig.expectTurn(.canceled);
+    try cancelStalledTurn(&rig, sent.operation.?, &stall);
     _ = rig.send(&.{ .set_effort = .high });
     const noticed = try rig.snapshot();
     defer noticed.deinit(std.testing.allocator);
@@ -4706,9 +4712,7 @@ test "removal keeps earlier messages and calls, and a turn rewind still returns 
     try std.testing.expect(sendWaiting(&rig, second, "Edit me.").accepted());
     holds[1].released.set(std.testing.io);
     try stall.reached.wait(std.testing.io);
-    _ = rig.send(&.{ .cancel = second });
-    try rig.expectTurn(.canceled);
-    try std.testing.expect(stall.canceled);
+    try cancelStalledTurn(&rig, second, &stall);
     const canceled = try rig.snapshot();
     defer canceled.deinit(std.testing.allocator);
     const removed = rig.send(&.{ .remove_last_prompt = second });
@@ -4765,9 +4769,7 @@ test "a resumed removal keeps the earlier work and returns one message only afte
     defer joined.deinit(gpa);
     try std.testing.expectEqual(0, joined.work.turn.waiting);
     try stall.reached.wait(io);
-    try std.testing.expect(rig.send(&.{ .cancel = id }).accepted());
-    try rig.expectTurn(.canceled);
-    try std.testing.expect(stall.canceled);
+    try cancelStalledTurn(&rig, id, &stall);
     _ = rig.send(&.{ .keep_interface = .{ .draft = "Draft", .verbose = false, .raw = false } });
     vtable.dirRename = testing.refuseOverwrite;
     const failed = rig.send(&.{ .remove_last_prompt = id });
@@ -4853,8 +4855,7 @@ test "a removed skill turn recovers the exact submitted line" {
         .line = line,
     } });
     try stall.reached.wait(std.testing.io);
-    _ = rig.send(&.{ .cancel = started.operation.? });
-    try rig.expectTurn(.canceled);
+    try cancelStalledTurn(&rig, started.operation.?, &stall);
     const prompt = rig.controller.listTurns()[0].prompt;
     try std.testing.expectEqualStrings(line, prompt);
     const turn = rig.controller.listTurns()[0].id;
@@ -4987,8 +4988,7 @@ test "the account and model lists take the saves of another instance after the w
     try std.testing.expect(!rig.controller.listAccounts()[deepseek].authenticated);
     try std.testing.expectEqual(@as(usize, 0), rig.controller.listModels(deepseek).len);
 
-    try std.testing.expect(rig.send(&.{ .cancel = started.operation.? }).accepted());
-    try rig.expectTurn(.canceled);
+    try cancelStalledTurn(&rig, started.operation.?, &stall);
     try std.testing.expect(rig.controller.listAccounts()[deepseek].authenticated);
     const models = rig.controller.listModels(deepseek);
     try std.testing.expectEqual(@as(usize, 1), models.len);
