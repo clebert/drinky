@@ -2094,21 +2094,17 @@ test "a refresh with no network timer waits for a store lock that clears after 5
     var watched: WatchedIo = undefined;
     watched.init(std.testing.allocator);
     defer watched.threaded.deinit();
-    watched.vtable.sleep = WatchedIo.pauseAfterHalfSecond;
+    watched.vtable.sleep = WatchedIo.measureLockWait;
     const clock = watched.io();
     var subject = try testSubject(TestFlow, clock, &tmp, .{ .timeouts = .{ .connect_ms = 0 } });
     defer subject.deinit();
     try std.testing.expect(try subject.load());
     test_refresh = .grant;
     test_refresh_count = 0;
-    const held = try tmp.dir.createFile(io, ".drinky/auth.json.lock", .{ .lock = .exclusive });
-    defer held.close(io);
-    var request = try clock.concurrent(WatchedIo.renew, .{ &watched, subject.credential() });
-    defer _ = request.cancel(clock) catch {};
-    try watched.blocked.wait(io);
-    held.unlock(io);
-    watched.resume_wait.set(io);
-    const renewed = request.await(clock);
+    const held = try tmp.dir.createFile(clock, ".drinky/auth.json.lock", .{ .lock = .exclusive });
+    defer held.close(clock);
+    watched.writer = .{ .file = held, .release_ms = 500 };
+    const renewed = subject.credential().renew(&old_token);
     try std.testing.expectEqual(500, watched.waited_ms);
     try std.testing.expect(try renewed);
     try std.testing.expectEqual(1, test_refresh_count);
@@ -2153,8 +2149,7 @@ fn expectLockWait(path: []const u8) !void {
     var clock: WatchedIo = undefined;
     clock.init(std.testing.allocator);
     defer clock.threaded.deinit();
-    clock.vtable.sleep = WatchedIo.pauseAfterHalfSecond;
-    clock.resume_wait.set(io);
+    clock.vtable.sleep = WatchedIo.measureLockWait;
     var subject = try testSubject(TestFlow, clock.io(), &tmp, .{
         .timeouts = .{ .connect_ms = 0 },
     });
