@@ -1106,17 +1106,6 @@ fn expectRowOpensOnText(painted: []const u8, row: []const u8) !void {
     try std.testing.expect(std.mem.findScalar(u8, painted[break_end..start], ' ') == null);
 }
 
-test "a clipped block shows its bottom rows" {
-    const gpa = std.testing.allocator;
-    var text = try testing.numberedLines(gpa, 40);
-    defer text.deinit(gpa);
-    var block = try Block.init(gpa, &.{ .model = text.items });
-    defer block.deinit(gpa);
-    const columns = 20;
-    try std.testing.expectEqual(@as(usize, 40), block.rows(columns));
-    try std.testing.expectEqual(@as(usize, 15), try renderedRows(gpa, &block, columns, 25));
-}
-
 test "a block replays its rows until its text or its width changes" {
     const gpa = std.testing.allocator;
     var block = try Block.init(gpa, &.{ .model = markdown_reply });
@@ -1143,23 +1132,27 @@ test "a block replays its rows until its text or its width changes" {
     try std.testing.expectEqual(try emulatedRows(gpa, grown, 16), block.rows(16));
 }
 
-test "a replayed block drops the rows that the clip hides" {
+test "a clipped block paints the same bottom rows on first render and replay" {
     const gpa = std.testing.allocator;
     var text = try testing.numberedLines(gpa, 40);
     defer text.deinit(gpa);
+    const source: Block.Source = .{ .model = text.items };
     const columns = 20;
+    const skip = 25;
 
-    var fresh = try Block.init(gpa, &.{ .model = text.items });
+    var fresh = try Block.init(gpa, &source);
     defer fresh.deinit(gpa);
-    const composed = try rendered(gpa, &fresh, columns, 25);
+    try std.testing.expectEqual(@as(usize, 40), fresh.rows(columns));
+    const composed = try rendered(gpa, &fresh, columns, skip);
     defer gpa.free(composed);
+    try std.testing.expectEqual(@as(usize, 15), testing.paintedRows(composed));
 
-    var kept = try Block.init(gpa, &.{ .model = text.items });
+    var kept = try Block.init(gpa, &source);
     defer kept.deinit(gpa);
     gpa.free(try rendered(gpa, &kept, columns, 0));
-    const clipped = try rendered(gpa, &kept, columns, 25);
-    defer gpa.free(clipped);
-    try std.testing.expectEqualStrings(composed, clipped);
+    const replayed = try rendered(gpa, &kept, columns, skip);
+    defer gpa.free(replayed);
+    try std.testing.expectEqualStrings(composed, replayed);
 }
 
 test "each block kind paints in the role of its kind" {
