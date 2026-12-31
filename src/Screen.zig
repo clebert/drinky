@@ -3974,6 +3974,7 @@ test "a one-row picker shows notices and confirmations before its selection" {
 
 test "only a painted information notice without a confirmation expires" {
     const gpa = std.testing.allocator;
+    const size: terminal.View.Size = .{ .columns = 80, .rows = 24 };
     const cases = [_]struct {
         severity: ui.Message.Severity,
         confirmation: ?ui.status.Confirmation = null,
@@ -3995,11 +3996,9 @@ test "only a painted information notice without a confirmation expires" {
         else
             rig.screen.setNotice(notice);
         try std.testing.expectEqual(@as(?i64, null), rig.screen.noticeExpiryMs());
-        const first = try rig.paintPlain(80);
-        defer gpa.free(first);
+        try rig.paintFrame(size);
         rig.time.boot_ms = 3_000;
-        const second = try rig.paintPlain(80);
-        defer gpa.free(second);
+        try rig.paintFrame(size);
         const expected: ?i64 = if (case.expires) 1_000 + reference.information_age_ms_max else null;
         try std.testing.expectEqual(expected, rig.screen.noticeExpiryMs());
     }
@@ -4083,7 +4082,7 @@ test "a picker wait keeps its text after the event text is gone and the next pai
 }
 
 test "a saved picker position restores the scroll row and rotation when the picker reopens" {
-    const gpa = std.testing.allocator;
+    const size: terminal.View.Size = .{ .columns = 80, .rows = 24 };
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
@@ -4093,10 +4092,10 @@ test "a saved picker position restores the scroll row and rotation when the pick
         option.* = .{ .name = try std.fmt.bufPrint(name, "row{d:0>2}", .{index}) };
     try rig.screen.openPicker(&.{ .title = "Parent", .options = &options });
     for (0..30) |_| try rig.screen.activePicker().?.moveDown();
-    gpa.free(try rig.paintPlain(80));
+    try rig.paintFrame(size);
     for (0..10) |_| try rig.screen.activePicker().?.moveUp();
     for (0..5) |_| try rig.screen.activePicker().?.rotateDown();
-    gpa.free(try rig.paintPlain(80));
+    try rig.paintFrame(size);
     const parent = rig.screen.activePicker().?.position();
     try std.testing.expect(parent.scroll > 0);
     try rig.screen.openPicker(&.{
@@ -4105,7 +4104,7 @@ test "a saved picker position restores the scroll row and rotation when the pick
         .can_step_back = true,
     });
     try rig.screen.openPicker(&.{ .title = "Parent", .options = &options, .position = parent });
-    gpa.free(try rig.paintPlain(80));
+    try rig.paintFrame(size);
     const restored = rig.screen.activePicker().?.position();
     try std.testing.expectEqual(parent.cursor, restored.cursor);
     try std.testing.expectEqual(parent.scroll, restored.scroll);
