@@ -124,8 +124,9 @@ loss of the terminal keeps the file. A new interactive session or a standalone r
 session files older than 7 days at startup. The `session.retention_days` config key sets that number
 of days.
 
-When a session has a file, `/session` shows the command `drinky --resume <file>`. If Drinky cannot
-resume, it starts a new session without creating or replacing the requested file.
+For a saved session, `/session` copies `drinky --resume <file>` to the clipboard in terminals that
+support OSC 52. If Drinky cannot resume, it starts a new session without creating or replacing the
+requested file.
 
 ## Sandbox and security
 

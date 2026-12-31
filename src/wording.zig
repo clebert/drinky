@@ -1,6 +1,5 @@
 const std = @import("std");
 const application = @import("application");
-const command_line = @import("command_line.zig");
 const format = @import("format.zig");
 const reference = @import("reference.zig");
 
@@ -177,7 +176,6 @@ fn prerequisite(
         .dismiss_offer,
         .dismiss_notice,
         .refresh_project,
-        .report_session_file,
         .snapshot,
         .keep_interface,
         .end_session,
@@ -206,7 +204,6 @@ fn classify(value: *const application.Record.Event) Classification {
         .conversation_resent,
         .attempt_failed,
         .turn_canceled,
-        .session_file,
         => .{ .file_report = false, .severity = .information },
         .browser_unopened,
         .callback_unexpected,
@@ -497,10 +494,6 @@ fn writeEvent(
             "The turn reached the limit for tool rounds.",
         ),
         .request_failed => |*failure| try writeFailure(writer, failure),
-        .session_file => |maybe_path| if (maybe_path) |path|
-            try writeSessionCommand(gpa, writer, path)
-        else
-            try writer.writeAll("This session has no file."),
         .session_unsaved => |unsaved| try writer.print(
             "Drinky could not save the session to {s} because of error {s}.",
             .{ unsaved.path, unsaved.cause },
@@ -556,35 +549,6 @@ fn writeEvent(
             }},
         ),
     }
-}
-
-fn writeSessionCommand(
-    gpa: std.mem.Allocator,
-    writer: *std.Io.Writer,
-    path: []const u8,
-) WriteError!void {
-    try writer.writeAll("Session: drinky " ++ command_line.resume_flag ++ " ");
-    for (path) |byte| switch (byte) {
-        'a'...'z', 'A'...'Z', '0'...'9', '/', '.', '-', '_' => {},
-        else => break,
-    } else return writer.writeAll(path);
-
-    const shown = try application.support.display(gpa, path);
-    defer gpa.free(shown);
-    if (std.mem.eql(u8, path, shown)) {
-        try writer.writeByte('\'');
-        for (path) |byte| switch (byte) {
-            '\'' => try writer.writeAll("'\\''"),
-            else => try writer.writeByte(byte),
-        };
-    } else {
-        try writer.writeAll("$'");
-        for (path) |byte| switch (byte) {
-            '\'', '\\', 0...0x1f, 0x7f...0xff => try writer.print("\\x{x:0>2}", .{byte}),
-            else => try writer.writeByte(byte),
-        };
-    }
-    try writer.writeByte('\'');
 }
 
 fn writeSandboxReport(
@@ -1704,9 +1668,6 @@ fn checkEvent(gpa: std.mem.Allocator) !void {
     } } });
     defer message.deinit(gpa);
     try std.testing.expectEqual(ui.Message.Severity.warning, message.severity);
-    const session = try event(gpa, &.{ .session_file = "/tmp/a b.json" });
-    defer session.deinit(gpa);
-    try std.testing.expectEqual(ui.Message.Severity.information, session.severity);
     const failed = try notice(gpa, &.{ .resume_failed = .{
         .path = "a\x1b.json",
         .reason = .{ .unreadable = "AccessDenied" },

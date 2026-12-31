@@ -25,6 +25,7 @@ path: []u8,
 lock: std.Io.File,
 owned_lock_path: ?[]const u8,
 temporary: union(enum) { random, reserved, pending: std.Io.File } = .random,
+has_snapshot: bool = false,
 failed: bool = false,
 
 pub const Request = union(enum) { unresumable, resumable, @"resume": []const u8 };
@@ -246,6 +247,7 @@ pub fn write(self: *SessionFile, io: std.Io, bytes: []const u8) WriteError!void 
     try file.writeStreamingAll(io, bytes);
     try syncBeforeRename(io, file);
     try std.Io.Dir.rename(cwd, temporary, cwd, self.path, io);
+    self.has_snapshot = true;
 }
 
 fn syncBeforeRename(io: std.Io, file: std.Io.File) std.Io.File.SyncError!void {
@@ -255,11 +257,12 @@ fn syncBeforeRename(io: std.Io, file: std.Io.File) std.Io.File.SyncError!void {
     try file.sync(io);
 }
 
-pub fn remove(self: *const SessionFile, io: std.Io) RemoveError!void {
+pub fn remove(self: *SessionFile, io: std.Io) RemoveError!void {
     std.Io.Dir.cwd().deleteFile(io, self.path) catch |err| switch (err) {
         error.FileNotFound => {},
         else => |other| return other,
     };
+    self.has_snapshot = false;
 }
 
 pub fn encode(gpa: std.mem.Allocator, content: *const Content) error{OutOfMemory}![]u8 {

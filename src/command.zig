@@ -147,7 +147,7 @@ const demo = [_]application.query.Skill{.{ .name = "demo", .description = "Demo.
 const alpha = [_]application.query.Skill{.{ .name = "alpha", .description = "Alpha." }};
 const turn_help: ui.Message = .{
     .severity = .information,
-    .content = "Commands during a turn: /raw, /verbose.",
+    .content = "Commands during a turn: /raw, /session, /verbose.",
 };
 
 fn warning(text: []const u8) ui.Message {
@@ -170,11 +170,12 @@ fn expectResolution(
     try std.testing.expectEqualDeep(expected.*, actual);
 }
 
-test "a turn accepts a message and display toggles, and refuses other commands" {
+test "a turn accepts a message, the session command and display toggles" {
     const core = @import("core");
     try std.testing.expect(parse("a message") == null);
     const cases = [_]struct { line: []const u8, expected: Resolution }{
         .{ .line = "/raw", .expected = .{ .command = .raw } },
+        .{ .line = "/session", .expected = .{ .command = .session } },
         .{ .line = "/verbose", .expected = .{ .command = .verbose } },
         .{ .line = "/verbose extra", .expected = .{
             .invalid = warning("The command /verbose takes no argument."),
@@ -257,9 +258,11 @@ fn expectUnknown(
 test "turn prefixes use availability and preserve exact refusals" {
     const gpa = std.testing.allocator;
     try expectResolution(gpa, "/r", &demo, true, &.{ .command = .raw });
+    try expectResolution(gpa, "/s", &demo, true, &.{ .command = .session });
     try expectResolution(gpa, "/v", &demo, true, &.{ .command = .verbose });
     try expectResolution(gpa, "/h", &demo, true, &.{ .help = turn_help });
-    for ([_][]const u8{ "/eff", "/n", "/ne", "/s" }) |line|
+    try std.testing.expectEqualStrings("ession", completionSuffix("/s", true).?);
+    for ([_][]const u8{ "/eff", "/n", "/ne" }) |line|
         try expectUnknown(line, &demo, true);
     try expectResolution(gpa, "/effort", &demo, true, &.{
         .unavailable = warning("The command /effort cannot run while a turn runs."),

@@ -450,7 +450,8 @@ pub fn applyState(self: *Screen, value: *const application.State) !void {
 fn leaveWidget(self: *Screen) void {
     const was_turn = self.widget == .turn;
     self.deinitWidget();
-    if (was_turn) self.clearNotice();
+    if (was_turn and self.notice != null and !self.notice.?.survives_turn_end)
+        self.clearNotice();
     self.widget = .prompt;
 }
 
@@ -2959,34 +2960,6 @@ test "an account switch keeps every block and the scrollback" {
     defer gpa.free(wider);
     try testing.expectContains(wider, "weigh it");
     try testing.expectContains(wider, "answer");
-}
-
-test "the resume command keeps the path as one shell argument in both scrollback modes" {
-    const gpa = std.testing.allocator;
-    const cases = [_]struct { path: []const u8, argument: []const u8 }{
-        .{ .path = "/tmp/my-session.json", .argument = "/tmp/my-session.json" },
-        .{ .path = "/tmp/review  my-session.json", .argument = "'/tmp/review  my-session.json'" },
-        .{ .path = "/tmp/a · b.json", .argument = "'/tmp/a · b.json'" },
-        .{ .path = "/tmp/it's-$(id).json", .argument = "'/tmp/it'\\''s-$(id).json'" },
-        .{ .path = "/tmp/a\nb\\c.json", .argument = "$'/tmp/a\\x0ab\\x5cc.json'" },
-    };
-    for (cases) |case| {
-        var rig: Rig = undefined;
-        rig.init();
-        defer rig.deinit();
-        try rig.screen.applyEvent(&.{ .append_record = .{
-            .id = 7,
-            .content = .{ .event = .{ .session_file = case.path } },
-        } });
-        const expected = try gpa.print("ℹ Session: drinky --resume {s}\r\n", .{case.argument});
-        defer gpa.free(expected);
-        for ([_]bool{ false, true }) |raw| {
-            if (raw != rig.screen.raw) rig.screen.toggleRaw();
-            const plain = try rig.paintPlain(20);
-            defer gpa.free(plain);
-            try testing.expectContains(plain, expected);
-        }
-    }
 }
 
 test "the authorization record renders its URL with a device code or a callback hint" {

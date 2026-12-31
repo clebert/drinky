@@ -47,7 +47,7 @@ pub const commands: std.enums.EnumArray(Command, Command.Facts) = .init(.{
     .new = .{ .summary = "Clear the conversation" },
     .raw = .{ .summary = "Toggle raw scrollback", .during_turn = true },
     .rewind = .{ .summary = "Return to an earlier prompt" },
-    .session = .{ .summary = "Show the command to resume this session" },
+    .session = .{ .summary = "Copy the command to resume this session", .during_turn = true },
     .skill = .{ .summary = "Pick a skill", .alias = "/" ++ skill_prefix },
     .sources = .{ .summary = "Show the loaded instruction files and skills" },
     .system = .{ .summary = "Show the complete system prompt" },

@@ -1287,8 +1287,10 @@ fn runCommand(self: *App, value: reference.Command, origin: Origin) !void {
         },
         .session => {
             self.closeFlow();
-            const accepted = (try self.send(&.report_session_file)).accepted();
-            if (accepted and origin == .line) self.clearDraft();
+            if (origin == .line) self.clearDraft();
+            var notice = try self.copySessionCommand();
+            notice.survives_turn_end = true;
+            self.showMessage(notice);
         },
         .sources => {
             self.closeFlow();
@@ -1346,6 +1348,39 @@ fn openCheckedStep(self: *App, checked: CheckedStep, origin: Origin) !void {
         .logout => try self.reportNotice(.failure, "No accounts are signed in.", .{}),
         .rewind => try self.reportNotice(.warning, "No prompts are in the conversation.", .{}),
     }
+}
+fn copySessionCommand(self: *App) !ui.Message {
+    try self.keepInterface(.at_once);
+    const session = self.controller.savedSession() catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => |cause| return ui.Message.print(
+            self.gpa,
+            .warning,
+            "Drinky could not check the session file because of error {s}.",
+            .{@errorName(cause)},
+        ),
+    };
+    const path = switch (session) {
+        .none => return ui.Message.print(self.gpa, .information, "This session has no file.", .{}),
+        .unsaved => return ui.Message.print(
+            self.gpa,
+            .warning,
+            "Drinky has not saved this session yet.",
+            .{},
+        ),
+        .saved => |path| path,
+    };
+    var line: std.Io.Writer.Allocating = .init(self.gpa);
+    defer line.deinit();
+    command_line.writeResume(self.gpa, &line.writer, path) catch return error.OutOfMemory;
+    const writer = self.device.writer();
+    terminal.escape.copyToClipboard(writer, line.written()) catch return ui.Message.print(
+        self.gpa,
+        .warning,
+        "Drinky could not copy the resume command.",
+        .{},
+    );
+    return ui.Message.print(self.gpa, .information, "Drinky copied the resume command.", .{});
 }
 fn toggleVerbose(self: *App) !void {
     self.screen.setVerbose(!self.screen.verbose);
@@ -2133,6 +2168,10 @@ const Rig = struct {
 
     fn keysUntilIdle(self: *Rig, bytes: []const u8) !void {
         try self.keys(bytes);
+        try self.untilIdle();
+    }
+
+    fn untilIdle(self: *Rig) !void {
         try application.support.timeout(std.testing.io, idle_ms_max, waitIdle, .{self}, null);
     }
 
@@ -3085,13 +3124,8 @@ test "an information notice of the terminal or the controller hides after five s
         try rig.waitFor(&.{.{ .text = effort_picker }});
         try rig.keys(case.key);
         try rig.waitFor(&.{.{ .status = case.notice }});
-        const shown_ms = std.Io.Timestamp.now(rig.clock.io(), .awake).toMilliseconds();
-        const expiry_ms = try rig.waitWake();
-        try std.testing.expectEqual(shown_ms + reference.information_age_ms_max, expiry_ms);
-        const painted = rig.device.frameCount();
-        rig.advanceTo(expiry_ms);
-        try rig.device.waitFrame(painted);
-        try rig.expectSees(&.{ .{ .absent = case.notice }, .{ .status = "Effort: xhigh" } });
+        try expectNoticeExpiry(&rig, case.notice);
+        try rig.expectSees(&.{.{ .status = "Effort: xhigh" }});
         try rig.keys("\x04");
         try rig.finish();
         _ = rig.app.controller.submit(&.snapshot);
@@ -3639,7 +3673,7 @@ test "during-turn prefixes reuse command draft handling" {
     try rig.waitFor(&.{ .{ .status = "Verbose output is on." }, .{ .editor = "" } });
     try rig.keys("/h\r");
     try rig.waitFor(&.{
-        .{ .status = "Commands during a turn: /raw, /verbose." },
+        .{ .status = "Commands during a turn: /raw, /session, /verbose." },
         .{ .editor = "/h" },
         .{ .activity = true },
     });
@@ -3681,16 +3715,17 @@ test "local commands run during a turn, and a second Enter sends an unknown comm
         .{ .editor = "/verbose extra" },
         .{ .activity = true },
     });
-    try rig.keys("\x03/session\r");
+    try rig.keys("\x03/s\t");
+    try rig.waitFor(&.{ .{ .editor = "/session" }, .{ .activity = true } });
+    try rig.keys("\r");
     try rig.waitFor(&.{
-        .{ .status = "The command /session cannot run while a turn runs." },
-        .{ .editor = "/session" },
-        .{ .absent = "ℹ This session has no file." },
+        .{ .status = "ℹ This session has no file." },
+        .{ .editor = "" },
         .{ .activity = true },
     });
-    try rig.keys("\x03/\r");
+    try rig.keys("/\r");
     try rig.waitFor(&.{
-        .{ .status = "Commands during a turn: /raw, /verbose." },
+        .{ .status = "Commands during a turn: /raw, /session, /verbose." },
         .{ .editor = "/" },
         .{ .activity = true },
     });
@@ -5245,9 +5280,10 @@ const Reports = struct { output: []const u8, items: []const []const u8 };
 fn readReports(
     gpa: std.mem.Allocator,
     rig: *Rig,
-    comptime kind: enum { status, @"resume" },
+    comptime kind: enum { status, @"resume", clipboard },
 ) !Reports {
     const prefix, const unterminated = switch (kind) {
+        .clipboard => .{ "\x1b]52;c;", error.TestUnterminatedClipboardWrite },
         .status => .{ terminal.escape.program_status_set, error.TestUnterminatedProgramStatus },
         .@"resume" => .{ terminal.escape.program_resume_set, error.TestUnterminatedResumeReport },
     };
@@ -5276,7 +5312,10 @@ fn reportedArgument(gpa: std.mem.Allocator, report: []const u8, index: usize) ![
     const end = std.mem.findScalarPos(u8, report, start, ':') orelse report.len;
     var arguments = std.mem.splitScalar(u8, report[start..end], ',');
     for (0..index) |_| _ = arguments.next();
-    const encoded = arguments.next() orelse return error.TestExpectedArgument;
+    return decodeReportText(gpa, arguments.next() orelse return error.TestExpectedArgument);
+}
+
+fn decodeReportText(gpa: std.mem.Allocator, encoded: []const u8) ![]u8 {
     const decoder = std.base64.standard.Decoder;
     const decoded = try gpa.alloc(u8, try decoder.calcSizeForSlice(encoded));
     errdefer gpa.free(decoded);
@@ -5284,37 +5323,168 @@ fn reportedArgument(gpa: std.mem.Allocator, report: []const u8, index: usize) ![
     return decoded;
 }
 
-test "/session shows the resume command for the current file or reports no file" {
-    for ([_]bool{ false, true }) |retain| {
+test "/session leaves the clipboard alone without a file or with only the command as a draft" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |saving| {
         var rig: Rig = undefined;
         try rig.init(&.{
             .keys = &.{.{ "openai", "sk-openai" }},
-            .model = "gpt-5.6-sol",
-            .config = if (retain) application.testing.config_retain else null,
-            .window = .{ .columns = 72, .rows = 30 },
+            .config = if (saving) application.testing.config_resume else null,
+            .saving = .resumable,
+            .resume_owner = test_owner,
+            .draft = "/session",
         });
         defer rig.deinit();
-        const status = "Model: openai/gpt-5.6-sol";
-        try rig.waitFor(&.{.{ .status = status }});
-        const label = if (retain) "ℹ Session: drinky --resume" else "ℹ This session has no file.";
-        try rig.keys("/session\r");
-        try rig.waitFor(&.{ .{ .text = label }, .{ .status = status }, .{ .editor = "" } });
-        try rig.keys("/raw\r");
-        try rig.waitFor(&.{ .{ .text = label }, .{ .status = "Raw scrollback is on." } });
-        rig.device.close();
-        try rig.finish();
-        if (!retain) continue;
-        const gpa = std.testing.allocator;
-        const path = rig.app.controller.sessionFile().?;
-        const bytes = try rig.device.outputBytes(gpa);
-        defer gpa.free(bytes);
-        const raw = bytes[std.mem.findLast(u8, bytes, terminal.escape.screen_reset).?..];
-        const plain = try terminal.testing.plainText(gpa, raw);
-        defer gpa.free(plain);
-        const line = plain[std.mem.find(u8, plain, label).?..];
-        const end = std.mem.findScalar(u8, line, '\r').?;
-        try testing.expectContains(line[0..end], path[rig.directory.len..]);
+        try rig.untilIdle();
+        try rig.expectSees(&.{.{ .editor = "/session" }});
+        if (saving) {
+            var reports = try resumeReports(gpa, &rig);
+            defer releaseReports(gpa, &reports);
+            const path = try reportedArgument(gpa, reports.items[0], 2);
+            defer gpa.free(path);
+            try std.Io.Dir.cwd().access(std.testing.io, path, .{});
+        }
+        try rig.keysUntilIdle("\r");
+        const notice = if (saving)
+            "⚠ Drinky has not saved this session yet."
+        else
+            "ℹ This session has no file.";
+        try rig.expectSees(&.{ .{ .status = notice }, .{ .editor = "" } });
+        if (saving) {
+            rig.clock.advance(10_000);
+            try rig.device.resize(rig.device.window);
+            try rig.untilIdle();
+            try rig.expectSees(&.{.{ .status = notice }});
+            try rig.keysUntilIdle("x");
+        } else try expectNoticeExpiry(&rig, notice);
+        try rig.expectSees(&.{.{ .absent = notice }});
+        const output = try rig.device.outputBytes(gpa);
+        defer gpa.free(output);
+        try std.testing.expect(std.mem.find(u8, output, "\x1b]52;") == null);
     }
+}
+
+fn expectNoticeExpiry(rig: *Rig, notice: []const u8) !void {
+    const shown_ms = std.Io.Timestamp.now(rig.clock.io(), .boot).toMilliseconds();
+    const expiry_ms = try rig.waitWake();
+    try std.testing.expectEqual(shown_ms + reference.information_age_ms_max, expiry_ms);
+    const painted = rig.device.frameCount();
+    rig.advanceTo(expiry_ms);
+    try rig.device.waitFrame(painted);
+    try rig.expectSees(&.{.{ .absent = notice }});
+}
+
+test "/session copies the current command during a turn and after a retained rewind" {
+    const gpa = std.testing.allocator;
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .replies = &.{
+            .{ .body = providers.testing.reply_stream, .hold = &hold },
+            .{ .body = providers.testing.reply_stream },
+        },
+        .config = "{\"session\":{\"resume\":true,\"retain\":true}}",
+        .saving = .resumable,
+        .resume_owner = test_owner,
+        .window = .{ .columns = 72, .rows = 30 },
+    });
+    defer rig.deinit();
+    defer hold.released.set(std.testing.io);
+    const copied = "ℹ Drinky copied the resume command.";
+    try rig.waitFor(&.{.{ .editor = "" }});
+    try rig.keys("First.\r");
+    try hold.reached.wait(std.testing.io);
+    try rig.waitFor(&.{.{ .activity = true }});
+    try rig.keys("/session\r");
+    try rig.waitFor(&.{ .{ .status = copied }, .{ .editor = "" }, .{ .activity = true } });
+    hold.released.set(std.testing.io);
+    try rig.waitFor(&.{ .{ .text = "done" }, .{ .activity = false }, .{ .editor = "" } });
+    try rig.expectSees(&.{.{ .status = copied }});
+    try rig.keys("/raw\r");
+    try rig.waitFor(&.{.{ .status = "Raw scrollback is on." }});
+    try rig.keysUntilIdle("/session\r");
+    try rig.expectSees(&.{.{ .status = copied }});
+    try expectNoticeExpiry(&rig, copied);
+    try rig.keys("Second.\r");
+    try rig.waitFor(&.{ .{ .rows = &.{ "Second.", "done" } }, .{ .activity = false } });
+    try rig.keys("/rewind\r");
+    try rig.waitFor(&.{ .{ .text = rewind_picker }, .{ .text = " > Second." } });
+    try rig.keys("\r");
+    try rig.waitFor(&.{ .{ .editor = "Second." }, .{ .absent = rewind_picker } });
+    try rig.keys("\x03/session\r");
+    try rig.waitFor(&.{
+        .{ .status = copied },
+        .{ .editor = "" },
+        .{ .absent = "drinky --resume" },
+    });
+    rig.device.close();
+    try rig.finish();
+    try std.testing.expectEqual(2, rig.transport.requests.items.len);
+    try std.testing.expect(std.mem.find(u8, rig.lastRequest(), "\"text\":\"/session\"") == null);
+
+    var reports = try resumeReports(gpa, &rig);
+    defer releaseReports(gpa, &reports);
+    try std.testing.expectEqual(2, reports.items.len);
+    const original = try reportedArgument(gpa, reports.items[0], 2);
+    defer gpa.free(original);
+    const current = rig.app.controller.sessionFile().?;
+    try std.testing.expect(!std.mem.eql(u8, original, current));
+    var writes = try readReports(gpa, &rig, .clipboard);
+    defer releaseReports(gpa, &writes);
+    try std.testing.expectEqual(3, writes.items.len);
+    for (writes.items, [_][]const u8{ original, original, current }) |encoded, path| {
+        const text = try decodeReportText(gpa, encoded);
+        defer gpa.free(text);
+        var expected: std.Io.Writer.Allocating = .init(gpa);
+        defer expected.deinit();
+        command_line.writeResume(gpa, &expected.writer, path) catch return error.OutOfMemory;
+        try std.testing.expectEqualStrings(expected.written(), text);
+    }
+}
+
+test "a failed clipboard flush leaves the turn running and no command for the next flush" {
+    var hold: providers.testing.FakeTransport.Hold = .{ .io = std.testing.io };
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "sk-openai" }},
+        .model = "gpt-5.6-sol",
+        .config = application.testing.config_retain,
+        .replies = &.{.{ .body = providers.testing.reply_stream, .hold = &hold }},
+    });
+    defer rig.deinit();
+    defer hold.released.set(std.testing.io);
+    const app = &rig.app;
+    _ = try app.applyBatch(&.{try app.keyEvent("Work.\r")});
+    try hold.reached.wait(std.testing.io);
+    for (0..queue_capacity) |_| {
+        if (!app.controller.savePending()) break;
+        _ = try app.applyBatch(&.{try app.queue.getOne(app.io)});
+    } else return error.TestExpectedSave;
+    try std.testing.expect(try app.controller.savedSession() == .saved);
+    {
+        const output = rig.device.output;
+        defer rig.device.output = output;
+        var buffer: [16384]u8 = undefined;
+        rig.device.output = .failing;
+        rig.device.output.buffer = &buffer;
+        _ = try app.applyBatch(&.{try app.keyEvent("/session\r")});
+        try std.testing.expectEqual(0, rig.device.output.buffered().len);
+    }
+    try app.refresh();
+    try rig.expectSees(&.{
+        .{ .activity = true },
+        .{ .status = "⚠ Drinky could not copy the resume command." },
+    });
+    hold.released.set(std.testing.io);
+    for (0..queue_capacity) |_| {
+        if (app.work == .idle) break;
+        _ = try app.applyBatch(&.{try app.queue.getOne(app.io)});
+    } else return error.TestExpectedTurnEnd;
+    try app.refresh();
+    try rig.expectSees(&.{ .{ .text = "done" }, .{ .activity = false } });
 }
 
 test "a resume token reports the resume command, and an explicit quit clears it and the file" {
@@ -5468,7 +5638,7 @@ test "a closed input keeps the session, its draft, and raw scrollback for a resu
         .resume_owner = test_owner,
     });
     defer rig.deinit();
-    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.untilIdle();
     try rig.expectSees(&.{
         .{ .rows = &.{ "Task.", "done" } },
         .{ .status = "ℹ Drinky resumed the session." },
@@ -5506,11 +5676,11 @@ test "a failed restart warns over the sign-in picker until input and reports a f
     });
     defer rig.deinit();
     const warning = "⚠ Resume failed: the file is missing. Drinky started a new session.";
-    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.untilIdle();
     try rig.expectSees(&.{ .{ .text = "Sign in · ↑/↓" }, .{ .status = warning } });
     rig.clock.advance(10_000);
     try rig.device.resize(rig.device.window);
-    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.untilIdle();
     try rig.expectSees(&.{.{ .status = warning }});
     try rig.keysUntilIdle("\x1b[B");
     try rig.expectSees(&.{ .{ .absent = "Resume failed" }, .{ .text = "Sign in · ↑/↓" } });
@@ -5533,7 +5703,7 @@ test "a startup draft stays editable and sends only after Enter" {
     });
     defer rig.deinit();
 
-    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.untilIdle();
     try rig.expectSees(&.{.{ .editor = "  Improve /help\nλ" }});
     try std.testing.expectEqual(@as(usize, 0), rig.transport.requests.items.len);
 
@@ -5571,7 +5741,7 @@ test "a startup draft save failure reaches the idle display" {
     rig.clock.vtable.dirRename = application.testing.refuseRename;
     rig.run_future = try rig.clock.io().concurrent(Rig.runThenStop, .{&rig});
     try rig.device.waitFrame(0);
-    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.untilIdle();
     try rig.expectSees(&.{
         .{ .editor = draft },
         .{ .text = notice },

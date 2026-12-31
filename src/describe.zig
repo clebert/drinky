@@ -48,8 +48,9 @@ const commands_tail = std.fmt.comptimePrint(
     \\joined a turn goes with that turn. The line of the chosen turn returns to the editor. Tool
     \\changes stay.
     \\
-    \\`{[session]s}` records the resume command in the transcript, not in the model conversation.
-    \\Drinky can reserve the path of the session file before it saves the file.
+    \\`{[session]s}` asks the terminal to copy the resume command to the clipboard through OSC 52.
+    \\The terminal must support clipboard writes. Drinky copies nothing without a saved session
+    \\file. The command stays out of the transcript and the model conversation.
     \\
     \\The `{[skill]s}` picker omits skills with `user-invocable: false` in the front matter of
     \\`SKILL.md`. `/skill:name` still loads them, and `{[sources]s}` still lists them.
@@ -260,8 +261,8 @@ const program_resume_section = std.fmt.comptimePrint(
     \\- With resume on and the token set, Drinky sends the terminal a report at startup.
     \\  Drinky sends another report when the session file path changes. The report gives the
     \\  command `<executable> {[resume_flag]s} <file>` and the working directory. The executable
-    \\  is the absolute path of the running program. Without a session file, Drinky tells the
-    \\  terminal to forget the command.
+    \\  is the absolute path of the running program. Drinky can report a reserved path before
+    \\  it saves the file. Without a path, Drinky tells the terminal to forget the command.
     \\- A quit with Ctrl+D or Ctrl+C tells the terminal to forget the command. A signal or the loss
     \\  of the terminal keeps the command.
     \\- A resume returns the conversation, the waiting messages, and the last saved draft. Drinky

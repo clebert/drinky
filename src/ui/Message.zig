@@ -4,6 +4,7 @@ const Message = @This();
 
 content: []const u8,
 severity: Severity,
+survives_turn_end: bool = false,
 
 pub const Severity = enum { information, warning, failure };
 

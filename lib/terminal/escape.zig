@@ -41,6 +41,18 @@ pub const screen_clear_below = "\x1b[0J";
 pub const screen_repaint = "\x1b[2J\x1b[H";
 pub const screen_reset = screen_repaint ++ "\x1b[3J";
 
+pub fn copyToClipboard(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    if (writer.end != 0) try writer.flush();
+    errdefer writer.end = 0;
+    try writer.writeAll("\x1b]52;c;");
+    try std.base64.standard.Encoder.encodeWriter(writer, text);
+    try writer.writeAll(string_end);
+    writer.flush() catch |err| {
+        if (writer.end == 0) return err;
+        try writer.flush();
+    };
+}
+
 pub fn cursorMove(writer: *std.Io.Writer, comptime final: u8, count: usize) !void {
     if (count == 0) return;
     try writer.print("\x1b[{d}{c}", .{ count, final });
@@ -49,6 +61,27 @@ pub fn cursorMove(writer: *std.Io.Writer, comptime final: u8, count: usize) !voi
 pub fn eraseCharacters(writer: *std.Io.Writer, count: usize) !void {
     std.debug.assert(count > 0);
     try writer.print("\x1b[{d}X", .{count});
+}
+
+test "a clipboard write sends one OSC 52 sequence even if the first flush fails" {
+    const Sink = struct {
+        writer: std.Io.Writer,
+        attempts: usize = 0,
+
+        fn flush(writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            const self: *@This() = @fieldParentPtr("writer", writer);
+            self.attempts += 1;
+            if (self.attempts == 1) return error.WriteFailed;
+        }
+    };
+    var buffer: [64]u8 = undefined;
+    var sink: Sink = .{ .writer = .{
+        .buffer = &buffer,
+        .vtable = &.{ .drain = std.Io.Writer.failingDrain, .flush = Sink.flush },
+    } };
+    try copyToClipboard(&sink.writer, "hello");
+    try std.testing.expectEqual(2, sink.attempts);
+    try std.testing.expectEqualStrings("\x1b]52;c;aGVsbG8=\x1b\\", sink.writer.buffered());
 }
 
 test "cursor motion emits nothing at zero" {

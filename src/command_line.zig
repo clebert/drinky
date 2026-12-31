@@ -1,5 +1,6 @@
 const std = @import("std");
 const application = @import("application");
+const core = @import("core");
 
 const usage = "Use drinky, drinky --resume path, drinky --draft text, drinky models, " ++
     "or drinky run --model account/model --effort level " ++ mode_flags ++ ".";
@@ -84,6 +85,35 @@ pub const Refusal = union(enum) {
     }
 };
 
+pub fn writeResume(
+    gpa: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    path: []const u8,
+) (error{OutOfMemory} || std.Io.Writer.Error)!void {
+    try writer.writeAll("drinky " ++ resume_flag ++ " ");
+    for (path) |byte| switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '/', '.', '-', '_' => {},
+        else => break,
+    } else return writer.writeAll(path);
+
+    const shown = try application.support.display(gpa, path);
+    defer gpa.free(shown);
+    if (std.mem.eql(u8, path, shown)) {
+        try writer.writeByte('\'');
+        for (path) |byte| switch (byte) {
+            '\'' => try writer.writeAll("'\\''"),
+            else => try writer.writeByte(byte),
+        };
+    } else {
+        try writer.writeAll("$'");
+        for (path) |byte| switch (byte) {
+            '\'', '\\', 0...0x1f, 0x7f...0xff => try writer.print("\\x{x:0>2}", .{byte}),
+            else => try writer.writeByte(byte),
+        };
+    }
+    try writer.writeByte('\'');
+}
+
 pub fn parse(arguments: []const [:0]const u8) Parsed {
     if (arguments.len == 0) return .{ .terminal = .default };
     const name = arguments[0];
@@ -138,6 +168,32 @@ fn parseRun(arguments: []const [:0]const u8) Parsed {
     const effort = std.meta.stringToEnum(application.Effort, level) orelse
         return .{ .refused = .{ .effort_unknown = level } };
     return .{ .run = .{ .model = model, .effort = effort, .mode = mode } };
+}
+
+test "the resume command keeps the path as one shell argument without a trailing newline" {
+    try std.testing.checkAllAllocationFailures(
+        core.testing.no_resize_allocator,
+        checkResumeCommand,
+        .{},
+    );
+}
+
+fn checkResumeCommand(gpa: std.mem.Allocator) !void {
+    const cases = [_]struct { path: []const u8, argument: []const u8 }{
+        .{ .path = "/tmp/my-session.json", .argument = "/tmp/my-session.json" },
+        .{ .path = "/tmp/review  my-session.json", .argument = "'/tmp/review  my-session.json'" },
+        .{ .path = "/tmp/a · b.json", .argument = "'/tmp/a · b.json'" },
+        .{ .path = "/tmp/it's-$(id).json", .argument = "'/tmp/it'\\''s-$(id).json'" },
+        .{ .path = "/tmp/a\nb\\c.json", .argument = "$'/tmp/a\\x0ab\\x5cc.json'" },
+    };
+    for (cases) |case| {
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        writeResume(gpa, &line.writer, case.path) catch return error.OutOfMemory;
+        const expected = try gpa.print("drinky --resume {s}", .{case.argument});
+        defer gpa.free(expected);
+        try std.testing.expectEqualStrings(expected, line.written());
+    }
 }
 
 test "the arguments select a terminal start, the models, or a run" {

@@ -43,6 +43,8 @@ pub const Effort = struct {
     folds: ?[levels.len]?core.Provider.Effort,
 };
 
+pub const SavedSession = union(enum) { none, unsaved, saved: []const u8 };
+
 pub const Turn = struct {
     id: u64,
     prompt: []const u8,

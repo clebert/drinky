@@ -133,7 +133,6 @@ pub const Handle = opaque {
             .retry,
             .cancel,
             .dismiss_offer,
-            .report_session_file,
             => self.persist_pending = true,
         }
         self.persist() catch core.fatal.outOfMemory();
@@ -194,7 +193,19 @@ pub const Handle = opaque {
         return controllerOf(handle).persist_pending;
     }
     pub fn sessionFile(handle: *Handle) ?[]const u8 {
-        return controllerOf(handle).sessionPath();
+        const file = if (controllerOf(handle).session_file) |*file| file else return null;
+        return file.path;
+    }
+    pub fn savedSession(handle: *Handle) std.Io.Dir.StatFileError!query.SavedSession {
+        const self = controllerOf(handle);
+        const file = if (self.session_file) |*file| file else return .none;
+        if (file.failed or !file.has_snapshot) return .unsaved;
+        const stat = std.Io.Dir.cwd().statFile(self.io, file.path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return .unsaved,
+            else => return err,
+        };
+        if (stat.kind != .file or stat.size == 0) return .unsaved;
+        return .{ .saved = file.path };
     }
     pub fn resumeFile(handle: *Handle) ?[]const u8 {
         if (!controllerOf(handle).resume_file) return null;
@@ -270,7 +281,6 @@ pub const Command = union(enum) {
     dismiss_offer,
     dismiss_notice: u64,
     refresh_project,
-    report_session_file,
     snapshot,
     keep_interface: Interface,
     end_session,
@@ -2018,16 +2028,7 @@ fn execute(self: *Controller, value: *const Command) !void {
         .cancel => |id| try self.cancelWork(id),
         .resolve_context => |resolution| try self.resolveContext(resolution),
         .stop_command => |stop| self.stopCommand(stop),
-        .report_session_file => {
-            if (self.refuseBusy()) return;
-            try self.recordEvent(&.{ .session_file = self.sessionPath() });
-        },
     }
-}
-
-fn sessionPath(self: *const Controller) ?[]const u8 {
-    const file = if (self.session_file) |*file| file else return null;
-    return file.path;
 }
 
 fn sendSnapshot(self: *Controller) !void {
@@ -2219,6 +2220,7 @@ fn restoreFrom(
             };
         },
     }
+    file.has_snapshot = true;
     self.session_file = file;
     return null;
 }
@@ -2677,7 +2679,7 @@ test "a linked worktree starts with the saved effort of its main checkout" {
     try std.testing.expectEqual(core.Provider.Effort.high, initial.state.choice.effort);
 }
 
-test "a running turn refuses a session file report and keeps its streamed text in snapshots" {
+test "a session query during a turn preserves the streamed text in snapshots" {
     const prefix = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\"" ++
         ",\"delta\":\"partial\"}\n\n";
     var transport: testing.StreamTransport = .{
@@ -2700,7 +2702,7 @@ test "a running turn refuses a session file report and keeps its streamed text i
     try std.testing.expectEqual(.turn, std.meta.activeTag(streamed.state.work));
     try testing.expectUsers(streamed.records, &.{"Task."});
     try std.testing.expectEqualStrings("partial", streamed.records[1].content.model.items);
-    try expectRefusal(rig.send(&.report_session_file), .busy);
+    try std.testing.expect(try rig.controller.savedSession() == .none);
     transport.released.set(std.testing.io);
     try rig.expectTurn(.stopped);
     const ended = try rig.snapshot();
@@ -6136,6 +6138,7 @@ test "repeated resumes keep the transcript, conversation, choice, and interface 
         .saving = .resumable,
     });
     defer rig.deinit();
+    try std.testing.expect(rig.send(&.{ .set_effort = .low }).accepted());
     _ = rig.send(&.{ .send_message = "Fix the test." });
     try rig.expectTurn(.stopped);
     _ = rig.send(&.{ .keep_interface = .{
@@ -6145,7 +6148,6 @@ test "repeated resumes keep the transcript, conversation, choice, and interface 
     } });
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
-    try std.testing.expect(rig.send(&.report_session_file).accepted());
     const state_path = try rig.tree.path(".drinky/state.json");
     const state_before = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
@@ -6166,13 +6168,13 @@ test "repeated resumes keep the transcript, conversation, choice, and interface 
         try std.testing.expectEqualDeep(before.records, resumed.records);
         try std.testing.expect(resumed.state.notice.? == .resumed);
         try testing.expectUsers(resumed.records, &.{"Fix the test."});
-        const report = testing.eventOf(resumed.records, .session_file).?;
-        try std.testing.expectEqualStrings(path, report.?);
+        try std.testing.expectEqualStrings(path, (try rig.controller.savedSession()).saved);
+        try std.testing.expectEqual(.low, testing.eventOf(resumed.records, .effort_changed).?);
         try std.testing.expectEqualStrings("Next step.", resumed.draft);
         try std.testing.expect(resumed.settings.verbose);
         try std.testing.expect(resumed.settings.raw);
         try std.testing.expectEqual(@as(?u64, 12), resumed.statistics.context_tokens);
-        try std.testing.expectEqual(.high, resumed.state.choice.effort);
+        try std.testing.expectEqual(.low, resumed.state.choice.effort);
     }
 
     _ = rig.send(&.{ .send_message = "Check it." });
@@ -6643,14 +6645,15 @@ test "a new conversation deletes the session file, a draft keeps it, and an end 
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
-    try std.testing.expect(rig.send(&.report_session_file).accepted());
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    try std.testing.expect(try rig.controller.savedSession() == .unsaved);
     _ = rig.send(&.{ .send_message = "Fix the test." });
     try rig.expectTurn(.stopped);
     try std.Io.Dir.cwd().access(io, path, .{});
+    try std.testing.expectEqualStrings(path, (try rig.controller.savedSession()).saved);
 
     _ = rig.send(&.new_conversation);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    try std.testing.expect(try rig.controller.savedSession() == .unsaved);
     _ = rig.send(&.{ .keep_interface = .{
         .draft = "Idea.",
         .verbose = false,
@@ -6928,6 +6931,42 @@ fn refuseLockCreation(
     return std.testing.io.vtable.dirCreateFile(userdata, dir, path, options);
 }
 
+test "a foreign file at a reserved path is not a saved session" {
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{ .config = testing.config_retain });
+    defer rig.deinit();
+    const path = rig.controller.sessionFile().?;
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = "other" });
+    try std.testing.expect(try rig.controller.savedSession() == .unsaved);
+}
+
+test "a failed save with an older snapshot keeps the path unavailable until the next save" {
+    const io = std.testing.io;
+    var vtable = io.vtable.*;
+    var rig: testing.Rig = undefined;
+    try rig.init(&.{
+        .config = testing.config_retain,
+        .io = .{ .userdata = io.userdata, .vtable = &vtable },
+    });
+    defer rig.deinit();
+    const path = try std.testing.allocator.dupe(u8, rig.controller.sessionFile().?);
+    defer std.testing.allocator.free(path);
+    for ([_][]const u8{ "First.", "Second.", "Third." }, 0..) |draft, index| {
+        if (index == 1) vtable.dirRename = testing.refuseRename;
+        try std.testing.expect(rig.send(&.{ .keep_interface = .{
+            .draft = draft,
+            .verbose = false,
+            .raw = false,
+        } }).accepted());
+        vtable.dirRename = io.vtable.dirRename;
+        try std.Io.Dir.cwd().access(io, path, .{});
+        const saved = try rig.controller.savedSession();
+        if (index == 1) {
+            try std.testing.expect(saved == .unsaved);
+        } else try std.testing.expectEqualStrings(path, saved.saved);
+    }
+}
+
 test "a failed save warns once until a save succeeds again" {
     const gpa = std.testing.allocator;
     var rig: testing.Rig = undefined;
@@ -6949,6 +6988,8 @@ test "a failed save warns once until a save succeeds again" {
             .verbose = false,
             .raw = false,
         } });
+        const saved = try rig.controller.savedSession();
+        try std.testing.expectEqual(draft.directory, saved == .saved);
     }
     const snapshot = try rig.snapshot();
     defer snapshot.deinit(gpa);
