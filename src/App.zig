@@ -433,8 +433,7 @@ fn clearResume(self: *App) std.Io.Writer.Error!void {
 }
 
 fn keepInterface(self: *App, timing: KeepTiming) !void {
-    if (self.controller.sessionFile() == null) return;
-    if (self.work == .sign_in) {
+    if (self.controller.sessionFile() == null or self.work == .sign_in) {
         self.draft_due = null;
         return;
     }
@@ -5648,6 +5647,28 @@ test "a typed draft is due one second after the last key press" {
     try std.testing.expectEqualDeep(first, nextDraftDue(first, 1, 600));
     const later = nextDraftDue(first, 2, 700);
     try std.testing.expectEqual(@as(i64, 700 + draft_delay_ms), later.deadline_ms);
+}
+
+test "/new cancels the draft deadline when it drops the session file" {
+    var rig: Rig = undefined;
+    try rig.init(&.{
+        .start = false,
+        .keys = &.{.{ "openai", "key" }},
+        .config = application.testing.config_retain,
+    });
+    defer rig.deinit();
+    const app = &rig.app;
+    try app.keepInterface(.at_once);
+    try rig.writeConfig(&.{ .config = "{\"session\":{\"retain\":false}}" });
+
+    _ = try app.applyBatch(&.{try app.keyEvent("/new")});
+    try app.keepInterface(.{ .after_typing = app.nowMs() });
+    try std.testing.expect(app.draft_due != null);
+
+    _ = try app.applyBatch(&.{try app.keyEvent("\r")});
+    try app.keepInterface(.{ .after_typing = app.nowMs() });
+    try std.testing.expect(app.controller.sessionFile() == null);
+    try std.testing.expect(app.draft_due == null);
 }
 
 test "a refused quit reports a newly available resume path before the next input" {
