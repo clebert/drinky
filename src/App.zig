@@ -3848,12 +3848,11 @@ fn urlParameter(url: []const u8, comptime name: []const u8) ![]const u8 {
 }
 
 test "a sign-in shows its URL, and a pasted callback line reaches its listener" {
-    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
 
-    try rig.startLoginOf(anthropic_plan);
+    try rig.startLoginOf(accounts.testing.anthropic_claude);
     try rig.waitFor(&.{.{ .rows = &.{
         "ℹ Open this URL to authorize the sign-in to anthropic-claude:",
         "https://claude.ai/oauth/authorize?",
@@ -3927,7 +3926,6 @@ test "ChatGPT keeps a stray paste in the editor and accepts a matching denial" {
 }
 
 test "an unsaved OAuth login reports a failure and opens no model step" {
-    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{
         .replies = &.{.{
@@ -3939,7 +3937,7 @@ test "an unsaved OAuth login reports a failure and opens no model step" {
     var blocked = try rig.tmp.dir.createDirPathOpen(std.testing.io, ".drinky/auth.json", .{});
     blocked.close(std.testing.io);
 
-    try rig.startLoginOf(anthropic_plan);
+    try rig.startLoginOf(accounts.testing.anthropic_claude);
     const url = try rig.authorizationUrl();
     defer std.testing.allocator.free(url);
     const line = try std.testing.allocator.print(
@@ -3957,13 +3955,12 @@ test "an unsaved OAuth login reports a failure and opens no model step" {
 }
 
 test "a paste after the listener closed clears the editor with a notice" {
-    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
     rig.loopback.refuses = true;
 
-    try rig.startLoginOf(anthropic_plan);
+    try rig.startLoginOf(accounts.testing.anthropic_claude);
     try rig.keys("http://localhost:53692/callback?code=abc&state=any\r");
     try rig.waitFor(&.{
         .{ .status = "Drinky already received the response for the sign-in to anthropic-claude." },
@@ -3973,13 +3970,12 @@ test "a paste after the listener closed clears the editor with a notice" {
 }
 
 test "an edit after a pasted callback keeps the draft when the callback arrives" {
-    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
     rig.loopback.refuses = true;
 
-    try rig.startLoginOf(anthropic_plan);
+    try rig.startLoginOf(accounts.testing.anthropic_claude);
     const callback = "http://localhost:53692/callback?code=abc&state=any";
     try rig.keys(callback ++ "\rx");
     try rig.waitFor(&.{
@@ -4172,12 +4168,11 @@ test "Ctrl+C warns before it clears messages that a cancel or the turn end just 
 }
 
 test "Esc and Ctrl+D cancel a sign-in and keep the draft" {
-    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     for ([_][]const u8{ "\x1b", "\x04" }) |exit_key| {
         var rig: Rig = undefined;
         try rig.init(&.{});
         defer rig.deinit();
-        try rig.startLoginOf(anthropic_plan);
+        try rig.startLoginOf(accounts.testing.anthropic_claude);
         try rig.keys("draft");
         try rig.keys(exit_key);
         try rig.waitFor(&.{
@@ -4189,11 +4184,10 @@ test "Esc and Ctrl+D cancel a sign-in and keep the draft" {
 }
 
 test "Ctrl+C in a sign-in clears the draft first and cancels at an empty editor" {
-    const anthropic_plan = accounts.Account.index("anthropic-claude").?;
     var rig: Rig = undefined;
     try rig.init(&.{});
     defer rig.deinit();
-    try rig.startLoginOf(anthropic_plan);
+    try rig.startLoginOf(accounts.testing.anthropic_claude);
     try rig.keys("draft");
     try rig.waitFor(&.{.{ .editor = "draft" }});
     try rig.keys("\x03");
