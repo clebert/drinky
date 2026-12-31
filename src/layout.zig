@@ -137,6 +137,14 @@ const Slot = struct {
     id: usize,
     leading_blank: bool,
 
+    fn gapRows(self: *const Slot) usize {
+        return @intFromBool(self.leading_blank);
+    }
+
+    fn measure(self: *const Slot, size: terminal.View.Size) usize {
+        return self.gapRows() + self.component.measure(size);
+    }
+
     fn render(
         self: *const Slot,
         gpa: std.mem.Allocator,
@@ -147,18 +155,16 @@ const Slot = struct {
             rows_max: usize = std.math.maxInt(usize),
         },
     ) !void {
-        if (self.leading_blank and clip.skip == 0) {
-            sink.begin();
-            sink.end(.{ .id = self.id, .line = 0 });
-        }
-        try self.component.render(gpa, &.{
+        const placement: ui.paint.Placement = .{
             .sink = sink,
             .id = self.id,
             .columns = sink.columns,
-            .base = @intFromBool(self.leading_blank),
+            .base = self.gapRows(),
             .skip = clip.skip,
             .rows_max = clip.rows_max,
-        }, clip.viewport_rows);
+        };
+        if (self.leading_blank and placement.begin(0)) placement.end(0);
+        try self.component.render(gpa, &placement, clip.viewport_rows);
     }
 };
 
@@ -214,8 +220,8 @@ pub fn projectConversation(
     while (start > 0 and (scene.repaint or rows < capacity)) {
         start -= 1;
         const slot = slotAt(scene, .{ .index = start, .columns = size.columns });
-        first_gap = @intFromBool(slot.leading_blank);
-        rows += first_gap + slot.component.measure(size);
+        first_gap = slot.gapRows();
+        rows += slot.measure(size);
     }
     var skip = if (!scene.repaint and rows > capacity) rows - capacity else 0;
     var repaint = scene.repaint;
@@ -229,7 +235,7 @@ pub fn projectConversation(
         if (repaint) {
             for (0..start) |index| {
                 const slot = slotAt(scene, .{ .index = index, .columns = size.columns });
-                rows += @intFromBool(slot.leading_blank) + slot.component.measure(size);
+                rows += slot.measure(size);
             }
             start = 0;
             skip = 0;
@@ -276,10 +282,7 @@ fn projectPrefix(
     const omitted = try view.beginPrefix(first.index) orelse return;
     for (first.index..end) |index| {
         const slot = slotAt(scene, .{ .index = index, .columns = size.columns });
-        const stop = if (index == clip.start)
-            clip.skip
-        else
-            @intFromBool(slot.leading_blank) + slot.component.measure(size);
+        const stop = if (index == clip.start) clip.skip else slot.measure(size);
         const skip = if (index == first.index and first.same_block) omitted else 0;
         if (skip > stop) {
             view.resetScreen();
