@@ -7290,6 +7290,10 @@ test "a canceled ChatGPT revocation keeps the draft, conversation and a later re
     try std.testing.expectEqual(2, rig.transport.requests.items.len);
 }
 
+const chatgpt_grant_format =
+    "{{\"id_token\":\"{[id_token]s}\",\"access_token\":\"{[access_token]s}\"," ++
+    "\"refresh_token\":\"refresh\",\"scope\":\"{[scope]s}\",\"expires_in\":3600}}";
+
 test "ChatGPT signs in, lists public models, completes a tool turn and revokes the grant" {
     const gpa = std.testing.allocator;
     const account = accounts.testing.openai_chatgpt;
@@ -7313,11 +7317,11 @@ test "ChatGPT signs in, lists public models, completes a tool turn and revokes t
     try std.testing.expect(!std.mem.eql(u8, nonce, try testing.parameter(url, "state")));
     const token = try accounts.testing.ChatGpt.issue(gpa, nonce);
     defer gpa.free(token);
-    const grant = try gpa.print(
-        "{{\"id_token\":\"{s}\",\"access_token\":\"access\",\"refresh_token\":\"refresh\"," ++
-            "\"scope\":\"openid chatgpt.tokens.use.direct\",\"expires_in\":3600}}",
-        .{token},
-    );
+    const grant = try gpa.print(chatgpt_grant_format, .{
+        .id_token = token,
+        .access_token = "access",
+        .scope = "openid chatgpt.tokens.use.direct",
+    });
     defer gpa.free(grant);
     const call = "\"id\":\"fc1\",\"type\":\"function_call\",\"call_id\":\"run1\"," ++
         "\"namespace\":\"drinky\",\"name\":\"describe_drinky\"";
@@ -7534,11 +7538,11 @@ test "invalid_grant replaces the ChatGPT authorization in one sign-in with a fre
     try expectPrivateRegistration(&rig);
     const token = try accounts.testing.ChatGpt.issue(gpa, try testing.parameter(url, "nonce"));
     defer gpa.free(token);
-    const grant = try gpa.print(
-        "{{\"id_token\":\"{s}\",\"access_token\":\"new\",\"refresh_token\":\"refresh\"," ++
-            "\"scope\":\"chatgpt.tokens.use.direct\",\"expires_in\":3600}}",
-        .{token},
-    );
+    const grant = try gpa.print(chatgpt_grant_format, .{
+        .id_token = token,
+        .access_token = "new",
+        .scope = "chatgpt.tokens.use.direct",
+    });
     defer gpa.free(grant);
     rig.transport.replies = &.{
         invalid_grant, .{ .body = grant }, .{ .body = accounts.testing.ChatGpt.keys },
@@ -7642,11 +7646,11 @@ test "a late ChatGPT registration cannot overwrite a concurrent sign-in" {
     defer gpa.free(url);
     const token = try accounts.testing.ChatGpt.issue(gpa, try testing.parameter(url, "nonce"));
     defer gpa.free(token);
-    const grant = try gpa.print(
-        "{{\"id_token\":\"{s}\",\"access_token\":\"late\",\"refresh_token\":\"refresh\"," ++
-            "\"scope\":\"chatgpt.tokens.use.direct\",\"expires_in\":3600}}",
-        .{token},
-    );
+    const grant = try gpa.print(chatgpt_grant_format, .{
+        .id_token = token,
+        .access_token = "late",
+        .scope = "chatgpt.tokens.use.direct",
+    });
     defer gpa.free(grant);
     rig.transport.replies = &.{ .{ .body = grant }, .{ .body = accounts.testing.ChatGpt.keys } };
     const path = try rig.tree.path(".drinky/auth.json");
