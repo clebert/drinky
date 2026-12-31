@@ -719,11 +719,10 @@ test "markdown renders exactly the rows it counts" {
         "\n\n",
     }) |text| {
         for ([_]usize{ 72, 40, 16, 10, 9, 3, 2, 1 }) |columns| {
+            const expected = rows(text, columns);
             for ([_]?role.Name{ null, .muted }) |tint| {
-                try std.testing.expectEqual(
-                    rows(text, columns),
-                    try composedRowCount(gpa, text, columns, tint),
-                );
+                const actual = try composedRowCount(gpa, text, columns, tint);
+                try std.testing.expectEqual(expected, actual);
             }
         }
     }
