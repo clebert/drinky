@@ -227,38 +227,20 @@ test "parseTokens carries over refresh token and account id on a partial refresh
 }
 
 test "parseTokens fails cleanly when the account id cannot be found" {
-    const gpa = std.testing.allocator;
-    const access = try testing.fakeJwt(gpa, "{\"exp\":2000000000}");
-    defer gpa.free(access);
-    const body = try gpa.print(
-        "{{\"access_token\":\"{s}\",\"refresh_token\":\"rt\"}}",
-        .{access},
-    );
-    defer gpa.free(body);
-    try std.testing.expectError(
-        error.MissingAccountId,
-        parseTokens(gpa, &.{ .body = body, .now_ms = test_now_ms }),
-    );
+    try expectTokenError(error.MissingAccountId, "{\"exp\":2000000000}");
 }
 
 test "parseTokens rejects a token whose JWT has no expiry" {
-    const gpa = std.testing.allocator;
-    const access = try testing.fakeJwt(gpa, "{\"sub\":\"x\"}");
-    defer gpa.free(access);
-    const body = try gpa.print(
-        "{{\"access_token\":\"{s}\",\"refresh_token\":\"rt\"}}",
-        .{access},
-    );
-    defer gpa.free(body);
-    try std.testing.expectError(
-        error.MissingExpiry,
-        parseTokens(gpa, &.{ .body = body, .now_ms = test_now_ms }),
-    );
+    try expectTokenError(error.MissingExpiry, "{\"sub\":\"x\"}");
 }
 
 test "parseTokens skips a crafted expiry that overflows" {
+    try expectTokenError(error.MissingExpiry, "{\"exp\":9223372036854775807}");
+}
+
+fn expectTokenError(expected: wire.Error, claims: []const u8) !void {
     const gpa = std.testing.allocator;
-    const access = try testing.fakeJwt(gpa, "{\"exp\":9223372036854775807}");
+    const access = try testing.fakeJwt(gpa, claims);
     defer gpa.free(access);
     const body = try gpa.print(
         "{{\"access_token\":\"{s}\",\"refresh_token\":\"rt\"}}",
@@ -266,7 +248,7 @@ test "parseTokens skips a crafted expiry that overflows" {
     );
     defer gpa.free(body);
     try std.testing.expectError(
-        error.MissingExpiry,
+        expected,
         parseTokens(gpa, &.{ .body = body, .now_ms = test_now_ms }),
     );
 }
