@@ -3754,7 +3754,6 @@ test "a subagent keeps its task and clock when its own Bash command becomes stop
 }
 
 test "the context gauge of a single task row takes the words and roles of the status gauge" {
-    const gpa = std.testing.allocator;
     const cases = [_]struct { tokens: u64, shown: []const u8, role: []const u8 }{
         .{ .tokens = 500_000, .shown = "50%", .role = "" },
         .{ .tokens = 951_999, .shown = "95%", .role = "" },
@@ -3762,7 +3761,7 @@ test "the context gauge of a single task row takes the words and roles of the st
         .{ .tokens = 983_999, .shown = "98%", .role = "\x1b[33m" },
         .{ .tokens = 984_000, .shown = "98%", .role = "\x1b[31m" },
     };
-    for (cases) |case| {
+    inline for (cases) |case| {
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
@@ -3783,33 +3782,26 @@ test "the context gauge of a single task row takes the words and roles of the st
             .reports = 1,
         } } } });
         const plain = try rig.paintPlain(120);
-        defer gpa.free(plain);
+        defer std.testing.allocator.free(plain);
         try expectSummary(
             plain,
             "Work: subagent thinks · Total: 0s · Tools: 0 · Subagents: 1",
         );
-        const row = try gpa.print(
-            "Task: Review the tests · Time: 0s · Context: {s} · " ++
-                "Model: openai/gpt-5.6-sol · Effort: high",
-            .{case.shown},
+        const context = "Context: " ++ case.shown;
+        try expectSummary(
+            plain,
+            "Task: Review the tests · Time: 0s · " ++ context ++
+                " · Model: openai/gpt-5.6-sol · Effort: high",
         );
-        defer gpa.free(row);
-        try expectSummary(plain, row);
-        const status = try gpa.print("Context: {s} (", .{case.shown});
-        defer gpa.free(status);
-        try testing.expectContains(plain, status);
+        try testing.expectContains(plain, context ++ " (");
         if (case.role.len == 0) {
-            const muted = try gpa.print(" · Context: {s}", .{case.shown});
-            defer gpa.free(muted);
-            try testing.expectContains(rig.out.written(), muted);
-            continue;
+            try testing.expectContains(rig.out.written(), " · " ++ context);
+        } else {
+            const task = "Context: " ++ case.role ++ "\x1b[2m" ++ case.shown;
+            const status = "Context: \x1b[0m" ++ case.role ++ case.shown;
+            try testing.expectContains(rig.out.written(), task);
+            try testing.expectContains(rig.out.written(), status);
         }
-        const accented = try gpa.print("Context: {s}\x1b[2m{s}", .{ case.role, case.shown });
-        defer gpa.free(accented);
-        try testing.expectContains(rig.out.written(), accented);
-        const status_accented = try gpa.print("Context: \x1b[0m{s}{s}", .{ case.role, case.shown });
-        defer gpa.free(status_accented);
-        try testing.expectContains(rig.out.written(), status_accented);
     }
 }
 
