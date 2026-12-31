@@ -5074,6 +5074,7 @@ test "Herdr hears working during a turn, blocked at a retry offer, and idle afte
         .herdr = herdr.endpoint(),
     });
     defer rig.deinit();
+    defer hold.released.set(std.testing.io);
 
     try expectHerdrState(&herdr, "idle");
     try rig.keys("hello\r");
