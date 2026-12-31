@@ -2827,8 +2827,7 @@ test "a key reload adopts the key of another instance, and a stored key prefers 
     defer rig.deinit();
     const account = testing.deepseek;
     try rig.seed(account, &.{"deepseek-v4-pro"});
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
+    const home = try testing.tmpHome(&rig.home_buffer, &rig.tmp.?);
 
     try std.testing.expect(!try rig.registry.reloadKey(&.{ .account = account }));
     try testing.saveKeys(gpa, io, home, &.{.{ "deepseek", "sk-new" }});
@@ -2886,6 +2885,7 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
         });
         defer rig.deinit();
         defer hold.released.set(io);
+        const home = try testing.tmpHome(&rig.home_buffer, &rig.tmp.?);
         try rig.seed(testing.openai, &.{"kept"});
         if (server) {
             try rig.registry.catalog.setServer(
@@ -2900,8 +2900,6 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
         try rig.registry.send(&.{ .fetch = target });
         try hold.reached.wait(io);
 
-        var home_buffer: [128]u8 = undefined;
-        const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
         var other: testing.Rig = undefined;
         try other.init(gpa, clock.io(), &.{
             .home = home,
@@ -2963,13 +2961,10 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
 test "a reload takes new sign-ins and model lists, keeps a held key, and resets a load error" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
     var rig: testing.Rig = undefined;
-    try rig.init(gpa, io, &.{ .home = home, .keys = &.{.{ "openai", "sk-mine" }} });
+    try rig.init(gpa, io, &.{ .keys = &.{.{ "openai", "sk-mine" }} });
     defer rig.deinit();
+    const home = try testing.tmpHome(&rig.home_buffer, &rig.tmp.?);
 
     var other: testing.Rig = undefined;
     try other.init(gpa, io, &.{ .home = home, .keys = &.{
@@ -2979,7 +2974,7 @@ test "a reload takes new sign-ins and model lists, keeps a held key, and resets 
     defer other.deinit();
     try other.seed(testing.deepseek, &.{"deepseek-v4-pro"});
     var path_buffer: [160]u8 = undefined;
-    const store_path = try testing.tmpPath(&path_buffer, &tmp, ".drinky/auth.json");
+    const store_path = try testing.tmpPath(&path_buffer, &rig.tmp.?, ".drinky/auth.json");
     try json_store.save(gpa, io, &.{ .path = store_path, .key = "xai-grok" }, .{
         .access = "a",
         .refresh = "r",
