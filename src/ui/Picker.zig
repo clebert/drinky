@@ -710,12 +710,8 @@ test "a clipped name or extra keeps its style through the ellipsis before a rese
 
 test "a tall option list scrolls the window to keep the selection in view" {
     const gpa = std.testing.allocator;
-    var storage: [20][8]u8 = undefined;
-    var labels: [20][]const u8 = undefined;
-    for (&labels, 0..) |*label, index| {
-        label.* = std.mem.print(&storage[index], "row{d:0>2}", .{index}) catch unreachable;
-    }
-    var picker = try testPicker(gpa, &labels, &.{ .current = 0 });
+    const options = testing.numberedPickerOptions(20);
+    var picker = try Picker.init(gpa, "Pick", &options, &.{ .current = 0 });
     defer picker.deinit();
     const size: terminal.View.Size = .{ .columns = 80, .rows = 20 };
 
@@ -797,12 +793,8 @@ test "a wheel turn rotates the options under a fixed selection row, and arrows k
     defer gpa.free(moved);
     try testing.expectShows(moved, &.{comptime role.sequence(.selection) ++ " > beta"});
 
-    var storage: [20][8]u8 = undefined;
-    var labels: [20][]const u8 = undefined;
-    for (&labels, 0..) |*label, index| {
-        label.* = std.mem.print(&storage[index], "row{d:0>2}", .{index}) catch unreachable;
-    }
-    var tall = try testPicker(gpa, &labels, &.{});
+    const options = testing.numberedPickerOptions(20);
+    var tall = try Picker.init(gpa, "Pick", &options, &.{});
     defer tall.deinit();
     const short: terminal.View.Size = .{ .columns = 80, .rows = 20 };
     for (0..8) |_| {

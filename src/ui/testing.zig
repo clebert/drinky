@@ -3,6 +3,7 @@ const std = @import("std");
 const terminal = @import("terminal");
 
 const paint = @import("paint.zig");
+const Picker = @import("Picker.zig");
 
 pub const Rig = struct {
     gpa: std.mem.Allocator,
@@ -74,6 +75,13 @@ pub fn numberedLines(gpa: std.mem.Allocator, count: usize) !std.ArrayList(u8) {
         try text.print(gpa, "L{d}", .{index});
     }
     return text;
+}
+
+pub fn numberedPickerOptions(comptime count: usize) [count]Picker.Option {
+    var options: [count]Picker.Option = undefined;
+    inline for (&options, 0..) |*option, index|
+        option.* = .{ .name = std.fmt.comptimePrint("row{d:0>2}", .{index}) };
+    return options;
 }
 
 pub fn expectShows(painted: []const u8, texts: []const []const u8) !void {

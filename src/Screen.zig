@@ -3875,16 +3875,9 @@ test "a picker displays public options and waits with animation" {
     try std.testing.expect(rig.screen.widget == .prompt);
 }
 
-fn numberedPickerOptions(comptime count: usize) [count]ui.Picker.Option {
-    var options: [count]ui.Picker.Option = undefined;
-    inline for (&options, 0..) |*option, index|
-        option.* = .{ .name = std.fmt.comptimePrint("row{d:0>2}", .{index}) };
-    return options;
-}
-
 test "a short terminal keeps the picker selection visible after a resize or a move" {
     const gpa = std.testing.allocator;
-    const options = numberedPickerOptions(8);
+    const options = ui.testing.numberedPickerOptions(8);
 
     for ([_]usize{ 40, 8, 80 }) |columns| {
         var rig: Rig = undefined;
@@ -4002,7 +3995,7 @@ test "only a painted information notice without a confirmation expires" {
 
 test "picker option counts use the full height and reserve only visible borders" {
     const gpa = std.testing.allocator;
-    const options = numberedPickerOptions(16);
+    const options = ui.testing.numberedPickerOptions(16);
     const cases = [_]struct { rows: usize, options: usize }{
         .{ .rows = 20, .options = 6 },
         .{ .rows = 24, .options = 7 },
@@ -4079,7 +4072,7 @@ test "a saved picker position restores the scroll row and rotation when the pick
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
-    const options = numberedPickerOptions(40);
+    const options = ui.testing.numberedPickerOptions(40);
     try rig.screen.openPicker(&.{ .title = "Parent", .options = &options });
     for (0..30) |_| try rig.screen.activePicker().?.moveDown();
     try rig.paintFrame(size);
@@ -4214,7 +4207,7 @@ test "a display change adopts the window pages" {
 }
 
 test "a snapshot keeps a local picker with its position and its wait" {
-    const options = numberedPickerOptions(20);
+    const options = ui.testing.numberedPickerOptions(20);
     for ([_]usize{ 24, 80 }) |columns| {
         var rig: Rig = undefined;
         rig.init();
