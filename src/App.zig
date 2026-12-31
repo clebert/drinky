@@ -4742,11 +4742,7 @@ test "help keeps its command position across nested steps and fetch cancellation
         });
         try std.testing.expect(stall.canceled);
     }
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{ .{ .text = help_caption }, .{ .text = " > /model" } });
-    try rig.keys("\r");
-    try rig.waitFor(&.{.{ .text = "Model: openai · ↑/↓" }});
-    for ([_][]const u8{ "\x03", "\x04" }) |exit| {
+    for ([_][]const u8{ "\x1b", "\x03", "\x04" }) |exit| {
         try rig.keys(exit);
         try rig.waitFor(&.{ .{ .text = help_caption }, .{ .text = " > /model" } });
         try rig.keys("\r");
