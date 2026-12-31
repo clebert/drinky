@@ -1793,8 +1793,7 @@ fn expectLateCodexList(change: enum { sign_in, rotation }) !void {
     defer other.deinit();
     try other.registry.start();
     if (change == .sign_in) {
-        try other.registry.send(&.{ .login = account });
-        try pasteRedirect(&other, account);
+        try startSignInAndPasteRedirect(&other, account);
         try other.recorder.expect("paste_replayed");
         try other.recorder.expect("login_ended:openai-codex:saved");
     }
@@ -1878,8 +1877,7 @@ fn expectLateList(
                 } });
                 try rig.recorder.expect("key_checked:" ++ id ++ ":memory_only:0");
             } else {
-                try rig.registry.send(&.{ .login = account });
-                try pasteRedirect(&rig, account);
+                try startSignInAndPasteRedirect(&rig, account);
                 try rig.recorder.expect("paste_replayed");
                 try rig.recorder.expect("login_ended:" ++ id ++ ":memory_only");
             }
@@ -3446,7 +3444,8 @@ test "a worker startup failure ends the operation" {
 
 const token_body = "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600}";
 
-fn callbackUrl(rig: *testing.Rig, comptime account: usize) ![]u8 {
+fn startSignInAndReadUrl(rig: *testing.Rig, comptime account: usize) ![]u8 {
+    try rig.registry.send(&.{ .login = account });
     const id = Account.table[account].id;
     const shown = try rig.recorder.next();
     errdefer rig.gpa.free(shown);
@@ -3461,8 +3460,8 @@ fn parameter(url: []const u8, comptime name: []const u8) []const u8 {
     return url[offset .. std.mem.findScalarPos(u8, url, offset, '&') orelse url.len];
 }
 
-fn pasteRedirect(rig: *testing.Rig, comptime account: usize) !void {
-    const url = try callbackUrl(rig, account);
+fn startSignInAndPasteRedirect(rig: *testing.Rig, comptime account: usize) !void {
+    const url = try startSignInAndReadUrl(rig, account);
     defer rig.gpa.free(url);
     var line_buffer: [256]u8 = undefined;
     const line = try std.mem.print(
@@ -3481,8 +3480,7 @@ test "a callback sign-in completes through a pasted redirect and saves the token
     defer rig.deinit();
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .login = testing.anthropic_claude });
-    try pasteRedirect(&rig, testing.anthropic_claude);
+    try startSignInAndPasteRedirect(&rig, testing.anthropic_claude);
     try rig.recorder.expect("paste_replayed");
     try rig.recorder.expect("login_ended:anthropic-claude:saved");
     try std.testing.expect(rig.registry.isAuthenticated(testing.anthropic_claude));
@@ -3497,8 +3495,7 @@ test "a pasted ChatGPT callback accepts escaped field names and values" {
     try rig.init(std.testing.allocator, std.testing.io, &.{ .replies = &.{.{ .body = "{}" }} });
     defer rig.deinit();
     try rig.registry.start();
-    try rig.registry.send(&.{ .login = testing.openai_chatgpt });
-    const url = try callbackUrl(&rig, testing.openai_chatgpt);
+    const url = try startSignInAndReadUrl(&rig, testing.openai_chatgpt);
     defer rig.gpa.free(url);
     try pasteChatGpt(&rig, url);
     try rig.recorder.expect("login_ended:openai-chatgpt:failed:AuthorizationDenied");
@@ -3524,8 +3521,7 @@ test "a paste that the listener refuses keeps the sign-in waiting until a cancel
     rig.loopback.refuses = true;
     try rig.registry.start();
 
-    try rig.registry.send(&.{ .login = testing.anthropic_claude });
-    try pasteRedirect(&rig, testing.anthropic_claude);
+    try startSignInAndPasteRedirect(&rig, testing.anthropic_claude);
     try rig.recorder.expect("paste_refused:replay_failed:ConnectionRefused");
     try rig.registry.send(&.cancel);
     try rig.recorder.expect("login_ended:anthropic-claude:failed:Canceled");
@@ -3926,8 +3922,7 @@ fn expectConcurrentLogout(comptime action: enum { revoke, cancel, sign_in }) !vo
 }
 
 fn signInAgain(rig: *testing.Rig) !void {
-    try rig.registry.send(&.{ .login = testing.openai_chatgpt });
-    const url = try callbackUrl(rig, testing.openai_chatgpt);
+    const url = try startSignInAndReadUrl(rig, testing.openai_chatgpt);
     defer rig.gpa.free(url);
     const token = try testing.ChatGpt.issue(rig.gpa, parameter(url, "nonce"));
     defer rig.gpa.free(token);
