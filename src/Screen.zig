@@ -878,15 +878,18 @@ const Rig = struct {
         return self.blocks()[index].content.event.text;
     }
 
-    fn paintInto(self: *Rig, emulator: *terminal.testing.Emulator, size: terminal.View.Size) !void {
+    fn paintFrame(self: *Rig, size: terminal.View.Size) !void {
         self.out.clearRetainingCapacity();
         try self.screen.paint(size, self.time, &no_caption);
+    }
+
+    fn paintInto(self: *Rig, emulator: *terminal.testing.Emulator, size: terminal.View.Size) !void {
+        try self.paintFrame(size);
         try emulator.feed(self.out.written());
     }
 
     fn paintPlain(self: *Rig, columns: usize) ![]u8 {
-        self.out.clearRetainingCapacity();
-        try self.screen.paint(.{ .columns = columns, .rows = 24 }, self.time, &no_caption);
+        try self.paintFrame(.{ .columns = columns, .rows = 24 });
         return terminal.testing.plainText(std.testing.allocator, self.out.written());
     }
 };
@@ -1356,8 +1359,7 @@ test "a verbose work end above the window keeps the scrollback" {
     var reasoning = try ui.testing.numberedLines(gpa, 40);
     defer reasoning.deinit(gpa);
     try rig.apply(&.{ .reasoning = reasoning.items });
-    const before = try rig.paintPlain(80);
-    defer gpa.free(before);
+    try rig.paintFrame(.{ .columns = 80, .rows = 24 });
     try rig.apply(&.text_started);
     try rig.apply(&.{ .text = "answer" });
     const after = try rig.paintPlain(80);
@@ -1561,8 +1563,7 @@ test "a verbosity toggle repaints the complete transcript beyond the window limi
         try std.testing.expectEqual(@as(usize, 60), std.mem.count(u8, repainted, "message-"));
         try testing.expectContains(repainted, "message-0");
         try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[3J") != null);
-        const unchanged = try rig.paintPlain(80);
-        defer gpa.free(unchanged);
+        try rig.paintFrame(.{ .columns = 80, .rows = 24 });
         try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[3J") == null);
     }
     try std.testing.expectEqual(@as(usize, 1), rig.screen.window_pages);
