@@ -565,7 +565,7 @@ pub fn firstAuthenticated(self: *Registry) ?usize {
 pub fn signedIn(self: *Registry, target: *const Target) bool {
     return switch (self.slots[target.account]) {
         .servers => {
-            const key = self.keyOf(target.account, serverText(target)) orelse return false;
+            const key = self.keyOf(target) orelse return false;
             return key.signedIn();
         },
         .key, .login => self.isAuthenticated(target.account),
@@ -583,8 +583,9 @@ fn serverEntry(self: *const Registry, index: usize, name: []const u8) ?*Servers.
     };
 }
 
-fn keyOf(self: *Registry, index: usize, server: ?[]const u8) ?*Key {
-    return switch (self.slots[index]) {
+fn keyOf(self: *Registry, target: *const Target) ?*Key {
+    const server = serverText(target);
+    return switch (self.slots[target.account]) {
         .key => |*key| key,
         .servers => (self.servers.find(server orelse return null) orelse return null).key(),
         .login => null,
@@ -595,7 +596,7 @@ fn credential(self: *Registry, target: *const Target) ?providers.Credential {
     if (!self.signedIn(target)) return null;
     return switch (self.slots[target.account]) {
         .key => |*key| key.credential(),
-        .servers => self.keyOf(target.account, serverText(target)).?.credential(),
+        .servers => self.keyOf(target).?.credential(),
         .login => |*login| switch (login.*) {
             inline else => |*store| store.credential(),
         },
@@ -708,7 +709,7 @@ pub fn startLogout(self: *Registry, target: *const Target) oauth.store.Error!?Lo
 }
 
 pub fn holdsKey(self: *Registry, target: *const Target, value: []const u8) bool {
-    const key = self.keyOf(target.account, serverText(target)) orelse return false;
+    const key = self.keyOf(target) orelse return false;
     return key.holds(value);
 }
 
@@ -717,7 +718,7 @@ pub fn storedKey(
     target: *const Target,
     gpa: std.mem.Allocator,
 ) error{OutOfMemory}!?[]u8 {
-    const key = self.keyOf(target.account, serverText(target)) orelse return null;
+    const key = self.keyOf(target) orelse return null;
     return key.stored(gpa);
 }
 
@@ -906,7 +907,7 @@ fn startCheck(self: *Registry, check: Command.KeyCheck) void {
         self.gpa.free(check.key);
         return self.refuse(&target, .check, .busy);
     }
-    const key = self.keyOf(check.account, serverText(&target)) orelse {
+    const key = self.keyOf(&target) orelse {
         self.gpa.free(check.key);
         return self.refuse(&target, .check, .no_key);
     };
@@ -1242,7 +1243,7 @@ fn lockForModels(
     auth: *?json_store.Transaction,
 ) (oauth.store.TokenError || error{CredentialChanged})!void {
     const locked = switch (self.slots[target.account]) {
-        .key, .servers => self.keyOf(target.account, serverText(target)).?.lockForModels(attempted),
+        .key, .servers => self.keyOf(target).?.lockForModels(attempted),
         .login => |*login| switch (login.*) {
             inline else => |*store| store.lockForModels(attempted),
         },
@@ -1354,7 +1355,7 @@ fn fetchToken(
 ) oauth.store.TokenError!?providers.Credential.Token {
     switch (self.slots[target.account]) {
         .key, .servers => {
-            const key = self.keyOf(target.account, serverText(target)) orelse return null;
+            const key = self.keyOf(target) orelse return null;
             return .{ .value = try key.copy(secrets.allocator()) orelse return null };
         },
         .login => |*login| switch (login.*) {
