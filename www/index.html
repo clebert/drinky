@@ -489,6 +489,7 @@ zig build -Doptimize=safe
       const command = document.querySelector(".command");
       const commandLabel = document.querySelector(".command-label");
       const commandHint = document.querySelector(".command-hint");
+      const stopHint = commandHint.textContent;
       const timing = document.querySelector(".timing");
       const description = document.querySelector(".description");
       const time = document.querySelector(".time");
@@ -626,8 +627,7 @@ zig build -Doptimize=safe
         if (command.hidden) return;
         const age = ` · Time: ${duration(phaseMs)}`;
         const timeout = ` · Timeout: ${duration(120000 - Math.floor(phaseMs / 1000) * 1000)}`;
-        const hint = "\u00a0· Ctrl+K: Stop";
-        const shownHint = columns >= "Bash".length + hint.length ? hint : "";
+        const shownHint = columns >= "Bash".length + stopHint.length ? stopHint : "";
         const room = columns - "Bash: ".length - shownHint.length;
         const showDescription = room >= 2 || phase.description.length <= room;
         const timingRoom = room - phase.description.length;
