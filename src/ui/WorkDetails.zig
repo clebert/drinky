@@ -101,12 +101,7 @@ pub fn write(
                     try writer.print(paint.separator ++ "Phase: {s}", .{phase});
                     line.fields.append(.{ .end = writer.buffered().len });
                 } else if (!options.verbose) {
-                    var time_buffer: [24]u8 = undefined;
-                    const time = format.durationSeconds(
-                        &time_buffer,
-                        options.now_ms - running.started_ms,
-                    );
-                    try writer.print(paint.separator ++ "Time: {s}", .{time});
+                    try writeElapsedTime(writer, options.now_ms - running.started_ms);
                     line.fields.append(.{ .end = writer.buffered().len });
                 }
                 if (report) |shown| try agent.write(writer, &line.fields, &shown.agent);
@@ -115,12 +110,7 @@ pub fn write(
                 line.result = try paint.writeOutcome(writer, finished.status);
                 line.required_end = writer.buffered().len;
                 if (options.parallel) {
-                    var time_buffer: [24]u8 = undefined;
-                    const time = format.durationSeconds(
-                        &time_buffer,
-                        finished.ended_ms - finished.started_ms,
-                    );
-                    try writer.print(paint.separator ++ "Time: {s}", .{time});
+                    try writeElapsedTime(writer, finished.ended_ms - finished.started_ms);
                     line.fields.append(.{ .end = writer.buffered().len });
                 }
                 if (finished.agent) |*shown| try agent.write(writer, &line.fields, shown);
@@ -137,14 +127,13 @@ pub fn write(
         .description = command.description,
         .fallback = "bash",
     });
-    var buffer: [24]u8 = undefined;
     if (!options.verbose or self.count > 0) {
-        const time = format.durationSeconds(&buffer, options.now_ms - timing.started_ms);
-        try writer.print(paint.separator ++ "Time: {s}", .{time});
+        try writeElapsedTime(writer, options.now_ms - timing.started_ms);
     }
     const time_end = writer.buffered().len;
     const left_ms = @max(timing.deadline_ms - options.now_ms, 0);
     const second = std.time.ms_per_s;
+    var buffer: [24]u8 = undefined;
     const timeout = format.durationSeconds(&buffer, @divCeil(left_ms, second) * second);
     try writer.print(paint.separator ++ "Timeout: {s}", .{timeout});
     const timeout_end = writer.buffered().len;
@@ -157,6 +146,12 @@ pub fn write(
         .end = writer.buffered().len,
     } };
     self.count += 1;
+}
+
+fn writeElapsedTime(writer: *std.Io.Writer, elapsed_ms: i64) std.Io.Writer.Error!void {
+    var buffer: [24]u8 = undefined;
+    const time = format.durationSeconds(&buffer, elapsed_ms);
+    try writer.print(paint.separator ++ "Time: {s}", .{time});
 }
 
 pub fn render(self: *const WorkDetails, placement: *const paint.Placement) !?RenderedCommand {
