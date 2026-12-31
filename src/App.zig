@@ -1322,7 +1322,7 @@ fn openCommandStep(self: *App, step: Flow.Step, origin: Origin) !void {
     switch (origin) {
         .line => {
             try self.startFlow(step);
-            self.clearDraft();
+            if (self.flow != null) self.clearDraft();
         },
         .help => try self.openStep(step),
     }
@@ -1334,29 +1334,17 @@ fn openCheckedStep(self: *App, checked: CheckedStep, origin: Origin) !void {
         .logout => .logout,
         .rewind => .rewind,
     };
-    const missing = self.missingTarget(checked) orelse return self.openCommandStep(step, origin);
-    self.closeFlow();
-    try self.reportNotice(missing.severity, "{s}", .{missing.content});
-}
-fn missingTarget(self: *App, checked: CheckedStep) ?ui.Message {
-    const facts = self.controller.listAccounts();
-    const signed_in = for (&facts) |*fact| {
-        if (fact.authenticated) break true;
-    } else false;
-    return switch (checked) {
-        .model => if (signed_in) null else .{
-            .severity = .failure,
-            .content = "Sign in to an account before you select a model.",
-        },
-        .logout => if (signed_in)
-            null
-        else
-            .{ .severity = .failure, .content = "No accounts are signed in." },
-        .rewind => if (self.controller.listTurns().len > 0)
-            null
-        else
-            .{ .severity = .warning, .content = "No prompts are in the conversation." },
-    };
+    try self.openCommandStep(step, origin);
+    if (self.flow != null) return;
+    switch (checked) {
+        .model => try self.reportNotice(
+            .failure,
+            "Sign in to an account before you select a model.",
+            .{},
+        ),
+        .logout => try self.reportNotice(.failure, "No accounts are signed in.", .{}),
+        .rewind => try self.reportNotice(.warning, "No prompts are in the conversation.", .{}),
+    }
 }
 fn toggleVerbose(self: *App) !void {
     self.screen.setVerbose(!self.screen.verbose);
