@@ -2636,8 +2636,7 @@ test "tool results keep file metadata neutral across terminal widths" {
         try rig.apply(&.{ .tool_result = .{ .call = call, .output = output } });
         try rig.apply(&.committed);
         try rig.end(&.{ .stopped = .complete });
-        const plain = try rig.paintPlain(80);
-        defer std.testing.allocator.free(plain);
+        try rig.paintFrame(.{ .columns = 80, .rows = 24 });
         const identity = try std.testing.allocator.print(
             "{s}\x1b[2mTool: read ({s})\x1b[0m",
             .{ case.color, case.state },
@@ -2648,8 +2647,7 @@ test "tool results keep file metadata neutral across terminal widths" {
         try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[32;7m") == null);
         try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[31;7m") == null);
 
-        const narrow = try rig.paintPlain(1);
-        defer std.testing.allocator.free(narrow);
+        try rig.paintFrame(.{ .columns = 1, .rows = 24 });
         const ellipsis = try std.testing.allocator.print("{s}\x1b[2m…", .{case.color});
         defer std.testing.allocator.free(ellipsis);
         try testing.expectContains(rig.out.written(), ellipsis);
@@ -2958,8 +2956,7 @@ test "an account switch keeps every block and the scrollback" {
     try testing.expectContains(own, "weigh it");
 
     try rig.choose(&.{ .account = accounts.testing.openai, .effort = .high });
-    const switched = try rig.paintPlain(80);
-    defer gpa.free(switched);
+    try rig.paintFrame(.{ .columns = 80, .rows = 24 });
     try std.testing.expect(
         std.mem.find(u8, rig.out.written(), terminal.escape.screen_reset) == null,
     );
