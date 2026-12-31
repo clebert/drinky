@@ -684,10 +684,6 @@ fn registration(self: *Registry, index: usize) ?*oauth.Store(openai.chatgpt) {
 }
 
 pub fn startLogout(self: *Registry, target: *const Target) oauth.store.Error!?LogoutResult.Removal {
-    if (self.registration(target.account) != null) {
-        try self.send(&.{ .logout = target.account });
-        return null;
-    }
     const index = target.account;
     var auth = switch (self.slots[index]) {
         .servers => {
@@ -698,7 +694,10 @@ pub fn startLogout(self: *Registry, target: *const Target) oauth.store.Error!?Lo
             return .from(self.catalog.dropServer(entry.server.name, .local_and_saved));
         },
         .login => |*login| switch (login.*) {
-            .chatgpt => unreachable,
+            .chatgpt => {
+                try self.send(&.{ .logout = index });
+                return null;
+            },
             inline else => |*store| try store.signOutLocked(),
         },
         .key => |*key| try key.removeLocked(),
