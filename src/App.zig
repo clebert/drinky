@@ -3272,7 +3272,7 @@ fn waitBashOutput(rig: *Rig) !void {
     return error.TestExpectedCommand;
 }
 
-test "a picker turns on mouse reports, rotates on a wheel step, and ends the reports on Esc" {
+test "a picker rotates on wheel steps, Esc stops mouse reports, and later steps keep the notice" {
     var rig: Rig = undefined;
     try rig.init(&.{
         .keys = &.{.{ "openai", "sk-openai" }},
@@ -3282,29 +3282,25 @@ test "a picker turns on mouse reports, rotates on a wheel step, and ends the rep
     try rig.waitFor(&.{.{ .mouse_report = false }});
 
     try rig.keys("/effort\r");
-    try rig.waitFor(&.{ .{ .mouse_report = true }, .{ .text = " > xhigh" } });
+    try rig.waitFor(&.{
+        .{ .mouse_report = true },
+        .{ .text = effort_picker },
+        .{ .text = " > xhigh" },
+    });
     try rig.keys("\x1b[<64;1;1M\x1b[<0;1;1M\x1b[<64;1;1M");
     try rig.waitFor(&.{.{ .rows = &.{ "   xhigh", "   max", "   low", " > medium", "   high" } }});
     try rig.keys("\x1b[<65;1;1M");
     try rig.waitFor(&.{.{ .rows = &.{ "   max", "   low", "   medium", " > high", "   xhigh" } }});
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{ .{ .mouse_report = false }, .{ .absent = effort_picker } });
-}
 
-test "a wheel step after the picker closes keeps the notice" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai", "sk-openai" }},
-        .model = "gpt-5.6-sol",
+    const notice = "You canceled the effort selection.";
+    try rig.keys("\x1b");
+    try rig.waitFor(&.{
+        .{ .mouse_report = false },
+        .{ .absent = effort_picker },
+        .{ .status = notice },
     });
-    defer rig.deinit();
-    try rig.keys("/effort\r");
-    try rig.waitFor(&.{.{ .text = effort_picker }});
-    try rig.keys("\x1b");
-    try rig.waitFor(&.{.{ .status = "You canceled the effort selection." }});
-
     try rig.keysUntilIdle("\x1b[<64;1;1M\x1b[<65;1;1M");
-    try rig.expectSees(&.{.{ .status = "You canceled the effort selection." }});
+    try rig.expectSees(&.{.{ .status = notice }});
 }
 
 test "a pending callback submission cancels the active sign-in" {
