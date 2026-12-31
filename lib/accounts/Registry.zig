@@ -848,8 +848,8 @@ fn serve(self: *Registry) core.actor.Mailbox(Mail, mail_capacity).Error!void {
                 const target = self.reap();
                 self.emit(&.{ .logout_ended = .{ .account = target.account, .outcome = outcome } });
             },
-            .fetch_ended => |outcome| self.endFetch(outcome),
-            .key_checked => |outcome| self.endCheck(outcome),
+            .fetch_ended => |outcome| self.endFetch(&self.reap(), outcome),
+            .key_checked => |outcome| self.endCheck(&self.reap(), outcome),
         }
     }
 }
@@ -892,11 +892,7 @@ fn startRevocation(self: *Registry, index: usize) void {
 fn startFetch(self: *Registry, target: *const Target) void {
     if (self.worker != null) return self.refuse(target, .fetch, .busy);
     self.startWorker(.fetch, target, runFetch, .{ self, target.* }) catch |err|
-        self.emit(&.{ .fetch_ended = .{
-            .account = target.account,
-            .server = target.server,
-            .refresh = .{ .models_error = err },
-        } });
+        self.endFetch(target, .{ .models_error = err });
 }
 
 fn startCheck(self: *Registry, check: Command.KeyCheck) void {
@@ -911,11 +907,7 @@ fn startCheck(self: *Registry, check: Command.KeyCheck) void {
     };
     self.startWorker(.check, &target, runCheck, .{ self, target, key, check.key }) catch |err| {
         self.gpa.free(check.key);
-        self.emit(&.{ .key_checked = .{
-            .account = check.account,
-            .server = check.server,
-            .outcome = err,
-        } });
+        self.endCheck(&target, err);
     };
 }
 
@@ -1066,9 +1058,8 @@ fn endLogin(self: *Registry, outcome: oauth.store.SignInError!oauth.store.Commit
     self.emit(&.{ .login_ended = .{ .account = target.account, .outcome = outcome } });
 }
 
-fn endFetch(self: *Registry, outcome: error{SignedOut}!Refresh) void {
-    const target = self.reap();
-    const result = outcome catch return self.refuse(&target, .fetch, .signed_out);
+fn endFetch(self: *Registry, target: *const Target, outcome: error{SignedOut}!Refresh) void {
+    const result = outcome catch return self.refuse(target, .fetch, .signed_out);
     self.emit(&.{ .fetch_ended = .{
         .account = target.account,
         .server = target.server,
@@ -1076,8 +1067,7 @@ fn endFetch(self: *Registry, outcome: error{SignedOut}!Refresh) void {
     } });
 }
 
-fn endCheck(self: *Registry, outcome: CheckError!Event.Checked) void {
-    const target = self.reap();
+fn endCheck(self: *Registry, target: *const Target, outcome: CheckError!Event.Checked) void {
     self.emit(&.{ .key_checked = .{
         .account = target.account,
         .server = target.server,
