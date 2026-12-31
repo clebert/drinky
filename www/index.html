@@ -442,18 +442,14 @@ zig build -Doptimize=safe
         { text: "Work: agent thinks", ms: 5000 },
       ];
       const readings = [];
+      let subagentStartMs;
       const loopMs = phases.reduce((startedMs, phase) => {
+        if (phase.subagents > 0) subagentStartMs ??= startedMs;
         for (const reading of phase.readings ?? []) {
           readings.push({ ...reading, ms: startedMs + (reading.at ?? phase.ms) });
         }
         return startedMs + phase.ms;
       }, 0);
-
-      let subagentStartMs = 0;
-      for (const phase of phases) {
-        if (phase.text === "Work: subagent starts") break;
-        subagentStartMs += phase.ms;
-      }
 
       const contextWindow = 872000;
       const subagentContextWindow = 872000;
