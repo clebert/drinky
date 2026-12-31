@@ -173,8 +173,6 @@ fn finalizePaste(self: *Editor) !void {
         .line_count = line_count,
         .byte_count = bytes.len,
     });
-    try self.draft.visible.ensureUnusedCapacity(self.gpa, span.len);
-    try self.draft.atoms.ensureUnusedCapacity(self.gpa, 1);
     const payload = try self.capture.toOwnedSlice(self.gpa);
     errdefer self.gpa.free(payload);
     try self.splice(&.{
