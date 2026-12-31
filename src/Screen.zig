@@ -2404,7 +2404,6 @@ test "every subagent variant shows its task above its original prompt in a text 
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
-        try rig.start("prompt");
         const call: core.Tool.Call = .{
             .id = "subagent",
             .name = name,
@@ -2413,11 +2412,7 @@ test "every subagent variant shows its task above its original prompt in a text 
             \\"description":"Review the changes"}
             ,
         };
-        try rig.apply(&.{ .tool_call_started = name });
-        try rig.apply(&.{ .tool_started = call });
-        try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{} } });
-        try rig.apply(&.committed);
-        try rig.end(&.{ .stopped = .complete });
+        try completeToolTurn(&rig, &call, &.{});
         const painted = try rig.paintPlain(100);
         defer gpa.free(painted);
         const identity = try gpa.print("Tool: {s} (complete)", .{name});
@@ -2431,6 +2426,15 @@ test "every subagent variant shows its task above its original prompt in a text 
         try std.testing.expect(std.mem.find(u8, painted, "{\"prompt\"") == null);
         try std.testing.expect(std.mem.find(u8, painted, "↪") == null);
     }
+}
+
+fn completeToolTurn(rig: *Rig, call: *const core.Tool.Call, output: *const core.Tool.Output) !void {
+    try rig.start("prompt");
+    try rig.apply(&.{ .tool_call_started = call.name });
+    try rig.apply(&.{ .tool_started = call.* });
+    try rig.apply(&.{ .tool_result = .{ .call = call.*, .output = output.* } });
+    try rig.apply(&.committed);
+    try rig.end(&.{ .stopped = .complete });
 }
 
 test "failed and canceled bash results keep fenced input and error placement" {
@@ -2447,19 +2451,14 @@ test "failed and canceled bash results keep fenced input and error placement" {
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
-        try rig.start("prompt");
         const call: core.Tool.Call = .{
             .id = "bash",
             .name = "bash",
             .arguments = "{\"command\":\"printf first\\n  printf second\"}",
         };
-        try rig.apply(&.{ .tool_call_started = call.name });
-        try rig.apply(&.{ .tool_started = call });
         var output: core.Tool.Output = .{ .content = "failure or cancellation" };
         output.conditions.insert(case.condition);
-        try rig.apply(&.{ .tool_result = .{ .call = call, .output = output } });
-        try rig.apply(&.committed);
-        try rig.end(&.{ .stopped = .complete });
+        try completeToolTurn(&rig, &call, &output);
         const painted = try rig.paintPlain(100);
         defer gpa.free(painted);
         const identity = try gpa.print("Tool: bash ({s})", .{case.state});
@@ -2569,16 +2568,11 @@ test "verbose tools color each identity by its status and mark search limits in 
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
-        try rig.start("prompt");
         const call: core.Tool.Call = .{ .id = "c1", .name = case.name, .arguments = "{}" };
-        try rig.apply(&.{ .tool_call_started = call.name });
-        try rig.apply(&.{ .tool_started = call });
         var output: core.Tool.Output = .{};
         for (case.conditions) |condition| output.conditions.insert(condition);
         for (case.measures) |measure| output.measures.put(measure[0], measure[1]);
-        try rig.apply(&.{ .tool_result = .{ .call = call, .output = output } });
-        try rig.apply(&.committed);
-        try rig.end(&.{ .stopped = .complete });
+        try completeToolTurn(&rig, &call, &output);
         const partial = std.mem.eql(u8, case.status, "partial");
         const color = if (std.mem.eql(u8, case.status, "failed"))
             "\x1b[31m"
