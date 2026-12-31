@@ -5468,7 +5468,8 @@ test "a closed input keeps the session, its draft, and raw scrollback for a resu
         .resume_owner = test_owner,
     });
     defer rig.deinit();
-    try rig.waitFor(&.{
+    try application.support.timeout(std.testing.io, Rig.idle_ms_max, Rig.waitIdle, .{&rig}, null);
+    try rig.expectSees(&.{
         .{ .rows = &.{ "Task.", "done", "Drinky resumed the session." } },
         .{ .editor = "Draft." },
         .{ .absent = "Shell history line." },
