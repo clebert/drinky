@@ -147,28 +147,23 @@ pub fn render(placement: *const paint.Placement, info: *const Info) !void {
         return paint.notice(placement, &style, text);
     }
     if (!placement.begin(placement.base)) return;
+    try role.apply(placement.sink, .muted);
 
     var left_scratch: [application.branch_bytes_max + 512]u8 = undefined;
-    var right_scratch: [192]u8 = undefined;
     var left: Line = undefined;
-    var right: Line = undefined;
-    var left_columns: usize = 0;
-    var right_columns: usize = 0;
     for (std.enums.values(Stage)) |stage| {
+        var right_scratch: [192]u8 = undefined;
         left = .init(&left_scratch);
-        right = .init(&right_scratch);
+        var right: Line = .init(&right_scratch);
         writeLeft(&left, info, stage) catch unreachable;
         writeRight(&right, info, stage) catch unreachable;
-        left_columns = terminal.width.ofText(left.text());
-        right_columns = terminal.width.ofText(right.text());
-        if (left_columns + right_columns + 1 <= placement.columns) break;
-    }
+        const columns = terminal.width.ofText(left.text()) + terminal.width.ofText(right.text());
+        if (columns >= placement.columns) continue;
 
-    try role.apply(placement.sink, .muted);
-    if (left_columns + right_columns + 1 <= placement.columns) {
         try paintRuns(placement.sink, &left, left.text());
-        try placement.sink.spaces(placement.columns - left_columns - right_columns);
+        try placement.sink.spaces(placement.columns - columns);
         try paintRuns(placement.sink, &right, right.text());
+        break;
     } else {
         const shown = paint.cut(left.text(), placement.columns);
         try paintRuns(placement.sink, &left, shown.kept);
