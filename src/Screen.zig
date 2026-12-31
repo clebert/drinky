@@ -1326,22 +1326,29 @@ test "a work update inside the frame keeps all history above the visible screen"
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const first = try device.snapshot(arena.allocator());
-    var first_count: usize = 0;
-    for (first.rows) |row| first_count += @intFromBool(std.mem.startsWith(u8, row, "message-"));
-    try std.testing.expectEqual(@as(usize, 100), first_count);
+    try expectMessageHistory(first.rows);
     rig.time.awake_ms = 3_000;
     try rig.apply(&.{ .reasoning = "def" });
     try screen.paint(size, rig.time, &no_caption);
     const active = try device.snapshot(arena.allocator());
-    var active_count: usize = 0;
-    for (active.rows) |row| {
-        active_count += @intFromBool(std.mem.startsWith(u8, row, "message-"));
-    }
-    try std.testing.expectEqual(@as(usize, 100), active_count);
+    try expectMessageHistory(active.rows);
     try expectSummary(
         try std.mem.join(arena.allocator(), "\n", active.rows),
         "Work: agent thinks · Total: 3s · Tools: 0",
     );
+}
+
+fn expectMessageHistory(rows: []const []const u8) !void {
+    var index: usize = 0;
+    for (rows) |row| {
+        const suffix = std.mem.cutPrefix(u8, row, "message-") orelse continue;
+        const end = std.mem.findNone(u8, suffix, "0123456789") orelse suffix.len;
+        var buffer: [20]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&buffer, "{d}", .{index});
+        try std.testing.expectEqualStrings(expected, suffix[0..end]);
+        index += 1;
+    }
+    try std.testing.expectEqual(100, index);
 }
 
 test "a verbose work end above the window keeps the scrollback" {
