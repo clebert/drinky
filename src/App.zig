@@ -2472,23 +2472,6 @@ test "Ctrl+T displays the handoff and preserves the draft and ordinary follow-up
     try expectRequested(&rig, "\"type\":\"function_call_output\"");
 }
 
-test "a failed turn ends at the prompt with its event, and the message stays" {
-    var rig: Rig = undefined;
-    try rig.init(&.{
-        .keys = &.{.{ "openai", "sk-openai" }},
-        .replies = &.{ failed_reply, failed_reply },
-        .model = "gpt-5.6-sol",
-    });
-    defer rig.deinit();
-
-    try rig.keys("hello\r");
-    try rig.waitFor(&.{
-        .{ .rows = &.{ "hello", "ℹ Attempt 1 failed.", overloaded_event } },
-        .{ .activity = false },
-    });
-    try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
-}
-
 test "normal shutdown releases a full terminal queue and ignores late mail" {
     var rig: Rig = undefined;
     try rig.init(&.{ .start = false });
@@ -2536,7 +2519,13 @@ test "a failed turn or retry offers a retry that Esc dismisses and Ctrl+N sends 
     defer rig.deinit();
 
     try rig.keys("hello\r");
-    try rig.waitFor(&.{ .{ .text = retry_caption_row }, .{ .activity = false } });
+    try rig.waitFor(&.{
+        .{ .rows = &.{ "hello", "ℹ Attempt 1 failed.", overloaded_event } },
+        .{ .text = retry_caption_row },
+        .{ .activity = false },
+        .{ .editor = "" },
+    });
+    try std.testing.expectEqual(@as(usize, 2), rig.transport.requests.items.len);
     try rig.keys("draft\x1b");
     try rig.waitFor(&.{ .{ .absent = retry_caption_row }, .{ .editor = "draft" } });
     try rig.keys("\x03second\r");
