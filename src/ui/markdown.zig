@@ -475,8 +475,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
                 var look = heading_look;
                 look.bold = heading.level <= 2;
                 look.underline = heading.level == 1;
-                try inlines(Flow(Emitter), &flow, &look, heading.body);
-                try flow.closeRow();
+                try flow.renderBody(&look, heading.body);
                 const parted = if (blocks.peek()) |next| paint.isBlank(next) else true;
                 if (!parted) {
                     emitter.begin();
@@ -485,8 +484,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
             },
             .quote => |body| {
                 var flow = Flow(Emitter).init(emitter, columns, &.{});
-                try inlines(Flow(Emitter), &flow, &quote_look, body);
-                try flow.closeRow();
+                try flow.renderBody(&quote_look, body);
             },
             .list_item => |item| {
                 const depth: usize = @min(@divFloor(item.indentation, 2), 4);
@@ -496,8 +494,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
                     .look = accent_look,
                 });
                 if (item.task_box) |box| try flow.write(&accent_look, box);
-                try inlines(Flow(Emitter), &flow, &.{}, item.body);
-                try flow.closeRow();
+                try flow.renderBody(&.{}, item.body);
             },
             .paragraph => try paragraph(Emitter, emitter, columns, block.line),
         }
@@ -506,8 +503,7 @@ fn walk(comptime Emitter: type, emitter: *Emitter, text: []const u8, columns: us
 
 fn paragraph(comptime Emitter: type, emitter: *Emitter, columns: usize, line: []const u8) !void {
     var flow = Flow(Emitter).init(emitter, columns, &.{});
-    try inlines(Flow(Emitter), &flow, &.{}, line);
-    try flow.closeRow();
+    try flow.renderBody(&.{}, line);
 }
 
 fn RowWriter(comptime Emitter: type) type {
@@ -591,6 +587,12 @@ fn Flow(comptime Emitter: type) type {
                 .prefix = shown,
                 .row = .{ .emitter = emitter, .width = @max(columns -| prefixColumns(&shown), 1) },
             };
+        }
+
+        fn renderBody(self: *@This(), base: *const paint.Look, text: []const u8) !void {
+            var scanner = InlineScanner.init(base, text, .block);
+            while (scanner.next()) |span| try self.write(&span.look, span.bytes);
+            try self.closeRow();
         }
 
         fn write(self: *@This(), look: *const paint.Look, bytes: []const u8) !void {
@@ -682,11 +684,6 @@ fn plainRow(comptime Emitter: type, emitter: *Emitter, row: *const PlainRow) !vo
     try emitter.span(row.look, content.kept);
     if (content.shortened) try emitter.span(row.look, paint.ellipsis);
     emitter.end();
-}
-
-fn inlines(comptime Sink: type, sink: *Sink, base: *const paint.Look, text: []const u8) !void {
-    var scanner = InlineScanner.init(base, text, .block);
-    while (scanner.next()) |span| try sink.write(&span.look, span.bytes);
 }
 
 fn linkLook(url: []const u8) paint.Look {
