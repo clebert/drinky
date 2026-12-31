@@ -1066,33 +1066,27 @@ fn finishFetch(self: *App, ended: *const application.Event.FetchEnd) !void {
     try self.reportNotice(.information, fetch_cancel_notice, .{});
 }
 fn applySnapshot(self: *App, snapshot: *const application.Snapshot) !void {
-    const initialize_roots = self.home_directory.len == 0;
-    const home = if (initialize_roots)
-        try self.gpa.dupe(u8, snapshot.home_directory)
-    else
-        self.home_directory;
-    errdefer if (initialize_roots) self.gpa.free(home);
-    const label = if (initialize_roots)
-        try ui.status.directoryLabel(
-            self.gpa,
-            &.{ .path = self.working_directory, .home = home },
-        )
-    else
-        self.directory_label;
-    errdefer if (initialize_roots) self.gpa.free(label);
-    if (initialize_roots) {
+    try self.screen.restore(snapshot);
+    if (self.home_directory.len == 0) {
         self.screen.verbose = snapshot.settings.verbose;
         self.screen.raw = snapshot.settings.raw;
+        try self.restoreDraft(snapshot);
+
+        const home = try self.gpa.dupe(u8, snapshot.home_directory);
+        errdefer self.gpa.free(home);
+        if (self.project_row) {
+            self.directory_label = try ui.status.directoryLabel(self.gpa, &.{
+                .path = self.working_directory,
+                .home = home,
+            });
+            self.screen.directory_shown = self.directory_label;
+        }
+        self.home_directory = home;
+        self.screen.display_roots = .{
+            .working_directory = self.working_directory,
+            .home_directory = home,
+        };
     }
-    try self.screen.restore(snapshot);
-    if (initialize_roots) try self.restoreDraft(snapshot);
-    self.home_directory = home;
-    self.directory_label = label;
-    self.screen.display_roots = .{
-        .working_directory = self.working_directory,
-        .home_directory = home,
-    };
-    self.screen.directory_shown = if (self.project_row) self.directory_label else "";
     self.adopt(&snapshot.state);
 }
 fn restoreDraft(self: *App, snapshot: *const application.Snapshot) error{OutOfMemory}!void {
