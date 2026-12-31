@@ -6664,10 +6664,11 @@ test "a new conversation deletes the session file, a draft keeps it, and an end 
         .verbose = false,
         .raw = false,
     } });
-    const bytes = for (0..16) |_| {
-        const read = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
-        if (read) |bytes| break bytes else |_| try rig.pump();
-    } else return error.TestExpectedSave;
+    for (0..16) |_| {
+        if (!rig.controller.savePending()) break;
+        try rig.pump();
+    } else if (rig.controller.savePending()) return error.TestExpectedSave;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
     defer gpa.free(bytes);
     var loaded = try SessionFile.decode(gpa, bytes);
     defer loaded.content.deinit();
