@@ -4654,8 +4654,6 @@ test "a notice dismissal keeps the removal offer, and a removal recovers the lin
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .replies = &.{.{ .stall = &stall }} });
     defer rig.deinit();
-    const initial = try rig.snapshot();
-    initial.deinit(std.testing.allocator);
     const sent = rig.send(&.{ .send_message = "Task." });
     try std.testing.expect(sent.recovered == null);
     try stall.reached.wait(std.testing.io);
@@ -4887,8 +4885,6 @@ test "a callback paste answers at once, refuses a second paste, and reports the 
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .authenticated = false });
     defer rig.deinit();
-    const initial = try rig.snapshot();
-    initial.deinit(std.testing.allocator);
     const account = accounts.testing.anthropic_claude;
     const operation = rig.send(&.{ .select_account = account }).operation.?;
     const callback = try rig.callbackUrl();
@@ -4912,8 +4908,6 @@ test "a callback refusal keeps the sign-in" {
     var rig: testing.Rig = undefined;
     try rig.init(&.{ .authenticated = false });
     defer rig.deinit();
-    const initial = try rig.snapshot();
-    initial.deinit(std.testing.allocator);
     const account = accounts.testing.anthropic_claude;
     const operation = rig.send(&.{ .select_account = account }).operation.?;
     try std.testing.expect(rig.send(&.{ .submit_callback = .{
