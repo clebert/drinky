@@ -228,13 +228,12 @@ fn splice(self: *Editor, edit: *const Splice) !void {
     std.debug.assert(edit.from <= edit.to);
     std.debug.assert(edit.to <= visible_list.items.len);
 
-    var remove_from: usize = atoms.items.len;
-    var remove_to: usize = atoms.items.len;
-    for (atoms.items, 0..) |atom, index| {
-        if (edit.to <= atom.start or edit.from >= atom.end) continue;
+    const first = atomIndexAfter(atoms.items, edit.from);
+    var remove_count: usize = 0;
+    for (atoms.items[first..]) |atom| {
+        if (atom.start >= edit.to) break;
         if (edit.from > atom.start or atom.end > edit.to) return error.PasteAtomSplit;
-        remove_from = @min(remove_from, index);
-        remove_to = index + 1;
+        remove_count += 1;
     }
 
     const removed = edit.to - edit.from;
@@ -242,17 +241,17 @@ fn splice(self: *Editor, edit: *const Splice) !void {
     try visible_list.ensureTotalCapacity(self.gpa, shifted_len);
     if (edit.marker_payload != null) try atoms.ensureUnusedCapacity(self.gpa, 1);
 
-    for (atoms.items[remove_from..remove_to]) |atom| self.gpa.free(atom.payload);
-    atoms.replaceRangeAssumeCapacity(remove_from, remove_to - remove_from, &.{});
+    if (remove_count != 0) {
+        for (atoms.items[first..][0..remove_count]) |atom| self.gpa.free(atom.payload);
+        atoms.replaceRangeAssumeCapacity(first, remove_count, &.{});
+    }
     visible_list.replaceRangeAssumeCapacity(edit.from, edit.to - edit.from, edit.bytes);
-    for (atoms.items) |*atom| {
-        if (atom.start >= edit.to) {
-            atom.start = atom.start - removed + edit.bytes.len;
-            atom.end = atom.end - removed + edit.bytes.len;
-        }
+    for (atoms.items[first..]) |*atom| {
+        atom.start = atom.start - removed + edit.bytes.len;
+        atom.end = atom.end - removed + edit.bytes.len;
     }
     if (edit.marker_payload) |payload| {
-        atoms.insertAssumeCapacity(atomIndexAfter(atoms.items, edit.from), .{
+        atoms.insertAssumeCapacity(first, .{
             .start = edit.from,
             .end = edit.from + edit.bytes.len,
             .payload = payload,
