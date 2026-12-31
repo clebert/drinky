@@ -589,6 +589,10 @@ pub fn paint(
     const open = self.transcript.present(.{ .verbose = self.verbose, .raw = self.raw });
     if (self.notice != null and self.notice_shown_ms == null) self.notice_shown_ms = time.boot_ms;
     const status = self.statusInfo(time.boot_ms);
+    const activity: ?ui.paint.Activity = if (self.animating())
+        self.animation.activity(&.{ .grows = self.widget == .turn })
+    else
+        null;
 
     const tail: layout.Tail = switch (self.widget) {
         .prompt => prompt: {
@@ -615,10 +619,7 @@ pub fn paint(
             break :turn .{
                 .turn = .{
                     .work = work,
-                    .activity = if (turn.context_paused)
-                        null
-                    else
-                        self.animation.activity(&.{ .grows = true }),
+                    .activity = activity,
                     .caption = caption.*,
                     .editor = &self.editor,
                 },
@@ -626,10 +627,6 @@ pub fn paint(
         },
         .picking => |*picker| picking: {
             try picker.reflow(size, layout.pickerRows(size.rows));
-            const activity: ?ui.paint.Activity = if (picker.waiting())
-                self.animation.activity(&.{ .grows = false })
-            else
-                null;
             break :picking .{ .picking = .{ .picker = picker, .activity = activity } };
         },
         .page => unreachable,
