@@ -174,21 +174,17 @@ const BoxLines = struct {
         self.offset += source.len + 1;
         return .{ .text = lineText(source), .offset = offset };
     }
+
+    fn pastInput(self: *const BoxLines, input: *const Box.Input) bool {
+        return self.offset > input.end;
+    }
 };
 
-fn inputContains(body: *const Box, offset: usize) bool {
-    const input = body.input.?;
-    if (offset < input.start or offset > input.end) return false;
-    if (offset < input.end) return true;
-    return input.start == input.end or body.text[input.end - 1] == '\n';
-}
-
-fn inputLastOffset(body: *const Box) usize {
-    const input = body.input.?;
-    const text = body.text[input.start..input.end];
-    if (text.len == 0 or text[text.len - 1] == '\n') return input.end;
-    const newline = std.mem.lastIndexOfScalar(u8, text, '\n') orelse return input.start;
-    return input.start + newline + 1;
+fn inputForLine(body: *const Box, line_start: usize) ?*const Box.Input {
+    if (body.input) |*input| {
+        if (input.start <= line_start and line_start <= input.end) return input;
+    }
+    return null;
 }
 
 fn inputFence(kind: Box.Input.Kind) []const u8 {
@@ -363,19 +359,17 @@ pub fn packRow(line: []const u8, room: usize, overwide: Overwide) Row {
 
 pub fn boxRows(body: *const Box, columns: usize) usize {
     var count: usize = if (body.padded) 2 else 0;
-    const has_input = body.input != null;
-    const last_input = if (has_input) inputLastOffset(body) else 0;
     var lines = BoxLines.init(body);
     while (lines.next()) |line| {
         if (line.offset == 0 and body.metadata != null) {
             count += if (body.purpose == null) 1 else 2;
             continue;
         }
-        if (has_input and inputContains(body, line.offset)) {
-            if (line.offset == body.input.?.start) count += 1;
+        if (inputForLine(body, line.offset)) |input| {
+            if (line.offset == input.start) count += 1;
             const raw: Raw = .{ .text = line.text, .role = .code };
             count += raw.rows(columns);
-            if (line.offset == last_input) count += 1;
+            if (lines.pastInput(input)) count += 1;
             continue;
         }
         count += terminal.width.rows(line.text, columns);
@@ -606,8 +600,6 @@ pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void
     if (body.padded) try boxRow(placement, &line, &edge);
     const plain = body.metadata != null;
     const base_role: role.Name = if (plain) .muted else name;
-    const has_input = body.input != null;
-    const last_input = if (has_input) inputLastOffset(body) else 0;
     var lines = BoxLines.init(body);
     while (lines.next()) |source| {
         if (source.offset == 0) {
@@ -617,13 +609,12 @@ pub fn box(placement: *const Placement, name: role.Name, body: *const Box) !void
                 continue;
             }
         }
-        if (has_input and inputContains(body, source.offset)) {
-            const input = body.input.?;
+        if (inputForLine(body, source.offset)) |input| {
             if (source.offset == input.start)
                 try inputFenceRow(placement, &line, inputFence(input.kind));
             const raw: Raw = .{ .text = source.text, .role = .code };
             line = try raw.renderFrom(placement, line);
-            if (source.offset == last_input) try inputFenceRow(placement, &line, "```");
+            if (lines.pastInput(input)) try inputFenceRow(placement, &line, "```");
             continue;
         }
         var iterator = terminal.width.wrapper(source.text, placement.columns);
