@@ -2622,20 +2622,15 @@ test "tool results keep file metadata neutral across terminal widths" {
         var rig: Rig = undefined;
         rig.init();
         defer rig.deinit();
-        try rig.start("prompt");
-        try rig.apply(&.{ .tool_call_started = "read" });
         const call: core.Tool.Call = .{
             .id = "read",
             .name = "read",
             .arguments = "{\"path\":\"a.zig\"}",
         };
-        try rig.apply(&.{ .tool_started = call });
         var output: core.Tool.Output = .{};
         output.measures.put(.lines, 1);
         if (case.condition) |condition| output.conditions.insert(condition);
-        try rig.apply(&.{ .tool_result = .{ .call = call, .output = output } });
-        try rig.apply(&.committed);
-        try rig.end(&.{ .stopped = .complete });
+        try completeToolTurn(&rig, &call, &output);
         try rig.paintFrame(.{ .columns = 80, .rows = 24 });
         const identity = try std.testing.allocator.print(
             "{s}\x1b[2mTool: read ({s})\x1b[0m",
