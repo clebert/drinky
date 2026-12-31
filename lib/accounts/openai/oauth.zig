@@ -123,17 +123,14 @@ fn parseTokens(gpa: std.mem.Allocator, response: *const Response) !Tokens {
     });
     errdefer reply.deinit(gpa);
 
-    const access_payload = (try jwt.payload(gpa, reply.access)) orelse return error.MissingExpiry;
-    defer access_payload.deinit();
-    const access_claims = providers.json.object(&access_payload.value) orelse
-        return error.MissingExpiry;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const access_claims = try jwt.payload(&arena, reply.access) orelse return error.MissingExpiry;
     const expires_ms = accessExpiryMs(access_claims, response.now_ms) orelse
         return error.MissingExpiry;
 
     const maybe_id_token = providers.json.string(object.getPtr("id_token"));
-    const maybe_id_payload = if (maybe_id_token) |token| try jwt.payload(gpa, token) else null;
-    defer if (maybe_id_payload) |*id| id.deinit();
-    const id_claims = if (maybe_id_payload) |*id| providers.json.object(&id.value) else null;
+    const id_claims = if (maybe_id_token) |token| try jwt.payload(&arena, token) else null;
     const saved_id = response.fallback.account_id;
     const account_id = claimAccountId(id_claims) orelse claimAccountId(access_claims) orelse
         if (saved_id.len != 0) saved_id else return error.MissingAccountId;
