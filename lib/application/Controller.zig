@@ -3814,7 +3814,7 @@ test "a turn refuses send_message, and a waiting message joins after tool result
     try expectWaiting(&rig, operation, 1);
     try expectRefusal(rig.send(&.{ .return_messages = operation + 1 }), .stale);
     try std.testing.expect(rig.send(&.{ .return_messages = operation }).accepted());
-    try expectReturned(&rig, &.{"Also."});
+    try expectReturned(&rig, "Also.");
     try expectWaiting(&rig, operation, 0);
     try expectRefusal(rig.send(&.{ .return_messages = operation }), .stale);
     try std.testing.expect(sendWaiting(&rig, operation, "Again.").accepted());
@@ -3835,7 +3835,7 @@ test "a turn refuses send_message, and a waiting message joins after tool result
     defer canceling.deinit(std.testing.allocator);
     const canceled: State.Work = .{ .turn = .{ .operation = next, .waiting = 0 } };
     try std.testing.expectEqual(canceled, canceling.work);
-    try expectReturned(&rig, &.{"Later."});
+    try expectReturned(&rig, "Later.");
     try expectRefusal(sendWaiting(&rig, next, "Blocked."), .busy);
     try rig.expectTurn(.canceled);
     try expectRefusal(rig.send(&.{ .return_messages = next }), .stale);
@@ -3974,12 +3974,11 @@ fn expectWaiting(rig: *testing.Rig, operation: u64, waiting: usize) !void {
     try std.testing.expectEqual(expected, current.state.work);
 }
 
-fn expectReturned(rig: *testing.Rig, expected: []const []const u8) !void {
+fn expectReturned(rig: *testing.Rig, expected: []const u8) !void {
     const event = try rig.eventOf(.messages_returned);
     defer event.deinit(std.testing.allocator);
-    const texts = event.messages_returned;
-    try std.testing.expectEqual(expected.len, texts.len);
-    for (expected, texts) |text, returned| try std.testing.expectEqualStrings(text, returned);
+    try std.testing.expectEqual(1, event.messages_returned.len);
+    try std.testing.expectEqualStrings(expected, event.messages_returned[0]);
 }
 
 test "model and effort changes during a turn are refused as busy and keep the choice" {
