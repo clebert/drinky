@@ -2234,7 +2234,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     const block = rig.blocks()[2].content.tool_result;
     try std.testing.expectEqualStrings(
         "Tool: bash (complete) · Time: 1.5s · Exit code: 0 · Lines: 1\nzig build",
-        block.text.items,
+        block.text,
     );
     try std.testing.expectEqual(.success, block.metadata.identity.role);
     const done = try rig.paintPlain(80);
@@ -2266,7 +2266,7 @@ test "a failed tool result keeps its sentence below the call row" {
     const block = rig.blocks()[1].content.tool_result;
     try std.testing.expectEqualStrings(
         "Tool: read (failed) · File: a.txt\nError: " ++ sentence,
-        block.text.items,
+        block.text,
     );
     try std.testing.expectEqual(.@"error", block.metadata.identity.role);
 
@@ -2276,7 +2276,7 @@ test "a failed tool result keeps its sentence below the call row" {
     try rig.apply(&.{ .tool_result = .{ .call = describe, .output = .{ .content = "# Drinky" } } });
     try std.testing.expectEqualStrings(
         "Tool: describe_drinky (complete)",
-        rig.blocks()[2].content.tool_result.text.items,
+        rig.blocks()[2].content.tool_result.text,
     );
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });

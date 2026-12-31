@@ -233,7 +233,7 @@ pub const Source = union(Kind) {
 };
 
 const ToolResult = struct {
-    text: std.ArrayList(u8),
+    text: []const u8,
     raw: Raw,
     metadata: paint.Metadata,
     input: ?paint.Box.Input,
@@ -284,7 +284,7 @@ const ToolResult = struct {
     }
 
     fn eql(self: *const ToolResult, other: *const ToolResult) bool {
-        return std.mem.eql(u8, self.text.items, other.text.items) and
+        return std.mem.eql(u8, self.text, other.text) and
             std.mem.eql(u8, self.raw.text, other.raw.text);
     }
 };
@@ -346,8 +346,8 @@ pub fn init(gpa: std.mem.Allocator, source: *const Source) !Block {
                 errdefer gpa.free(metadata.fields);
                 const purpose = if (result.purpose) |*value| try copyPurpose(gpa, value) else null;
                 errdefer if (purpose) |*value| value.deinit(gpa);
-                var text = try copy(gpa, result.text);
-                errdefer text.deinit(gpa);
+                const text = try gpa.dupe(u8, result.text);
+                errdefer gpa.free(text);
                 break :tool_result .{ .tool_result = .{
                     .text = text,
                     .raw = try ToolResult.composeRaw(gpa, result),
@@ -411,7 +411,7 @@ pub fn deinit(self: *Block, gpa: std.mem.Allocator) void {
         .intro, .user, .thinking, .model => |*text| text.deinit(gpa),
         .user_note, .event => |*notice| gpa.free(notice.text),
         .tool_result => |*result| {
-            result.text.deinit(gpa);
+            gpa.free(result.text);
             gpa.free(result.raw.text);
             gpa.free(result.raw.marks);
             gpa.free(result.metadata.fields);
@@ -521,7 +521,7 @@ fn look(self: *const Block) Look {
         } } else .{ .box = .{
             .role = .text,
             .body = .{
-                .text = result.text.items,
+                .text = result.text,
                 .metadata = result.metadata,
                 .purpose = shownPurpose(&result.purpose),
                 .input = result.input,
