@@ -1354,19 +1354,14 @@ fn fetchToken(
 test "the saved keys authenticate their accounts, and a login account comes first" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
-
     var none: testing.Rig = undefined;
     try none.init(gpa, io, &.{
-        .home = home,
         .variables = &.{.{ "ANTHROPIC_API_KEY", "sk-ant" }},
     });
     defer none.deinit();
     try std.testing.expect(none.registry.firstAuthenticated() == null);
 
+    const home = try testing.tmpHome(&none.home_buffer, &none.tmp.?);
     var keys: testing.Rig = undefined;
     try keys.init(gpa, io, &.{ .home = home, .keys = &.{
         .{ "anthropic", "sk-ant" },
@@ -1385,7 +1380,7 @@ test "the saved keys authenticate their accounts, and a login account comes firs
     try expectToken("sk-ant", key);
     try std.testing.expect(!try key.renew(&.{ .value = "sk-ant" }));
 
-    try testing.writeStore(io, &tmp,
+    try testing.writeStore(io, &none.tmp.?,
         \\{ "openai-codex":
         \\    { "access": "a", "refresh": "r", "expires_ms": 4102444800000,
         \\      "account_id": "account" },
@@ -1407,19 +1402,15 @@ fn expectLogout(registry: *Registry, target: *const Target) !void {
 test "a malformed store leaves its accounts signed out, and the other accounts start" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
-
-    try testing.writeStore(io, &tmp,
+    var entry: testing.Rig = undefined;
+    try entry.init(gpa, io, &.{
+        .store =
         \\{ "openai-codex": { "access": "a" },
         \\  "xai-grok": { "access": "a", "refresh": "r", "expires_ms": 4102444800000 },
         \\  "xai": { "key": "xai" },
         \\  "anthropic": { "api_key": "sk-ant" } }
-    );
-    var entry: testing.Rig = undefined;
-    try entry.init(gpa, io, &.{ .home = home });
+        ,
+    });
     defer entry.deinit();
     try std.testing.expect(!entry.registry.isAuthenticated(testing.openai_codex));
     try std.testing.expectEqual(
@@ -1437,10 +1428,10 @@ test "a malformed store leaves its accounts signed out, and the other accounts s
     try expectLogout(&entry.registry, &.{ .account = testing.openai_codex });
     try std.testing.expect(entry.registry.loadError(testing.openai_codex) == null);
 
-    try testing.writeStore(io, &tmp, "not json");
+    try testing.writeStore(io, &entry.tmp.?, "not json");
     var file: testing.Rig = undefined;
     try file.init(gpa, io, &.{
-        .home = home,
+        .home = try testing.tmpHome(&entry.home_buffer, &entry.tmp.?),
         .servers = &.{.{ .name = "llama", .base_url = "http://a/v1" }},
     });
     defer file.deinit();
@@ -1709,12 +1700,11 @@ test "a successful model fetch cannot restore a list after another instance sign
         });
         defer rig.deinit();
         defer hold.released.set(io);
+        const home = try testing.tmpHome(&rig.home_buffer, &rig.tmp.?);
         try rig.registry.start();
         try rig.registry.send(&.{ .fetch = target });
         try rig.recorder.expect("fetch_ended:" ++ id ++ ":1");
 
-        var home_buffer: [128]u8 = undefined;
-        const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
         var other: testing.Rig = undefined;
         try other.init(gpa, io, &.{ .home = home, .servers = &servers });
         defer other.deinit();
@@ -1760,6 +1750,7 @@ fn expectLateCodexList(change: enum { sign_in, rotation }) !void {
     });
     defer rig.deinit();
     defer hold.released.set(io);
+    const home = try testing.tmpHome(&rig.home_buffer, &rig.tmp.?);
     try rig.registry.start();
     try rig.registry.send(&.{ .fetch = target });
     try hold.reached.wait(io);
@@ -1782,8 +1773,6 @@ fn expectLateCodexList(change: enum { sign_in, rotation }) !void {
     const metadata: providers.testing.FakeTransport.Reply = .{
         .body = testing.metadataDocument("new-only", "responses"),
     };
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
     var other: testing.Rig = undefined;
     try other.init(gpa, io, &.{
         .home = home,
@@ -1878,6 +1867,7 @@ fn expectLateList(
         });
         defer rig.deinit();
         defer hold.released.set(io);
+        const home = try testing.tmpHome(&rig.home_buffer, &rig.tmp.?);
         try rig.registry.start();
         if (storage == .memory_only) {
             if (server) {
@@ -1899,8 +1889,6 @@ fn expectLateList(
         const before = rig.transport.requests.last().?;
         try std.testing.expect(std.mem.find(u8, before, "old-key") != null);
         if (storage == .memory_only) try testing.writeStore(io, &rig.tmp.?, "{}");
-        var home_buffer: [128]u8 = undefined;
-        const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
         try publishReplacement(account, home, if (storage == .saved) .logout_first else .no_key);
         hold.released.set(io);
         try rig.recorder.expect(switch (storage) {
@@ -2034,8 +2022,7 @@ fn expectReplacementAfterCommit(
             },
         });
         defer rig.deinit();
-        var home_buffer: [128]u8 = undefined;
-        const home = try testing.tmpHome(&home_buffer, &rig.tmp.?);
+        const home = try testing.tmpHome(&rig.home_buffer, &rig.tmp.?);
         try rig.registry.start();
         if (operation == .logout) {
             try rig.registry.send(&.{ .fetch = target });
