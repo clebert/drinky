@@ -1467,34 +1467,30 @@ test "a live access token is returned without a refresh" {
 }
 
 test "a refresh token rotated by another instance recovers without a restart" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    test_refresh = .grant_rotated;
-    test_refresh_count = 0;
-    var subject = try signedInSubject(io, &tmp, &.{
-        .access = "stale",
-        .refresh = "dead",
-        .expires_ms = 0,
-    });
-    defer subject.deinit();
-    try saveTokens(io, &tmp, &.{
+    try expectExternalReplacement(.grant_rotated, &.{
         .access = "rotated_access",
         .refresh = "rotated",
         .expires_ms = 0,
-    });
-
-    try expectAccess("fresh", &subject);
-    try expectField("refresh", "next", &subject);
-    try expectStoredRefresh(io, &tmp, "next");
-    try std.testing.expectEqual(@as(u32, 1), test_refresh_count);
+    }, &.{ .access = "fresh", .refresh = "next", .refresh_count = 1 });
 }
 
 test "a live credential from another instance is used without a refresh" {
+    try expectExternalReplacement(.grant, &.{
+        .access = "saved_access",
+        .refresh = "saved",
+        .expires_ms = std.math.maxInt(i64),
+    }, &.{ .access = "saved_access", .refresh = "saved", .refresh_count = 0 });
+}
+
+fn expectExternalReplacement(
+    reply: TestRefresh,
+    saved: *const TestFlow.Tokens,
+    expected: *const struct { access: []const u8, refresh: []const u8, refresh_count: u32 },
+) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    test_refresh = .grant;
+    test_refresh = reply;
     test_refresh_count = 0;
     var subject = try signedInSubject(io, &tmp, &.{
         .access = "stale",
@@ -1502,16 +1498,12 @@ test "a live credential from another instance is used without a refresh" {
         .expires_ms = 0,
     });
     defer subject.deinit();
-    try saveTokens(io, &tmp, &.{
-        .access = "saved_access",
-        .refresh = "saved",
-        .expires_ms = std.math.maxInt(i64),
-    });
+    try saveTokens(io, &tmp, saved);
 
-    try expectAccess("saved_access", &subject);
-    try expectField("refresh", "saved", &subject);
-    try expectStoredRefresh(io, &tmp, "saved");
-    try std.testing.expectEqual(@as(u32, 0), test_refresh_count);
+    try expectAccess(expected.access, &subject);
+    try expectField("refresh", expected.refresh, &subject);
+    try expectStoredRefresh(io, &tmp, expected.refresh);
+    try std.testing.expectEqual(expected.refresh_count, test_refresh_count);
 }
 
 test "an uncertain refresh failure preserves the latest saved credential" {
