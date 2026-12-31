@@ -53,19 +53,17 @@ const Counter = struct {
 
 const SourceAtRow = struct {
     target: usize,
-    source_offset: usize = 0,
     row: usize = 0,
     result: usize = 0,
 
     fn source(self: *SourceAtRow, source_offset: usize) void {
-        self.source_offset = source_offset;
+        if (self.row <= self.target) self.result = source_offset;
     }
 
     fn begin(_: *SourceAtRow) void {}
     fn nativeRow(_: *SourceAtRow, _: bool) void {}
     fn span(_: *SourceAtRow, _: *const paint.Look, _: []const u8) !void {}
     fn end(self: *SourceAtRow) void {
-        if (self.row <= self.target) self.result = self.source_offset;
         self.row += 1;
     }
 };
