@@ -336,44 +336,31 @@ test "a combining mark at the start of a description takes no room from its comm
 }
 
 test "a narrow task row keeps its state color and the context that fits" {
-    const cases = [_]struct {
-        finished: application.Live.Call.Finished,
-        suffix: []const u8,
-        color: []const u8,
+    const dim = "\x1b[2m";
+    const cases = comptime [_]struct {
+        status: @FieldType(application.Live.Call.Finished, "status"),
+        expected: []const u8,
     }{
-        .{
-            .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .complete },
-            .suffix = " (complete)",
-            .color = role.sequence(.success),
-        },
-        .{
-            .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .partial },
-            .suffix = " (partial)",
-            .color = role.sequence(.warning),
-        },
-        .{
-            .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .canceled },
-            .suffix = " (canceled)",
-            .color = role.sequence(.warning),
-        },
-        .{
-            .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .failed },
-            .suffix = " (failed)",
-            .color = role.sequence(.@"error"),
-        },
+        .{ .status = .complete, .expected = role.sequence(.success) ++ dim ++ " (complete)" },
+        .{ .status = .partial, .expected = role.sequence(.warning) ++ dim ++ " (partial)" },
+        .{ .status = .canceled, .expected = role.sequence(.warning) ++ dim ++ " (canceled)" },
+        .{ .status = .failed, .expected = role.sequence(.@"error") ++ dim ++ " (failed)" },
     };
     for (cases) |case| {
-        var finished = case.finished;
-        finished.agent = .{
-            .model = "a/reviewer",
-            .effort = .high,
-            .context = .{ .tokens = 90, .window = 100 },
-        };
         const call: application.Live.Call = .{
             .name = "readonly_subagent",
             .argument_bytes = 0,
             .opened_ms = 0,
-            .phase = .{ .finished = finished },
+            .phase = .{ .finished = .{
+                .started_ms = 0,
+                .ended_ms = 1_000,
+                .status = case.status,
+                .agent = .{
+                    .model = "a/reviewer",
+                    .effort = .high,
+                    .context = .{ .tokens = 90, .window = 100 },
+                },
+            } },
             .purpose = .{ .task = "Check" },
         };
         var buffer: [256]u8 = undefined;
@@ -391,12 +378,7 @@ test "a narrow task row keeps its state color and the context that fits" {
         const placement = try rig.begin(&.{ .columns = 60, .rows = 4 });
         _ = try details.render(&placement);
         const painted = try rig.painted();
-        const expected = try std.testing.allocator.print("{s}\x1b[2m{s}", .{
-            case.color,
-            case.suffix,
-        });
-        defer std.testing.allocator.free(expected);
-        try testing.expectShows(painted, &.{expected});
+        try testing.expectShows(painted, &.{case.expected});
         const plain = try rig.plain();
         try testing.expectShows(plain, &.{" · Time: 1s"});
         try testing.expectShows(plain, &.{" · Context: 90%"});
