@@ -2009,8 +2009,7 @@ const Rig = struct {
         if (options.model) |name| try self.writeModel(name, options.model_accounts);
         for (options.files) |file| {
             const parent_path = std.Io.Dir.path.dirname(file[0]).?;
-            var parent = try self.tmp.dir.createDirPathOpen(io, parent_path, .{});
-            parent.close(io);
+            try self.tmp.dir.createDirPath(io, parent_path);
             try self.tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
         }
         self.transport = .{ .gpa = gpa, .replies = options.replies };
