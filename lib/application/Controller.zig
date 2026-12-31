@@ -5145,17 +5145,16 @@ test "snapshot event copies release every partial allocation" {
     _ = rig.send(&.{ .send_message = "hello" });
     try rig.expectTurn(.stopped);
     _ = rig.send(&.{ .set_effort = .high });
-    var snapshot: Event = .{ .snapshot = try rig.snapshot() };
-    defer snapshot.deinit(std.testing.allocator);
-    try std.testing.expect(snapshot.snapshot.state.notice != null);
-    const kept = snapshot.snapshot;
-    snapshot.snapshot.draft = "Draft.";
-    snapshot.snapshot.returned = &.{ "First.", "Second." };
-    defer snapshot.snapshot = kept;
+    const owned = try rig.snapshot();
+    defer owned.deinit(std.testing.allocator);
+    try std.testing.expect(owned.state.notice != null);
+    var borrowed: Event = .{ .snapshot = owned };
+    borrowed.snapshot.draft = "Draft.";
+    borrowed.snapshot.returned = &.{ "First.", "Second." };
     try std.testing.checkAllAllocationFailures(
         core.testing.no_resize_allocator,
         checkSnapshotCopy,
-        .{&snapshot},
+        .{&borrowed},
     );
 }
 
