@@ -1666,7 +1666,6 @@ test "a logout removes the store entry and the model list" {
 test "a successful model fetch cannot restore a list after another instance signs out" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const servers = [_]Servers.Server{.{ .name = "llama", .base_url = "http://studio/v1" }};
     const list: providers.testing.FakeTransport.Reply = .{ .body =
         \\{"data":[{"id":"model-a","max_input_tokens":1000}]}
     };
@@ -1680,11 +1679,7 @@ test "a successful model fetch cannot restore a list after another instance sign
         testing.server,
     }) |account| {
         const server = account == testing.server;
-        const id = if (server) "server/llama" else Account.table[account].id;
-        const target: Target = .{
-            .account = account,
-            .server = if (server) Servers.Name.init("llama").? else null,
-        };
+        const target, const id = comptime lateListTargetAndId(account);
         var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
         const late: providers.testing.FakeTransport.Reply = .{ .body = list.body, .hold = &hold };
         var rig: testing.Rig = undefined;
@@ -1694,7 +1689,7 @@ test "a successful model fetch cannot restore a list after another instance sign
             \\ "anthropic-console":{"api_key":"console"},"anthropic":{"api_key":"key"},
             \\ "server/llama":{"api_key":"none"}}
             ,
-            .servers = &servers,
+            .servers = &late_list_servers,
             .timeouts = .initFill(.{ .connect_ms = 0 }),
             .replies = if (server) &.{ list, late } else &.{ list, metadata, late, metadata },
         });
@@ -1706,7 +1701,7 @@ test "a successful model fetch cannot restore a list after another instance sign
         try rig.recorder.expect("fetch_ended:" ++ id ++ ":1");
 
         var other: testing.Rig = undefined;
-        try other.init(gpa, io, &.{ .home = home, .servers = &servers });
+        try other.init(gpa, io, &.{ .home = home, .servers = &late_list_servers });
         defer other.deinit();
         try std.testing.expect(other.registry.offersModel(account));
         try rig.registry.send(&.{ .fetch = target });
@@ -1720,6 +1715,16 @@ test "a successful model fetch cannot restore a list after another instance sign
         try std.testing.expect(try saved.checkedEntry(id) == null);
         try std.testing.expect(!rig.registry.offersModel(account));
     }
+}
+
+const late_list_servers = [_]Servers.Server{.{ .name = "llama", .base_url = "http://studio/v1" }};
+
+fn lateListTargetAndId(account: usize) struct { Target, []const u8 } {
+    if (account == testing.server) return .{
+        .{ .account = account, .server = Servers.Name.init("llama").? },
+        "server/llama",
+    };
+    return .{ .{ .account = account }, Account.table[account].id };
 }
 
 test "a late Codex model list cannot replace the list of another account ID" {
@@ -1827,15 +1832,7 @@ test "a late model list for a memory-only key stays local after a repair" {
     try expectLateList(.memory_only, &.{ testing.server, testing.anthropic_console });
 }
 
-const replacement_servers = [_]Servers.Server{.{ .name = "llama", .base_url = "http://studio/v1" }};
 const old_list = "{\"data\":[{\"id\":\"old-only\",\"max_input_tokens\":1000}]}";
-
-fn replacementTarget(account: usize) Target {
-    return .{
-        .account = account,
-        .server = if (account == testing.server) Servers.Name.init("llama").? else null,
-    };
-}
 
 fn expectLateList(
     comptime storage: std.meta.Tag(oauth.store.Commit),
@@ -1845,16 +1842,15 @@ fn expectLateList(
     const io = std.testing.io;
     inline for (accounts) |account| {
         const server = account == testing.server;
-        const id = if (server) "server/llama" else Account.table[account].id;
+        const target, const id = comptime lateListTargetAndId(account);
         const prefix = if (server) "llama/" else "";
-        const target = replacementTarget(account);
         var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
         const late: providers.testing.FakeTransport.Reply = .{ .body = old_list, .hold = &hold };
         var rig: testing.Rig = undefined;
         try rig.init(gpa, io, &.{
             .store = if (storage == .memory_only) "not json" else null,
             .keys = if (storage == .saved) &.{.{ id, "old-key" }} else &.{},
-            .servers = &replacement_servers,
+            .servers = &late_list_servers,
             .timeouts = .initFill(.{ .connect_ms = 0 }),
             .replies = if (storage == .saved) &.{late} else if (server) &.{
                 .{ .body = "{\"data\":[]}" }, late,
@@ -1912,12 +1908,11 @@ fn publishReplacement(
 ) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const target = replacementTarget(account);
-    const id = if (account == testing.server) "server/llama" else Account.table[account].id;
+    const target, const id = comptime lateListTargetAndId(account);
     var other: testing.Rig = undefined;
     try other.init(gpa, io, &.{
         .home = home,
-        .servers = &replacement_servers,
+        .servers = &late_list_servers,
         .replies = &.{
             .{ .body = "{\"data\":[{\"id\":\"new-only\",\"max_input_tokens\":1000}]}" },
             .{ .body = testing.metadataDocument("new-only", "messages") },
@@ -1953,10 +1948,10 @@ fn expectReplacement(comptime account: usize, home: []const u8) !void {
     var reopened: testing.Rig = undefined;
     try reopened.init(std.testing.allocator, std.testing.io, &.{
         .home = home,
-        .servers = &replacement_servers,
+        .servers = &late_list_servers,
     });
     defer reopened.deinit();
-    const target = replacementTarget(account);
+    const target, _ = comptime lateListTargetAndId(account);
     try expectToken("new-key", reopened.registry.credential(&target).?);
     try std.testing.expect(reopened.registry.findModel(account, prefix ++ "new-only") != null);
     try std.testing.expect(reopened.registry.findModel(account, prefix ++ "old-only") == null);
@@ -2010,12 +2005,11 @@ fn expectReplacementAfterCommit(
         var io = std.testing.io;
         var vtable = io.vtable.*;
         io.vtable = &vtable;
-        const id = if (account == testing.server) "server/llama" else Account.table[account].id;
-        const target = replacementTarget(account);
+        const target, const id = comptime lateListTargetAndId(account);
         var rig: testing.Rig = undefined;
         try rig.init(std.testing.allocator, io, &.{
             .keys = &.{.{ id, "first" }},
-            .servers = &replacement_servers,
+            .servers = &late_list_servers,
             .replies = &.{
                 .{ .body = old_list },
                 .{ .body = testing.metadataDocument("old-only", "messages") },
