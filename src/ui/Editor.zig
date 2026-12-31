@@ -224,7 +224,8 @@ fn splice(self: *Editor, edit: *const Splice) !void {
     const visible_list = &self.draft.visible;
     const atoms = &self.draft.atoms;
     std.debug.assert(edit.from <= edit.to);
-    std.debug.assert(edit.to <= visible_list.items.len);
+    std.debug.assert(edit.to <= self.caret);
+    std.debug.assert(self.caret <= visible_list.items.len);
 
     const first = atomIndexAfter(atoms.items, edit.from);
     var remove_count: usize = 0;
@@ -257,12 +258,8 @@ fn splice(self: *Editor, edit: *const Splice) !void {
         });
     }
     self.goal_column = null;
-    if (self.caret >= edit.to) {
-        self.caret = self.caret - removed + edit.bytes.len;
-    } else if (self.caret > edit.from) {
-        self.caret = edit.from + edit.bytes.len;
-    }
-    self.caret = terminal.width.boundaryAtOrAfter(visible_list.items, self.caret);
+    const shifted_caret = self.caret - removed + edit.bytes.len;
+    self.caret = terminal.width.boundaryAtOrAfter(visible_list.items, shifted_caret);
 }
 
 fn atomStartingAt(self: *const Editor, offset: usize) ?Draft.Atom {
