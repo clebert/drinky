@@ -933,38 +933,42 @@ fn expectToolRows(body: *const Box, columns: usize, expected: []const []const u8
     try testing.expectHides(painted, &.{ "↪", "$ " });
 }
 
-test "tool input uses a fenced native block without a synthetic gutter" {
-    const identity = "Tool: bash (complete)";
-    const command = "abcdefghijkl";
-    const body: Box = .{
-        .text = identity ++ "\n" ++ command,
-        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
-        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
+fn toolBox(comptime options: *const struct {
+    kind: Box.Input.Kind,
+    input: []const u8,
+    suffix: []const u8 = "",
+}) Box {
+    const identity = switch (options.kind) {
+        .command => "Tool: bash (complete)",
+        .prompt => "Tool: subagent (complete)",
     };
+    const header = identity ++ "\n";
+    const text = header ++ options.input;
+    return .{
+        .text = text ++ options.suffix,
+        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
+        .input = .{ .start = header.len, .end = text.len, .kind = options.kind },
+    };
+}
+
+test "tool input uses a fenced native block without a synthetic gutter" {
+    const body = toolBox(&.{ .kind = .command, .input = "abcdefghijkl" });
     try expectToolRows(&body, 8, &.{ "```bash", "abcdefgh", "ijkl", "```" });
 }
 
 test "tool input keeps native rows and fences at narrow widths" {
-    const identity = "Tool: bash (complete)";
-    const command = "ab\ncd";
-    const body: Box = .{
-        .text = identity ++ "\n" ++ command,
-        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
-        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
-    };
+    const body = toolBox(&.{ .kind = .command, .input = "ab\ncd" });
     try expectToolRows(&body, 3, &.{ "``…", "ab", "cd", "```" });
     try expectToolRows(&body, 2, &.{ "`…", "ab", "cd", "`…" });
     try expectToolRows(&body, 1, &.{ "…", "a", "b", "c", "d", "…" });
 }
 
 test "command input keeps multiline source and following error rows" {
-    const identity = "Tool: bash (complete)";
-    const command = "git diff --check -- paint.zig\n  echo short";
-    const body: Box = .{
-        .text = identity ++ "\n" ++ command ++ "\nError: Drinky could not run the command.",
-        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
-        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
-    };
+    const body = toolBox(&.{
+        .kind = .command,
+        .input = "git diff --check -- paint.zig\n  echo short",
+        .suffix = "\nError: Drinky could not run the command.",
+    });
     try expectToolRows(&body, 20, &.{
         "```bash",
         "git diff --check -- ",
@@ -977,17 +981,10 @@ test "command input keeps multiline source and following error rows" {
 }
 
 test "prompt input uses a text fence and native rows" {
-    const identity = "Tool: subagent (complete)";
-    const prompt = "Review the stop of the group.\nChange no files.";
-    const body: Box = .{
-        .text = identity ++ "\n" ++ prompt,
-        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
-        .input = .{
-            .start = identity.len + 1,
-            .end = identity.len + 1 + prompt.len,
-            .kind = .prompt,
-        },
-    };
+    const body = toolBox(&.{
+        .kind = .prompt,
+        .input = "Review the stop of the group.\nChange no files.",
+    });
     try expectToolRows(&body, 20, &.{
         "```text",
         "Review the stop of t",
@@ -998,40 +995,16 @@ test "prompt input uses a text fence and native rows" {
 }
 
 test "empty, tabbed, and Unicode tool input keep native rows" {
-    const identity = "Tool: bash (complete)";
-    const empty: Box = .{
-        .text = identity ++ "\n",
-        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
-        .input = .{ .start = identity.len + 1, .end = identity.len + 1 },
-    };
+    const empty = toolBox(&.{ .kind = .command, .input = "" });
     try expectToolRows(&empty, 20, &.{ "```bash", "", "```" });
 
-    const prompt_identity = "Tool: subagent (complete)";
-    const empty_prompt: Box = .{
-        .text = prompt_identity ++ "\n",
-        .metadata = .{ .identity = .{ .end = prompt_identity.len, .role = .success } },
-        .input = .{
-            .start = prompt_identity.len + 1,
-            .end = prompt_identity.len + 1,
-            .kind = .prompt,
-        },
-    };
+    const empty_prompt = toolBox(&.{ .kind = .prompt, .input = "" });
     try expectToolRows(&empty_prompt, 20, &.{ "```text", "", "```" });
 
-    const command = "a\tb\n你";
-    const unicode: Box = .{
-        .text = identity ++ "\n" ++ command,
-        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
-        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + command.len },
-    };
+    const unicode = toolBox(&.{ .kind = .command, .input = "a\tb\n你" });
     try expectToolRows(&unicode, 20, &.{ "```bash", "a       b", "你", "```" });
 
-    const wide = "你x = 1;";
-    const narrow: Box = .{
-        .text = identity ++ "\n" ++ wide,
-        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
-        .input = .{ .start = identity.len + 1, .end = identity.len + 1 + wide.len },
-    };
+    const narrow = toolBox(&.{ .kind = .command, .input = "你x = 1;" });
     try expectToolRows(&narrow, 4, &.{ "```…", "你x ", "= 1;", "```" });
 }
 
