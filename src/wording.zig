@@ -42,11 +42,12 @@ pub fn event(
     var text: std.Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
     writeEvent(gpa, &text.writer, value) catch return error.OutOfMemory;
-    const content = if (fileReport(value))
+    const classification = classify(value);
+    const content = if (classification.file_report)
         try application.support.display(gpa, text.written())
     else
         try text.toOwnedSlice();
-    return .{ .content = content, .severity = severity(value) };
+    return .{ .content = content, .severity = classification.severity };
 }
 
 fn writeFailure(
@@ -157,64 +158,12 @@ fn prerequisite(
     return try ui.Message.print(gpa, .failure, lead ++ " before you {s}.", .{action});
 }
 
-fn fileReport(value: *const application.Record.Event) bool {
-    return switch (value.*) {
-        .effort_unknown,
-        .bash_timeout_ignored,
-        .window_pages_ignored,
-        .session_retention_ignored,
-        .required_skills_capped,
-        .config_unread,
-        .config_key_unknown,
-        .config_keys_omitted,
-        .instruction_report,
-        .skill_report,
-        .sandbox_report,
-        .reports_omitted,
-        .session_unread,
-        .session_foreign,
-        .session_locked,
-        .session_unsaved,
-        => true,
-        .session_file,
-        .session_resumed,
-        .no_account,
-        .account_active,
-        .model_active,
-        .effort_active,
-        .use_changed,
-        .effort_changed,
-        .choices_busy,
-        .choices_corrupt,
-        .choices_unsaved,
-        .signed_in,
-        .sign_in_failed,
-        .credentials_unsaved,
-        .browser_unopened,
-        .callback_unexpected,
-        .callback_invalid,
-        .callback_received,
-        .callback_unreplayed,
-        .sign_out_failed,
-        .signed_out,
-        .credential_reloaded,
-        .key_rejected,
-        .key_unchecked,
-        .key_check_canceled,
-        .models_fetched,
-        .models_unfetched,
-        .conversation_resent,
-        .attempt_failed,
-        .model_substituted,
-        .reply_truncated,
-        .turn_canceled,
-        .tool_rounds_exhausted,
-        .request_failed,
-        => false,
-    };
-}
+const Classification = struct {
+    file_report: bool,
+    severity: ui.Message.Severity,
+};
 
-fn severity(value: *const application.Record.Event) ui.Message.Severity {
+fn classify(value: *const application.Record.Event) Classification {
     return switch (value.*) {
         .no_account,
         .account_active,
@@ -231,16 +180,12 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .turn_canceled,
         .session_file,
         .session_resumed,
-        => .information,
+        => .{ .file_report = false, .severity = .information },
         .browser_unopened,
         .callback_unexpected,
         .callback_invalid,
         .model_substituted,
-        .session_unread,
-        .session_foreign,
-        .session_locked,
-        .session_unsaved,
-        => .warning,
+        => .{ .file_report = false, .severity = .warning },
         .choices_busy,
         .choices_corrupt,
         .choices_unsaved,
@@ -252,6 +197,42 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .reply_truncated,
         .tool_rounds_exhausted,
         .request_failed,
+        => .{ .file_report = false, .severity = .failure },
+        .signed_out => |*signed_out| .{
+            .file_report = false,
+            .severity = switch (signed_out.local) {
+                .released_stale => .warning,
+                .removed => |removed| if (removed.models_remove_error != null or
+                    revocationWarning(signed_out.revocation) != null)
+                    .warning
+                else
+                    .information,
+            },
+        },
+        .sign_in_failed => |sign_in| .{
+            .file_report = false,
+            .severity = if (sign_in.reason == .canceled) .information else .failure,
+        },
+        .key_rejected => |rejection| .{
+            .file_report = false,
+            .severity = switch (rejection.key) {
+                .new => .failure,
+                .saved => .information,
+            },
+        },
+        .models_fetched => |fetched| .{
+            .file_report = false,
+            .severity = if (fetched.metadata_error != null or
+                fetched.models_save_error != null or fetched.metadata_save_error != null)
+                .failure
+            else
+                .warning,
+        },
+        .session_unread,
+        .session_foreign,
+        .session_locked,
+        .session_unsaved,
+        => .{ .file_report = true, .severity = .warning },
         .effort_unknown,
         .bash_timeout_ignored,
         .window_pages_ignored,
@@ -262,79 +243,67 @@ fn severity(value: *const application.Record.Event) ui.Message.Severity {
         .config_keys_omitted,
         .sandbox_report,
         .reports_omitted,
-        => .failure,
-        .signed_out => |*signed_out| switch (signed_out.local) {
-            .released_stale => .warning,
-            .removed => |removed| if (removed.models_remove_error != null or
-                revocationWarning(signed_out.revocation) != null)
-                .warning
-            else
-                .information,
+        => .{ .file_report = true, .severity = .failure },
+        .instruction_report => |*report| .{
+            .file_report = true,
+            .severity = switch (report.problem) {
+                .empty => .information,
+                .duplicate,
+                .too_large,
+                .not_text,
+                .unread,
+                .count_capped,
+                .total_capped,
+                .marker_uninspected,
+                .directory_unscanned,
+                .scan_stopped,
+                .scan_capped,
+                .claude_ignored,
+                .agent_ignored,
+                .uninspected,
+                .link_target_missing,
+                .link_uninspected,
+                .link_target_irregular,
+                .irregular,
+                .unopened,
+                .open_uninspected,
+                .unresolved,
+                .outside,
+                .paths_capped,
+                .missing,
+                => .failure,
+            },
         },
-        .sign_in_failed => |sign_in| if (sign_in.reason == .canceled) .information else .failure,
-        .key_rejected => |rejection| switch (rejection.key) {
-            .new => .failure,
-            .saved => .information,
-        },
-        .models_fetched => |fetched| if (fetched.metadata_error != null or
-            fetched.models_save_error != null or fetched.metadata_save_error != null)
-            .failure
-        else
-            .warning,
-        .instruction_report => |*report| switch (report.problem) {
-            .empty => .information,
-            .duplicate,
-            .too_large,
-            .not_text,
-            .unread,
-            .count_capped,
-            .total_capped,
-            .marker_uninspected,
-            .directory_unscanned,
-            .scan_stopped,
-            .scan_capped,
-            .claude_ignored,
-            .agent_ignored,
-            .uninspected,
-            .link_target_missing,
-            .link_uninspected,
-            .link_target_irregular,
-            .irregular,
-            .unopened,
-            .open_uninspected,
-            .unresolved,
-            .outside,
-            .paths_capped,
-            .missing,
-            => .failure,
-        },
-        .skill_report => |*report| switch (report.*) {
-            .name_invalid,
-            .name_missing,
-            .name_differs,
-            .description_shortened,
-            .metadata_ignored,
-            => .warning,
-            .root_unscanned,
-            .entry_skipped,
-            .directory_unscanned,
-            .link_unresolved,
-            .link_unfollowed,
-            .scan_capped,
-            .paths_capped,
-            .path_invalid,
-            .too_large,
-            .unread,
-            .not_text,
-            .too_long,
-            .front_matter_missing,
-            .front_matter_unclosed,
-            .description_missing,
-            .description_nul,
-            .directory_invalid,
-            .shadowed,
-            .count_capped,
-            => .failure,
+        .skill_report => |*report| .{
+            .file_report = true,
+            .severity = switch (report.*) {
+                .name_invalid,
+                .name_missing,
+                .name_differs,
+                .description_shortened,
+                .metadata_ignored,
+                => .warning,
+                .root_unscanned,
+                .entry_skipped,
+                .directory_unscanned,
+                .link_unresolved,
+                .link_unfollowed,
+                .scan_capped,
+                .paths_capped,
+                .path_invalid,
+                .too_large,
+                .unread,
+                .not_text,
+                .too_long,
+                .front_matter_missing,
+                .front_matter_unclosed,
+                .description_missing,
+                .description_nul,
+                .directory_invalid,
+                .shadowed,
+                .count_capped,
+                => .failure,
+            },
         },
     };
 }
