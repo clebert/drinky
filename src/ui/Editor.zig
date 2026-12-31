@@ -598,13 +598,13 @@ test "the line threshold collapses more than ten logical lines" {
     editor.clear();
     try pasteWhole(&editor, eleven_lines);
     try std.testing.expectEqual(@as(usize, 1), editor.draft.atoms.items.len);
-    try std.testing.expectEqualStrings("\u{200B}[Paste #1: 11 lines]\u{200B}", editor.visible());
+    try std.testing.expectEqualStrings(elevenLinesMarker(1), editor.visible());
     try expectExpanded(&editor, eleven_lines);
 
     editor.clear();
     try pasteWhole(&editor, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
     try std.testing.expectEqual(@as(usize, 1), editor.draft.atoms.items.len);
-    try std.testing.expectEqualStrings("\u{200B}[Paste #2: 11 lines]\u{200B}", editor.visible());
+    try std.testing.expectEqualStrings(elevenLinesMarker(2), editor.visible());
 
     editor.clear();
     const separated = ten_lines ++ "\u{2028}\u{2029}k";
@@ -663,7 +663,7 @@ test "the line form wins when both thresholds are crossed" {
     const line = core.text.repeat("x", 100);
     const big = core.text.repeat(line ++ "\n", 10) ++ line;
     try pasteWhole(&editor, big);
-    try std.testing.expectEqualStrings("\u{200B}[Paste #1: 11 lines]\u{200B}", editor.visible());
+    try std.testing.expectEqualStrings(elevenLinesMarker(1), editor.visible());
     try expectExpanded(&editor, big);
 }
 
@@ -683,7 +683,7 @@ test "a paste split across chunks collapses to one atom" {
     try editor.paste("g\nh\ni\n", false);
     try editor.paste("j\nk", true);
     try std.testing.expectEqual(@as(usize, 1), editor.draft.atoms.items.len);
-    try std.testing.expectEqualStrings("\u{200B}[Paste #1: 11 lines]\u{200B}", editor.visible());
+    try std.testing.expectEqualStrings(elevenLinesMarker(1), editor.visible());
     try expectExpanded(&editor, eleven_lines);
 }
 
@@ -706,7 +706,8 @@ test "multiple atoms mixed with ordinary text expand in document order" {
     try editor.insert("C");
     try std.testing.expectEqual(@as(usize, 2), editor.draft.atoms.items.len);
     try std.testing.expectEqualStrings(
-        "A\u{200B}[Paste #1: 11 lines]\u{200B}B\u{200B}[Paste #2: 1001 bytes]\u{200B}C",
+        comptime "A" ++ elevenLinesMarker(1) ++ "B" ++
+            "\u{200B}[Paste #2: 1001 bytes]\u{200B}" ++ "C",
         editor.visible(),
     );
     try expectExpanded(&editor, "A" ++ eleven_lines ++ "B" ++ core.text.repeat("z", 1001) ++ "C");
@@ -1142,7 +1143,7 @@ test "a marker paints in the accent role between plain text" {
     try editor.insert("cd [Paste #2: 1 lines]");
     const painted = try rendered(gpa, &editor, .{ .columns = 80, .rows = 24 });
     defer gpa.free(painted);
-    const row = comptime "ab" ++ role.sequence(.accent) ++ "\u{200B}[Paste #1: 11 lines]\u{200B}" ++
+    const row = comptime "ab" ++ role.sequence(.accent) ++ elevenLinesMarker(1) ++
         "\x1b[0mcd [Paste #2: 1 lines]\r\n";
     try testing.expectShows(painted, &.{row});
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, painted, role.sequence(.accent)));
