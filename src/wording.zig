@@ -1618,13 +1618,11 @@ test "a refusal names the action of its command, and a silent refusal holds no t
         .{ .command = .retry, .refusal = .stale, .text = null },
     };
     for (&cases) |*case| {
-        const maybe_message = try refusal(gpa, &case.command, &case.refusal);
-        defer if (maybe_message) |message| message.deinit(gpa);
-        const text = case.text orelse {
-            try std.testing.expect(maybe_message == null);
-            continue;
-        };
-        try std.testing.expectEqualStrings(text, maybe_message.?.content);
+        if (try refusal(gpa, &case.command, &case.refusal)) |message| {
+            defer message.deinit(gpa);
+            const text = case.text orelse return error.TestExpectedSilentRefusal;
+            try std.testing.expectEqualStrings(text, message.content);
+        } else try std.testing.expect(case.text == null);
     }
 }
 
