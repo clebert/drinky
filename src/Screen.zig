@@ -1846,20 +1846,17 @@ test "verbose off names the work that runs now and hides the rows of running cal
 
     try rig.apply(&.reasoning_started);
     try rig.apply(&.{ .reasoning = "next" });
-    const thinking = try rig.paintPlain(80);
-    defer gpa.free(thinking);
-    try expectSummary(
-        thinking,
-        "Work: agent thinks · Total: 3s · Tools: 3",
-    );
+    try paintAndExpectSummary(&rig, "Work: agent thinks · Total: 3s · Tools: 3");
     try rig.apply(&.committed);
-    const prepared = try rig.paintPlain(80);
-    defer gpa.free(prepared);
-    try expectSummary(prepared, "Work: agent waits for the model · Total: 3s · Tools: 3");
+    try paintAndExpectSummary(&rig, "Work: agent waits for the model · Total: 3s · Tools: 3");
     try rig.end(&.canceled);
-    const canceled = try rig.paintPlain(80);
-    defer gpa.free(canceled);
-    try expectSummary(canceled, "Work: canceled · Total: 3s · Tools: 3");
+    try paintAndExpectSummary(&rig, "Work: canceled · Total: 3s · Tools: 3");
+}
+
+fn paintAndExpectSummary(rig: *Rig, expected: []const u8) !void {
+    const painted = try rig.paintPlain(80);
+    defer std.testing.allocator.free(painted);
+    try expectSummary(painted, expected);
 }
 
 test "work activities name requested calls until a call runs, isolate thinking, and wait" {
@@ -1888,29 +1885,15 @@ test "work activities name requested calls until a call runs, isolate thinking, 
 
     try rig.apply(&.reasoning_started);
     try rig.apply(&.{ .reasoning = "plan" });
-    const thinking = try rig.paintPlain(80);
-    defer gpa.free(thinking);
-    try expectSummary(
-        thinking,
-        "Work: agent thinks · Total: 0s · Tools: 0",
-    );
+    try paintAndExpectSummary(&rig, "Work: agent thinks · Total: 0s · Tools: 0");
     try rig.apply(&.{ .tool_started = calls[0] });
-    const first = try rig.paintPlain(80);
-    defer gpa.free(first);
-    try expectSummary(first, "Work: agent runs read · Total: 0s · Tools: 1");
+    try paintAndExpectSummary(&rig, "Work: agent runs read · Total: 0s · Tools: 1");
     for (calls[1..]) |*call| try rig.apply(&.{ .tool_started = call.* });
-    const running = try rig.paintPlain(80);
-    defer gpa.free(running);
-    try expectSummary(
-        running,
-        "Work: agent runs read, grep · Total: 0s · Tools: 3",
-    );
+    try paintAndExpectSummary(&rig, "Work: agent runs read, grep · Total: 0s · Tools: 3");
 
     for ([_]usize{ 0, 2 }) |index| {
         try rig.apply(&.{ .tool_result = .{ .call = calls[index], .output = .{} } });
-        const active = try rig.paintPlain(80);
-        defer gpa.free(active);
-        try expectSummary(active, if (index == 0)
+        try paintAndExpectSummary(&rig, if (index == 0)
             "Work: agent runs grep, read · Total: 0s · Tools: 3"
         else
             "Work: agent runs grep · Total: 0s · Tools: 3");
@@ -1918,13 +1901,9 @@ test "work activities name requested calls until a call runs, isolate thinking, 
     try rig.apply(&.{ .tool_result = .{ .call = calls[1], .output = .{} } });
     try rig.apply(&.committed);
     rig.time.awake_ms = 1_000;
-    const waiting = try rig.paintPlain(80);
-    defer gpa.free(waiting);
-    try expectSummary(waiting, "Work: agent waits for the model · Total: 1s · Tools: 3");
+    try paintAndExpectSummary(&rig, "Work: agent waits for the model · Total: 1s · Tools: 3");
     try rig.end(&.{ .stopped = .complete });
-    const complete = try rig.paintPlain(80);
-    defer gpa.free(complete);
-    try expectSummary(complete, "Work: complete · Total: 1s · Tools: 3");
+    try paintAndExpectSummary(&rig, "Work: complete · Total: 1s · Tools: 3");
     rig.screen.setVerbose(!rig.screen.verbose);
     const full = try rig.paintPlain(80);
     defer gpa.free(full);
@@ -2011,7 +1990,6 @@ test "work activities keep the prefix for a single overwide grapheme" {
 }
 
 test "an attempt that fails without work closes the committed work row as complete" {
-    const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
@@ -2033,9 +2011,7 @@ test "an attempt that fails without work closes the committed work row as comple
     try rig.apply(&.{ .text = "answer" });
     try rig.apply(&.committed);
     try rig.end(&.{ .stopped = .complete });
-    const painted = try rig.paintPlain(80);
-    defer gpa.free(painted);
-    try expectSummary(painted, "Work: complete · Total: 3s · Tools: 1");
+    try paintAndExpectSummary(&rig, "Work: complete · Total: 3s · Tools: 1");
 }
 
 test "agent text, a notice, and a skill note end a work run, and a commit or blank text does not" {
@@ -2092,9 +2068,7 @@ test "live work excludes time before text or a model notice closed the previous 
         rig.time.awake_ms = 8_000;
         try rig.apply(&.{ .tool_result = .{ .call = call, .output = .{} } });
         try rig.apply(&.committed);
-        const waiting = try rig.paintPlain(80);
-        defer std.testing.allocator.free(waiting);
-        try expectSummary(waiting, "Work: agent waits for the model · Total: 3s · Tools: 1");
+        try paintAndExpectSummary(&rig, "Work: agent waits for the model · Total: 3s · Tools: 1");
     }
 }
 
@@ -2105,13 +2079,9 @@ test "finished work excludes time already counted for a pending or running call"
         defer rig.deinit();
         const call = try splitWork(&rig, &.{ .text = "I will check." }, phase);
         if (phase == .running) {
-            const running = try rig.paintPlain(80);
-            defer std.testing.allocator.free(running);
-            try expectSummary(running, "Work: agent runs read · Total: 1s · Tools: 1");
+            try paintAndExpectSummary(&rig, "Work: agent runs read · Total: 1s · Tools: 1");
             rig.screen.setVerbose(true);
-            const verbose = try rig.paintPlain(80);
-            defer std.testing.allocator.free(verbose);
-            try expectSummary(verbose, "Work: agent runs read · Time: 4s");
+            try paintAndExpectSummary(&rig, "Work: agent runs read · Time: 4s");
             rig.screen.setVerbose(false);
         }
         rig.time.awake_ms = 8_000;
@@ -2166,9 +2136,7 @@ test "a resent conversation does not carry a work timer across a clock restart" 
     try rig.apply(&.{ .retry_started = .resent });
     try rig.apply(&.reasoning_started);
     rig.time.awake_ms = 3_000;
-    const running = try rig.paintPlain(80);
-    defer std.testing.allocator.free(running);
-    try expectSummary(running, "Work: agent thinks · Total: 2s · Tools: 0");
+    try paintAndExpectSummary(&rig, "Work: agent thinks · Total: 2s · Tools: 0");
 }
 
 test "a discard removes every part of a text run that a model notice split" {
@@ -2212,7 +2180,6 @@ test "work after a model notice starts a new run with its own time and status" {
 }
 
 test "the open work row names a streaming call, and a cancel closes the row" {
-    const gpa = std.testing.allocator;
     var rig: Rig = undefined;
     rig.init();
     defer rig.deinit();
@@ -2222,17 +2189,10 @@ test "the open work row names a streaming call, and a cancel closes the row" {
     try rig.apply(&.{ .reasoning = "abc" });
     try rig.apply(&.{ .tool_call_started = "read" });
     try rig.apply(&.{ .tool_call_arguments = "{\"path\":\"a\"}" });
-    const open = try rig.paintPlain(80);
-    defer gpa.free(open);
-    try expectSummary(
-        open,
-        "Work: agent calls read · Total: 0s · Tools: 0",
-    );
+    try paintAndExpectSummary(&rig, "Work: agent calls read · Total: 0s · Tools: 0");
     try rig.apply(&.{ .tail_discarded = 2 });
     try rig.end(&.canceled);
-    const canceled = try rig.paintPlain(80);
-    defer gpa.free(canceled);
-    try expectSummary(canceled, "Work: canceled · Total: 0s · Tools: 0");
+    try paintAndExpectSummary(&rig, "Work: canceled · Total: 0s · Tools: 0");
 }
 
 test "a verbose tool call streams and runs in the work row and ends as a block" {
@@ -2250,12 +2210,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
     try rig.apply(&.{ .tool_call_started = "bash" });
     try rig.apply(&.{ .tool_call_arguments = "{\"command\":" });
     try rig.apply(&.{ .tool_call_arguments = "\"zig build\",\"description\":\"Build it\"}" });
-    const streamed = try rig.paintPlain(80);
-    defer gpa.free(streamed);
-    try expectSummary(
-        streamed,
-        "Work: agent calls bash · Time: 0s",
-    );
+    try paintAndExpectSummary(&rig, "Work: agent calls bash · Time: 0s");
 
     rig.time.awake_ms = 1_000;
     const call: core.Tool.Call = .{
