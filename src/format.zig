@@ -38,14 +38,11 @@ pub fn path(
 }
 
 pub fn durationSeconds(buffer: []u8, milliseconds: i64) []const u8 {
+    if (milliseconds >= std.time.ms_per_min)
+        return application.support.duration(buffer, milliseconds);
     const total: u64 = @intCast(@max(milliseconds, 0));
     const seconds = @divFloor(total, std.time.ms_per_s);
-    if (seconds < std.time.s_per_min)
-        return std.mem.print(buffer, "{d}s", .{seconds}) catch unreachable;
-    return std.mem.print(buffer, "{d}m {d}s", .{
-        @divFloor(seconds, std.time.s_per_min),
-        @mod(seconds, std.time.s_per_min),
-    }) catch unreachable;
+    return std.mem.print(buffer, "{d}s", .{seconds}) catch unreachable;
 }
 
 pub fn coarseDuration(buffer: []u8, seconds: u64) []const u8 {
