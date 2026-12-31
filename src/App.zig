@@ -2999,12 +2999,7 @@ test "an idle screen repaints each minute and hides the cache rate when its read
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
-    try rig.keys("hello\r");
-    try rig.waitFor(&.{
-        .{ .rows = &.{ "hello", "done" } },
-        .{ .activity = false },
-        .{ .status = "Cache: 0%" },
-    });
+    try completeTurnWithCacheReading(&rig);
     const wakes = @divExact(reference.reading_age_ms_max, idle_wake_ms_max);
     for (1..wakes + 1) |wake| {
         const painted = rig.device.frameCount();
@@ -3014,6 +3009,15 @@ test "an idle screen repaints each minute and hides the cache rate when its read
         try std.testing.expectEqual(wake < wakes, shown);
     }
     try rig.expectSees(&.{.{ .status = "Context: " }});
+}
+
+fn completeTurnWithCacheReading(rig: *Rig) !void {
+    try rig.keys("hello\r");
+    try rig.waitFor(&.{
+        .{ .rows = &.{ "hello", "done" } },
+        .{ .activity = false },
+        .{ .status = "Cache: 0%" },
+    });
 }
 
 test "a reading that expires while a draft waits for its save leaves the idle screen" {
@@ -3026,12 +3030,7 @@ test "a reading that expires while a draft waits for its save leaves the idle sc
         .saving = .resumable,
     });
     defer rig.deinit();
-    try rig.keys("hello\r");
-    try rig.waitFor(&.{
-        .{ .rows = &.{ "hello", "done" } },
-        .{ .activity = false },
-        .{ .status = "Cache: 0%" },
-    });
+    try completeTurnWithCacheReading(&rig);
     for (1..@divExact(reference.reading_age_ms_max, idle_wake_ms_max)) |_| {
         const painted = rig.device.frameCount();
         try rig.advanceToWake();
@@ -3062,12 +3061,7 @@ test "a tick of a timer that no longer runs does not hold back the next repaint"
         .model = "gpt-5.6-sol",
     });
     defer rig.deinit();
-    try rig.keys("hello\r");
-    try rig.waitFor(&.{
-        .{ .rows = &.{ "hello", "done" } },
-        .{ .activity = false },
-        .{ .status = "Cache: 0%" },
-    });
+    try completeTurnWithCacheReading(&rig);
     _ = try rig.waitWake();
     errdefer rig.clock.advance(reference.reading_age_ms_max);
     try rig.app.queue.putOne(rig.clock.io(), .{ .tick = 0 });
