@@ -93,15 +93,18 @@ fn writeHeadText(sink: *terminal.View.Sink, text: []const u8, columns_max: usize
 }
 
 test "a wide caption keeps its accent title and muted controls on one row" {
-    const gpa = std.testing.allocator;
     const caption: Caption = .{
         .title = "Effort",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
     };
     try std.testing.expectEqual(@as(usize, 1), caption.rows(80));
 
-    const painted = try rendered(gpa, &caption, 80);
-    defer gpa.free(painted);
+    var rig: testing.Rig = undefined;
+    rig.init(std.testing.allocator);
+    defer rig.deinit();
+    const placement = try rig.begin(&.{ .columns = 80, .rows = 20 });
+    _ = try caption.render(&placement);
+    const painted = try rig.painted();
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, painted, "\r\n"));
     const title = comptime role.sequence(.accent) ++ "Effort\x1b[0m";
     const controls = comptime role.sequence(.muted) ++ " · ↑/↓: Move";
@@ -109,97 +112,63 @@ test "a wide caption keeps its accent title and muted controls on one row" {
     try testing.expectShows(painted, &.{controls});
 }
 
-fn rendered(gpa: std.mem.Allocator, caption: *const Caption, columns: usize) ![]u8 {
+fn expectPlain(caption: *const Caption, columns: usize, expected: []const u8) !void {
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    rig.init(std.testing.allocator);
     defer rig.deinit();
     const placement = try rig.begin(&.{ .columns = columns, .rows = 20 });
     _ = try caption.render(&placement);
-    return gpa.dupe(u8, try rig.painted());
-}
-
-fn plainRendered(gpa: std.mem.Allocator, caption: *const Caption, columns: usize) ![]u8 {
-    const painted = try rendered(gpa, caption, columns);
-    defer gpa.free(painted);
-    return terminal.testing.plainText(gpa, painted);
+    try std.testing.expectEqualStrings(expected, try rig.plain());
 }
 
 test "the first overflow separates the title from the complete control legend" {
-    const gpa = std.testing.allocator;
     const caption: Caption = .{
         .title = "Effort",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
     };
     try std.testing.expectEqual(@as(usize, 2), caption.rows(40));
-    const plain = try plainRendered(gpa, &caption, 40);
-    defer gpa.free(plain);
-    try std.testing.expectEqualStrings(
-        "Effort\r\n↑/↓: Move · Enter: Select · Esc: Cancel",
-        plain,
-    );
+    try expectPlain(&caption, 40, "Effort\r\n↑/↓: Move · Enter: Select · Esc: Cancel");
 }
 
 test "a narrow caption cuts its one-row title and packs whole controls" {
-    const gpa = std.testing.allocator;
     const caption: Caption = .{
         .title = "Model: anthropic-claude",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
     };
     try std.testing.expectEqual(@as(usize, 4), caption.rows(14));
-    const plain = try plainRendered(gpa, &caption, 14);
-    defer gpa.free(plain);
-    try std.testing.expectEqualStrings(
-        "Model: anthro…\r\n↑/↓: Move\r\nEnter: Select\r\nEsc: Cancel",
-        plain,
-    );
+    try expectPlain(&caption, 14, "Model: anthro…\r\n↑/↓: Move\r\nEnter: Select\r\nEsc: Cancel");
 }
 
 test "a lone overwide control segment cuts and never wraps on" {
-    const gpa = std.testing.allocator;
     const caption: Caption = .{
         .title = "Effort",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
     };
     try std.testing.expectEqual(@as(usize, 4), caption.rows(8));
-    const plain = try plainRendered(gpa, &caption, 8);
-    defer gpa.free(plain);
-    try std.testing.expectEqualStrings(
-        "Effort\r\n↑/↓: Mo…\r\nEnter: …\r\nEsc: Ca…",
-        plain,
-    );
+    try expectPlain(&caption, 8, "Effort\r\n↑/↓: Mo…\r\nEnter: …\r\nEsc: Ca…");
 }
 
 test "a bounded split drops the control segments past its row bound" {
-    const gpa = std.testing.allocator;
     const caption: Caption = .{
         .title = "Model: anthropic-claude",
         .controls = "↑/↓: Move · Enter: Select · Esc: Cancel",
         .rows_max = 3,
     };
     try std.testing.expectEqual(@as(usize, 3), caption.rows(14));
-    const plain = try plainRendered(gpa, &caption, 14);
-    defer gpa.free(plain);
-    try std.testing.expectEqualStrings(
-        "Model: anthro…\r\n↑/↓: Move\r\nEnter: Select",
-        plain,
-    );
+    try expectPlain(&caption, 14, "Model: anthro…\r\n↑/↓: Move\r\nEnter: Select");
 }
 
 test "a bounded caption keeps one title row before the controls" {
-    const gpa = std.testing.allocator;
     const caption: Caption = .{
         .title = "Model: anthropic-claude",
         .controls = "Esc: Close",
         .rows_max = 2,
     };
     try std.testing.expectEqual(@as(usize, 2), caption.rows(14));
-    const plain = try plainRendered(gpa, &caption, 14);
-    defer gpa.free(plain);
-    try std.testing.expectEqualStrings("Model: anthro…\r\nEsc: Close", plain);
+    try expectPlain(&caption, 14, "Model: anthro…\r\nEsc: Close");
 }
 
 test "a one-row caption drops whole segments and keeps the title longest" {
-    const gpa = std.testing.allocator;
     const caption: Caption = .{
         .title = "System prompt",
         .controls = "Esc: Close · M: Source · ↑/↓: Scroll · PgUp/PgDn: Page · Home/End: Jump",
@@ -224,8 +193,6 @@ test "a one-row caption drops whole segments and keeps the title longest" {
     };
     for (ladder) |step| {
         try std.testing.expectEqual(@as(usize, 1), caption.rows(step.columns));
-        const plain = try plainRendered(gpa, &caption, step.columns);
-        defer gpa.free(plain);
-        try std.testing.expectEqualStrings(step.row, plain);
+        try expectPlain(&caption, step.columns, step.row);
     }
 }
