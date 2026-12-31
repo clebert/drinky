@@ -401,7 +401,7 @@ fn clearConversation(self: *Screen) !void {
     std.debug.assert(self.widget == .prompt);
     self.clearNotice();
     self.freeStartupFailures();
-    self.transcript.truncate(0);
+    self.transcript.clear();
     try self.appendIntro();
     self.view.resetScreen();
 }

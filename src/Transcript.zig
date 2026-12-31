@@ -32,7 +32,7 @@ pub fn init(gpa: std.mem.Allocator) Transcript {
 }
 
 pub fn deinit(self: *Transcript) void {
-    for (self.block_list.items) |*block| block.deinit(self.gpa);
+    self.clear();
     self.block_list.deinit(self.gpa);
 }
 
@@ -85,10 +85,10 @@ fn listed(block: *const ui.Block, ids: []const u64) bool {
     return std.mem.findScalar(u64, ids, id) != null;
 }
 
-pub fn truncate(self: *Transcript, count: usize) void {
-    self.invalidateFrom(count);
-    for (self.block_list.items[count..]) |*block| block.deinit(self.gpa);
-    self.block_list.shrinkRetainingCapacity(count);
+pub fn clear(self: *Transcript) void {
+    self.invalidateFrom(0);
+    for (self.block_list.items) |*block| block.deinit(self.gpa);
+    self.block_list.clearRetainingCapacity();
 }
 
 fn invalidateFrom(self: *Transcript, index: usize) void {
