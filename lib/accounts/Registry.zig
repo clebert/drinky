@@ -835,7 +835,7 @@ fn run(self: *Registry) void {
 fn serve(self: *Registry) core.actor.Mailbox(Mail, mail_capacity).Error!void {
     while (true) {
         switch (try self.mailbox.receive(self.io)) {
-            .command => |command| self.handle(command),
+            .command => |command| try self.handle(command),
             .shown => |*shown| {
                 defer shown.authorization.deinit(self.gpa);
                 self.worker.?.kind.login = shown.registration_state;
@@ -853,7 +853,7 @@ fn serve(self: *Registry) core.actor.Mailbox(Mail, mail_capacity).Error!void {
     }
 }
 
-fn handle(self: *Registry, command: Command) void {
+fn handle(self: *Registry, command: Command) std.Io.Cancelable!void {
     switch (command) {
         .login => |index| self.startLogin(index),
         .logout => |index| self.startRevocation(index),
@@ -861,7 +861,7 @@ fn handle(self: *Registry, command: Command) void {
         .check_key => |check| self.startCheck(check),
         .paste => |line| {
             defer self.gpa.free(line);
-            self.paste(line);
+            try self.paste(line);
         },
         .cancel => self.mailbox.cancel(self.io),
     }
@@ -1088,7 +1088,7 @@ fn post(self: *Registry, mail: Mail) void {
     };
 }
 
-fn paste(self: *Registry, line: []const u8) void {
+fn paste(self: *Registry, line: []const u8) std.Io.Cancelable!void {
     const worker = if (self.worker) |*worker|
         worker
     else
@@ -1106,8 +1106,9 @@ fn paste(self: *Registry, line: []const u8) void {
     else
         self.registration(account) == null and oauth.callback.holdsStateRedirect(line);
     if (!valid) return self.emit(&.{ .paste_refused = .{ .not_a_redirect = account } });
-    self.loopbackOf().replay(port, line) catch |err| {
-        return self.emit(&.{ .paste_refused = .{ .replay_failed = err } });
+    self.loopbackOf().replay(port, line) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => |cause| return self.emit(&.{ .paste_refused = .{ .replay_failed = cause } }),
     };
     self.emit(&.paste_replayed);
 }
@@ -3512,6 +3513,21 @@ fn pasteChatGpt(rig: *testing.Rig, url: []const u8) !void {
     );
     try rig.registry.send(&.{ .paste = line });
     try rig.recorder.expect("paste_replayed");
+}
+
+test "shutdown during callback replay cancels the replay and closes the sign-in listener" {
+    var started: std.Io.Event = .unset;
+    var rig: testing.Rig = undefined;
+    try rig.init(std.testing.allocator, std.testing.io, &.{});
+    {
+        defer rig.deinit();
+        rig.loopback.stall_replay = &started;
+        try rig.registry.start();
+        try startSignInAndPasteRedirect(&rig, testing.anthropic_claude);
+        try started.wait(std.testing.io);
+    }
+    try std.testing.expect(rig.loopback.replay_canceled);
+    try std.testing.expectEqual(null, rig.loopback.listening());
 }
 
 test "a paste that the listener refuses keeps the sign-in waiting until a cancel" {

@@ -1256,6 +1256,34 @@ test "a sign-in whose save fails keeps its key in memory, and the next sign-in s
     try std.testing.expectEqualStrings("k2", file.entry(test_account).?.get("api_key").?.string);
 }
 
+test "a sign-in cannot use or save an empty access token or Console key" {
+    const anthropic = @import("../anthropic/root.zig");
+    const io = std.testing.io;
+    inline for (.{ anthropic.oauth, anthropic.console }) |flow| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var transport: providers.testing.FakeTransport = .{
+            .gpa = std.testing.allocator,
+            .replies = &.{
+                .{ .body = "{\"access_token\":\"\",\"refresh_token\":\"grant\"}" },
+                .{ .body = "{\"access_token\":\"token\"}" },
+                .{ .body = "{\"raw_key\":\"\"}" },
+            },
+        };
+        defer transport.deinit();
+        var subject = try testSubject(flow, io, &tmp, .{ .transport = transport.transport() });
+        defer subject.deinit();
+        var scripted: ScriptedSignIn = .{};
+        const context = scripted.context();
+        try std.testing.expectError(error.MissingAccessToken, subject.signIn(&context));
+        try std.testing.expectEqual(1, transport.requests.items.len);
+        if (flow.secret == .api_key)
+            try std.testing.expectError(error.MissingApiKey, subject.signIn(&context));
+        try std.testing.expect(!subject.signedIn());
+        try std.testing.expect(!try subject.load());
+    }
+}
+
 test "Console and OAuth sign-ins save after a lock wait longer than the network window" {
     const gpa = std.testing.allocator;
     const anthropic = @import("../anthropic/root.zig");

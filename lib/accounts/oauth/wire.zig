@@ -165,6 +165,7 @@ pub fn readReply(
 ) Error!Reply {
     const access = providers.json.string(object.getPtr("access_token")) orelse
         return error.MissingAccessToken;
+    if (access.len == 0) return error.MissingAccessToken;
     const refresh = providers.json.string(object.getPtr("refresh_token")) orelse
         options.refresh_kept;
     if (refresh.len == 0) return error.MissingRefreshToken;

@@ -59,8 +59,9 @@ fn parseField(gpa: std.mem.Allocator, body: []const u8, field: Field) ![]u8 {
     const parsed = try wire.parseJson(gpa, body);
     defer parsed.deinit();
     const object = providers.json.object(&parsed.value) orelse return error.BadTokenResponse;
-    const value = object.getPtr(@tagName(field));
-    if (providers.json.string(value)) |text| return gpa.dupe(u8, text);
+    if (providers.json.string(object.getPtr(@tagName(field)))) |text| {
+        if (text.len != 0) return gpa.dupe(u8, text);
+    }
     return switch (field) {
         .access_token => error.MissingAccessToken,
         .raw_key => error.MissingApiKey,

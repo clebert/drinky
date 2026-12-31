@@ -141,10 +141,12 @@ pub const Socket = struct {
         var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
         const stream = try address.connect(self.io, .{ .mode = .stream, .protocol = .tcp });
         defer stream.close(self.io);
-        var write_buffer: [512]u8 = undefined;
-        var writer = stream.writer(self.io, &write_buffer);
-        try writer.interface.print("GET {s} HTTP/1.1\r\n\r\n", .{line});
-        try writer.interface.flush();
+        var writer = stream.writer(self.io, &.{});
+        var request = [_][]const u8{ "GET ", line, " HTTP/1.1\r\n\r\n" };
+        writer.interface.writeVecAll(&request) catch return switch (writer.err.?) {
+            error.Canceled => error.Canceled,
+            else => error.WriteFailed,
+        };
     }
 
     fn accept(ptr: *anyopaque) std.Io.net.Server.AcceptError!void {
@@ -768,6 +770,41 @@ test "a maximal paste frames a request line at the wire byte limit" {
     try std.testing.expectEqualStrings("code", callback.code);
     try std.testing.expectEqualStrings("state", callback.state.?);
     try std.testing.expectEqual(request.len, fake.request_byte_count);
+}
+
+test "callback replay distinguishes a canceled socket write from a failed write" {
+    const FakeSocket = struct {
+        fn connect(
+            _: ?*anyopaque,
+            address: *const std.Io.net.IpAddress,
+            _: std.Io.net.IpAddress.ConnectOptions,
+        ) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+            return .{ .handle = 0, .address = address.* };
+        }
+
+        fn close(_: ?*anyopaque, _: []const std.Io.net.Socket) void {}
+
+        fn write(
+            ptr: ?*anyopaque,
+            operation: std.Io.Operation,
+        ) std.Io.Cancelable!std.Io.Operation.Result {
+            std.debug.assert(operation == .net_write);
+            const canceled: *const bool = @ptrCast(ptr.?);
+            if (canceled.*) return error.Canceled;
+            return .{ .net_write = error.ConnectionRefused };
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.netConnectIp = FakeSocket.connect;
+    vtable.netClose = FakeSocket.close;
+    vtable.operate = FakeSocket.write;
+    var canceled = false;
+    var socket: Socket = .{ .io = .{ .vtable = &vtable, .userdata = &canceled } };
+    const loopback = socket.loopback();
+    const line = "http://localhost:53692/callback?code=abc&state=state";
+    try std.testing.expectError(error.WriteFailed, loopback.replay(53692, line));
+    canceled = true;
+    try std.testing.expectError(error.Canceled, loopback.replay(53692, line));
 }
 
 test "a replayed paste line completes the redirect wait" {

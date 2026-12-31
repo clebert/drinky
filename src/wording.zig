@@ -746,7 +746,10 @@ fn writeFetched(
         " The metadata serves this session."
     else
         "");
-    if (fetched.count == 0) return writer.writeAll(" The account offers no model now.");
+    if (fetched.count == 0) return writer.writeAll(if (fetched.server != null)
+        " The server offers no model now."
+    else
+        " The account offers no model now.");
     if (fetched.metadata_error != null and !list_unsaved) try writer.print(
         " The account offers {d} model{s} now.",
         .{ fetched.count, application.support.pluralSuffix(fetched.count) },
@@ -1232,6 +1235,11 @@ test "revocation changes sign-out severity but a local failure stays a failure" 
 
 test "a server event names the server after its account" {
     const account = accounts.testing.server;
+    try expectEvent(
+        &.{ .models_fetched = .{ .account = account, .server = "mlx", .count = 0 } },
+        .warning,
+        "Drinky fetched the model list of server/mlx. The server offers no model now.",
+    );
     try expectEvent(
         &.{ .credential_reloaded = .{
             .account = account,

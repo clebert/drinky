@@ -56,6 +56,8 @@ pub const FakeLoopback = struct {
     mutex: std.Io.Mutex = .init,
     port: ?u16 = null,
     refuses: bool = false,
+    stall_replay: ?*std.Io.Event = null,
+    replay_canceled: bool = false,
     line_buffer: [oauth.callback.paste_bytes_max]u8 = undefined,
     line_length: usize = 0,
     arrived: std.Io.Event = .unset,
@@ -125,6 +127,15 @@ pub const FakeLoopback = struct {
         line: []const u8,
     ) oauth.callback.Loopback.ReplayError!void {
         const self: *FakeLoopback = @ptrCast(@alignCast(ptr));
+        if (self.stall_replay) |started| {
+            var never: std.Io.Event = .unset;
+            started.set(self.io);
+            never.wait(self.io) catch |err| {
+                self.replay_canceled = true;
+                return err;
+            };
+            unreachable;
+        }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.refuses or self.port != port) return error.ConnectionRefused;
