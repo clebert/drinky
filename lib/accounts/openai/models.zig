@@ -41,8 +41,16 @@ fn requestSubscription(
     transport: ?providers.Transport,
     subscription: *const Subscription,
 ) paging.Error![]Model {
-    if (!validSubscriptionCredentials(subscription))
+    if (!providers.Transport.validHeaderValue(subscription.token))
         return error.BadModelListCredentials;
+    const maybe_account_id = switch (subscription.route) {
+        .codex => |id| id,
+        .chatgpt => null,
+    };
+    if (maybe_account_id) |account_id| {
+        if (!providers.Transport.validHeaderValue(account_id))
+            return error.BadModelListCredentials;
+    }
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -56,10 +64,7 @@ fn requestSubscription(
     };
     try providers.Responses.identify(arena.allocator(), &list, &.{
         .token = subscription.token,
-        .codex_account_id = switch (subscription.route) {
-            .codex => |id| id,
-            .chatgpt => null,
-        },
+        .codex_account_id = maybe_account_id,
     });
     const body = try net.getBody(gpa, io, transport, &list, body_bytes_max);
     defer gpa.free(body);
@@ -72,15 +77,6 @@ fn releaseSubscription(
     args: *const std.meta.ArgsTuple(@TypeOf(requestSubscription)),
 ) void {
     args[0].free(models.*);
-}
-
-fn validSubscriptionCredentials(subscription: *const Subscription) bool {
-    if (!providers.Transport.validHeaderValue(subscription.token)) return false;
-    const id = switch (subscription.route) {
-        .codex => |account_id| account_id orelse return true,
-        .chatgpt => return true,
-    };
-    return providers.Transport.validHeaderValue(id);
 }
 
 fn parseSubscription(
@@ -185,27 +181,23 @@ test "the Codex list sends a high client version and adds account headers only w
     try std.testing.expectEqualStrings(request_prefix ++ "\n", transport.requests.items[1]);
 }
 
-test "the Codex guard accepts an absent account ID but rejects an empty header value" {
-    const cases = [_]struct { subscription: Subscription, valid: bool }{
-        .{ .subscription = .{ .token = "token", .route = .{ .codex = "account" } }, .valid = true },
-        .{ .subscription = .{ .token = "token", .route = .{ .codex = null } }, .valid = true },
-        .{ .subscription = .{ .token = "token", .route = .{ .codex = "" } }, .valid = false },
-        .{ .subscription = .{ .token = "", .route = .{ .codex = "account" } }, .valid = false },
-        .{
-            .subscription = .{
-                .token = "token\r\nx-injected: 1",
-                .route = .{ .codex = "account" },
-            },
-            .valid = false,
-        },
-        .{
-            .subscription = .{ .token = "token", .route = .{ .codex = "account\nx-injected: 1" } },
-            .valid = false,
-        },
+test "the Codex list rejects invalid tokens and account IDs without a request" {
+    const gpa = std.testing.allocator;
+    var transport: providers.testing.FakeTransport = .{ .gpa = gpa };
+    defer transport.deinit();
+    const cases = [_]Subscription{
+        .{ .token = "token", .route = .{ .codex = "" } },
+        .{ .token = "", .route = .{ .codex = "account" } },
+        .{ .token = "token\r\nx-injected: 1", .route = .{ .codex = "account" } },
+        .{ .token = "token", .route = .{ .codex = "account\nx-injected: 1" } },
     };
     for (&cases) |*case| {
-        try std.testing.expectEqual(case.valid, validSubscriptionCredentials(&case.subscription));
+        try std.testing.expectError(
+            error.BadModelListCredentials,
+            fetchSubscription(gpa, std.testing.io, transport.transport(), &.unbounded, case),
+        );
     }
+    try std.testing.expectEqual(@as(usize, 0), transport.requests.items.len);
 }
 
 test "the Codex list prefers the maximum context window and keeps supported efforts" {
