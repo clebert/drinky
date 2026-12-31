@@ -1039,7 +1039,10 @@ test "markdown paints each element in its own role" {
 
 test "a table renders as a box grid with padded cells" {
     const gpa = std.testing.allocator;
-    try expectPlainRows(gpa, tables, 40, &.{
+    const bytes = try painted(gpa, tables, 40, null, 0);
+    defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 40, &.{
         "Before.",
         "",
         "┌──────┬───────┐",
@@ -1051,9 +1054,6 @@ test "a table renders as a box grid with padded cells" {
         "",
         "After.",
     });
-
-    const bytes = try painted(gpa, tables, 40, null, 0);
-    defer gpa.free(bytes);
     try testing.expectShows(bytes, &.{"\x1b[1mName"});
     try std.testing.expect(std.mem.find(
         u8,
@@ -1204,15 +1204,16 @@ test "a cell wraps at a look boundary when the column fills" {
 test "fenced code uses native rows without a continuation gutter" {
     const gpa = std.testing.allocator;
     const text = "```sh\nabcdefghijkl\n```";
-    try expectPlainRows(gpa, text, 8, &.{
+    const bytes = try painted(gpa, text, 8, null, 0);
+    defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 8, &.{
         "```sh",
         "abcdefgh",
         "ijkl",
         "```",
     });
     try std.testing.expectEqual(rows(text, 8), try composedRowCount(gpa, text, 8, null));
-    const bytes = try painted(gpa, text, 8, null, 0);
-    defer gpa.free(bytes);
     try testing.expectHides(bytes, &.{"↪"});
 }
 
@@ -1238,7 +1239,10 @@ test "a code line uses native rows without continuation marks" {
         \\    return a_very_long_identifier_name;
         \\```
     ;
-    try expectPlainRows(gpa, text, 24, &.{
+    const bytes = try painted(gpa, text, 24, null, 0);
+    defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 24, &.{
         "```sh",
         "fm respond --instruction",
         "s \"Write at most six bul",
@@ -1247,9 +1251,6 @@ test "a code line uses native rows without continuation marks" {
         "dentifier_name;",
         "```",
     });
-
-    const bytes = try painted(gpa, text, 24, null, 0);
-    defer gpa.free(bytes);
     try testing.expectHides(bytes, &.{"↪"});
 }
 
@@ -1290,7 +1291,10 @@ test "a narrow code block cuts fences and keeps native Unicode rows" {
 
 test "a table draws every grid row to one width" {
     const gpa = std.testing.allocator;
-    try expectPlainRows(gpa, "| a你你 | bbbbbb |\n| - | - |\n| c | d |", 16, &.{
+    const wrapped = try painted(gpa, "| a你你 | bbbbbb |\n| - | - |\n| c | d |", 16, null, 0);
+    defer gpa.free(wrapped);
+
+    try expectPaintedRows(gpa, wrapped, 16, &.{
         "┌──────┬───────┐",
         "│ a你  │ bbbbb │",
         "│ 你   │ b     │",
@@ -1298,9 +1302,6 @@ test "a table draws every grid row to one width" {
         "│ c    │ d     │",
         "└──────┴───────┘",
     });
-
-    const wrapped = try painted(gpa, "| a你你 | bbbbbb |\n| - | - |\n| c | d |", 16, null, 0);
-    defer gpa.free(wrapped);
     try testing.expectShows(wrapped, &.{"\x1b[1m你"});
 
     for ([_][]const u8{ tables, wide_tables, partial_tables }) |text| {
@@ -1516,10 +1517,10 @@ test "a CRLF line sheds its carriage return" {
 test "a quote paints with no border glyph" {
     const gpa = std.testing.allocator;
     const text = "> **_Note:_** a quoted line\n> and its second line";
-    try expectPlainRows(gpa, text, 30, &.{ "Note: a quoted line", "and its second line" });
-
     const bytes = try painted(gpa, text, 30, null, 0);
     defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 30, &.{ "Note: a quoted line", "and its second line" });
     try testing.expectHides(bytes, &.{"│"});
     const nested = comptime role.sequence(.muted) ++ "\x1b[4m\x1b[3mNote:";
     try testing.expectShows(bytes, &.{nested});
@@ -1599,13 +1600,14 @@ test "an emphasis run closes after a URL in a link" {
 
 test "an emphasis run closes after a link URL" {
     const gpa = std.testing.allocator;
-    try expectPlainRows(gpa, "**[a](x`y)** and `c`", 40, &.{"a (x`y) and c"});
-    try expectPlainRows(gpa, "**[a](https://x.y)`**` b** c", 40, &.{"a** b c"});
-    try expectPlainRows(gpa, "**[a](https://x.y)**'s", 40, &.{"a's"});
-
     const bytes = try painted(gpa, "**[a](x`y)** and `c`", 40, null, 0);
     defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 40, &.{"a (x`y) and c"});
     try testing.expectShows(bytes, &.{"\x1b[1m"});
+
+    try expectPlainRows(gpa, "**[a](https://x.y)`**` b** c", 40, &.{"a** b c"});
+    try expectPlainRows(gpa, "**[a](https://x.y)**'s", 40, &.{"a's"});
 }
 
 test "an emphasis run crosses no link boundary" {
@@ -1615,10 +1617,10 @@ test "an emphasis run crosses no link boundary" {
 
 test "a strong run nests inside an emphasis run" {
     const gpa = std.testing.allocator;
-    try expectPlainRows(gpa, "*foo**bar**baz*", 40, &.{"foobarbaz"});
-
     const bytes = try painted(gpa, "*foo**bar**baz*", 40, null, 0);
     defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 40, &.{"foobarbaz"});
     try testing.expectShows(bytes, &.{"\x1b[1m\x1b[3mbar"});
 }
 
@@ -1709,12 +1711,12 @@ test "a link paints as a terminal hyperlink" {
     const gpa = std.testing.allocator;
     const text = "see [docs](https://example.com/a) or https://example.com/b, " ++
         "[x](./x.md), [j](javascript:x)";
-    try expectPlainRows(gpa, text, 90, &.{
-        "see docs or https://example.com/b, x (./x.md), j (javascript:x)",
-    });
-
     const bytes = try painted(gpa, text, 90, null, 0);
     defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 90, &.{
+        "see docs or https://example.com/b, x (./x.md), j (javascript:x)",
+    });
     const labelled = "\x1b]8;;https://example.com/a\x1b\\docs\x1b]8;;\x1b\\";
     try testing.expectShows(bytes, &.{labelled});
     const bare = "\x1b]8;;https://example.com/b\x1b\\https://example.com/b\x1b]8;;\x1b\\";
@@ -1730,10 +1732,10 @@ test "a link paints as a terminal hyperlink" {
 test "a bare URL the sink refuses keeps its text and its look" {
     const gpa = std.testing.allocator;
     const text = "at https://x.y/\u{00e9}rest today";
-    try expectPlainRows(gpa, text, 40, &.{"at https://x.y/érest today"});
-
     const bytes = try painted(gpa, text, 40, null, 0);
     defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 40, &.{"at https://x.y/érest today"});
     try testing.expectHides(bytes, &.{terminal.escape.link_set});
     const styled = comptime role.sequence(.link) ++
         "\x1b[4mhttps://x.y/\u{00e9}rest\x1b[0m";
@@ -1807,13 +1809,14 @@ test "an unclosed bold marker stays literal" {
 
 test "an unequal opener and closer leave their extra marks literal" {
     const gpa = std.testing.allocator;
-    try expectPlainRows(gpa, "**bold*", 40, &.{"*bold"});
-    try expectPlainRows(gpa, "*it**", 40, &.{"it*"});
-
     const bytes = try painted(gpa, "**bold*", 40, null, 0);
     defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 40, &.{"*bold"});
     try testing.expectShows(bytes, &.{"\x1b[3mbold"});
     try testing.expectHides(bytes, &.{"\x1b[1m"});
+
+    try expectPlainRows(gpa, "*it**", 40, &.{"it*"});
 }
 
 test "a line of unmatched brackets renders the rows it counts" {
@@ -1835,9 +1838,10 @@ test "a line of unmatched brackets renders the rows it counts" {
 test "empty link labels show their destination without a duplicate note" {
     const gpa = std.testing.allocator;
     const text = "[](https://x.y) [](./x.md) [a]()";
-    try expectPlainRows(gpa, text, 60, &.{"https://x.y ./x.md a"});
     const bytes = try painted(gpa, text, 60, null, 0);
     defer gpa.free(bytes);
+
+    try expectPaintedRows(gpa, bytes, 60, &.{"https://x.y ./x.md a"});
     try testing.expectShows(bytes, &.{terminal.escape.link_set ++ "https://x.y" ++
         terminal.escape.string_end ++ "https://x.y"});
     try testing.expectHides(bytes, &.{terminal.escape.link_set ++ "./x.md"});
