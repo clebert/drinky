@@ -321,8 +321,6 @@ const Frame = struct {
     activity: ?Activity,
 };
 
-const FrameRange = struct { edge: FrameEdge, start: usize, end: usize };
-
 const LabelOptions = struct { edge: FrameEdge, more: usize, columns: usize };
 
 pub fn isBlank(text: []const u8) bool {
@@ -817,22 +815,14 @@ fn frameEdgeCells(
         .columns = frame.columns,
     });
     if (maybe_label) |label| {
-        try drawFrameRange(sink, frame, &.{
-            .edge = edge,
-            .start = 0,
-            .end = label_lead_columns,
-        });
+        try drawFrameTo(sink, frame, edge, label_lead_columns);
         try role.apply(sink, .muted);
         try sink.text(" ");
         try sink.text(label);
         try sink.text(" ");
         try attribute.apply(sink, .reset);
     }
-    try drawFrameRange(sink, frame, &.{
-        .edge = edge,
-        .start = sink.columns_written,
-        .end = frame.columns,
-    });
+    try drawFrameTo(sink, frame, edge, frame.columns);
 }
 
 fn moreLabel(buffer: *[32]u8, options: *const LabelOptions) ?[]const u8 {
@@ -845,19 +835,18 @@ fn moreLabel(buffer: *[32]u8, options: *const LabelOptions) ?[]const u8 {
     return if (options.columns > label_end) label else null;
 }
 
-fn drawFrameRange(
+fn drawFrameTo(
     sink: *terminal.View.Sink,
     frame: *const Frame,
-    options: *const FrameRange,
+    edge: FrameEdge,
+    end: usize,
 ) !void {
-    std.debug.assert(options.start <= options.end and options.end <= frame.columns);
-    var column = options.start;
-    while (column < options.end) {
-        const active = activityAt(frame, options.edge, column);
+    var column = sink.columns_written;
+    std.debug.assert(column <= end and end <= frame.columns);
+    while (column < end) {
+        const active = activityAt(frame, edge, column);
         var run_end = column + 1;
-        while (run_end < options.end and
-            activityAt(frame, options.edge, run_end) == active) : (run_end += 1)
-        {}
+        while (run_end < end and activityAt(frame, edge, run_end) == active) : (run_end += 1) {}
         const count = run_end - column;
         if (active) {
             try role.apply(sink, .activity);
