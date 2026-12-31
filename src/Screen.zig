@@ -848,13 +848,7 @@ const Rig = struct {
 
     fn mirror(self: *Rig, event: *const application.Event) !void {
         try self.screen.applyEvent(event);
-        if (event.* == .state) try self.screen.applyState(&self.shown(&event.state));
-    }
-
-    fn shown(self: *const Rig, value: *const application.State) application.State {
-        var result = value.*;
-        result.branch = self.screen.branch();
-        return result;
+        if (event.* == .state) try self.screen.applyState(&event.state);
     }
 
     fn apply(self: *Rig, event: *const core.Session.Event) !void {
