@@ -1365,7 +1365,7 @@ fn copySessionCommand(self: *App) !ui.Message {
         .unsaved => return ui.Message.print(
             self.gpa,
             .warning,
-            "Drinky has not saved this session yet.",
+            "Drinky has not saved the current state of this session.",
             .{},
         ),
         .saved => |path| path,
@@ -5346,7 +5346,7 @@ test "/session leaves the clipboard alone without a file or with only the comman
         }
         try rig.keysUntilIdle("\r");
         const notice = if (saving)
-            "⚠ Drinky has not saved this session yet."
+            "⚠ Drinky has not saved the current state of this session."
         else
             "ℹ This session has no file.";
         try rig.expectSees(&.{ .{ .status = notice }, .{ .editor = "" } });
