@@ -1691,7 +1691,7 @@ test "a successful model fetch cannot restore a list after another instance sign
             ,
             .servers = &late_list_servers,
             .timeouts = .initFill(.{ .connect_ms = 0 }),
-            .replies = if (server) &.{ list, late } else &.{ list, metadata, late, metadata },
+            .replies = if (server) &.{ list, late } else &.{ list, metadata, late },
         });
         defer rig.deinit();
         defer hold.released.set(io);
@@ -2064,7 +2064,6 @@ test "a corrupt or unreadable credential stops publication without a sign-out" {
             .store = testing.planStore("first"),
             .replies = &.{
                 .{ .body = "{\"models\":[{\"slug\":\"new\"}]}" },
-                .{ .body = testing.metadataDocument("new", "responses") },
             },
         });
         defer rig.deinit();
