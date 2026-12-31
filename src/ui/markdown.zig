@@ -1761,16 +1761,11 @@ test "a bare URL ends before the punctuation behind it" {
         .{ .text = "https://x.y/(a)", .url = "https://x.y/(a)" },
         .{ .text = "https://x.y/(a))", .url = "https://x.y/(a)" },
     };
-    for (cases) |case| {
+    inline for (cases) |case| {
         const bytes = try painted(gpa, case.text, 40, null, 0);
         defer gpa.free(bytes);
-        var buffer: [64]u8 = undefined;
-        const link = try std.mem.print(
-            &buffer,
-            terminal.escape.link_set ++ "{s}" ++ terminal.escape.string_end ++ "{s}" ++
-                terminal.escape.link_reset,
-            .{ case.url, case.url },
-        );
+        const link = terminal.escape.link_set ++ case.url ++ terminal.escape.string_end ++
+            case.url ++ terminal.escape.link_reset;
         try testing.expectShows(bytes, &.{link});
     }
 }
