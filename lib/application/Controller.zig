@@ -4314,9 +4314,7 @@ test "a handoff discards both sets of calls even if the model requests more tool
     try std.testing.expect(rig.send(&handoff).accepted());
     try expectRefusal(rig.send(&handoff), .stale);
     try rig.expectTurn(.failed);
-    const returned = try rig.eventOf(.messages_returned);
-    defer returned.deinit(gpa);
-    try std.testing.expectEqualStrings("Keep this.", returned.messages_returned[0]);
+    try expectReturned(&rig, "Keep this.");
     const failed = try rig.snapshot();
     defer failed.deinit(gpa);
     try std.testing.expect(failed.state.work == .idle and failed.state.offer == .none);
