@@ -209,15 +209,15 @@ pub fn projectConversation(
     const capacity = size.rows * scene.window_pages;
 
     var rows: usize = 0;
-    var shown: usize = 0;
+    var start = total;
     var first_gap: usize = 0;
-    while (shown < total and (scene.repaint or rows < capacity)) : (shown += 1) {
-        const slot = slotAt(scene, .{ .index = total - 1 - shown, .columns = size.columns });
+    while (start > 0 and (scene.repaint or rows < capacity)) {
+        start -= 1;
+        const slot = slotAt(scene, .{ .index = start, .columns = size.columns });
         first_gap = @intFromBool(slot.leading_blank);
         rows += first_gap + slot.component.measure(size);
     }
     var skip = if (!scene.repaint and rows > capacity) rows - capacity else 0;
-    var start = total - shown;
     var repaint = scene.repaint;
     const hidden = start + @as(usize, @intFromBool(skip > first_gap));
     if (blocks.len < hidden) {
