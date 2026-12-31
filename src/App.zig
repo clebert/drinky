@@ -590,6 +590,7 @@ fn startTick(self: *App, deadline: std.Io.Clock.Timestamp, purpose: Tick.Purpose
     const id = self.ticks_started;
     self.ticks_started += 1;
     const future = self.io.concurrent(frameTimer, .{ self, deadline, id }) catch |err| {
+        self.confirmation = null;
         _ = self.controller.submit(&.{ .dismiss_notice = self.screen.notice_id });
         try self.reportNotice(
             .failure,
@@ -5991,6 +5992,23 @@ test "exits after page and turn responses use the authoritative state" {
         try rig.keys("\x04");
         try rig.waitFor(&.{.{ .status = "Press Ctrl+D again to quit." }});
     }
+}
+
+test "Ctrl+D warns again after a frame timer failure replaces the quit warning" {
+    var rig: Rig = undefined;
+    try rig.init(&.{ .start = false, .keys = &.{.{ "openai", "key" }}, .draft = "draft" });
+    defer rig.deinit();
+
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("\x04")});
+    rig.clock.refuse_concurrency.store(true, .release);
+    try rig.app.armTick();
+    rig.clock.refuse_concurrency.store(false, .release);
+    try rig.expectSees(&.{.{ .status = "Drinky could not start the frame timer" }});
+
+    _ = try rig.app.applyBatch(&.{try rig.app.keyEvent("\x04")});
+    try std.testing.expect(!rig.app.quitting);
+    try rig.app.refresh();
+    try rig.expectSees(&.{ .{ .status = quit_warning }, .{ .editor = "draft" } });
 }
 
 test "a frame timer task failure withdraws the send as message confirmation" {
