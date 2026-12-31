@@ -1287,48 +1287,30 @@ test "a cut always leaves the mark a column of its own" {
     }
 }
 
-fn paintedNotice(
-    gpa: std.mem.Allocator,
+fn expectNotice(
     style: *const NoticeStyle,
-    text: []const u8,
     columns: usize,
-) ![]u8 {
+    case: *const struct { text: []const u8, expected: []const u8 },
+) !void {
     var rig: testing.Rig = undefined;
-    rig.init(gpa);
+    rig.init(std.testing.allocator);
     defer rig.deinit();
     const placement = try rig.begin(&.{ .columns = columns, .rows = 100 });
-    try notice(&placement, style, text);
-    return terminal.testing.plainText(gpa, try rig.painted());
+    try notice(&placement, style, case.text);
+    try std.testing.expectEqualStrings(case.expected, try rig.plain());
 }
 
 test "a status notice keeps one row and marks its cut" {
-    const gpa = std.testing.allocator;
     const style: NoticeStyle = .{ .role = .muted };
     const text = "Drinky sends no message until the canceled turn ends.\nnot another row";
-
-    const plain = try paintedNotice(gpa, &style, text, 16);
-    defer gpa.free(plain);
-    try std.testing.expectEqualStrings("Drinky sends no" ++ ellipsis, plain);
-
-    const short = try paintedNotice(gpa, &style, "Esc: Cancel", 16);
-    defer gpa.free(short);
-    try std.testing.expectEqualStrings("Esc: Cancel", short);
-
-    const dropped = try paintedNotice(gpa, &style, "boom\nmore", 16);
-    defer gpa.free(dropped);
-    try std.testing.expectEqualStrings("boom" ++ ellipsis, dropped);
-
-    const wide = try paintedNotice(gpa, &style, "\u{4F60}x", 2);
-    defer gpa.free(wide);
-    try std.testing.expectEqualStrings(ellipsis, wide);
+    try expectNotice(&style, 16, &.{ .text = text, .expected = "Drinky sends no" ++ ellipsis });
+    try expectNotice(&style, 16, &.{ .text = "Esc: Cancel", .expected = "Esc: Cancel" });
+    try expectNotice(&style, 16, &.{ .text = "boom\nmore", .expected = "boom" ++ ellipsis });
+    try expectNotice(&style, 2, &.{ .text = "\u{4F60}x", .expected = ellipsis });
 
     const tagged: NoticeStyle = .{ .role = .@"error", .prefix = "Error: " };
-    const filled = try paintedNotice(gpa, &tagged, "boom", 7);
-    defer gpa.free(filled);
-    try std.testing.expectEqualStrings("Error:" ++ ellipsis, filled);
-    const fits = try paintedNotice(gpa, &tagged, "boom", 11);
-    defer gpa.free(fits);
-    try std.testing.expectEqualStrings("Error: boom", fits);
+    try expectNotice(&tagged, 7, &.{ .text = "boom", .expected = "Error:" ++ ellipsis });
+    try expectNotice(&tagged, 11, &.{ .text = "boom", .expected = "Error: boom" });
 }
 
 test "the body limit is a quarter of the viewport plus one, clamped to five and fifteen" {
