@@ -6434,8 +6434,7 @@ test "a clear immediately after a removal retains only the turns before the canc
     try rig.expectTurn(.stopped);
     const id = rig.send(&.{ .send_message = "Remove this." }).operation.?;
     try stall.reached.wait(std.testing.io);
-    try std.testing.expect(rig.send(&.{ .cancel = id }).accepted());
-    try rig.expectTurn(.canceled);
+    try cancelStalledTurn(&rig, id, &stall);
     const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
     defer gpa.free(path);
 
@@ -6473,9 +6472,7 @@ test "a clear or quit retains earlier work while removal of the last joined mess
         try std.testing.expect(sendWaiting(&rig, id, "Remove this.").accepted());
         hold.released.set(io);
         try stall.reached.wait(io);
-        try std.testing.expect(rig.send(&.{ .cancel = id }).accepted());
-        try rig.expectTurn(.canceled);
-        try std.testing.expect(stall.canceled);
+        try cancelStalledTurn(&rig, id, &stall);
         const path = try gpa.dupe(u8, rig.controller.sessionFile().?);
         defer gpa.free(path);
 
