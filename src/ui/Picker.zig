@@ -184,35 +184,31 @@ pub fn waiting(self: *const Picker) bool {
 
 pub fn moveUp(self: *Picker) !void {
     const list = self.activeList() orelse return;
-    if (list.options.len == 0) return;
     list.cursor = if (list.cursor == 0) list.options.len - 1 else list.cursor - 1;
     try self.compose();
 }
 
 pub fn moveDown(self: *Picker) !void {
     const list = self.activeList() orelse return;
-    if (list.options.len == 0) return;
     list.cursor = if (list.cursor + 1 >= list.options.len) 0 else list.cursor + 1;
     try self.compose();
 }
 
 pub fn rotateUp(self: *Picker) !void {
     const list = self.activeList() orelse return;
-    if (list.options.len == 0) return;
     list.rotation = (list.rotation + list.options.len - 1) % list.options.len;
     try self.moveUp();
 }
 
 pub fn rotateDown(self: *Picker) !void {
     const list = self.activeList() orelse return;
-    if (list.options.len == 0) return;
     list.rotation = (list.rotation + 1) % list.options.len;
     try self.moveDown();
 }
 
 fn activeList(self: *Picker) ?*List {
     return switch (self.body) {
-        .list => |*list| list,
+        .list => |*list| if (list.options.len == 0) null else list,
         .wait => null,
     };
 }
