@@ -2864,7 +2864,6 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
     var clock: core.testing.ClockIo = undefined;
     clock.init(gpa);
     defer clock.deinit();
-    const servers = [_]Servers.Server{.{ .name = "llama", .base_url = "http://studio/v1" }};
     const list: providers.testing.FakeTransport.Reply = .{
         .body = "{\"data\":[{\"id\":\"new-only\"}]}",
     };
@@ -2873,11 +2872,7 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
     };
     inline for (.{ testing.deepseek, testing.server }) |account| {
         const server = account == testing.server;
-        const id = if (server) "server/llama" else Account.table[account].id;
-        const target: Target = .{
-            .account = account,
-            .server = if (server) Servers.Name.init("llama").? else null,
-        };
+        const target, const id = comptime lateListTargetAndId(account);
         var hold: providers.testing.FakeTransport.Hold = .{ .io = io };
         const late: providers.testing.FakeTransport.Reply = .{
             .status = .unauthorized,
@@ -2886,7 +2881,7 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
         var rig: testing.Rig = undefined;
         try rig.init(gpa, io, &.{
             .keys = &.{ .{ id, "old-key" }, .{ "openai", "kept-key" } },
-            .servers = &servers,
+            .servers = &late_list_servers,
             .replies = if (server) &.{ late, list } else &.{ late, metadata, list, metadata },
         });
         defer rig.deinit();
@@ -2910,7 +2905,7 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
         var other: testing.Rig = undefined;
         try other.init(gpa, clock.io(), &.{
             .home = home,
-            .servers = &servers,
+            .servers = &late_list_servers,
             .timeouts = .initFill(.{ .connect_ms = 0 }),
             .replies = &.{ list, metadata },
         });
@@ -2942,7 +2937,7 @@ fn expectLateKeyReload(cache: enum { saved, busy }) !void {
         try std.testing.expect(rig.registry.findModel(testing.openai, "kept") != null);
 
         var reopened: testing.Rig = undefined;
-        try reopened.init(gpa, io, &.{ .home = home, .servers = &servers });
+        try reopened.init(gpa, io, &.{ .home = home, .servers = &late_list_servers });
         defer reopened.deinit();
         const prefix = if (server) "llama/" else "";
         const saved = if (cache == .busy) prefix ++ "old-only" else prefix ++ "new-only";
