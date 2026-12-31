@@ -1099,16 +1099,10 @@ test "a store takes its path from the home and its entry from the id of its row"
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var home_buffer: [128]u8 = undefined;
-    const home = try testing.tmpHome(&home_buffer, &tmp);
     var path_buffer: [128]u8 = undefined;
     const path = try storePath(&path_buffer, &tmp);
 
-    var subject = try Store(TestFlow).init(gpa, io, &.{
-        .directories = .{ .working_directory = ".", .home = home },
-        .account = test_account,
-        .link = .{},
-    });
+    var subject = try testSubject(TestFlow, io, &tmp, .{});
     defer subject.deinit();
     try std.testing.expect(!try subject.load());
     try json_store.save(gpa, io, &.{
@@ -1121,11 +1115,11 @@ test "a store takes its path from the home and its entry from the id of its row"
         .refresh = "rt",
     }, .{});
     try std.testing.expectError(error.BadCredentials, subject.load());
-    try json_store.save(gpa, io, &.{ .path = path, .key = test_account }, .{
+    try saveTokens(io, &tmp, &.{
         .access = "at",
         .refresh = "rt",
         .expires_ms = std.math.maxInt(i64),
-    }, .{});
+    });
     try std.testing.expect(try subject.load());
     try expectAccess("at", &subject);
 }
