@@ -2244,20 +2244,19 @@ fn expectBlockedGrant(reply: TestRefresh, failure: providers.Credential.Error) !
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var watched: WatchedIo = undefined;
-    watched.init(std.testing.allocator);
-    defer watched.threaded.deinit();
+    var vtable = io.vtable.*;
+    const subject_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
     test_refresh = reply;
     test_refresh_count = 0;
-    var subject = try signedInSubject(watched.io(), &tmp, &.{
+    var subject = try signedInSubject(subject_io, &tmp, &.{
         .access = "revoked",
         .refresh = "old",
         .expires_ms = std.math.maxInt(i64),
     });
     defer subject.deinit();
-    watched.vtable.dirRename = WatchedIo.failRename;
+    vtable.dirRename = WatchedIo.failRename;
     try std.testing.expectError(failure, subject.credential().renew(&.{ .value = "revoked" }));
-    watched.vtable.dirRename = watched.backend.dirRename;
+    vtable.dirRename = io.vtable.dirRename;
     try std.testing.expectError(failure, subject.credential().token(std.testing.allocator));
     try std.testing.expectError(failure, subject.credential().renew(&.{ .value = "revoked" }));
     try std.testing.expectEqual(1, test_refresh_count);
