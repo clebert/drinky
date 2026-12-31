@@ -640,32 +640,29 @@ test "callback accepts normal requests for both provider paths" {
 }
 
 test "callback ignores stray connections until the real redirect arrives" {
-    var fake: Fake = .{ .requests = &.{
+    try expectRedirectOnLastRequest(&.{
         "GET /callback?code=code&state=state HTTP/1.1\r",
         "GET /favicon.ico HTTP/1.1\r\n",
         "GET /callback?code=code&state=state HTTP/1.1\r\n",
-    } };
-    const callback = try receiveFake(&fake);
-    defer callback.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("code", callback.code);
-    try std.testing.expectEqualStrings("state", callback.state.?);
-    try std.testing.expectEqual(@as(usize, 3), fake.accept_count);
-    try std.testing.expectEqual(@as(usize, 3), fake.close_count);
-    try std.testing.expectEqual(@as(usize, 1), fake.response_count);
+    });
 }
 
 test "callback ignores a TLS handshake until the real redirect arrives" {
-    var fake: Fake = .{ .requests = &.{
+    try expectRedirectOnLastRequest(&.{
         "\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03",
         "GET /auth/callback?code=code&state=state HTTP/1.1\r\n",
-    } };
+    });
+}
+
+fn expectRedirectOnLastRequest(requests: []const []const u8) !void {
+    var fake: Fake = .{ .requests = requests };
     const callback = try receiveFake(&fake);
     defer callback.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("code", callback.code);
-    try std.testing.expectEqualStrings("state", callback.state.?);
-    try std.testing.expectEqual(@as(usize, 2), fake.accept_count);
-    try std.testing.expectEqual(@as(usize, 2), fake.close_count);
-    try std.testing.expectEqual(@as(usize, 1), fake.response_count);
+    try std.testing.expectEqualStrings("state", callback.state orelse return error.MissingState);
+    try std.testing.expectEqual(requests.len, fake.accept_count);
+    try std.testing.expectEqual(requests.len, fake.close_count);
+    try std.testing.expectEqual(1, fake.response_count);
 }
 
 test "a torn success response does not fail an authorized login" {
@@ -695,16 +692,11 @@ test "callback provider error redirects close without success response" {
 }
 
 test "an error redirect of another sign-in cannot end the wait" {
-    var fake: Fake = .{ .requests = &.{
+    try expectRedirectOnLastRequest(&.{
         "GET /callback?error=access_denied&state=another HTTP/1.1\r\n",
         "GET /callback?error=server_error HTTP/1.1\r\n",
         "GET /callback?code=code&state=state HTTP/1.1\r\n",
-    } };
-    const callback = try receiveFake(&fake);
-    defer callback.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("code", callback.code);
-    try std.testing.expectEqual(@as(usize, 3), fake.accept_count);
-    try std.testing.expectEqual(@as(usize, 1), fake.response_count);
+    });
 }
 
 test "a grant without state still completes the redirect" {
