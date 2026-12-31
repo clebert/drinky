@@ -6336,7 +6336,8 @@ test "a failed save refuses a clear or rewind without changing the session" {
         defer gpa.free(original);
         vtable.dirRename = testing.refuseOverwrite;
         for (&[_]Command{ .{ .rewind = id }, .new_conversation }) |*command| {
-            rig.skip();
+            const before = try rig.snapshot();
+            defer before.deinit(gpa);
             const refused = rig.send(command);
             try std.testing.expect(!refused.accepted());
             try std.testing.expect(refused.recovered == null);
@@ -6346,7 +6347,9 @@ test "a failed save refuses a clear or rewind without changing the session" {
             defer current.deinit(gpa);
             try testing.expectUsers(current.records, &.{"Keep this."});
             try std.testing.expectEqualStrings("Draft", current.draft);
-            const failure = testing.eventOf(current.records, .session_unsaved).?;
+            const added = current.records[before.records.len..];
+            const failure = testing.eventOf(added, .session_unsaved) orelse
+                return error.TestExpectedRecord;
             try std.testing.expectEqualStrings(original, failure.path);
         }
         const saved = try retainedSessionText(gpa, &rig);
