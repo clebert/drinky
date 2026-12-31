@@ -519,11 +519,9 @@ fn cancelFuture(self: *App, maybe_future: *?std.Io.Future(void)) void {
 }
 
 fn drainQueue(self: *App) void {
-    var batch: [queue_capacity]UiEvent = undefined;
     while (true) {
-        const count = self.queue.get(self.io, &batch, 0) catch break;
-        if (count == 0) break;
-        for (batch[0..count]) |event| event.deinit(self.gpa);
+        const event = self.queue.getOneUncancelable(self.io) catch return;
+        event.deinit(self.gpa);
     }
 }
 
