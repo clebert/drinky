@@ -402,7 +402,7 @@ const test_info: Info = .{
 fn initAndRender(rig: *testing.Rig, info: *const Info, columns: usize) ![]const u8 {
     rig.init(std.testing.allocator);
     errdefer rig.deinit();
-    const placement = try rig.begin(&.{ .columns = columns, .rows = 24, .pages = 4 });
+    const placement = try rig.begin(&.{ .columns = columns, .rows = 1 });
     try render(&placement, info);
     return rig.painted();
 }
