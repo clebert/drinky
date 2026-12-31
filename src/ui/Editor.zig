@@ -581,7 +581,7 @@ fn pasteWhole(editor: *Editor, payload: []const u8) !void {
 
 fn expectExpanded(editor: *const Editor, expected: []const u8) !void {
     const text = try editor.expanded(.submission);
-    defer std.testing.allocator.free(text);
+    defer editor.gpa.free(text);
     try std.testing.expectEqualStrings(expected, text);
 }
 
@@ -1103,9 +1103,7 @@ fn checkPasteAllocations(gpa: std.mem.Allocator) !void {
     defer editor.deinit();
     try editor.insert("keep");
     try editor.paste(eleven_lines, true);
-    const text = try editor.expanded(.submission);
-    defer gpa.free(text);
-    try std.testing.expectEqualStrings("keep" ++ eleven_lines, text);
+    try expectExpanded(&editor, "keep" ++ eleven_lines);
 }
 
 test render {
@@ -1592,9 +1590,7 @@ test "prependText puts the text and a line break before a draft and fills a blan
     try std.testing.expect(std.mem.startsWith(u8, editor.visible(), "\u{200B}[Paste #1"));
 
     try editor.prependText("refused");
-    const text = try editor.expanded(.submission);
-    defer gpa.free(text);
-    try std.testing.expectEqualStrings("refused\n" ++ payload ++ "draft", text);
+    try expectExpanded(&editor, "refused\n" ++ payload ++ "draft");
     try std.testing.expectEqual(editor.visible().len, editor.caret);
 
     editor.clear();
