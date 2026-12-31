@@ -4394,10 +4394,8 @@ test "a corrupt credential store requires repair before a failed turn can contin
 
 test "the key step keeps the draft aside and returns it when the step ends" {
     var rig: Rig = undefined;
-    try rig.init(&.{ .start = false });
+    try rig.init(&.{ .draft = "draft" });
     defer rig.deinit();
-    try rig.app.screen.setDraft("draft");
-    rig.run_future = try rig.clock.io().concurrent(Rig.runThenStop, .{&rig});
     try rig.waitFor(&.{.{ .text = "Sign in · ↑/↓" }});
     try rig.keys(core.text.repeat("\x1b[B", accounts.testing.xai) ++ "\r");
     try rig.waitFor(&.{ .{ .text = xai_key_caption }, .{ .editor = "" } });
