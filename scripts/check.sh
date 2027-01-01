@@ -2,6 +2,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+log() {
+    printf '[%s] %s\n' "$(date -u +%H:%M:%SZ)" "$1"
+}
+
+log "Check the documented Zig release series. Installed compiler: $(zig version)"
 series=$(sed -n 's/^ *\.minimum_zig_version = "\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' build.zig.zon)
 for file in README.md www/index.html; do
     named=$(grep -oE 'Zig [0-9]+\.[0-9]+\.[0-9]+' "$file" | sort -u)
@@ -12,11 +17,16 @@ for file in README.md www/index.html; do
     fi
 done
 
-zig build
+log 'Build Drinky and the generators.'
+zig build ${GITHUB_ACTIONS:+--verbose}
+log 'Check Zig formatting.'
 zig fmt --check build.zig build.zig.zon src lib scripts
+log 'Scan for code comments.'
 zig run scripts/comment_scan.zig -- build.zig build.zig.zon src lib scripts
+log 'Check line widths.'
 zig run scripts/width_scan.zig -- build.zig build.zig.zon src lib scripts
 
+log 'Check the allocation failure tests.'
 for file in $(grep -rl 'checkAllAllocationFailures(' src lib scripts --include='*.zig'); do
     if tr -d ' \n' <"$file" | grep -oE 'checkAllAllocationFailures\([^,]*,' |
         grep -qv 'no_resize_allocator,$'; then
@@ -33,15 +43,20 @@ for file in $(grep -rl 'checkAllAllocationFailures(' src lib scripts --include='
     fi
 done
 
+log 'Check formatting with Prettier.'
 npx --yes prettier@3 --check --log-level warn '**/*.md' 'www/**/*.{html,css,js}'
 
-summary=$(zig build test -Doptimize=safe --summary all 2>&1) || {
-    printf '%s\n' "$summary"
-    exit 1
-}
-printf '%s\n' "$summary"
+log 'Build and run the tests in safe mode.'
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+{
+    zig build test -Doptimize=safe --summary all ${GITHUB_ACTIONS:+--verbose} &&
+        touch "$logs/passed"
+} 2>&1 | tee "$logs/summary"
+[ -f "$logs/passed" ] || exit 1
 
-ran=$(printf '%s\n' "$summary" | grep -oE '/[0-9]+ tests passed' | grep -oE '[0-9]+')
+log 'Compare the declared and executed test counts.'
+ran=$(grep -oE '/[0-9]+ tests passed' "$logs/summary" | grep -oE '[0-9]+')
 declared=$(grep -rhE '^test ' src lib scripts --include='*.zig' | wc -l | tr -d ' ')
 
 if [ "${ran:-0}" != "$declared" ]; then
