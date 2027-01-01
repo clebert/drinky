@@ -152,6 +152,10 @@
         color: var(--accent);
       }
 
+      .bold {
+        font-weight: bold;
+      }
+
       .work {
         display: contents;
       }
@@ -303,7 +307,7 @@
           <div class="chrome" aria-hidden="true"><span></span><span></span><span></span></div>
           <div class="screen">
             <p class="row">
-              <span class="accent">Drinky</span
+              <span class="bold accent">Drinky</span
               ><span class="dim hints"
                 ><span> · Enter: Send</span><span> · Shift+Enter: New line</span
                 ><span> · Esc: Cancel</span><span> · Ctrl+C: Clear</span><span> · Ctrl+D: Quit</span
@@ -314,7 +318,7 @@
               Add a --version flag that prints the version from build.zig.zon, and test it.
             </p>
             <p class="row">
-              <span class="dim accent">Work</span
+              <span class="accent">Work</span
               ><span class="dim completed-time"> · Total: 1m 48s</span
               ><span class="dim tool-calls"> · Tools: 15</span>
             </p>
@@ -331,20 +335,19 @@
             <p class="user">Ask GPT‑6.3 Astra to review the changes.</p>
             <div class="work">
               <div class="row">
-                <span class="dim accent activity"></span><span class="dim time" hidden></span
+                <span class="accent activity"></span><span class="dim time" hidden></span
                 ><span class="dim work-calls" hidden></span
                 ><span class="dim work-subagents" hidden></span>
               </div>
               <div class="row task" hidden>
-                <span class="dim accent">Task: </span
-                ><span class="task-text">Review the changes</span
+                <span class="accent">Task: </span><span class="task-text">Review the changes</span
                 ><span class="dim task-time" hidden></span
                 ><span class="dim task-context" hidden></span
                 ><span class="dim task-model" hidden> · Model: openai-codex/gpt-6.3-astra</span
                 ><span class="dim task-effort" hidden> · Effort: xhigh</span>
               </div>
               <div class="row command" hidden>
-                <span class="dim accent command-label">Bash: </span><span class="description"></span
+                <span class="accent command-label">Bash: </span><span class="description"></span
                 ><span class="dim timing"></span
                 ><span class="dim command-hint">&nbsp;· Ctrl+K: Stop</span>
               </div>

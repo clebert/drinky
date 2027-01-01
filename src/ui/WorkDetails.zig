@@ -385,3 +385,43 @@ test "a narrow task row keeps its state color and the context that fits" {
         try testing.expectHides(plain, &.{"Model:"});
     }
 }
+
+test "parallel task rows keep a running label cyan and dim a finished label" {
+    const calls = [_]application.Live.Call{
+        .{
+            .name = "readonly_subagent",
+            .argument_bytes = 0,
+            .opened_ms = 0,
+            .phase = .{ .running = .{ .started_ms = 0 } },
+            .purpose = .{ .task = "Review" },
+        },
+        .{
+            .name = "readonly_subagent",
+            .argument_bytes = 0,
+            .opened_ms = 0,
+            .phase = .{ .finished = .{ .started_ms = 0, .ended_ms = 1_000, .status = .complete } },
+            .purpose = .{ .task = "Check" },
+        },
+    };
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    var details: WorkDetails = .{};
+    try details.write(&writer, &.{ .calls = &calls }, .{
+        .parallel = true,
+        .verbose = false,
+        .now_ms = 2_000,
+    });
+    details.text = writer.buffered();
+    var rig: testing.Rig = undefined;
+    rig.init(std.testing.allocator);
+    defer rig.deinit();
+    const placement = try rig.begin(&.{ .columns = 80, .rows = 4 });
+    _ = try details.render(&placement);
+    const painted = try rig.painted();
+    const activity = comptime role.sequence(.activity);
+    const muted = comptime role.sequence(.muted);
+    try testing.expectShows(painted, &.{
+        activity ++ "Task 1: \x1b[0mReview",
+        activity ++ "\x1b[2mTask 2: \x1b[0m" ++ muted ++ "Check",
+    });
+}

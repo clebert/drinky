@@ -13,6 +13,7 @@ title: []const u8,
 controls: []const u8,
 rows_max: usize = std.math.maxInt(usize),
 separate_controls: bool = false,
+bold: bool = false,
 
 const Layout = struct {
     rows: usize = 0,
@@ -47,6 +48,7 @@ pub fn render(self: *const Caption, placement: *const paint.Placement) !usize {
         if (!placement.begin(line)) continue;
         if (first) {
             try role.apply(sink, .accent);
+            if (self.bold) try attribute.apply(sink, .bold);
             try writeHeadText(sink, self.title, placement.columns);
             try attribute.apply(sink, .reset);
         }

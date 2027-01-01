@@ -94,7 +94,7 @@ pub const Work = struct {
             }
             layout.* = .{ .identity = .{
                 .end = writer.buffered().len,
-                .role = .activity,
+                .tone = .accent,
             } };
             try writer.print("{s}{s}: {s}", .{ paint.separator, label, time });
             layout.fields.append(.{ .end = writer.buffered().len });
@@ -467,6 +467,7 @@ fn look(self: *const Block) Look {
             .title = "Drinky",
             .controls = list.items,
             .rows_max = 1,
+            .bold = true,
         } },
         .user => |list| return if (self.mode.raw)
             .{ .raw = .{ .text = list.items, .role = .user_text } }
@@ -579,13 +580,16 @@ test "each block variant renders exactly the rows it counts" {
         .{ .tool_result = .{
             .text = "Tool: read (failed)\nError: Drinky could not read foo.zig.",
             .call = .{ .name = "read", .arguments = "{}" },
-            .metadata = .{ .identity = .{ .end = "Tool: read (failed)".len, .role = .@"error" } },
+            .metadata = .{ .identity = .{
+                .end = "Tool: read (failed)".len,
+                .tone = .{ .dim = .@"error" },
+            } },
         } },
         .{ .tool_result = .{
             .text = bash_head ++ "\n" ++ bash_command,
             .call = .{ .name = "bash", .arguments = "{}" },
             .metadata = .{
-                .identity = .{ .end = bash_identity.len, .role = .success },
+                .identity = .{ .end = bash_identity.len, .tone = .{ .dim = .success } },
                 .fields = &.{.{ .end = bash_head.len }},
             },
             .input = .{
@@ -686,7 +690,7 @@ const failed_command = struct {
         .text = head ++ "\n" ++ command ++ "\n" ++ detail,
         .call = .{ .name = "bash", .arguments = arguments },
         .metadata = .{
-            .identity = .{ .end = identity.len, .role = .@"error" },
+            .identity = .{ .end = identity.len, .tone = .{ .dim = .@"error" } },
             .fields = &.{
                 .{ .end = identity.len + exit_code.len },
                 .{
@@ -739,8 +743,9 @@ test "a finished call mutes its description and cuts it to one row below the too
         const rows_expected: usize = if (case.expected.len == 0) 1 else 2;
         try std.testing.expectEqual(rows_expected, block.rows(case.columns));
         if (case.columns < 21 or case.expected.len == 0) continue;
+        const activity = comptime role.sequence(.activity);
         const muted = comptime role.sequence(.muted);
-        const label = try gpa.print(muted ++ "\x1b[2m{s}\x1b[0m" ++ muted ++ "{s}\x1b[0m", .{
+        const label = try gpa.print(activity ++ "\x1b[2m{s}\x1b[0m" ++ muted ++ "{s}\x1b[0m", .{
             case.expected[0.."Bash: ".len],
             case.expected["Bash: ".len..],
         });
@@ -918,7 +923,7 @@ test "command ranges keep native input and every detail through replay and clipp
             .text = text,
             .call = .{ .name = "bash", .arguments = "{}" },
             .metadata = .{
-                .identity = .{ .end = identity.len, .role = .success },
+                .identity = .{ .end = identity.len, .tone = .{ .dim = .success } },
                 .fields = &.{.{ .end = head.len }},
             },
             .input = .{ .start = head.len + 1, .end = head.len + 1 + command.len },
@@ -1039,7 +1044,7 @@ test "tool errors stay dim with red identities and complete text across terminal
             .text = text,
             .call = .{ .name = "read", .arguments = "{}" },
             .metadata = .{
-                .identity = .{ .end = identity.len, .role = .@"error" },
+                .identity = .{ .end = identity.len, .tone = .{ .dim = .@"error" } },
                 .fields = &.{.{ .end = head.len }},
             },
         } });
@@ -1195,10 +1200,9 @@ test "the intro block paints the Drinky caption" {
     try intro.render(gpa, &placement);
 
     const painted = try rig.painted();
-    const title = comptime role.sequence(.accent) ++ "Drinky\x1b[0m";
+    const title = comptime role.sequence(.accent) ++ "\x1b[1mDrinky\x1b[0m";
     const legend = comptime role.sequence(.muted) ++ " · Enter: Send";
     try testing.expectShows(painted, &.{title});
-    try testing.expectHides(painted, &.{"\x1b[1m"});
     try testing.expectShows(painted, &.{legend});
 
     try std.testing.expectEqual(@as(usize, 1), intro.rows(14));
@@ -1302,7 +1306,7 @@ fn expectLinkedRows(gpa: std.mem.Allocator, block: *Block, comptime url: []const
 
 test "live and historical work rows accent the label and keep measurements dim" {
     const gpa = std.testing.allocator;
-    const activity = comptime role.sequence(.activity) ++ "\x1b[2m";
+    const accent = comptime role.sequence(.accent);
     const muted = comptime "\x1b[0m" ++ role.sequence(.muted);
     var block = try Block.init(gpa, &.{ .tool_result = .{
         .text = "Tool: read (complete)",
@@ -1336,7 +1340,7 @@ test "live and historical work rows accent the label and keep measurements dim" 
         defer gpa.free(plain);
         try std.testing.expectEqualStrings(case.expected, std.mem.trimEnd(u8, plain, " "));
         const end = std.mem.findScalar(u8, case.expected, ' ') orelse case.expected.len;
-        const styled = try gpa.print(activity ++ "{s}" ++ muted ++ "{s}", .{
+        const styled = try gpa.print(accent ++ "{s}" ++ muted ++ "{s}", .{
             case.expected[0..end],
             case.expected[end..],
         });
@@ -1360,7 +1364,7 @@ test "live and historical work rows accent the label and keep measurements dim" 
         std.mem.trimEnd(u8, plain, " "),
     );
     try testing.expectShows(running, &.{
-        activity ++ "Work: agent waits for the model" ++ muted ++ " · Total: 0s · Tools: 0",
+        accent ++ "Work: agent waits for the model" ++ muted ++ " · Total: 0s · Tools: 0",
     });
 }
 

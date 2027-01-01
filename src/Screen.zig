@@ -1585,7 +1585,7 @@ test "a work summary joins consecutive thinking blocks and keeps their text and 
         empty,
         "Work: agent thinks · Total: 2s · Tools: 0",
     );
-    try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: agent thinks\x1b[0m");
+    try testing.expectContains(rig.out.written(), "\x1b[22;36mWork: agent thinks\x1b[0m");
     try std.testing.expect(std.mem.find(u8, rig.out.written(), "\x1b[36;7m") == null);
 
     try rig.apply(&.{ .reasoning = "alpha" });
@@ -1685,7 +1685,7 @@ test "every turn outcome keeps the same work label and frozen measurements" {
         try expectSummary(painted, "Work" ++ fields);
         try testing.expectContains(
             rig.out.written(),
-            "\x1b[36m\x1b[2mWork\x1b[0m\x1b[2;39m" ++ fields,
+            "\x1b[22;36mWork\x1b[0m\x1b[2;39m" ++ fields,
         );
         rig.screen.setVerbose(!rig.screen.verbose);
         const thinking = try rig.paintPlain(80);
@@ -1942,7 +1942,7 @@ test "work activities remove optional metrics before truncating the activity" {
             try std.testing.expect(terminal.width.ofText(std.mem.trimEnd(u8, row, "\r")) <=
                 case.columns);
         if (case.columns >= 7)
-            try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: ");
+            try testing.expectContains(rig.out.written(), "\x1b[22;36mWork: ");
     }
 }
 
@@ -1968,7 +1968,7 @@ test "work activities keep complete Unicode graphemes after the prefix" {
         const painted = try rig.paintPlain(case.columns);
         defer gpa.free(painted);
         try expectSummary(painted, case.expected);
-        try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: ");
+        try testing.expectContains(rig.out.written(), "\x1b[22;36mWork: ");
     }
 }
 
@@ -1984,7 +1984,7 @@ test "work activities keep the prefix for a single overwide grapheme" {
         const painted = try rig.paintPlain(19);
         defer gpa.free(painted);
         try expectSummary(painted, "Work: agent calls …");
-        try testing.expectContains(rig.out.written(), "\x1b[36m\x1b[2mWork: agent calls …");
+        try testing.expectContains(rig.out.written(), "\x1b[22;36mWork: agent calls …");
     }
 }
 
@@ -2235,7 +2235,7 @@ test "a verbose tool call streams and runs in the work row and ends as a block" 
         "Tool: bash (complete) · Time: 1.5s · Exit code: 0 · Lines: 1\nzig build",
         block.text,
     );
-    try std.testing.expectEqual(.success, block.metadata.identity.role);
+    try std.testing.expectEqual(.success, block.metadata.identity.tone.dim);
     const done = try rig.paintPlain(80);
     defer gpa.free(done);
     try std.testing.expect(std.mem.find(u8, done, "Work") == null);
@@ -2267,7 +2267,7 @@ test "a failed tool result keeps its sentence below the call row" {
         "Tool: read (failed) · File: a.txt\nError: " ++ sentence,
         block.text,
     );
-    try std.testing.expectEqual(.@"error", block.metadata.identity.role);
+    try std.testing.expectEqual(.@"error", block.metadata.identity.tone.dim);
 
     try rig.apply(&.{ .tool_call_started = "describe_drinky" });
     const describe: core.Tool.Call = .{ .id = "c2", .name = "describe_drinky", .arguments = "{}" };
@@ -3168,8 +3168,8 @@ test "a running and a finished command cut their description the same way in the
             const row = try gpa.print("{s}{s}", .{ case.label, case.text });
             defer gpa.free(row);
             try expectSummary(painted, row);
-            const colored = try gpa.print("{s}\x1b[2m{s}\x1b[0m{s}{s}", .{
-                if (running) "\x1b[36m" else muted,
+            const colored = try gpa.print("\x1b[36m{s}{s}\x1b[0m{s}{s}", .{
+                if (running) "" else "\x1b[2m",
                 case.label,
                 if (running or case.text.len == 0) "" else muted,
                 case.text,

@@ -130,7 +130,13 @@ pub const Metadata = struct {
 
     pub const Identity = struct {
         end: usize,
-        role: ?role.Name = null,
+        tone: Tone = .plain,
+
+        pub const Tone = union(enum) {
+            plain,
+            dim: role.Name,
+            accent,
+        };
     };
 
     pub const Field = struct {
@@ -419,8 +425,8 @@ pub fn purpose(sink: *terminal.View.Sink, body: *const Box.Purpose, options: *co
     const room = options.columns -| body.leadColumns();
     const text = cut(body.text, room);
     const text_shown = room > 0 and (text.kept.len != 0 or !text.shortened);
-    try role.apply(sink, if (options.running) .activity else .muted);
-    try attribute.apply(sink, .dim);
+    try role.apply(sink, .activity);
+    if (!options.running) try attribute.apply(sink, .dim);
     try sink.text(label.kept);
     try label.writeEllipsis(sink);
     if (text_shown) try sink.text(purpose_lead);
@@ -442,6 +448,24 @@ fn dimCut(sink: *terminal.View.Sink, shown: *const Cut, maybe_name: ?role.Name) 
     if (maybe_name == null) return;
     try attribute.apply(sink, .reset);
     try role.apply(sink, .muted);
+}
+
+fn identityCut(
+    sink: *terminal.View.Sink,
+    shown: *const Cut,
+    tone: Metadata.Identity.Tone,
+) !void {
+    switch (tone) {
+        .plain => try dimCut(sink, shown, null),
+        .dim => |name| try dimCut(sink, shown, name),
+        .accent => {
+            try role.apply(sink, .accent);
+            try sink.text(shown.kept);
+            try shown.writeEllipsis(sink);
+            try attribute.apply(sink, .reset);
+            try role.apply(sink, .muted);
+        },
+    }
 }
 
 pub const ellipsis = "…";
@@ -538,8 +562,16 @@ pub fn metadataMarks(
     var marks: std.ArrayList(Mark) = .empty;
     errdefer marks.deinit(gpa);
     const identity = &metadata.identity;
-    if (identity.role) |name|
-        try marks.append(gpa, .{ .start = 0, .end = identity.end, .role = name, .dim = true });
+    switch (identity.tone) {
+        .plain => {},
+        .dim => |name| try marks.append(gpa, .{
+            .start = 0,
+            .end = identity.end,
+            .role = name,
+            .dim = true,
+        }),
+        .accent => try marks.append(gpa, .{ .start = 0, .end = identity.end, .role = .accent }),
+    }
     for (metadata.fields) |field| {
         const accent = field.accent orelse continue;
         try marks.append(gpa, .{
@@ -666,7 +698,7 @@ fn metadataRow(
         cut(label, placement.columns)
     else
         .{ .kept = label, .shortened = false };
-    try dimCut(sink, &shown, identity.role);
+    try identityCut(sink, &shown, identity.tone);
     if (width <= placement.columns) try metadataFields(sink, metadata.fields, &.{
         .text = text,
         .start = identity.end,
@@ -935,7 +967,7 @@ fn toolBox(comptime options: *const struct {
     const text = header ++ options.input;
     return .{
         .text = text ++ options.suffix,
-        .metadata = .{ .identity = .{ .end = identity.len, .role = .success } },
+        .metadata = .{ .identity = .{ .end = identity.len, .tone = .{ .dim = .success } } },
         .input = .{ .start = header.len, .end = text.len, .kind = options.kind },
     };
 }

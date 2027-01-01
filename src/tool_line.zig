@@ -99,7 +99,7 @@ fn write(parts: *Parts, options: *const Options) !ui.paint.Metadata.Identity {
     const role = try ui.paint.writeOutcome(parts.writer, state);
     const identity: ui.paint.Metadata.Identity = .{
         .end = parts.writer.buffered().len,
-        .role = role,
+        .tone = .{ .dim = role },
     };
     var time_buffer: [24]u8 = undefined;
     if (options.elapsed_ms) |elapsed_ms| {
@@ -314,7 +314,7 @@ test "a search that stops early names its state in yellow" {
             "Unreadable: 3 entries · Matches: 0",
         line.text,
     );
-    try std.testing.expectEqual(.warning, line.metadata.identity.role);
+    try std.testing.expectEqual(.warning, line.metadata.identity.tone.dim);
 }
 
 test "a command reports its time, its exit code or its status, and its output" {
@@ -372,7 +372,7 @@ test "a canceled call names its state in yellow and shows no error sentence" {
     });
     defer line.deinit(gpa);
     try std.testing.expectEqualStrings("Tool: grep (canceled) · Pattern: x", line.text);
-    try std.testing.expectEqual(.warning, line.metadata.identity.role);
+    try std.testing.expectEqual(.warning, line.metadata.identity.tone.dim);
 }
 
 test "a failed output keeps its error sentence and a bare output only its completed identity" {
