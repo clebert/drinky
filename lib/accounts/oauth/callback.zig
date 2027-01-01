@@ -821,7 +821,7 @@ test "a replayed denial line ends the redirect wait with the listener's verdict"
     const replay = try replayLine(
         "https://localhost:1455/auth/callback?error=access_denied&state=paste-state",
     );
-    defer if (replay.verdict) |redirect| redirect.deinit(std.testing.allocator) else |_| {};
+    defer if (replay.verdict) |redirect| redirect.deinit(std.testing.allocator) else |_| {}
     try std.testing.expectError(error.AuthorizationFailed, replay.verdict);
 }
 
@@ -835,7 +835,7 @@ fn replayLine(line: []const u8) !struct { verdict: Loopback.ReceiveError!Redirec
     const port = socket.server.?.socket.address.getPort();
     const expected: Expected = .{ .state = "paste-state" };
     var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
-    errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
+    errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {}
 
     try loopback.replay(port, line);
     return .{ .verdict = future.await(io) };
@@ -854,7 +854,7 @@ test "a silent connection cannot blind the listener to a replayed paste" {
     const port = socket.server.?.socket.address.getPort();
     const expected: Expected = .{ .state = "paste-state" };
     var future = try io.concurrent(Loopback.receive, .{ loopback, gpa, &expected });
-    errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {};
+    errdefer if (future.cancel(io)) |redirect| redirect.deinit(gpa) else |_| {}
 
     var silent_address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
     const silent = try silent_address.connect(io, .{ .mode = .stream, .protocol = .tcp });

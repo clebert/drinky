@@ -144,7 +144,7 @@ const Listener = struct {
         if (activity.sent) |sent| if (sent.hash == hash) {
             if (!activity.data) return;
             if (now_ms - sent.time_ms < report_interval_ms) return;
-        };
+        }
         reporter.send(&.{ .phase = phase }) catch return;
         activity.sent = .{ .hash = hash, .time_ms = now_ms };
         activity.data = false;

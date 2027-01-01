@@ -795,7 +795,7 @@ test "semantic confirmations keep the terminal text, roles, and width reductions
             try paint.notice(&placement, &style, case.expected);
             try std.testing.expectEqualStrings(try expected.painted(), painted);
         }
-    };
+    }
 }
 
 test "an information notice takes the information symbol in the accent role" {

@@ -1011,7 +1011,7 @@ fn checkKey(
         ),
         .chatgpt, .codex => unreachable,
     };
-    defer if (listed) |models| self.gpa.free(models) else |_| {};
+    defer if (listed) |models| self.gpa.free(models) else |_| {}
     if (listed) |_| {} else |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => {},
@@ -2032,7 +2032,7 @@ fn expectReplacementAfterCommit(
         var logout_task: ?std.Io.Future(oauth.store.Error!?LogoutResult.Removal) = null;
         defer if (logout_task) |*task| {
             _ = task.cancel(io) catch null;
-        };
+        }
         defer PauseAfterAuth.released.set(io);
         switch (operation) {
             .check => try rig.registry.send(&.{ .check_key = .{

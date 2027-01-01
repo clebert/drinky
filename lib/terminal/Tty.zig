@@ -458,7 +458,7 @@ test "a restore reverses each pending mode once, and a restore after deinit writ
     const handles = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer for (handles) |handle| {
         _ = std.posix.system.close(handle);
-    };
+    }
     var tty: Tty = undefined;
     tty.in_handle = handles[0];
     tty.out_handle = handles[1];
@@ -500,7 +500,7 @@ test "size reports absence on a handle that is not a terminal" {
     const handles = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer for (handles) |handle| {
         _ = std.posix.system.close(handle);
-    };
+    }
     var tty: Tty = undefined;
     tty.out_handle = handles[1];
     try std.testing.expectEqual(@as(?View.Size, null), tty.device().size());

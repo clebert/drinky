@@ -1882,8 +1882,13 @@ test "raw scrollback preserves source lines, shows the tool state, and keeps the
     defer rig.deinit();
     try rig.waitFor(&.{.{ .status = "Model: openai/gpt-5.6-sol" }});
     try rig.keys(prompt ++ "\r");
-    const summary = "Work · Total: 0s · Tools: 1";
-    try rig.waitFor(&.{ .{ .text = "final item" }, .{ .line = summary }, .{ .activity = false } });
+    try rig.waitFor(&.{ .{ .text = "final item" }, .{ .activity = false } });
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const rows = (try rig.device.snapshot(arena.allocator())).rows;
+    const index = rowWith(rows, "Work · Total: ") orelse return error.TestExpectedSummary;
+    const summary = trimmed(rows[index]);
+    try std.testing.expect(std.mem.endsWith(u8, summary, " · Tools: 1"));
 
     try rig.keysUntilIdle("/raw\r");
     try rig.expectSees(&.{
@@ -3575,7 +3580,7 @@ test "startup verbosity selects thinking text or summaries at the terminal bound
         });
         defer rig.deinit();
         try rig.keys("hello\r");
-        const summary = "Work · Total: 0s · Tools: 0";
+        const summary = "Work · Total: ";
         const shown = if (case.verbose) "visible thinking" else summary;
         const hidden = if (case.verbose) summary else "visible thinking";
         try rig.waitFor(&.{

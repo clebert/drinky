@@ -607,7 +607,7 @@ zig build -Doptimize=safe
         const text = cut(label, columns);
         setText(activity, text);
         setText(time, clock);
-        setText(workCalls, shownTime ? ` · Tools: ${toolCalls}` : "");
+        setText(workCalls, toolCalls > 0 ? ` · Tools: ${toolCalls}` : "");
         setText(workSubagents, subagents > 0 ? ` · Subagents: ${subagents}` : "");
         fitParts(workParts, columns - text.length);
         task.hidden = !subagent;

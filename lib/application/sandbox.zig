@@ -105,7 +105,7 @@ pub fn policy(
                     .path = path,
                     .account = account.id,
                 }));
-            };
+            }
         },
         .sandbox => try appendLinkChain(
             arena,

@@ -79,7 +79,10 @@ pub const Work = struct {
             layout: *Layout,
         ) std.Io.Writer.Error!void {
             var time_buffer: [24]u8 = undefined;
-            const time = format.durationSeconds(&time_buffer, self.elapsed_ms);
+            const time = if (self.state == .closed and self.elapsed_ms < std.time.ms_per_s)
+                application.support.duration(&time_buffer, self.elapsed_ms)
+            else
+                format.durationSeconds(&time_buffer, self.elapsed_ms);
             const label = if (self.verbose) "Time" else "Total";
             try writer.writeAll("Work");
             switch (self.state) {
@@ -110,11 +113,14 @@ pub const Work = struct {
                 }
             }
             const counts = &self.counts;
-            try writer.print("{s}Tools: {d}", .{ paint.separator, counts.tool_calls });
-            layout.fields.append(.{ .end = writer.buffered().len });
-            if (counts.subagents == 0) return;
-            try writer.print("{s}Subagents: {d}", .{ paint.separator, counts.subagents });
-            layout.fields.append(.{ .end = writer.buffered().len });
+            if (counts.tool_calls > 0) {
+                try writer.print("{s}Tools: {d}", .{ paint.separator, counts.tool_calls });
+                layout.fields.append(.{ .end = writer.buffered().len });
+            }
+            if (counts.subagents > 0) {
+                try writer.print("{s}Subagents: {d}", .{ paint.separator, counts.subagents });
+                layout.fields.append(.{ .end = writer.buffered().len });
+            }
         }
 
         fn writeActivity(
@@ -867,7 +873,7 @@ test "streamed blocks drop leading and trailing blank rows in formatted and raw 
         const tight_paint = try rendered(gpa, &tight, columns, 0);
         defer gpa.free(tight_paint);
         try std.testing.expectEqualStrings(tight_paint, padded_paint);
-    };
+    }
 }
 
 test "a model block with only blank rows renders one row" {
@@ -1360,16 +1366,16 @@ test "live and historical work rows accent the label and keep measurements dim" 
     const plain = try terminal.testing.plainText(gpa, running);
     defer gpa.free(plain);
     try std.testing.expectEqualStrings(
-        "Work: agent waits for the model · Total: 0s · Tools: 0",
+        "Work: agent waits for the model · Total: 0s",
         std.mem.trimEnd(u8, plain, " "),
     );
     try testing.expectShows(running, &.{
-        accent ++ "Work: agent waits for the model" ++ muted ++ " · Total: 0s · Tools: 0",
+        accent ++ "Work: agent waits for the model" ++ muted ++ " · Total: 0s",
     });
 }
 
 test "the header names the phase and leaves the command description to its own line" {
-    const fields = " · Total: 0s · Tools: 0 · Subagents: 1";
+    const fields = " · Total: 0s · Subagents: 1";
     const cases = [_]struct { phase: application.ToolProgress.Phase, expected: []const u8 }{
         .{ .phase = .starting, .expected = "Work: subagent starts" ++ fields },
         .{ .phase = .waiting, .expected = "Work: subagent waits for the model" ++ fields },

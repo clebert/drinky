@@ -408,7 +408,7 @@ pub fn run(self: *Turn) Session.Outcome {
         if (!warned) if (self.context.pressure()) |pressure| {
             self.contextNote(.{ .warning = pressure.remaining });
             warned = true;
-        };
+        }
         const reason = switch (self.step(&staging)) {
             .reply => |reason| reason,
             .ended => |outcome| return outcome,
@@ -435,7 +435,7 @@ pub fn run(self: *Turn) Session.Outcome {
                     return self.handoff(&staging);
                 },
             }
-        };
+        }
         if (calls) {
             self.publishPending(&staging);
             var buffer: [tool_calls_max]usize = undefined;
@@ -725,7 +725,7 @@ fn answerBatch(self: *Turn, staging: *Staging, calls: []const usize) AnswerError
             error.OutOfMemory => fatal.outOfMemory(),
         };
         self.settle(staging, calls[position], output);
-    };
+    }
     for (0..spawned) |joined| {
         const position = if (batch.finished) |*finished|
             finished.getOne(self.io) catch |err| switch (err) {

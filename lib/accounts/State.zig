@@ -82,7 +82,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, options: *const OpenOptions) !St
     };
     errdefer for (state.model_names) |maybe_name| {
         if (maybe_name) |name| gpa.free(name);
-    };
+    }
     try state.read();
     return state;
 }

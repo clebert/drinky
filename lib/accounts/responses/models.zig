@@ -319,7 +319,7 @@ test "Mistral rejects duplicate model ids in either order" {
         "{\"data\":[" ++ eligible ++ "," ++ denied ++ "]}",
     }) |body| {
         const result = parse(std.testing.allocator, body, .mistral);
-        defer if (result) |models| std.testing.allocator.free(models) else |_| {};
+        defer if (result) |models| std.testing.allocator.free(models) else |_| {}
         try std.testing.expectError(error.BadModelList, result);
     }
 }
